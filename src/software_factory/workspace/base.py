@@ -1,0 +1,55 @@
+"""Abstract WorkspaceRunner protocol so v1 git worktrees can upgrade to Docker in v2."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Protocol
+
+from software_factory.models import CommandEvidence, MergeConflictInfo
+
+
+@dataclass
+class WorkspaceHandle:
+    """Active isolated workspace prepared for a single GitHub issue."""
+
+    issue_number: int
+    worktree_path: Path
+    branch_name: str
+    base_branch: str
+    is_rework: bool = False
+    conflict_info: MergeConflictInfo | None = None
+
+
+class WorkspaceRunner(Protocol):
+    """Execution environment abstraction for target-repository operations."""
+
+    def prepare_issue_workspace(
+        self,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str = "main",
+        is_rework: bool = False,
+    ) -> WorkspaceHandle: ...
+
+    def run_command(
+        self,
+        handle: WorkspaceHandle,
+        command: str,
+        name: str = "shell",
+        timeout_seconds: int = 120,
+    ) -> CommandEvidence: ...
+
+    def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str: ...
+
+    def get_status(self, handle: WorkspaceHandle) -> str: ...
+
+    def get_recent_commits(self, handle: WorkspaceHandle, limit: int = 10) -> str: ...
+
+    def find_unresolved_conflicts(self, handle: WorkspaceHandle) -> list[str]: ...
+
+    def commit_all(self, handle: WorkspaceHandle, message: str) -> bool: ...
+
+    def push_branch(self, handle: WorkspaceHandle) -> None: ...
+
+    def cleanup_workspace(self, handle: WorkspaceHandle) -> None: ...

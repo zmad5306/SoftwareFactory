@@ -1,0 +1,384 @@
+"""Local git worktree workspace runner with autonomous merge conflict capture."""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
+
+from software_factory.models import CommandEvidence, MergeConflictFile, MergeConflictInfo
+from software_factory.safety import SafetyViolationError, validate_shell_command
+from software_factory.workspace.base import WorkspaceHandle
+
+_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
+
+
+class GitWorktreeRunner:
+    """Manages a cached clone + per-issue git worktrees with branch sync and conflict capture."""
+
+    def __init__(
+        self,
+        clone_url: str,
+        workspaces_dir: Path,
+        repo_slug: str = "target",
+        git_author_name: str = "SoftwareFactory",
+        git_author_email: str = "software-factory@local",
+    ) -> None:
+        self.clone_url = clone_url
+        self.workspaces_dir = workspaces_dir.resolve()
+        safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_slug)
+        self.repo_root = self.workspaces_dir / safe_slug
+        self.base_clone_path = self.repo_root / "repo"
+        self.worktrees_dir = self.repo_root / "worktrees"
+        self.git_author_name = git_author_name
+        self.git_author_email = git_author_email
+
+    def _run_git(
+        self,
+        args: list[str],
+        cwd: Path,
+        check: bool = True,
+        timeout: int = 120,
+    ) -> subprocess.CompletedProcess[str]:
+        env = os.environ.copy()
+        env.setdefault("GIT_TERMINAL_PROMPT", "0")
+        env["GIT_AUTHOR_NAME"] = self.git_author_name
+        env["GIT_AUTHOR_EMAIL"] = self.git_author_email
+        env["GIT_COMMITTER_NAME"] = self.git_author_name
+        env["GIT_COMMITTER_EMAIL"] = self.git_author_email
+        return subprocess.run(
+            ["git", *args],
+            cwd=str(cwd),
+            capture_output=True,
+            text=True,
+            check=check,
+            timeout=timeout,
+            env=env,
+        )
+
+    def _ensure_base_clone(self) -> None:
+        self.repo_root.mkdir(parents=True, exist_ok=True)
+        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+        if not (self.base_clone_path / ".git").exists():
+            self._run_git(
+                ["clone", self.clone_url, str(self.base_clone_path)],
+                cwd=self.repo_root,
+            )
+        else:
+            self._run_git(["remote", "set-url", "origin", self.clone_url], cwd=self.base_clone_path)
+            self._run_git(["fetch", "--all", "--prune"], cwd=self.base_clone_path)
+
+    def _branch_exists(self, ref: str) -> bool:
+        proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", ref],
+            cwd=self.base_clone_path,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def _capture_conflicts(
+        self,
+        worktree_path: Path,
+        base_branch: str,
+        merge_output: str,
+    ) -> MergeConflictInfo:
+        unmerged_proc = self._run_git(
+            ["diff", "--name-only", "--diff-filter=U"],
+            cwd=worktree_path,
+            check=False,
+        )
+        paths = [p.strip() for p in unmerged_proc.stdout.splitlines() if p.strip()]
+        conflict_files: list[MergeConflictFile] = []
+        for rel_path in paths:
+            full_path = worktree_path / rel_path
+            snippet = ""
+            if full_path.is_file():
+                try:
+                    snippet = full_path.read_text(encoding="utf-8", errors="replace")[:8000]
+                except OSError:
+                    snippet = "<unreadable binary or missing file>"
+            conflict_files.append(MergeConflictFile(path=rel_path, content_snippet=snippet))
+
+        recent_proc = self._run_git(
+            ["log", f"origin/{base_branch}", "--oneline", "-n", "10"],
+            cwd=worktree_path,
+            check=False,
+        )
+        return MergeConflictInfo(
+            base_branch=base_branch,
+            conflicting_files=conflict_files,
+            main_recent_commits=recent_proc.stdout.strip(),
+            raw_output=merge_output.strip(),
+        )
+
+    def prepare_issue_workspace(
+        self,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str = "main",
+        is_rework: bool = False,
+    ) -> WorkspaceHandle:
+        self._ensure_base_clone()
+        worktree_path = self.worktrees_dir / f"issue-{issue_number}"
+
+        # Clean up any stale worktree directory for this issue so we start from clean git state.
+        if worktree_path.exists():
+            self._run_git(
+                ["worktree", "remove", "--force", str(worktree_path)],
+                cwd=self.base_clone_path,
+                check=False,
+            )
+            if worktree_path.exists():
+                shutil.rmtree(worktree_path)
+        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+        remote_branch = f"refs/remotes/origin/{branch_name}"
+        local_branch = f"refs/heads/{branch_name}"
+        base_ref = f"origin/{base_branch}"
+
+        if is_rework and (self._branch_exists(remote_branch) or self._branch_exists(local_branch)):
+            if self._branch_exists(remote_branch):
+                self._run_git(
+                    [
+                        "worktree",
+                        "add",
+                        "-B",
+                        branch_name,
+                        str(worktree_path),
+                        f"origin/{branch_name}",
+                    ],
+                    cwd=self.base_clone_path,
+                )
+            else:
+                self._run_git(
+                    ["worktree", "add", str(worktree_path), branch_name],
+                    cwd=self.base_clone_path,
+                )
+        else:
+            self._run_git(
+                ["worktree", "add", "-B", branch_name, str(worktree_path), base_ref],
+                cwd=self.base_clone_path,
+            )
+
+        conflict_info: MergeConflictInfo | None = None
+        if is_rework:
+            # Merge origin/<base_branch> into the rework branch. If conflicts occur, leave
+            # conflict markers in place and capture full details for autonomous agent resolution.
+            merge_proc = self._run_git(
+                ["merge", "--no-edit", base_ref],
+                cwd=worktree_path,
+                check=False,
+            )
+            if merge_proc.returncode != 0:
+                captured = self._capture_conflicts(
+                    worktree_path,
+                    base_branch=base_branch,
+                    merge_output=f"{merge_proc.stdout}\n{merge_proc.stderr}",
+                )
+                if captured.has_conflicts:
+                    conflict_info = captured
+                else:
+                    raise RuntimeError(
+                        f"git merge {base_ref} failed unexpectedly: "
+                        f"{merge_proc.stdout}\n{merge_proc.stderr}"
+                    )
+
+        return WorkspaceHandle(
+            issue_number=issue_number,
+            worktree_path=worktree_path,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            is_rework=is_rework,
+            conflict_info=conflict_info,
+        )
+
+    def run_command(
+        self,
+        handle: WorkspaceHandle,
+        command: str,
+        name: str = "shell",
+        timeout_seconds: int = 120,
+    ) -> CommandEvidence:
+        validate_shell_command(command, handle.worktree_path)
+        started = time.monotonic()
+        cmd_env = {
+            k: v
+            for k, v in os.environ.items()
+            if k not in {"DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
+        }
+        cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        try:
+            proc = subprocess.run(
+                command,
+                shell=True,
+                cwd=str(handle.worktree_path),
+                capture_output=True,
+                text=True,
+                timeout=timeout_seconds,
+                check=False,
+                env=cmd_env,
+            )
+            elapsed = round(time.monotonic() - started, 3)
+            return CommandEvidence(
+                name=name,
+                command=command,
+                exit_code=proc.returncode,
+                stdout=proc.stdout[-12000:],
+                stderr=proc.stderr[-12000:],
+                duration_seconds=elapsed,
+            )
+        except subprocess.TimeoutExpired as exc:
+            elapsed = round(time.monotonic() - started, 3)
+            return CommandEvidence(
+                name=name,
+                command=command,
+                exit_code=124,
+                stdout=(exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
+                stderr=f"Command timed out after {timeout_seconds}s",
+                duration_seconds=elapsed,
+            )
+
+    def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
+        # Include both committed branch changes against base and working-tree modifications.
+        chunks: list[str] = []
+        if against_base:
+            base_diff = self._run_git(
+                ["diff", f"origin/{handle.base_branch}...HEAD"],
+                cwd=handle.worktree_path,
+                check=False,
+            )
+            if base_diff.stdout.strip():
+                chunks.append(base_diff.stdout.strip())
+
+        wt_diff = self._run_git(["diff", "HEAD"], cwd=handle.worktree_path, check=False)
+        if wt_diff.stdout.strip():
+            chunks.append(wt_diff.stdout.strip())
+
+        untracked = self._run_git(
+            ["ls-files", "--others", "--exclude-standard"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        for rel_path in [line.strip() for line in untracked.stdout.splitlines() if line.strip()]:
+            file_path = handle.worktree_path / rel_path
+            if file_path.is_file():
+                content = file_path.read_text(encoding="utf-8", errors="replace")[:4000]
+                chunks.append(f"--- /dev/null\n+++ b/{rel_path}\n{content}")
+
+        return "\n\n".join(chunks)
+
+    def get_status(self, handle: WorkspaceHandle) -> str:
+        proc = self._run_git(["status", "--short"], cwd=handle.worktree_path, check=False)
+        return proc.stdout.strip()
+
+    def get_recent_commits(self, handle: WorkspaceHandle, limit: int = 10) -> str:
+        proc = self._run_git(
+            ["log", "--oneline", "-n", str(limit)],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        return proc.stdout.strip()
+
+    def find_unresolved_conflicts(self, handle: WorkspaceHandle) -> list[str]:
+        """Detect leftover conflict markers in unmerged or modified files in the worktree."""
+        candidate_paths: set[str] = set()
+        unmerged_proc = self._run_git(
+            ["diff", "--name-only", "--diff-filter=U"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        for line in unmerged_proc.stdout.splitlines():
+            if line.strip():
+                candidate_paths.add(line.strip())
+
+        status_proc = self._run_git(
+            ["status", "--porcelain"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel_path = line[3:].strip().split(" -> ")[-1]
+            if rel_path:
+                candidate_paths.add(rel_path)
+
+        unresolved: set[str] = set()
+        for rel_path in candidate_paths:
+            full_path = handle.worktree_path / rel_path
+            if not full_path.is_file():
+                continue
+            try:
+                text = full_path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if _CONFLICT_MARKER_RE.search(text):
+                unresolved.add(rel_path)
+
+        return sorted(unresolved)
+
+    def _merge_in_progress(self, handle: WorkspaceHandle) -> bool:
+        proc = self._run_git(
+            ["rev-parse", "--verify", "--quiet", "MERGE_HEAD"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        return proc.returncode == 0
+
+    def commit_all(self, handle: WorkspaceHandle, message: str) -> bool:
+        """Stage all changes and commit (completing an in-progress merge commit if present)."""
+        # First check for leftover conflict markers in file contents before staging.
+        status_proc = self._run_git(
+            ["status", "--porcelain"], cwd=handle.worktree_path, check=False
+        )
+        marker_files: list[str] = []
+        for line in status_proc.stdout.splitlines():
+            if len(line) < 4:
+                continue
+            rel_path = line[3:].strip().split(" -> ")[-1]
+            full_path = handle.worktree_path / rel_path
+            if full_path.is_file():
+                text = full_path.read_text(encoding="utf-8", errors="replace")
+                if _CONFLICT_MARKER_RE.search(text):
+                    marker_files.append(rel_path)
+
+        if marker_files:
+            raise RuntimeError(
+                f"Cannot commit while conflict markers remain in: {', '.join(sorted(marker_files))}"
+            )
+
+        self._run_git(["add", "-A"], cwd=handle.worktree_path)
+
+        merging = self._merge_in_progress(handle)
+        staged = self._run_git(
+            ["diff", "--cached", "--quiet"], cwd=handle.worktree_path, check=False
+        )
+        if staged.returncode == 0 and not merging:
+            return False
+
+        self._run_git(["commit", "-m", message], cwd=handle.worktree_path)
+        return True
+
+    def push_branch(self, handle: WorkspaceHandle) -> None:
+        if handle.branch_name in {"main", "master", handle.base_branch}:
+            raise SafetyViolationError(
+                f"Refusing to push directly to protected branch '{handle.branch_name}'"
+            )
+        self._run_git(
+            ["push", "-u", "origin", f"HEAD:refs/heads/{handle.branch_name}"],
+            cwd=handle.worktree_path,
+        )
+
+    def cleanup_workspace(self, handle: WorkspaceHandle) -> None:
+        if handle.worktree_path.exists():
+            self._run_git(
+                ["worktree", "remove", "--force", str(handle.worktree_path)],
+                cwd=self.base_clone_path,
+                check=False,
+            )
+            if handle.worktree_path.exists():
+                shutil.rmtree(handle.worktree_path)
+        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)

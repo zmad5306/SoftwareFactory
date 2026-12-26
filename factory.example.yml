@@ -1,0 +1,74 @@
+# SoftwareFactory configuration example.
+# Copy to `factory.yml` and set DEEPSEEK_API_KEY and GITHUB_TOKEN (or log in with `gh`).
+
+target_repo: "owner/target-repo"
+default_branch: "main"
+
+# Local state directory for git worktrees, LangGraph SQLite checkpoints, and audit logs.
+state_dir: ".factory-state"
+
+# Polling interval for `factory daemon` (seconds).
+poll_interval_seconds: 45
+
+# Active model profile: "deepseek" (Day-1 default) or "local-mac-mini" (future local host).
+active_profile: "deepseek"
+
+profiles:
+  deepseek:
+    # Per-role LiteLLM model identifiers.
+    # Requires DEEPSEEK_API_KEY in environment.
+    default:
+      model: "deepseek/deepseek-chat"
+      temperature: 0.1
+      max_tokens: 4096
+    roles:
+      product_owner:
+        model: "deepseek/deepseek-reasoner"
+        max_tokens: 4096
+        max_tool_steps: 10
+      architect:
+        model: "deepseek/deepseek-reasoner"
+        max_tokens: 6144
+        max_tool_steps: 12
+      developer:
+        model: "deepseek/deepseek-chat"
+        temperature: 0.0
+        max_tokens: 8192
+        max_tool_steps: 25
+      code_reviewer:
+        model: "deepseek/deepseek-reasoner"
+        max_tokens: 4096
+        max_tool_steps: 10
+      qa_tester:
+        model: "deepseek/deepseek-chat"
+        temperature: 0.0
+        max_tokens: 6144
+        max_tool_steps: 15
+      internal_uat:
+        model: "deepseek/deepseek-reasoner"
+        max_tokens: 4096
+        max_tool_steps: 10
+
+  # Example single-model resident profile for a future Mac Mini (Ollama / MLX / llama-server).
+  local-mac-mini:
+    default:
+      model: "openai/qwen2.5-coder:32b"
+      api_base: "http://mac-mini.local:11434/v1"
+      api_key_env: "LOCAL_LLM_API_KEY"
+      temperature: 0.1
+      max_tokens: 4096
+    roles:
+      developer:
+        max_tool_steps: 25
+      qa_tester:
+        max_tool_steps: 15
+
+guardrails:
+  max_rework_cycles: 3
+  max_tokens_per_issue: 250000
+  max_cost_usd_per_issue: 2.50
+  command_timeout_seconds: 120
+
+# Optional override for target repo build/lint/test commands if the target repo
+# does not contain a `.factory.yml` file.
+# target_repo_config_override: "./target-repo.factory.yml"

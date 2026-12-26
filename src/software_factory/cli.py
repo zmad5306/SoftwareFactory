@@ -1,0 +1,259 @@
+"""Typer CLI entry point for SoftwareFactory (`factory`)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Annotated
+
+import typer
+from rich.console import Console
+from rich.table import Table
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig
+from software_factory.models import RunSummary
+from software_factory.orchestrator import FactoryOrchestrator
+
+app = typer.Typer(
+    name="factory",
+    help="SoftwareFactory: Autonomous 6-role GitHub-driven software factory.",
+    no_args_is_help=True,
+)
+console = Console()
+
+
+def _load_config(config_path: Path, profile: str | None = None) -> FactoryConfig:
+    if not config_path.is_file():
+        console.print(
+            f"[red]Config file not found:[/red] {config_path}\n"
+            "Copy `factory.example.yml` to `factory.yml` and set your target_repo."
+        )
+        raise typer.Exit(code=1)
+    cfg = FactoryConfig.from_yaml(config_path)
+    if profile:
+        cfg.active_profile = profile
+    cfg.get_active_profile()
+    return cfg
+
+
+def _print_run_summary(summary: RunSummary) -> None:
+    table = Table(title=f"Factory Run Result — Issue #{summary.issue_number}")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Run ID", summary.run_id)
+    table.add_row("Issue", f"#{summary.issue_number} {summary.issue_title}")
+    table.add_row("Mode", "Rework" if summary.is_rework else "New Feature")
+    table.add_row("Final Status", summary.final_status.value)
+    table.add_row("Branch", summary.branch_name)
+    if summary.pr_url:
+        table.add_row("PR", f"#{summary.pr_number} ({summary.pr_url})")
+    table.add_row("Rework Cycles", str(summary.rework_cycles))
+    table.add_row(
+        "Tokens / Cost",
+        f"{summary.usage.total_tokens:,} tokens (cached: {summary.usage.cached_tokens:,}) "
+        f"~${summary.usage.estimated_cost_usd:.4f}",
+    )
+    if summary.reason:
+        table.add_row("Reason", summary.reason)
+    console.print(table)
+
+
+@app.command("run")
+def cmd_run(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None, typer.Option("--issue", "-i", help="Run a specific GitHub issue number")
+    ] = None,
+    rework: Annotated[
+        bool, typer.Option("--rework", help="Force rework mode (re-enter at Architect)")
+    ] = False,
+    profile: Annotated[
+        str | None, typer.Option("--profile", "-p", help="Override active model profile")
+    ] = None,
+    keep_worktree: Annotated[
+        bool, typer.Option("--keep-worktree", help="Preserve git worktree after run")
+    ] = False,
+) -> None:
+    """Run one issue (specified by --issue, or highest-priority eligible issue from the queue)."""
+    cfg = _load_config(config, profile=profile)
+    orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
+    summary: RunSummary | None
+    if issue is not None:
+        summary = orchestrator.run_issue(issue, force_rework=rework)
+    else:
+        summary = orchestrator.run_next()
+        if summary is None:
+            console.print("[yellow]No eligible issues found in queue.[/yellow]")
+            return
+    _print_run_summary(summary)
+
+
+@app.command("daemon")
+def cmd_daemon(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    interval: Annotated[
+        int | None, typer.Option("--interval", help="Override poll interval (seconds)")
+    ] = None,
+    profile: Annotated[
+        str | None, typer.Option("--profile", "-p", help="Override active model profile")
+    ] = None,
+    max_polls: Annotated[
+        int | None, typer.Option("--max-polls", help="Optional cap on poll iterations")
+    ] = None,
+) -> None:
+    """Continuously poll GitHub and execute eligible issues one at a time."""
+    cfg = _load_config(config, profile=profile)
+    if interval is not None:
+        cfg.poll_interval_seconds = interval
+    console.print(
+        f"[green]Starting SoftwareFactory daemon[/green] for [bold]{cfg.target_repo}[/bold] "
+        f"(profile={cfg.active_profile}, poll={cfg.poll_interval_seconds}s)"
+    )
+    orchestrator = FactoryOrchestrator(cfg)
+    orchestrator.run_daemon(max_polls=max_polls, on_summary=_print_run_summary)
+
+
+@app.command("status")
+def cmd_status(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+) -> None:
+    """Inspect the current GitHub issue queue and scheduling order."""
+    cfg = _load_config(config)
+    orchestrator = FactoryOrchestrator(cfg)
+    snap = orchestrator.queue_status()
+
+    table = Table(title=f"SoftwareFactory Queue — {cfg.target_repo}")
+    table.add_column("Bucket", style="cyan")
+    table.add_column("Count", justify="right")
+    table.add_column("Issues")
+    table.add_row(
+        "status:changes-requested (preempts)",
+        str(len(snap.changes_requested)),
+        ", ".join(
+            f"#{w.issue.number} ({w.metadata.priority.label})" for w in snap.changes_requested
+        )
+        or "-",
+    )
+    table.add_row(
+        "status:ready (eligible)",
+        str(len(snap.ready_eligible)),
+        ", ".join(f"#{w.issue.number} ({w.metadata.priority.label})" for w in snap.ready_eligible)
+        or "-",
+    )
+    table.add_row(
+        "status:ready (waiting on deps)",
+        str(len(snap.waiting_on_dependencies)),
+        ", ".join(f"#{num} (needs {deps})" for num, deps in snap.waiting_on_dependencies) or "-",
+    )
+    table.add_row(
+        "status:in-progress",
+        str(len(snap.in_progress)),
+        ", ".join(f"#{n}" for n in snap.in_progress) or "-",
+    )
+    table.add_row(
+        "status:ready-for-uat",
+        str(len(snap.ready_for_uat)),
+        ", ".join(f"#{n}" for n in snap.ready_for_uat) or "-",
+    )
+    table.add_row(
+        "status:blocked", str(len(snap.blocked)), ", ".join(f"#{n}" for n in snap.blocked) or "-"
+    )
+    table.add_row(
+        "status:needs-human",
+        str(len(snap.needs_human)),
+        ", ".join(f"#{n}" for n in snap.needs_human) or "-",
+    )
+    console.print(table)
+
+
+@app.command("audit")
+def cmd_audit(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Number of recent runs to show")] = 20,
+    run_id: Annotated[
+        str | None, typer.Option("--run-id", help="Show per-role events for a specific run")
+    ] = None,
+) -> None:
+    """Display local SQLite audit logs, token usage, and estimated USD costs."""
+    cfg = _load_config(config)
+    store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+
+    if run_id:
+        events = store.get_role_events(run_id)
+        if not events:
+            console.print(f"[yellow]No role events found for run_id={run_id}[/yellow]")
+            return
+        table = Table(title=f"Role Audit Trail — {run_id}")
+        table.add_column("#", justify="right")
+        table.add_column("Role", style="cyan")
+        table.add_column("Model")
+        table.add_column("Decision")
+        table.add_column("Tokens", justify="right")
+        table.add_column("Cached", justify="right")
+        table.add_column("Cost ($)", justify="right")
+        for ev in events:
+            total = ev["prompt_tokens"] + ev["completion_tokens"]
+            table.add_row(
+                str(ev["iteration"]),
+                ev["role"],
+                ev["model"],
+                ev["decision"],
+                f"{total:,}",
+                f"{ev['cached_tokens']:,}",
+                f"{ev['estimated_cost_usd']:.4f}",
+            )
+        console.print(table)
+        return
+
+    runs = store.list_runs(limit=limit)
+    if not runs:
+        console.print("[yellow]No factory runs recorded yet.[/yellow]")
+        return
+
+    table = Table(title="SoftwareFactory Recent Runs")
+    table.add_column("Run ID", style="cyan")
+    table.add_column("Issue")
+    table.add_column("Status")
+    table.add_column("Rework", justify="right")
+    table.add_column("Tokens", justify="right")
+    table.add_column("Cost ($)", justify="right")
+    table.add_column("PR")
+    for r in runs:
+        table.add_row(
+            r.run_id,
+            f"#{r.issue_number}",
+            r.final_status.value,
+            str(r.rework_cycles),
+            f"{r.usage.total_tokens:,}",
+            f"{r.usage.estimated_cost_usd:.4f}",
+            f"#{r.pr_number}" if r.pr_number else "-",
+        )
+    console.print(table)
+
+
+@app.command("init-labels")
+def cmd_init_labels(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+) -> None:
+    """Create SoftwareFactory status:* and priority:P0..P3 labels on the target GitHub repo."""
+    cfg = _load_config(config)
+    orchestrator = FactoryOrchestrator(cfg)
+    created = orchestrator.github.ensure_factory_labels()
+    if created:
+        console.print(f"[green]Created labels:[/green] {', '.join(created)}")
+    else:
+        console.print("[green]All SoftwareFactory labels already exist.[/green]")
+
+
+if __name__ == "__main__":
+    app()

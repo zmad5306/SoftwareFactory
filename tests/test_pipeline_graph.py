@@ -1,0 +1,591 @@
+"""End-to-end LangGraph 6-role pipeline integration tests with real git worktrees and pytest."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from conftest import ScriptedGateway, json_response, push_main_commit
+
+from software_factory.config import FactoryConfig
+from software_factory.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
+from software_factory.llm import LLMResponse, ToolCallRequest
+from software_factory.models import RoleName, StatusLabel, TokenUsage
+from software_factory.orchestrator import FactoryOrchestrator
+
+
+def _ok_po() -> LLMResponse:
+    return json_response(
+        {
+            "decision": "proceed",
+            "summary": "Implement multiply(a, b) with unit tests.",
+            "acceptance_criteria": [
+                "calculator.py exports multiply(a, b) returning a * b",
+                "test_calculator.py verifies multiply with positive, zero, and negative values",
+            ],
+            "out_of_scope": ["Division"],
+            "blocked_reason": "",
+            "missing_prerequisites": [],
+        }
+    )
+
+
+def _ok_architect(conflict_strategy: str = "") -> LLMResponse:
+    return json_response(
+        {
+            "decision": "proceed",
+            "plan_summary": "Add multiply to calculator.py and unit tests in test_calculator.py.",
+            "files_to_modify": ["calculator.py", "test_calculator.py"],
+            "test_plan": ["pytest -q passes all calculator tests"],
+            "conflict_resolution_strategy": conflict_strategy,
+            "blocked_reason": "",
+            "missing_prerequisites": [],
+        }
+    )
+
+
+def _ok_review() -> LLMResponse:
+    return json_response(
+        {
+            "decision": "approve",
+            "summary": "Clean implementation with complete test coverage.",
+            "findings": [],
+        }
+    )
+
+
+def _ok_qa() -> LLMResponse:
+    return json_response(
+        {
+            "decision": "pass",
+            "summary": "All deterministic pytest checks passed.",
+            "failures": [],
+            "notes": "",
+        }
+    )
+
+
+def _ok_uat() -> LLMResponse:
+    return json_response(
+        {
+            "decision": "accept",
+            "summary": "Every acceptance criterion is satisfied and verified by tests.",
+            "criteria_results": [
+                {
+                    "criterion": "calculator.py exports multiply(a, b) returning a * b",
+                    "passed": True,
+                    "evidence": "Implemented in calculator.py",
+                },
+                {
+                    "criterion": "test_calculator.py verifies multiply",
+                    "passed": True,
+                    "evidence": "pytest -q passed",
+                },
+            ],
+            "feedback": "",
+        }
+    )
+
+
+def test_full_six_role_happy_path_and_audit_trail(factory_config: FactoryConfig) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply function",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body=(
+            "## Summary\nAdd multiply(a, b) to calculator.py.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] calculator.py exports multiply(a, b)\n"
+            "- [ ] test_calculator.py tests multiply\n"
+        ),
+    )
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if idx == 0:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="dev_1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id="dev_2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                    "    assert multiply(0, 9) == 0\n"
+                                    "    assert multiply(-2, 5) == -10\n"
+                                ),
+                            },
+                        ),
+                    ],
+                    usage=TokenUsage(
+                        prompt_tokens=100, completion_tokens=80, estimated_cost_usd=0.001
+                    ),
+                )
+            return json_response(
+                {
+                    "summary": "Implemented multiply and unit tests.",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "conflicts_resolved": False,
+                    "local_checks_passed": True,
+                    "notes": "",
+                }
+            )
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        return _ok_uat()
+
+    gateway = ScriptedGateway(handler)
+    orchestrator = FactoryOrchestrator(factory_config, github=github, gateway=gateway)
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    assert summary.pr_number == 100
+    assert summary.rework_cycles == 0
+
+    # Verify GitHub state: label transitioned, 1 updating status comment, structured PR body.
+    issue = github.get_issue(1)
+    assert issue.has_label(StatusLabel.READY_FOR_UAT.value)
+    status_comments = [c for c in issue.comments if STATUS_COMMENT_MARKER in c.body]
+    assert len(status_comments) == 1
+    assert "ready-for-uat" in status_comments[0].body
+
+    pr = github.find_open_pr_for_issue(1)
+    assert pr is not None
+    assert "Closes #1" in pr.body
+    assert "## QA Verification Evidence" in pr.body
+    assert "PASS" in pr.body
+    assert "## Internal UAT Checklist" in pr.body
+
+    # Verify all 6 roles ran in order and audit artifacts were persisted.
+    executed_roles = [r for r, _ in gateway.calls]
+    assert executed_roles[0] == RoleName.PRODUCT_OWNER
+    assert RoleName.ARCHITECT in executed_roles
+    assert RoleName.DEVELOPER in executed_roles
+    assert RoleName.CODE_REVIEWER in executed_roles
+    assert RoleName.QA_TESTER in executed_roles
+    assert executed_roles[-1] == RoleName.INTERNAL_UAT
+
+    runs = orchestrator.audit.list_runs()
+    assert len(runs) == 1
+    assert runs[0].final_status == StatusLabel.READY_FOR_UAT
+    events = orchestrator.audit.get_role_events(summary.run_id)
+    assert len(events) == 6
+    assert factory_config.checkpoint_db_path.is_file()
+
+
+def test_out_of_order_detection_marks_blocked_and_moves_on(factory_config: FactoryConfig) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add OAuth refresh endpoint",
+        labels=[StatusLabel.READY.value, "priority:P0"],
+        body="Assumes AuthService already exists.",
+    )
+    github.create_issue(
+        title="Add simple health helper",
+        labels=[StatusLabel.READY.value, "priority:P2"],
+        body="Simple standalone task.",
+    )
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return json_response(
+                {
+                    "decision": "blocked",
+                    "plan_summary": "",
+                    "files_to_modify": [],
+                    "test_plan": [],
+                    "conflict_resolution_strategy": "",
+                    "blocked_reason": "AuthService does not exist in main branch yet.",
+                    "missing_prerequisites": ["Implement core AuthService module"],
+                }
+            )
+        raise AssertionError(f"Should not reach {role} when Architect blocks issue")
+
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler)
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.issue_number == 1
+    assert summary.final_status == StatusLabel.BLOCKED
+    assert github.get_issue(1).has_label(StatusLabel.BLOCKED.value)
+    assert github.find_open_pr_for_issue(1) is None
+
+    # Next scheduled item is now Issue #2!
+    snap = orchestrator.queue_status()
+    assert snap.blocked == [1]
+    assert [w.issue.number for w in snap.ready_eligible] == [2]
+
+
+def test_qa_deterministic_failure_routes_back_to_developer_then_passes(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply with bug on first attempt",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    dev_attempts = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_attempts
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            # Attempt 0 writes buggy multiply; Attempt 1 fixes it after QA deterministic failure!
+            is_tool_turn = not any(m.get("role") == "tool" for m in messages)
+            if is_tool_turn:
+                buggy = dev_attempts == 0
+                dev_attempts += 1
+                impl = "return a + b" if buggy else "return a * b"
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"dev_write_{dev_attempts}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    f"    {impl}\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id=f"dev_test_{dev_attempts}",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                ),
+                            },
+                        ),
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Updated multiply implementation",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "conflicts_resolved": False,
+                    "local_checks_passed": True,
+                    "notes": "",
+                }
+            )
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        if role == RoleName.QA_TESTER:
+            # Even if LLM optimistically claims "pass", deterministic pytest failure MUST force fail!
+            return _ok_qa()
+        return _ok_uat()
+
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler)
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    assert summary.rework_cycles == 1
+    assert dev_attempts == 2
+
+
+def test_max_rework_cycles_and_budget_cap_escalate_to_needs_human(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Persistently rejected issue",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    def always_reject_handler(
+        role: RoleName, messages: list[dict[str, Any]], idx: int
+    ) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            return json_response({"summary": "attempted fix", "files_changed": []})
+        if role == RoleName.CODE_REVIEWER:
+            return json_response(
+                {
+                    "decision": "reject",
+                    "summary": "Still missing required validation.",
+                    "findings": [
+                        {
+                            "severity": "critical",
+                            "file": "calculator.py",
+                            "line": 1,
+                            "message": "Missing edge case",
+                            "suggestion": "Handle edge case",
+                        }
+                    ],
+                }
+            )
+        return _ok_qa()
+
+    orchestrator = FactoryOrchestrator(
+        factory_config,
+        github=github,
+        gateway=ScriptedGateway(always_reject_handler),
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert summary.rework_cycles == 4  # 3 retries allowed -> 4th rejection trips cap
+    assert github.get_issue(1).has_label(StatusLabel.NEEDS_HUMAN.value)
+    assert github.find_open_pr_for_issue(1) is None
+
+    # Test strict cost cap escalation on issue #2.
+    factory_config.guardrails.max_cost_usd_per_issue = 0.005
+    github.create_issue(
+        title="Expensive issue",
+        labels=[StatusLabel.READY.value, "priority:P0"],
+    )
+
+    def expensive_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        return json_response({"decision": "proceed", "summary": "costly"}, tokens=500, cost=0.02)
+
+    orchestrator_budget = FactoryOrchestrator(
+        factory_config,
+        github=github,
+        gateway=ScriptedGateway(expensive_handler),
+    )
+    budget_summary = orchestrator_budget.run_next()
+    assert budget_summary is not None
+    assert budget_summary.issue_number == 2
+    assert budget_summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert "Cost cap exceeded" in budget_summary.reason
+
+
+def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_autonomously(
+    factory_config: FactoryConfig,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    _, seed = disposable_repo
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply function",
+        labels=[StatusLabel.READY.value, "priority:P2"],
+        body="## Acceptance Criteria\n- [ ] Export multiply(a, b)\n",
+    )
+
+    # Pass 1: Ship initial PR for Issue #1.
+    def pass1_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if idx == 0:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="p1_1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id="p1_2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                ),
+                            },
+                        ),
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Implemented multiply",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "conflicts_resolved": False,
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        return _ok_uat()
+
+    orch1 = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(pass1_handler)
+    )
+    res1 = orch1.run_next()
+    assert res1 is not None
+    assert res1.final_status == StatusLabel.READY_FOR_UAT
+    assert res1.pr_number == 100
+
+    # Meanwhile, another feature lands on main creating a guaranteed conflict in calculator.py!
+    push_main_commit(
+        seed,
+        {
+            "calculator.py": (
+                "def add(a: int, b: int) -> int:\n"
+                "    return a + b\n\n\n"
+                "def subtract(a: int, b: int) -> int:\n"
+                "    return a - b\n"
+            ),
+            "test_calculator.py": (
+                "from calculator import add, subtract\n\n\n"
+                "def test_add() -> None:\n"
+                "    assert add(2, 3) == 5\n\n\n"
+                "def test_subtract() -> None:\n"
+                "    assert subtract(5, 2) == 3\n"
+            ),
+        },
+        message="feat: add subtract on main",
+    )
+
+    # Also add a P0 ready issue to prove changes-requested preempts it!
+    github.create_issue(
+        title="Other urgent feature",
+        labels=[StatusLabel.READY.value, "priority:P0"],
+    )
+
+    # Out-of-band Neon reviewer requests changes on PR #100 and flips label to changes-requested.
+    github.add_pr_comment(
+        100,
+        body="Please add a docstring to multiply() and ensure negative inputs are tested.",
+        author="neon-reviewer",
+    )
+    github.set_status_label(1, StatusLabel.CHANGES_REQUESTED)
+
+    saw_conflict_in_architect = False
+    saw_neon_feedback_in_architect = False
+
+    def pass2_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal saw_conflict_in_architect, saw_neon_feedback_in_architect
+        if role == RoleName.PRODUCT_OWNER:
+            raise AssertionError("Rework must re-enter at Architect, skipping Product Owner!")
+        if role == RoleName.ARCHITECT:
+            prompt_text = messages[-1]["content"]
+            saw_conflict_in_architect = "calculator.py" in prompt_text and "<<<<<<<" in prompt_text
+            saw_neon_feedback_in_architect = "docstring to multiply" in prompt_text
+            return _ok_architect(
+                conflict_strategy="Preserve subtract() from main and multiply() from feature branch."
+            )
+        if role == RoleName.DEVELOPER:
+            if idx == 0:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="p2_1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def subtract(a: int, b: int) -> int:\n"
+                                    "    return a - b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    '    """Return the product of two integers."""\n'
+                                    "    return a * b\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id="p2_2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply, subtract\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_subtract() -> None:\n"
+                                    "    assert subtract(5, 2) == 3\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                    "    assert multiply(-3, 4) == -12\n"
+                                ),
+                            },
+                        ),
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Resolved merge conflicts with main and added docstring + negative test.",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "conflicts_resolved": True,
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        return _ok_uat()
+
+    gw2 = ScriptedGateway(pass2_handler)
+    orch2 = FactoryOrchestrator(factory_config, github=github, gateway=gw2)
+    res2 = orch2.run_next()
+
+    assert res2 is not None
+    assert res2.issue_number == 1  # Preempted P0 issue #2!
+    assert res2.is_rework is True
+    assert res2.final_status == StatusLabel.READY_FOR_UAT
+    assert res2.pr_number == 100  # Updated existing PR in place!
+    assert saw_conflict_in_architect is True
+    assert saw_neon_feedback_in_architect is True
+
+    updated_pr = github.find_open_pr_for_issue(1)
+    assert updated_pr is not None
+    assert "resolved merge conflicts autonomously" in updated_pr.body
+    assert github.get_issue(1).has_label(StatusLabel.READY_FOR_UAT.value)

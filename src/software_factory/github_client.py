@@ -1,0 +1,485 @@
+"""GitHub control plane protocol, REST API client, and in-memory test/sandbox backend."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+from datetime import UTC, datetime
+from typing import Any, Protocol
+
+import httpx
+
+from software_factory.models import (
+    GitHubIssue,
+    IssueComment,
+    Priority,
+    PullRequestInfo,
+    StatusLabel,
+)
+
+STATUS_COMMENT_MARKER = "<!-- software-factory-status -->"
+
+FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
+    StatusLabel.READY.value: ("0e8a16", "Queued and ready for SoftwareFactory pickup"),
+    StatusLabel.IN_PROGRESS.value: ("1d76db", "Actively worked by SoftwareFactory"),
+    StatusLabel.READY_FOR_UAT.value: ("5319e7", "PR open and ready for out-of-band UAT"),
+    StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Out-of-band review requested rework"),
+    StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
+    StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
+    Priority.P0.label: ("b60205", "Critical priority"),
+    Priority.P1.label: ("d93f0b", "High priority"),
+    Priority.P2.label: ("fbca04", "Normal priority"),
+    Priority.P3.label: ("c5def5", "Low priority"),
+}
+
+
+class GitHubControlPlane(Protocol):
+    """Abstract GitHub control plane used by scheduler, graph, and orchestrator."""
+
+    def list_issues(self, state: str = "all") -> list[GitHubIssue]: ...
+
+    def get_issue(self, issue_number: int) -> GitHubIssue: ...
+
+    def list_open_prs(self) -> list[PullRequestInfo]: ...
+
+    def find_open_pr_for_issue(self, issue_number: int) -> PullRequestInfo | None: ...
+
+    def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None: ...
+
+    def upsert_status_comment(self, issue_number: int, body: str) -> int: ...
+
+    def open_or_update_pr(
+        self,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+    ) -> PullRequestInfo: ...
+
+    def ensure_factory_labels(self) -> list[str]: ...
+
+
+def resolve_github_token() -> str:
+    """Resolve GitHub token from GITHUB_TOKEN / GH_TOKEN or `gh auth token` fallback."""
+    for env_name in ("GITHUB_TOKEN", "GH_TOKEN"):
+        value = os.environ.get(env_name, "").strip()
+        if value:
+            return value
+
+    try:
+        proc = subprocess.run(
+            ["gh", "auth", "token"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return proc.stdout.strip()
+    except (FileNotFoundError, subprocess.SubprocessError):
+        pass
+
+    raise RuntimeError("No GitHub credentials found. Set GITHUB_TOKEN or authenticate with `gh`.")
+
+
+def _pr_matches_issue(pr: PullRequestInfo, issue_number: int) -> bool:
+    if pr.head_branch.startswith(f"factory/issue-{issue_number}-"):
+        return True
+    if pr.head_branch == f"factory/issue-{issue_number}":
+        return True
+    pattern = re.compile(rf"(?i)(?:closes|fixes|resolves)\s+#{issue_number}\b")
+    return bool(pattern.search(pr.body))
+
+
+class RestGitHubClient:
+    """GitHub REST API client using httpx (never merges PRs into main)."""
+
+    def __init__(
+        self,
+        repo: str,
+        token: str | None = None,
+        api_base: str = "https://api.github.com",
+        timeout_seconds: float = 30.0,
+    ) -> None:
+        if "/" not in repo:
+            raise ValueError(f"Expected 'owner/repo' format, got: {repo}")
+        self.repo = repo
+        self._token = token or resolve_github_token()
+        self._client = httpx.Client(
+            base_url=api_base.rstrip("/"),
+            headers={
+                "Authorization": f"Bearer {self._token}",
+                "Accept": "application/vnd.github+json",
+                "X-GitHub-Api-Version": "2022-11-28",
+            },
+            timeout=timeout_seconds,
+        )
+
+    def close(self) -> None:
+        self._client.close()
+
+    def _request(self, method: str, path: str, **kwargs: Any) -> Any:
+        response = self._client.request(method, path, **kwargs)
+        response.raise_for_status()
+        if response.status_code == 204 or not response.content:
+            return None
+        return response.json()
+
+    def _fetch_issue_comments(self, issue_number: int) -> list[IssueComment]:
+        raw_comments = self._request(
+            "GET",
+            f"/repos/{self.repo}/issues/{issue_number}/comments",
+            params={"per_page": 100},
+        )
+        return [
+            IssueComment(
+                id=c["id"],
+                author=(c.get("user") or {}).get("login", ""),
+                body=c.get("body") or "",
+                created_at=c.get("created_at") or "",
+            )
+            for c in raw_comments
+        ]
+
+    def _fetch_pr_review_comments(self, pr_number: int) -> list[IssueComment]:
+        comments = self._fetch_issue_comments(pr_number)
+        reviews = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls/{pr_number}/reviews",
+            params={"per_page": 100},
+        )
+        for rev in reviews:
+            body = (rev.get("body") or "").strip()
+            if body:
+                comments.append(
+                    IssueComment(
+                        id=rev["id"],
+                        author=(rev.get("user") or {}).get("login", ""),
+                        body=f"[PR Review: {rev.get('state', '')}]\n{body}",
+                        created_at=rev.get("submitted_at") or "",
+                    )
+                )
+        line_comments = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls/{pr_number}/comments",
+            params={"per_page": 100},
+        )
+        for lc in line_comments:
+            body = (lc.get("body") or "").strip()
+            if body:
+                loc = f"{lc.get('path', '')}:{lc.get('line') or lc.get('original_line') or ''}"
+                comments.append(
+                    IssueComment(
+                        id=lc["id"],
+                        author=(lc.get("user") or {}).get("login", ""),
+                        body=f"[Line comment on `{loc}`]\n{body}",
+                        created_at=lc.get("created_at") or "",
+                    )
+                )
+        comments.sort(key=lambda c: c.created_at)
+        return comments
+
+    @staticmethod
+    def _to_issue(raw: dict[str, Any], comments: list[IssueComment] | None = None) -> GitHubIssue:
+        return GitHubIssue(
+            number=raw["number"],
+            title=raw.get("title") or "",
+            body=raw.get("body") or "",
+            state="closed" if raw.get("state") == "closed" else "open",
+            labels=[lbl["name"] for lbl in raw.get("labels", []) if isinstance(lbl, dict)],
+            html_url=raw.get("html_url") or "",
+            comments=comments or [],
+            is_pull_request="pull_request" in raw,
+        )
+
+    def list_issues(self, state: str = "all") -> list[GitHubIssue]:
+        issues: list[GitHubIssue] = []
+        page = 1
+        while True:
+            batch = self._request(
+                "GET",
+                f"/repos/{self.repo}/issues",
+                params={"state": state, "per_page": 100, "page": page},
+            )
+            if not batch:
+                break
+            for item in batch:
+                if "pull_request" in item:
+                    continue
+                issues.append(self._to_issue(item))
+            if len(batch) < 100:
+                break
+            page += 1
+        return issues
+
+    def get_issue(self, issue_number: int) -> GitHubIssue:
+        raw = self._request("GET", f"/repos/{self.repo}/issues/{issue_number}")
+        comments = self._fetch_issue_comments(issue_number)
+        return self._to_issue(raw, comments=comments)
+
+    def list_open_prs(self) -> list[PullRequestInfo]:
+        raw_prs = self._request(
+            "GET",
+            f"/repos/{self.repo}/pulls",
+            params={"state": "open", "per_page": 100},
+        )
+        return [
+            PullRequestInfo(
+                number=pr["number"],
+                title=pr.get("title") or "",
+                body=pr.get("body") or "",
+                head_branch=pr["head"]["ref"],
+                base_branch=pr["base"]["ref"],
+                html_url=pr.get("html_url") or "",
+                state="open",
+            )
+            for pr in raw_prs
+        ]
+
+    def find_open_pr_for_issue(self, issue_number: int) -> PullRequestInfo | None:
+        for pr in self.list_open_prs():
+            if _pr_matches_issue(pr, issue_number):
+                pr.comments = self._fetch_pr_review_comments(pr.number)
+                return pr
+        return None
+
+    def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None:
+        raw = self._request("GET", f"/repos/{self.repo}/issues/{issue_number}")
+        existing_labels = [lbl["name"] for lbl in raw.get("labels", []) if isinstance(lbl, dict)]
+        status_values = StatusLabel.all_values()
+        updated = [lbl for lbl in existing_labels if lbl.lower() not in status_values]
+        updated.append(new_status.value)
+        self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{issue_number}",
+            json={"labels": updated},
+        )
+
+    def upsert_status_comment(self, issue_number: int, body: str) -> int:
+        marked_body = body if STATUS_COMMENT_MARKER in body else f"{STATUS_COMMENT_MARKER}\n{body}"
+        comments = self._fetch_issue_comments(issue_number)
+        for comment in reversed(comments):
+            if STATUS_COMMENT_MARKER in comment.body:
+                self._request(
+                    "PATCH",
+                    f"/repos/{self.repo}/issues/comments/{comment.id}",
+                    json={"body": marked_body},
+                )
+                return comment.id
+
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/issues/{issue_number}/comments",
+            json={"body": marked_body},
+        )
+        return int(created["id"])
+
+    def open_or_update_pr(
+        self,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+    ) -> PullRequestInfo:
+        for pr in self.list_open_prs():
+            if pr.head_branch == head_branch:
+                updated = self._request(
+                    "PATCH",
+                    f"/repos/{self.repo}/pulls/{pr.number}",
+                    json={"title": title, "body": body},
+                )
+                return PullRequestInfo(
+                    number=updated["number"],
+                    title=updated.get("title") or title,
+                    body=updated.get("body") or body,
+                    head_branch=head_branch,
+                    base_branch=base_branch,
+                    html_url=updated.get("html_url") or pr.html_url,
+                    state="open",
+                )
+
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/pulls",
+            json={
+                "title": title,
+                "body": body,
+                "head": head_branch,
+                "base": base_branch,
+            },
+        )
+        return PullRequestInfo(
+            number=created["number"],
+            title=created.get("title") or title,
+            body=created.get("body") or body,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            html_url=created.get("html_url") or "",
+            state="open",
+        )
+
+    def ensure_factory_labels(self) -> list[str]:
+        existing_raw = self._request(
+            "GET",
+            f"/repos/{self.repo}/labels",
+            params={"per_page": 100},
+        )
+        existing_names = {item["name"].lower() for item in existing_raw}
+        created: list[str] = []
+        for name, (color, description) in FACTORY_LABEL_SPECS.items():
+            if name.lower() in existing_names:
+                continue
+            self._request(
+                "POST",
+                f"/repos/{self.repo}/labels",
+                json={"name": name, "color": color, "description": description},
+            )
+            created.append(name)
+        return created
+
+
+class InMemoryGitHubControlPlane:
+    """In-memory GitHub simulator for unit tests and local end-to-end sandbox runs."""
+
+    def __init__(self, repo: str = "sandbox/demo") -> None:
+        self.repo = repo
+        self._issues: dict[int, GitHubIssue] = {}
+        self._prs: dict[int, PullRequestInfo] = {}
+        self._next_issue_number = 1
+        self._next_pr_number = 100
+        self._next_comment_id = 1
+        self.labels: dict[str, tuple[str, str]] = {}
+
+    def create_issue(
+        self,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+        state: str = "open",
+        number: int | None = None,
+    ) -> GitHubIssue:
+        issue_num = number if number is not None else self._next_issue_number
+        self._next_issue_number = max(self._next_issue_number, issue_num + 1)
+        issue = GitHubIssue(
+            number=issue_num,
+            title=title,
+            body=body,
+            state="closed" if state == "closed" else "open",
+            labels=list(labels or []),
+            html_url=f"https://github.com/{self.repo}/issues/{issue_num}",
+        )
+        self._issues[issue_num] = issue
+        return issue.model_copy(deep=True)
+
+    def close_issue(self, issue_number: int) -> None:
+        self._issues[issue_number].state = "closed"
+
+    def add_issue_comment(
+        self,
+        issue_number: int,
+        body: str,
+        author: str = "neon-reviewer",
+    ) -> IssueComment:
+        comment = IssueComment(
+            id=self._next_comment_id,
+            author=author,
+            body=body,
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        self._next_comment_id += 1
+        self._issues[issue_number].comments.append(comment)
+        return comment
+
+    def add_pr_comment(
+        self,
+        pr_number: int,
+        body: str,
+        author: str = "neon-reviewer",
+    ) -> IssueComment:
+        comment = IssueComment(
+            id=self._next_comment_id,
+            author=author,
+            body=body,
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        self._next_comment_id += 1
+        self._prs[pr_number].comments.append(comment)
+        return comment
+
+    def list_issues(self, state: str = "all") -> list[GitHubIssue]:
+        results: list[GitHubIssue] = []
+        for issue in sorted(self._issues.values(), key=lambda i: i.number):
+            if state != "all" and issue.state != state:
+                continue
+            results.append(issue.model_copy(deep=True))
+        return results
+
+    def get_issue(self, issue_number: int) -> GitHubIssue:
+        if issue_number not in self._issues:
+            raise KeyError(f"Issue #{issue_number} not found")
+        return self._issues[issue_number].model_copy(deep=True)
+
+    def list_open_prs(self) -> list[PullRequestInfo]:
+        return [
+            pr.model_copy(deep=True)
+            for pr in sorted(self._prs.values(), key=lambda p: p.number)
+            if pr.state == "open"
+        ]
+
+    def find_open_pr_for_issue(self, issue_number: int) -> PullRequestInfo | None:
+        for pr in self.list_open_prs():
+            if _pr_matches_issue(pr, issue_number):
+                return pr
+        return None
+
+    def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None:
+        issue = self._issues[issue_number]
+        status_values = StatusLabel.all_values()
+        issue.labels = [lbl for lbl in issue.labels if lbl.lower() not in status_values]
+        issue.labels.append(new_status.value)
+
+    def upsert_status_comment(self, issue_number: int, body: str) -> int:
+        marked_body = body if STATUS_COMMENT_MARKER in body else f"{STATUS_COMMENT_MARKER}\n{body}"
+        issue = self._issues[issue_number]
+        for comment in reversed(issue.comments):
+            if STATUS_COMMENT_MARKER in comment.body:
+                comment.body = marked_body
+                return comment.id
+        new_comment = self.add_issue_comment(issue_number, marked_body, author="software-factory")
+        return new_comment.id
+
+    def open_or_update_pr(
+        self,
+        head_branch: str,
+        base_branch: str,
+        title: str,
+        body: str,
+    ) -> PullRequestInfo:
+        for pr in self._prs.values():
+            if pr.state == "open" and pr.head_branch == head_branch:
+                pr.title = title
+                pr.body = body
+                return pr.model_copy(deep=True)
+
+        pr_num = self._next_pr_number
+        self._next_pr_number += 1
+        pr = PullRequestInfo(
+            number=pr_num,
+            title=title,
+            body=body,
+            head_branch=head_branch,
+            base_branch=base_branch,
+            html_url=f"https://github.com/{self.repo}/pull/{pr_num}",
+            state="open",
+        )
+        self._prs[pr_num] = pr
+        return pr.model_copy(deep=True)
+
+    def ensure_factory_labels(self) -> list[str]:
+        created: list[str] = []
+        for name, spec in FACTORY_LABEL_SPECS.items():
+            if name not in self.labels:
+                self.labels[name] = spec
+                created.append(name)
+        return created

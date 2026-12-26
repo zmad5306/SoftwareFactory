@@ -1,0 +1,277 @@
+"""Configuration schemas and target-repository stack auto-detection."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel, Field
+
+from software_factory.models import RoleName
+
+
+class RoleModelConfig(BaseModel):
+    """Per-role LiteLLM model settings (OpenAI-compatible across DeepSeek and local hosts)."""
+
+    model: str = "deepseek/deepseek-chat"
+    api_base: str | None = None
+    api_key_env: str | None = None
+    temperature: float | None = 0.1
+    max_tokens: int = 4096
+    max_tool_steps: int = 12
+
+
+class ModelProfile(BaseModel):
+    """A named model profile (e.g., `deepseek` or `local-mac-mini`)."""
+
+    default: RoleModelConfig = Field(default_factory=RoleModelConfig)
+    roles: dict[RoleName, dict[str, Any]] = Field(default_factory=dict)
+
+    def resolve_role(self, role: RoleName) -> RoleModelConfig:
+        """Merge profile defaults with any per-role overrides."""
+        base_data = self.default.model_dump()
+        override = self.roles.get(role, {})
+        base_data.update({k: v for k, v in override.items() if v is not None})
+        return RoleModelConfig(**base_data)
+
+
+class GuardrailsConfig(BaseModel):
+    """Execution, cost, and loop safety limits."""
+
+    max_rework_cycles: int = 3
+    max_tokens_per_issue: int = 250_000
+    max_cost_usd_per_issue: float = 2.50
+    command_timeout_seconds: int = 120
+
+
+def _default_profiles() -> dict[str, ModelProfile]:
+    return {
+        "deepseek": ModelProfile(
+            default=RoleModelConfig(
+                model="deepseek/deepseek-chat",
+                temperature=0.1,
+                max_tokens=4096,
+                max_tool_steps=12,
+            ),
+            roles={
+                RoleName.PRODUCT_OWNER: {
+                    "model": "deepseek/deepseek-reasoner",
+                    "temperature": None,
+                    "max_tokens": 4096,
+                    "max_tool_steps": 10,
+                },
+                RoleName.ARCHITECT: {
+                    "model": "deepseek/deepseek-reasoner",
+                    "temperature": None,
+                    "max_tokens": 6144,
+                    "max_tool_steps": 12,
+                },
+                RoleName.DEVELOPER: {
+                    "model": "deepseek/deepseek-chat",
+                    "temperature": 0.0,
+                    "max_tokens": 8192,
+                    "max_tool_steps": 25,
+                },
+                RoleName.CODE_REVIEWER: {
+                    "model": "deepseek/deepseek-reasoner",
+                    "temperature": None,
+                    "max_tokens": 4096,
+                    "max_tool_steps": 10,
+                },
+                RoleName.QA_TESTER: {
+                    "model": "deepseek/deepseek-chat",
+                    "temperature": 0.0,
+                    "max_tokens": 6144,
+                    "max_tool_steps": 15,
+                },
+                RoleName.INTERNAL_UAT: {
+                    "model": "deepseek/deepseek-reasoner",
+                    "temperature": None,
+                    "max_tokens": 4096,
+                    "max_tool_steps": 10,
+                },
+            },
+        ),
+        "local-mac-mini": ModelProfile(
+            default=RoleModelConfig(
+                model="openai/qwen2.5-coder:32b",
+                api_base="http://mac-mini.local:11434/v1",
+                api_key_env="LOCAL_LLM_API_KEY",
+                temperature=0.1,
+                max_tokens=4096,
+                max_tool_steps=12,
+            ),
+            roles={
+                RoleName.DEVELOPER: {"max_tool_steps": 25},
+                RoleName.QA_TESTER: {"max_tool_steps": 15},
+            },
+        ),
+    }
+
+
+class FactoryConfig(BaseModel):
+    """Top-level configuration loaded from `factory.yml`."""
+
+    target_repo: str
+    default_branch: str = "main"
+    state_dir: Path = Path(".factory-state")
+    poll_interval_seconds: int = 45
+    active_profile: str = "deepseek"
+    profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
+    guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    target_repo_config_override: Path | None = None
+    repo_clone_url: str | None = None
+
+    def get_active_profile(self) -> ModelProfile:
+        if self.active_profile not in self.profiles:
+            available = ", ".join(sorted(self.profiles))
+            raise ValueError(
+                f"Active profile '{self.active_profile}' not found. Available: {available}"
+            )
+        return self.profiles[self.active_profile]
+
+    def role_config(self, role: RoleName) -> RoleModelConfig:
+        return self.get_active_profile().resolve_role(role)
+
+    @property
+    def checkpoint_db_path(self) -> Path:
+        return self.state_dir / "langgraph_checkpoints.sqlite"
+
+    @property
+    def audit_db_path(self) -> Path:
+        return self.state_dir / "audit.sqlite"
+
+    @property
+    def audit_artifacts_dir(self) -> Path:
+        return self.state_dir / "runs"
+
+    @property
+    def workspaces_dir(self) -> Path:
+        return self.state_dir / "workspaces"
+
+    @classmethod
+    def from_yaml(cls, path: Path) -> FactoryConfig:
+        raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+        if not isinstance(raw, dict):
+            raise ValueError(f"Expected YAML mapping in {path}")
+        return cls.model_validate(raw)
+
+
+class TargetRepoCommands(BaseModel):
+    """Deterministic verification commands for a target repository."""
+
+    install: str = ""
+    lint: str = ""
+    typecheck: str = ""
+    test: str = ""
+    build: str = ""
+
+    def ordered_verification_steps(self) -> list[tuple[str, str]]:
+        """Return non-empty verification commands in execution order."""
+        steps = [
+            ("lint", self.lint),
+            ("typecheck", self.typecheck),
+            ("test", self.test),
+            ("build", self.build),
+        ]
+        return [(name, cmd.strip()) for name, cmd in steps if cmd and cmd.strip()]
+
+
+class TargetRepoTimeouts(BaseModel):
+    command_seconds: int = 120
+
+
+class TargetRepoConfig(BaseModel):
+    """Contract loaded from `.factory.yml` or auto-detected from repository files."""
+
+    stack: str = "generic"
+    commands: TargetRepoCommands = Field(default_factory=TargetRepoCommands)
+    timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
+    source: str = "auto-detected"
+
+    @classmethod
+    def load_or_detect(
+        cls,
+        repo_path: Path,
+        override_path: Path | None = None,
+    ) -> TargetRepoConfig:
+        """Load `.factory.yml` from override path or target repo, else auto-detect stack."""
+        candidate_paths: list[tuple[Path, str]] = []
+        if override_path is not None:
+            candidate_paths.append((override_path, f"override:{override_path}"))
+        candidate_paths.append((repo_path / ".factory.yml", ".factory.yml"))
+        candidate_paths.append((repo_path / ".factory.yaml", ".factory.yaml"))
+
+        for path, source_label in candidate_paths:
+            if path.is_file():
+                raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+                if not isinstance(raw, dict):
+                    raise ValueError(f"Expected YAML mapping in {path}")
+                raw["source"] = source_label
+                return cls.model_validate(raw)
+
+        return cls.auto_detect(repo_path)
+
+    @classmethod
+    def auto_detect(cls, repo_path: Path) -> TargetRepoConfig:
+        """Infer standard verification commands for Python, Node/TS, Rust, or Go repos."""
+        if (repo_path / "pyproject.toml").is_file() or (repo_path / "pytest.ini").is_file():
+            pyproject_text = ""
+            if (repo_path / "pyproject.toml").is_file():
+                pyproject_text = (repo_path / "pyproject.toml").read_text(encoding="utf-8")
+            lint_cmd = "ruff check ." if "ruff" in pyproject_text else ""
+            typecheck_cmd = "mypy ." if "mypy" in pyproject_text else ""
+            return cls(
+                stack="python",
+                commands=TargetRepoCommands(
+                    lint=lint_cmd,
+                    typecheck=typecheck_cmd,
+                    test="pytest -q",
+                ),
+                source="auto-detected:python",
+            )
+
+        package_json = repo_path / "package.json"
+        if package_json.is_file():
+            scripts: dict[str, str] = {}
+            try:
+                data = json.loads(package_json.read_text(encoding="utf-8"))
+                scripts = data.get("scripts", {}) if isinstance(data, dict) else {}
+            except json.JSONDecodeError:
+                scripts = {}
+            return cls(
+                stack="node",
+                commands=TargetRepoCommands(
+                    lint="npm run lint" if "lint" in scripts else "",
+                    typecheck="npm run typecheck" if "typecheck" in scripts else "",
+                    test="npm test" if "test" in scripts else "",
+                    build="npm run build" if "build" in scripts else "",
+                ),
+                source="auto-detected:node",
+            )
+
+        if (repo_path / "Cargo.toml").is_file():
+            return cls(
+                stack="rust",
+                commands=TargetRepoCommands(
+                    lint="cargo clippy --all-targets",
+                    test="cargo test",
+                    build="cargo build",
+                ),
+                source="auto-detected:rust",
+            )
+
+        if (repo_path / "go.mod").is_file():
+            return cls(
+                stack="go",
+                commands=TargetRepoCommands(
+                    lint="go vet ./...",
+                    test="go test ./...",
+                    build="go build ./...",
+                ),
+                source="auto-detected:go",
+            )
+
+        return cls(stack="generic", commands=TargetRepoCommands(), source="auto-detected:generic")
