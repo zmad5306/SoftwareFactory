@@ -1,0 +1,277 @@
+"""Core domain models and structured handoff artifacts for SoftwareFactory."""
+
+from __future__ import annotations
+
+from datetime import UTC, datetime
+from enum import IntEnum, StrEnum
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+
+class StatusLabel(StrEnum):
+    """GitHub label state machine values managed by SoftwareFactory."""
+
+    READY = "status:ready"
+    IN_PROGRESS = "status:in-progress"
+    READY_FOR_UAT = "status:ready-for-uat"
+    CHANGES_REQUESTED = "status:changes-requested"
+    BLOCKED = "status:blocked"
+    NEEDS_HUMAN = "status:needs-human"
+
+    @classmethod
+    def all_values(cls) -> set[str]:
+        return {member.value for member in cls}
+
+
+class Priority(IntEnum):
+    """Issue priority levels where lower integer value means higher priority."""
+
+    P0 = 0
+    P1 = 1
+    P2 = 2
+    P3 = 3
+
+    @classmethod
+    def from_label(cls, label: str) -> Priority | None:
+        normalized = label.strip().lower()
+        mapping = {
+            "priority:p0": cls.P0,
+            "priority:p1": cls.P1,
+            "priority:p2": cls.P2,
+            "priority:p3": cls.P3,
+            "p0": cls.P0,
+            "p1": cls.P1,
+            "p2": cls.P2,
+            "p3": cls.P3,
+        }
+        return mapping.get(normalized)
+
+    @property
+    def label(self) -> str:
+        return f"priority:P{self.value}"
+
+
+class RoleName(StrEnum):
+    """The six sequential/cyclic roles in the v1 LangGraph pipeline."""
+
+    PRODUCT_OWNER = "product_owner"
+    ARCHITECT = "architect"
+    DEVELOPER = "developer"
+    CODE_REVIEWER = "code_reviewer"
+    QA_TESTER = "qa_tester"
+    INTERNAL_UAT = "internal_uat"
+
+
+class IssueComment(BaseModel):
+    """A comment on a GitHub issue or pull request."""
+
+    id: int
+    author: str = ""
+    body: str = ""
+    created_at: str = ""
+
+
+class GitHubIssue(BaseModel):
+    """Minimal representation of a GitHub issue."""
+
+    number: int
+    title: str
+    body: str = ""
+    state: Literal["open", "closed"] = "open"
+    labels: list[str] = Field(default_factory=list)
+    html_url: str = ""
+    comments: list[IssueComment] = Field(default_factory=list)
+    is_pull_request: bool = False
+
+    def has_label(self, label: str) -> bool:
+        target = label.lower()
+        return any(existing.lower() == target for existing in self.labels)
+
+
+class PullRequestInfo(BaseModel):
+    """Minimal representation of a GitHub pull request."""
+
+    number: int
+    title: str
+    body: str = ""
+    head_branch: str
+    base_branch: str = "main"
+    html_url: str = ""
+    state: Literal["open", "closed", "merged"] = "open"
+    comments: list[IssueComment] = Field(default_factory=list)
+
+
+class ParsedIssueMetadata(BaseModel):
+    """Structured metadata extracted from issue labels and body."""
+
+    priority: Priority = Priority.P2
+    depends_on: list[int] = Field(default_factory=list)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    extra: dict[str, Any] = Field(default_factory=dict)
+
+
+class ScheduledWorkItem(BaseModel):
+    """An issue selected by the deterministic scheduler for execution."""
+
+    issue: GitHubIssue
+    metadata: ParsedIssueMetadata
+    is_rework: bool = False
+    existing_pr: PullRequestInfo | None = None
+
+
+class MergeConflictFile(BaseModel):
+    """A single file containing git merge conflict markers."""
+
+    path: str
+    content_snippet: str = ""
+
+
+class MergeConflictInfo(BaseModel):
+    """Structured capture of git merge conflicts when syncing main into a PR branch."""
+
+    base_branch: str = "main"
+    conflicting_files: list[MergeConflictFile] = Field(default_factory=list)
+    main_recent_commits: str = ""
+    raw_output: str = ""
+
+    @property
+    def has_conflicts(self) -> bool:
+        return len(self.conflicting_files) > 0
+
+
+class TokenUsage(BaseModel):
+    """Token and cost accounting for an LLM call or aggregated run."""
+
+    prompt_tokens: int = 0
+    cached_tokens: int = 0
+    completion_tokens: int = 0
+    estimated_cost_usd: float = 0.0
+
+    @property
+    def total_tokens(self) -> int:
+        return self.prompt_tokens + self.completion_tokens
+
+    def add(self, other: TokenUsage) -> TokenUsage:
+        return TokenUsage(
+            prompt_tokens=self.prompt_tokens + other.prompt_tokens,
+            cached_tokens=self.cached_tokens + other.cached_tokens,
+            completion_tokens=self.completion_tokens + other.completion_tokens,
+            estimated_cost_usd=round(self.estimated_cost_usd + other.estimated_cost_usd, 6),
+        )
+
+
+# ---------------------------------------------------------------------------
+# Structured Role Handoff Artifacts (passed cleanly across fresh contexts)
+# ---------------------------------------------------------------------------
+
+
+class ProductOwnerOutput(BaseModel):
+    """Structured handoff produced by the Product Owner role."""
+
+    decision: Literal["proceed", "blocked"] = "proceed"
+    summary: str = ""
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    out_of_scope: list[str] = Field(default_factory=list)
+    blocked_reason: str = ""
+    missing_prerequisites: list[str] = Field(default_factory=list)
+
+
+class ArchitectOutput(BaseModel):
+    """Structured handoff produced by the Architect role."""
+
+    decision: Literal["proceed", "blocked"] = "proceed"
+    plan_summary: str = ""
+    files_to_modify: list[str] = Field(default_factory=list)
+    test_plan: list[str] = Field(default_factory=list)
+    conflict_resolution_strategy: str = ""
+    blocked_reason: str = ""
+    missing_prerequisites: list[str] = Field(default_factory=list)
+
+
+class DeveloperOutput(BaseModel):
+    """Structured handoff produced by the Developer role."""
+
+    summary: str = ""
+    files_changed: list[str] = Field(default_factory=list)
+    conflicts_resolved: bool = False
+    local_checks_passed: bool = False
+    notes: str = ""
+
+
+class CodeReviewFinding(BaseModel):
+    """Single actionable finding from Code Reviewer."""
+
+    severity: Literal["critical", "major", "minor"] = "major"
+    file: str = ""
+    line: int | None = None
+    message: str = ""
+    suggestion: str = ""
+
+
+class CodeReviewOutput(BaseModel):
+    """Structured verdict produced by the fresh-context Code Reviewer."""
+
+    decision: Literal["approve", "reject"] = "approve"
+    summary: str = ""
+    findings: list[CodeReviewFinding] = Field(default_factory=list)
+
+
+class CommandEvidence(BaseModel):
+    """Captured output of a deterministic verification command."""
+
+    name: str
+    command: str
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    duration_seconds: float = 0.0
+
+    @property
+    def passed(self) -> bool:
+        return self.exit_code == 0
+
+
+class QATestOutput(BaseModel):
+    """Structured verdict and evidence produced by the QA Tester role."""
+
+    decision: Literal["pass", "fail"] = "pass"
+    summary: str = ""
+    command_evidence: list[CommandEvidence] = Field(default_factory=list)
+    failures: list[str] = Field(default_factory=list)
+    notes: str = ""
+
+
+class UATCriterionResult(BaseModel):
+    """Per-criterion acceptance check from Internal UAT Simulator."""
+
+    criterion: str
+    passed: bool
+    evidence: str = ""
+
+
+class InternalUATOutput(BaseModel):
+    """Final internal acceptance verdict before opening/updating a PR."""
+
+    decision: Literal["accept", "reject"] = "accept"
+    summary: str = ""
+    criteria_results: list[UATCriterionResult] = Field(default_factory=list)
+    feedback: str = ""
+
+
+class RunSummary(BaseModel):
+    """Summary of a completed factory run for a single issue."""
+
+    run_id: str
+    issue_number: int
+    issue_title: str
+    is_rework: bool
+    final_status: StatusLabel
+    branch_name: str = ""
+    pr_number: int | None = None
+    pr_url: str = ""
+    rework_cycles: int = 0
+    usage: TokenUsage = Field(default_factory=TokenUsage)
+    reason: str = ""
+    started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+    finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())

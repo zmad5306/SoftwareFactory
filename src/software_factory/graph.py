@@ -1,0 +1,875 @@
+"""LangGraph 6-role stateful cyclic workflow with SQLite checkpointing."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from typing import Any, TypedDict
+
+from langgraph.checkpoint.sqlite import SqliteSaver
+from langgraph.graph import END, START, StateGraph
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.github_client import STATUS_COMMENT_MARKER, GitHubControlPlane
+from software_factory.llm import LLMGateway
+from software_factory.models import (
+    ArchitectOutput,
+    CodeReviewOutput,
+    DeveloperOutput,
+    GitHubIssue,
+    InternalUATOutput,
+    ParsedIssueMetadata,
+    ProductOwnerOutput,
+    PullRequestInfo,
+    QATestOutput,
+    RoleName,
+    RunSummary,
+    StatusLabel,
+)
+from software_factory.roles.runner import (
+    run_architect,
+    run_code_reviewer,
+    run_developer,
+    run_internal_uat,
+    run_product_owner,
+    run_qa_tester,
+)
+from software_factory.safety import BudgetExceededError, CostBudgetTracker
+from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+
+
+class FactoryGraphState(TypedDict, total=False):
+    """JSON-serializable state persisted across LangGraph SQLite checkpoints."""
+
+    run_id: str
+    issue_number: int
+    is_rework: bool
+    rework_cycles: int
+    step_counter: int
+    current_stage: str
+    rework_feedback: str
+    last_rejecting_gate: str
+    po_output: dict[str, Any] | None
+    architect_output: dict[str, Any] | None
+    developer_output: dict[str, Any] | None
+    review_output: dict[str, Any] | None
+    qa_output: dict[str, Any] | None
+    uat_output: dict[str, Any] | None
+    blocked_reason: str
+    missing_prerequisites: list[str]
+    escalation_reason: str
+    final_status: str
+    pr_number: int | None
+    pr_url: str
+
+
+@dataclass
+class PipelineContext:
+    """Non-serialized runtime dependencies injected into LangGraph node closures."""
+
+    config: FactoryConfig
+    target_config: TargetRepoConfig
+    github: GitHubControlPlane
+    workspace: WorkspaceRunner
+    handle: WorkspaceHandle
+    gateway: LLMGateway
+    audit: AuditStore
+    budget: CostBudgetTracker
+    issue: GitHubIssue
+    metadata: ParsedIssueMetadata
+    existing_pr: PullRequestInfo | None
+
+
+def render_status_comment(
+    run_id: str,
+    stage: str,
+    status: StatusLabel,
+    branch_name: str,
+    rework_cycles: int,
+    max_rework_cycles: int,
+    pr_url: str = "",
+    detail: str = "",
+    usage_summary: str = "",
+) -> str:
+    """Build the single live-updating status comment posted on the GitHub issue."""
+    lines = [
+        STATUS_COMMENT_MARKER,
+        "### SoftwareFactory Status",
+        f"- **State:** `{status.value}`",
+        f"- **Stage:** `{stage}`",
+        f"- **Run ID:** `{run_id}`",
+        f"- **Branch:** `{branch_name}`",
+        f"- **Rework Cycles:** `{rework_cycles}/{max_rework_cycles}`",
+    ]
+    if pr_url:
+        lines.append(f"- **Pull Request:** {pr_url}")
+    if usage_summary:
+        lines.append(f"- **Usage:** {usage_summary}")
+    if detail:
+        lines.append("")
+        lines.append(detail)
+    lines.append(f"\n_Updated {datetime.now(UTC).strftime('%Y-%m-%d %H:%M:%S UTC')}_")
+    return "\n".join(lines)
+
+
+def render_pr_description(
+    issue: GitHubIssue,
+    architect: ArchitectOutput | None,
+    developer: DeveloperOutput | None,
+    review: CodeReviewOutput | None,
+    qa: QATestOutput | None,
+    uat: InternalUATOutput | None,
+    rework_cycles: int,
+    conflicts_auto_resolved: bool,
+) -> str:
+    """Build the structured PR description for out-of-band Neon / human UAT."""
+    lines = [
+        f"Closes #{issue.number}",
+        "",
+        "## Summary",
+        developer.summary if (developer and developer.summary) else issue.title,
+        "",
+        "## Architect Plan",
+        architect.plan_summary if (architect and architect.plan_summary) else "_(rework pass)_",
+    ]
+    if architect and architect.files_to_modify:
+        lines.append("")
+        lines.append("**Planned files:** " + ", ".join(f"`{f}`" for f in architect.files_to_modify))
+    if conflicts_auto_resolved:
+        lines.append("")
+        lines.append(
+            "> **Merge Conflicts:** Synced `main` and resolved merge conflicts autonomously."
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Code Review (Fresh Context)",
+            f"- **Decision:** `{review.decision}`" if review else "- **Decision:** `n/a`",
+            f"- **Summary:** {review.summary}" if (review and review.summary) else "",
+        ]
+    )
+    if review and review.findings:
+        for finding in review.findings:
+            loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
+            lines.append(f"  - [{finding.severity}] `{loc}`: {finding.message}")
+
+    lines.extend(["", "## QA Verification Evidence"])
+    if qa:
+        lines.append(f"- **Decision:** `{qa.decision}`")
+        if qa.summary:
+            lines.append(f"- **Summary:** {qa.summary}")
+        for ev in qa.command_evidence:
+            badge = "PASS" if ev.passed else "FAIL"
+            lines.append(
+                f"- `{ev.name}` (`{ev.command}`): **{badge}** (exit {ev.exit_code}, {ev.duration_seconds}s)"
+            )
+    else:
+        lines.append("- _(no QA evidence recorded)_")
+
+    lines.extend(["", "## Internal UAT Checklist"])
+    if uat:
+        lines.append(f"- **Decision:** `{uat.decision}` (rework cycles: `{rework_cycles}`)")
+        if uat.summary:
+            lines.append(f"- **Summary:** {uat.summary}")
+        for item in uat.criteria_results:
+            box = "x" if item.passed else " "
+            ev_text = f" — {item.evidence}" if item.evidence else ""
+            lines.append(f"- [{box}] {item.criterion}{ev_text}")
+    else:
+        lines.append("- _(no UAT checklist recorded)_")
+
+    return "\n".join(line for line in lines if line is not None)
+
+
+def _usage_summary(ctx: PipelineContext) -> str:
+    u = ctx.budget.usage
+    return (
+        f"{u.total_tokens:,} tokens "
+        f"(prompt={u.prompt_tokens:,}, cached={u.cached_tokens:,}, completion={u.completion_tokens:,}) "
+        f"~${u.estimated_cost_usd:.4f}"
+    )
+
+
+def _update_issue_status(
+    ctx: PipelineContext,
+    stage: str,
+    status: StatusLabel,
+    rework_cycles: int,
+    pr_url: str = "",
+    detail: str = "",
+) -> None:
+    comment = render_status_comment(
+        run_id=ctx.handle.branch_name,
+        stage=stage,
+        status=status,
+        branch_name=ctx.handle.branch_name,
+        rework_cycles=rework_cycles,
+        max_rework_cycles=ctx.config.guardrails.max_rework_cycles,
+        pr_url=pr_url,
+        detail=detail,
+        usage_summary=_usage_summary(ctx),
+    )
+    ctx.github.upsert_status_comment(ctx.issue.number, comment)
+
+
+def _build_graph(ctx: PipelineContext) -> StateGraph:
+    graph: StateGraph = StateGraph(FactoryGraphState)
+
+    def node_product_owner(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        _update_issue_status(
+            ctx,
+            stage="product_owner",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+        )
+        try:
+            output, transcript, usage = run_product_owner(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                issue=ctx.issue,
+                metadata=ctx.metadata,
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.PRODUCT_OWNER,
+                model=ctx.config.role_config(RoleName.PRODUCT_OWNER).model,
+                iteration=step,
+                decision=output.decision,
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "product_owner",
+                "po_output": output.model_dump(),
+            }
+            if output.decision == "blocked":
+                updates["blocked_reason"] = output.blocked_reason or "Blocked by Product Owner"
+                updates["missing_prerequisites"] = output.missing_prerequisites
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "product_owner",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "product_owner",
+                "escalation_reason": f"Product Owner failed: {exc}",
+            }
+
+    def node_architect(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        _update_issue_status(
+            ctx,
+            stage="architect",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        try:
+            output, transcript, usage = run_architect(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                target_config=ctx.target_config,
+                issue=ctx.issue,
+                metadata=ctx.metadata,
+                po_output=po_out,
+                existing_pr=ctx.existing_pr,
+                conflict_info=ctx.handle.conflict_info,
+                is_rework=state.get("is_rework", False),
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.ARCHITECT,
+                model=ctx.config.role_config(RoleName.ARCHITECT).model,
+                iteration=step,
+                decision=output.decision,
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "architect",
+                "architect_output": output.model_dump(),
+            }
+            if output.decision == "blocked":
+                updates["blocked_reason"] = output.blocked_reason or "Blocked by Architect"
+                updates["missing_prerequisites"] = output.missing_prerequisites
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "architect",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "architect",
+                "escalation_reason": f"Architect failed: {exc}",
+            }
+
+    def node_developer(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        rework_cycles = state.get("rework_cycles", 0)
+        _update_issue_status(
+            ctx,
+            stage="developer",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=rework_cycles,
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        arch_out = ArchitectOutput.model_validate(state["architect_output"])
+        try:
+            output, transcript, usage = run_developer(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                target_config=ctx.target_config,
+                issue=ctx.issue,
+                po_output=po_out,
+                architect_output=arch_out,
+                conflict_info=ctx.handle.conflict_info,
+                rework_feedback=state.get("rework_feedback", ""),
+                rework_cycle=rework_cycles,
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.DEVELOPER,
+                model=ctx.config.role_config(RoleName.DEVELOPER).model,
+                iteration=step,
+                decision="completed",
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            return {
+                "step_counter": step,
+                "current_stage": "developer",
+                "developer_output": output.model_dump(),
+            }
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "developer",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "developer",
+                "escalation_reason": f"Developer failed: {exc}",
+            }
+
+    def node_code_reviewer(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        _update_issue_status(
+            ctx,
+            stage="code_reviewer",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        arch_out = ArchitectOutput.model_validate(state["architect_output"])
+        try:
+            output, transcript, usage = run_code_reviewer(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                issue=ctx.issue,
+                po_output=po_out,
+                architect_output=arch_out,
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.CODE_REVIEWER,
+                model=ctx.config.role_config(RoleName.CODE_REVIEWER).model,
+                iteration=step,
+                decision=output.decision,
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "code_reviewer",
+                "review_output": output.model_dump(),
+            }
+            if output.decision == "reject":
+                findings_lines = [
+                    f"- [{f.severity}] {f.file}:{f.line or ''} {f.message} ({f.suggestion})"
+                    for f in output.findings
+                ]
+                updates["last_rejecting_gate"] = "code_reviewer"
+                updates["rework_feedback"] = (
+                    f"[Code Reviewer Rejected]\n{output.summary}\n" + "\n".join(findings_lines)
+                )
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "code_reviewer",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "code_reviewer",
+                "escalation_reason": f"Code Reviewer failed: {exc}",
+            }
+
+    def node_qa_tester(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        _update_issue_status(
+            ctx,
+            stage="qa_tester",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        try:
+            output, transcript, usage = run_qa_tester(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                target_config=ctx.target_config,
+                issue=ctx.issue,
+                po_output=po_out,
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.QA_TESTER,
+                model=ctx.config.role_config(RoleName.QA_TESTER).model,
+                iteration=step,
+                decision=output.decision,
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "qa_tester",
+                "qa_output": output.model_dump(),
+            }
+            if output.decision == "fail":
+                fail_lines = [f"- {msg}" for msg in output.failures]
+                cmd_details = [
+                    f"Command `{ev.name}` failed (exit {ev.exit_code}):\n{ev.stdout[-800:]}\n{ev.stderr[-800:]}"
+                    for ev in output.command_evidence
+                    if not ev.passed
+                ]
+                updates["last_rejecting_gate"] = "qa_tester"
+                updates["rework_feedback"] = (
+                    f"[QA Tester Failed]\n{output.summary}\n"
+                    + "\n".join(fail_lines)
+                    + ("\n\n" + "\n\n".join(cmd_details) if cmd_details else "")
+                )
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "qa_tester",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "qa_tester",
+                "escalation_reason": f"QA Tester failed: {exc}",
+            }
+
+    def node_internal_uat(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        _update_issue_status(
+            ctx,
+            stage="internal_uat",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        review_out = CodeReviewOutput.model_validate(state["review_output"])
+        qa_out = QATestOutput.model_validate(state["qa_output"])
+        try:
+            output, transcript, usage = run_internal_uat(
+                gateway=ctx.gateway,
+                config=ctx.config,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                issue=ctx.issue,
+                po_output=po_out,
+                review_output=review_out,
+                qa_output=qa_out,
+                existing_pr=ctx.existing_pr,
+                budget=ctx.budget,
+            )
+            ctx.audit.record_role_event(
+                run_id=state["run_id"],
+                role=RoleName.INTERNAL_UAT,
+                model=ctx.config.role_config(RoleName.INTERNAL_UAT).model,
+                iteration=step,
+                decision=output.decision,
+                usage=usage,
+                transcript=transcript,
+                structured_output=output.model_dump(),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "internal_uat",
+                "uat_output": output.model_dump(),
+            }
+            if output.decision == "reject":
+                failed_criteria = [
+                    f"- UNMET: {c.criterion} ({c.evidence})"
+                    for c in output.criteria_results
+                    if not c.passed
+                ]
+                updates["last_rejecting_gate"] = "internal_uat"
+                updates["rework_feedback"] = (
+                    f"[Internal UAT Rejected]\n{output.summary}\n{output.feedback}\n"
+                    + "\n".join(failed_criteria)
+                )
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "internal_uat",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "internal_uat",
+                "escalation_reason": f"Internal UAT failed: {exc}",
+            }
+
+    def node_rework_router(state: FactoryGraphState) -> FactoryGraphState:
+        next_cycles = state.get("rework_cycles", 0) + 1
+        max_cycles = ctx.config.guardrails.max_rework_cycles
+        updates: FactoryGraphState = {
+            "rework_cycles": next_cycles,
+            "current_stage": "rework_router",
+        }
+        if next_cycles > max_cycles:
+            updates["escalation_reason"] = (
+                f"Exceeded maximum rework cycles ({max_cycles}) after rejection from "
+                f"`{state.get('last_rejecting_gate', 'unknown')}`.\n\n"
+                f"Last feedback:\n{state.get('rework_feedback', '')}"
+            )
+        return updates
+
+    def node_publish_pr(state: FactoryGraphState) -> FactoryGraphState:
+        rework_cycles = state.get("rework_cycles", 0)
+        unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
+        if unresolved:
+            return {
+                "current_stage": "publish_pr",
+                "escalation_reason": (
+                    f"Refusing to publish PR: unresolved merge conflict markers remain in "
+                    f"{', '.join(unresolved)}"
+                ),
+            }
+
+        try:
+            commit_msg = (
+                f"fix: address review feedback for #{ctx.issue.number}"
+                if state.get("is_rework")
+                else f"feat: implement #{ctx.issue.number} - {ctx.issue.title}"
+            )
+            ctx.workspace.commit_all(ctx.handle, commit_msg)
+            final_diff = ctx.workspace.get_diff(ctx.handle, against_base=True)
+            ctx.audit.save_diff_artifact(state["run_id"], final_diff)
+            ctx.workspace.push_branch(ctx.handle)
+
+            arch_out = (
+                ArchitectOutput.model_validate(state["architect_output"])
+                if state.get("architect_output")
+                else None
+            )
+            dev_out = (
+                DeveloperOutput.model_validate(state["developer_output"])
+                if state.get("developer_output")
+                else None
+            )
+            rev_out = (
+                CodeReviewOutput.model_validate(state["review_output"])
+                if state.get("review_output")
+                else None
+            )
+            qa_out = (
+                QATestOutput.model_validate(state["qa_output"]) if state.get("qa_output") else None
+            )
+            uat_out = (
+                InternalUATOutput.model_validate(state["uat_output"])
+                if state.get("uat_output")
+                else None
+            )
+
+            conflicts_resolved = bool(
+                ctx.handle.conflict_info and ctx.handle.conflict_info.has_conflicts
+            )
+            pr_body = render_pr_description(
+                issue=ctx.issue,
+                architect=arch_out,
+                developer=dev_out,
+                review=rev_out,
+                qa=qa_out,
+                uat=uat_out,
+                rework_cycles=rework_cycles,
+                conflicts_auto_resolved=conflicts_resolved,
+            )
+            pr_title = f"[Factory #{ctx.issue.number}] {ctx.issue.title}"
+            pr = ctx.github.open_or_update_pr(
+                head_branch=ctx.handle.branch_name,
+                base_branch=ctx.handle.base_branch,
+                title=pr_title,
+                body=pr_body,
+            )
+            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_UAT)
+            _update_issue_status(
+                ctx,
+                stage="ready_for_uat",
+                status=StatusLabel.READY_FOR_UAT,
+                rework_cycles=rework_cycles,
+                pr_url=pr.html_url,
+                detail="All internal gates (Code Review, QA, Internal UAT) passed. Ready for out-of-band UAT.",
+            )
+            return {
+                "current_stage": "publish_pr",
+                "final_status": StatusLabel.READY_FOR_UAT.value,
+                "pr_number": pr.number,
+                "pr_url": pr.html_url,
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "current_stage": "publish_pr",
+                "escalation_reason": f"Failed to publish PR: {exc}",
+            }
+
+    def node_mark_blocked(state: FactoryGraphState) -> FactoryGraphState:
+        reason = state.get("blocked_reason", "Missing prerequisite detected.")
+        missing = state.get("missing_prerequisites") or []
+        detail_lines = [f"**Blocked Reason:** {reason}"]
+        if missing:
+            detail_lines.append("**Missing Prerequisites:**")
+            detail_lines.extend(f"- {item}" for item in missing)
+        ctx.github.set_status_label(ctx.issue.number, StatusLabel.BLOCKED)
+        _update_issue_status(
+            ctx,
+            stage=state.get("current_stage", "blocked"),
+            status=StatusLabel.BLOCKED,
+            rework_cycles=state.get("rework_cycles", 0),
+            detail="\n".join(detail_lines),
+        )
+        return {
+            "final_status": StatusLabel.BLOCKED.value,
+            "current_stage": "blocked",
+        }
+
+    def node_mark_needs_human(state: FactoryGraphState) -> FactoryGraphState:
+        reason = state.get("escalation_reason", "Escalated to human triage.")
+        ctx.github.set_status_label(ctx.issue.number, StatusLabel.NEEDS_HUMAN)
+        _update_issue_status(
+            ctx,
+            stage=state.get("current_stage", "needs_human"),
+            status=StatusLabel.NEEDS_HUMAN,
+            rework_cycles=state.get("rework_cycles", 0),
+            detail=f"**Escalation Diagnostic:**\n{reason}",
+        )
+        return {
+            "final_status": StatusLabel.NEEDS_HUMAN.value,
+            "current_stage": "needs_human",
+        }
+
+    # Register nodes
+    graph.add_node("product_owner", node_product_owner)
+    graph.add_node("architect", node_architect)
+    graph.add_node("developer", node_developer)
+    graph.add_node("code_reviewer", node_code_reviewer)
+    graph.add_node("qa_tester", node_qa_tester)
+    graph.add_node("internal_uat", node_internal_uat)
+    graph.add_node("rework_router", node_rework_router)
+    graph.add_node("publish_pr", node_publish_pr)
+    graph.add_node("mark_blocked", node_mark_blocked)
+    graph.add_node("mark_needs_human", node_mark_needs_human)
+
+    # Conditional edges
+    def route_entry(state: FactoryGraphState) -> str:
+        return "architect" if state.get("is_rework") else "product_owner"
+
+    def route_after_po(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("po_output") or {}).get("decision") == "blocked":
+            return "mark_blocked"
+        return "architect"
+
+    def route_after_architect(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("architect_output") or {}).get("decision") == "blocked":
+            return "mark_blocked"
+        return "developer"
+
+    def route_after_developer(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        return "code_reviewer"
+
+    def route_after_reviewer(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("review_output") or {}).get("decision") == "approve":
+            return "qa_tester"
+        return "rework_router"
+
+    def route_after_qa(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("qa_output") or {}).get("decision") == "pass":
+            return "internal_uat"
+        return "rework_router"
+
+    def route_after_uat(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("uat_output") or {}).get("decision") == "accept":
+            return "publish_pr"
+        return "rework_router"
+
+    def route_after_rework(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        return "developer"
+
+    def route_after_publish(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        return END
+
+    graph.add_conditional_edges(START, route_entry, ["product_owner", "architect"])
+    graph.add_conditional_edges(
+        "product_owner", route_after_po, ["architect", "mark_blocked", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "architect", route_after_architect, ["developer", "mark_blocked", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "developer", route_after_developer, ["code_reviewer", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "code_reviewer", route_after_reviewer, ["qa_tester", "rework_router", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "qa_tester", route_after_qa, ["internal_uat", "rework_router", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "internal_uat", route_after_uat, ["publish_pr", "rework_router", "mark_needs_human"]
+    )
+    graph.add_conditional_edges(
+        "rework_router", route_after_rework, ["developer", "mark_needs_human"]
+    )
+    graph.add_conditional_edges("publish_pr", route_after_publish, ["mark_needs_human", END])
+    graph.add_edge("mark_blocked", END)
+    graph.add_edge("mark_needs_human", END)
+
+    return graph
+
+
+def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
+    """Compile and execute the 6-role LangGraph workflow with durable SQLite checkpoints."""
+    started_at = datetime.now(UTC).isoformat()
+    ctx.config.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
+    ctx.audit.start_run(
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        issue_title=ctx.issue.title,
+        is_rework=ctx.handle.is_rework,
+        branch_name=ctx.handle.branch_name,
+    )
+    ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
+
+    initial_state: FactoryGraphState = {
+        "run_id": run_id,
+        "issue_number": ctx.issue.number,
+        "is_rework": ctx.handle.is_rework,
+        "rework_cycles": 0,
+        "step_counter": 0,
+        "current_stage": "init",
+        "rework_feedback": "",
+        "last_rejecting_gate": "",
+        "blocked_reason": "",
+        "missing_prerequisites": [],
+        "escalation_reason": "",
+    }
+
+    builder = _build_graph(ctx)
+    with SqliteSaver.from_conn_string(str(ctx.config.checkpoint_db_path)) as checkpointer:
+        compiled = builder.compile(checkpointer=checkpointer)
+        final_state = compiled.invoke(
+            initial_state,
+            config={"configurable": {"thread_id": run_id}, "recursion_limit": 60},
+        )
+
+    final_status = StatusLabel(final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value)
+    reason = (
+        final_state.get("blocked_reason")
+        or final_state.get("escalation_reason")
+        or ("Ready for out-of-band UAT" if final_status == StatusLabel.READY_FOR_UAT else "")
+    )
+    summary = RunSummary(
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        issue_title=ctx.issue.title,
+        is_rework=ctx.handle.is_rework,
+        final_status=final_status,
+        branch_name=ctx.handle.branch_name,
+        pr_number=final_state.get("pr_number"),
+        pr_url=final_state.get("pr_url") or "",
+        rework_cycles=int(final_state.get("rework_cycles", 0)),
+        usage=ctx.budget.usage,
+        reason=reason,
+        started_at=started_at,
+        finished_at=datetime.now(UTC).isoformat(),
+    )
+    ctx.audit.finish_run(summary)
+    return summary

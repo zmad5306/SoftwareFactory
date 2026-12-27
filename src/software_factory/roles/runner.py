@@ -1,0 +1,394 @@
+"""Individual execution helpers for the 6 SoftwareFactory roles."""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.github_client import STATUS_COMMENT_MARKER
+from software_factory.llm import LLMGateway, parse_structured_output, run_bounded_tool_loop
+from software_factory.models import (
+    ArchitectOutput,
+    CodeReviewOutput,
+    CommandEvidence,
+    DeveloperOutput,
+    GitHubIssue,
+    InternalUATOutput,
+    MergeConflictInfo,
+    ParsedIssueMetadata,
+    ProductOwnerOutput,
+    PullRequestInfo,
+    QATestOutput,
+    RoleName,
+    TokenUsage,
+)
+from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
+from software_factory.safety import CostBudgetTracker
+from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
+from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+
+
+def _format_external_feedback(
+    issue: GitHubIssue,
+    existing_pr: PullRequestInfo | None,
+) -> str:
+    """Collect non-factory comments from the issue and open PR (Neon/human review feedback)."""
+    lines: list[str] = []
+    for comment in issue.comments:
+        if STATUS_COMMENT_MARKER in comment.body:
+            continue
+        lines.append(f"[Issue comment by {comment.author}]:\n{comment.body}")
+    if existing_pr is not None:
+        for comment in existing_pr.comments:
+            if STATUS_COMMENT_MARKER in comment.body:
+                continue
+            lines.append(f"[PR #{existing_pr.number} comment by {comment.author}]:\n{comment.body}")
+    return "\n\n".join(lines) if lines else "(no external feedback comments)"
+
+
+def _format_conflict_block(conflict_info: MergeConflictInfo | None) -> str:
+    if conflict_info is None or not conflict_info.has_conflicts:
+        return "None."
+    parts = [
+        f"Git merge with `origin/{conflict_info.base_branch}` produced conflicts in "
+        f"{len(conflict_info.conflicting_files)} file(s).",
+        f"Recent commits on `origin/{conflict_info.base_branch}`:\n{conflict_info.main_recent_commits}",
+    ]
+    for cf in conflict_info.conflicting_files:
+        parts.append(f"### Conflicting file: `{cf.path}`\n```\n{cf.content_snippet[:3000]}\n```")
+    return "\n\n".join(parts)
+
+
+def run_product_owner(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    budget: CostBudgetTracker,
+) -> tuple[ProductOwnerOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.PRODUCT_OWNER
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=READ_ONLY_TOOLS,
+        command_timeout_seconds=config.guardrails.command_timeout_seconds,
+    )
+    user_prompt = (
+        f"# Issue #{issue.number}: {issue.title}\n"
+        f"Priority: {metadata.priority.label}\n"
+        f"Declared Dependencies: {metadata.depends_on}\n"
+        f"Parsed Acceptance Criteria:\n"
+        + ("\n".join(f"- {c}" for c in metadata.acceptance_criteria) or "(none explicitly listed)")
+        + f"\n\n## Issue Body\n{issue.body}\n\n"
+        f"## Comments\n{_format_external_feedback(issue, None)}\n\n"
+        "Inspect repository docs if helpful, then output your Product Owner JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    output = parse_structured_output(raw, ProductOwnerOutput)
+    if not output.acceptance_criteria and metadata.acceptance_criteria:
+        output.acceptance_criteria = list(metadata.acceptance_criteria)
+    return output, transcript, usage
+
+
+def run_architect(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    po_output: ProductOwnerOutput | None,
+    existing_pr: PullRequestInfo | None,
+    conflict_info: MergeConflictInfo | None,
+    is_rework: bool,
+    budget: CostBudgetTracker,
+) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.ARCHITECT
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=READ_ONLY_TOOLS,
+        command_timeout_seconds=config.guardrails.command_timeout_seconds,
+    )
+    ac_list = (
+        po_output.acceptance_criteria
+        if (po_output is not None and po_output.acceptance_criteria)
+        else metadata.acceptance_criteria
+    )
+    current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    user_prompt = (
+        f"# Issue #{issue.number}: {issue.title}\n"
+        f"Mode: {'REWORK (status:changes-requested)' if is_rework else 'NEW IMPLEMENTATION'}\n"
+        f"Detected Stack: {target_config.stack} (source: {target_config.source})\n"
+        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
+        + f"\n\n## Issue Body\n{issue.body}\n\n"
+        f"## Out-of-Band Feedback (Neon / Human)\n{_format_external_feedback(issue, existing_pr)}\n\n"
+        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
+        + (
+            f"## Current Branch Diff (truncated)\n```diff\n{current_diff}\n```\n\n"
+            if current_diff
+            else ""
+        )
+        + "Inspect the repository files as needed, check for missing code prerequisites, and output your Architect JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    return parse_structured_output(raw, ArchitectOutput), transcript, usage
+
+
+def run_developer(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput,
+    conflict_info: MergeConflictInfo | None,
+    rework_feedback: str,
+    rework_cycle: int,
+    budget: CostBudgetTracker,
+) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.DEVELOPER
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=WRITE_EXEC_TOOLS,
+        command_timeout_seconds=min(
+            config.guardrails.command_timeout_seconds,
+            target_config.timeouts.command_seconds,
+        ),
+    )
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    user_prompt = (
+        f"# Issue #{issue.number}: {issue.title}\n"
+        f"Rework Cycle: {rework_cycle}\n"
+        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+        + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
+        f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
+        f"## Prior Gate Feedback (Code Review / QA / UAT)\n{rework_feedback or '(first attempt)'}\n\n"
+        "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands, "
+        "and output your Developer JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    return parse_structured_output(raw, DeveloperOutput), transcript, usage
+
+
+def run_code_reviewer(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput,
+    budget: CostBudgetTracker,
+) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.CODE_REVIEWER
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=READ_ONLY_TOOLS,
+        command_timeout_seconds=config.guardrails.command_timeout_seconds,
+    )
+    diff_text = workspace.get_diff(handle, against_base=True)[:16000]
+    unresolved = workspace.find_unresolved_conflicts(handle)
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    user_prompt = (
+        f"# Independent Code Review for Issue #{issue.number}: {issue.title}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+        + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
+        f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
+        f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
+        "Review the diff cold and output your CodeReviewOutput JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    output = parse_structured_output(raw, CodeReviewOutput)
+    if unresolved and output.decision == "approve":
+        output.decision = "reject"
+        output.summary = (
+            f"Unresolved merge conflict markers remain in: {', '.join(unresolved)}. "
+            + output.summary
+        )
+    return output, transcript, usage
+
+
+def run_qa_tester(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    budget: CostBudgetTracker,
+) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.QA_TESTER
+    timeout = min(
+        config.guardrails.command_timeout_seconds,
+        target_config.timeouts.command_seconds,
+    )
+
+    # 1. Deterministically run configured / auto-detected verification commands first.
+    deterministic_evidence: list[CommandEvidence] = []
+    if target_config.commands.install.strip():
+        deterministic_evidence.append(
+            workspace.run_command(
+                handle,
+                command=target_config.commands.install.strip(),
+                name="install",
+                timeout_seconds=timeout,
+            )
+        )
+    for step_name, cmd in target_config.commands.ordered_verification_steps():
+        deterministic_evidence.append(
+            workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        )
+
+    unresolved = workspace.find_unresolved_conflicts(handle)
+    evidence_summary = (
+        "\n\n".join(
+            f"### `{ev.name}` (`{ev.command}`) -> exit_code={ev.exit_code} ({ev.duration_seconds}s)\n"
+            f"STDOUT:\n{ev.stdout[:2500]}\nSTDERR:\n{ev.stderr[:2500]}"
+            for ev in deterministic_evidence
+        )
+        or "(no automated commands configured or auto-detected)"
+    )
+
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=WRITE_EXEC_TOOLS,
+        command_timeout_seconds=timeout,
+    )
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    user_prompt = (
+        f"# QA Verification for Issue #{issue.number}: {issue.title}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+        + f"\n\n## Unresolved Merge Conflicts\n{unresolved or 'None'}\n\n"
+        f"## Deterministic Verification Results\n{evidence_summary}\n\n"
+        "Inspect results, run any additional edge-case checks if needed, and output your QATestOutput JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    output = parse_structured_output(raw, QATestOutput)
+    output.command_evidence = deterministic_evidence
+
+    # Enforce deterministic ground truth: QA cannot pass if commands failed or conflicts remain.
+    failed_cmds = [ev for ev in deterministic_evidence if not ev.passed]
+    if failed_cmds or unresolved:
+        output.decision = "fail"
+        for ev in failed_cmds:
+            msg = f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
+            if msg not in output.failures:
+                output.failures.append(msg)
+        if unresolved:
+            conflict_msg = f"Unresolved merge conflicts remain in: {', '.join(unresolved)}"
+            if conflict_msg not in output.failures:
+                output.failures.append(conflict_msg)
+    return output, transcript, usage
+
+
+def run_internal_uat(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    review_output: CodeReviewOutput,
+    qa_output: QATestOutput,
+    existing_pr: PullRequestInfo | None,
+    budget: CostBudgetTracker,
+) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
+    role = RoleName.INTERNAL_UAT
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=READ_ONLY_TOOLS,
+        command_timeout_seconds=config.guardrails.command_timeout_seconds,
+    )
+    diff_text = workspace.get_diff(handle, against_base=True)[:16000]
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    qa_compact = {
+        "decision": qa_output.decision,
+        "summary": qa_output.summary,
+        "commands": [
+            {"name": ev.name, "command": ev.command, "exit_code": ev.exit_code}
+            for ev in qa_output.command_evidence
+        ],
+        "failures": qa_output.failures,
+    }
+    user_prompt = (
+        f"# Internal UAT Gate for Issue #{issue.number}: {issue.title}\n\n"
+        f"## Original Issue Body\n{issue.body}\n\n"
+        f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
+        + f"\n\n## Code Review Summary\n{json.dumps(review_output.model_dump(), indent=2)}\n\n"
+        f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
+        f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
+        "Verify every Acceptance Criterion strictly and output your InternalUATOutput JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    output = parse_structured_output(raw, InternalUATOutput)
+    if any(not item.passed for item in output.criteria_results):
+        output.decision = "reject"
+    return output, transcript, usage
