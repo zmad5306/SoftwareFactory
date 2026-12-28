@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Annotated
 
 import typer
 from rich.console import Console
+from rich.logging import RichHandler
 from rich.table import Table
 
 from software_factory.audit import AuditStore
@@ -20,6 +22,23 @@ app = typer.Typer(
     no_args_is_help=True,
 )
 console = Console()
+
+
+def _configure_logging(verbose: bool = False) -> None:
+    level = logging.DEBUG if verbose else logging.INFO
+    handler = RichHandler(
+        console=Console(stderr=True),
+        show_path=False,
+        rich_tracebacks=True,
+        markup=False,
+    )
+    root = logging.getLogger("software_factory")
+    root.handlers.clear()
+    root.addHandler(handler)
+    root.setLevel(level)
+    root.propagate = False
+    for noisy in ("httpx", "httpcore", "LiteLLM", "litellm", "openai", "urllib3"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
 
 
 def _load_config(config_path: Path, profile: str | None = None) -> FactoryConfig:
@@ -75,8 +94,10 @@ def cmd_run(
     keep_worktree: Annotated[
         bool, typer.Option("--keep-worktree", help="Preserve git worktree after run")
     ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Run one issue (specified by --issue, or highest-priority eligible issue from the queue)."""
+    _configure_logging(verbose=verbose)
     cfg = _load_config(config, profile=profile)
     orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
     summary: RunSummary | None
@@ -104,8 +125,10 @@ def cmd_daemon(
     max_polls: Annotated[
         int | None, typer.Option("--max-polls", help="Optional cap on poll iterations")
     ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Continuously poll GitHub and execute eligible issues one at a time."""
+    _configure_logging(verbose=verbose)
     cfg = _load_config(config, profile=profile)
     if interval is not None:
         cfg.poll_interval_seconds = interval

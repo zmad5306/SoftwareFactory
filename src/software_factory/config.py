@@ -21,6 +21,9 @@ class RoleModelConfig(BaseModel):
     temperature: float | None = 0.1
     max_tokens: int = 4096
     max_tool_steps: int = 12
+    request_timeout_seconds: int = 300
+    reasoning_effort: str | None = None
+    extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
 class ModelProfile(BaseModel):
@@ -33,7 +36,11 @@ class ModelProfile(BaseModel):
         """Merge profile defaults with any per-role overrides."""
         base_data = self.default.model_dump()
         override = self.roles.get(role, {})
+        merged_extra = dict(base_data.get("extra_body") or {})
+        if isinstance(override.get("extra_body"), dict):
+            merged_extra.update(override["extra_body"])
         base_data.update({k: v for k, v in override.items() if v is not None})
+        base_data["extra_body"] = merged_extra
         return RoleModelConfig(**base_data)
 
 
@@ -288,7 +295,7 @@ class TargetRepoConfig(BaseModel):
             return cls(
                 stack="rust",
                 commands=TargetRepoCommands(
-                    lint="cargo clippy --all-targets",
+                    lint="cargo fmt --all -- --check && cargo clippy --all-targets",
                     test="cargo test",
                     build="cargo build",
                 ),

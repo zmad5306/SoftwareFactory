@@ -212,16 +212,28 @@ class GitWorktreeRunner:
         }
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
-            proc = subprocess.run(
-                command,
-                shell=True,
-                cwd=str(handle.worktree_path),
-                capture_output=True,
-                text=True,
-                timeout=timeout_seconds,
-                check=False,
-                env=cmd_env,
-            )
+            bash_path = shutil.which("bash")
+            if bash_path:
+                proc = subprocess.run(
+                    [bash_path, "-o", "pipefail", "-c", command],
+                    cwd=str(handle.worktree_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                    env=cmd_env,
+                )
+            else:
+                proc = subprocess.run(
+                    command,
+                    shell=True,
+                    cwd=str(handle.worktree_path),
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout_seconds,
+                    check=False,
+                    env=cmd_env,
+                )
             elapsed = round(time.monotonic() - started, 3)
             return CommandEvidence(
                 name=name,
@@ -243,20 +255,43 @@ class GitWorktreeRunner:
             )
 
     def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
-        # Include both committed branch changes against base and working-tree modifications.
+        # Compute the net diff of the current working tree against merge-base(origin/<base>, HEAD)
+        # so rework edits supersede stale hunks from earlier commits, and exclude noisy lockfiles.
+        lockfile_excludes = [
+            ":(exclude)Cargo.lock",
+            ":(exclude)package-lock.json",
+            ":(exclude)yarn.lock",
+            ":(exclude)pnpm-lock.yaml",
+            ":(exclude)poetry.lock",
+            ":(exclude)uv.lock",
+        ]
         chunks: list[str] = []
         if against_base:
-            base_diff = self._run_git(
-                ["diff", f"origin/{handle.base_branch}...HEAD"],
+            mb = self._run_git(
+                ["merge-base", f"origin/{handle.base_branch}", "HEAD"],
                 cwd=handle.worktree_path,
                 check=False,
             )
-            if base_diff.stdout.strip():
-                chunks.append(base_diff.stdout.strip())
-
-        wt_diff = self._run_git(["diff", "HEAD"], cwd=handle.worktree_path, check=False)
-        if wt_diff.stdout.strip():
-            chunks.append(wt_diff.stdout.strip())
+            diff_target = (
+                mb.stdout.strip()
+                if mb.returncode == 0 and mb.stdout.strip()
+                else f"origin/{handle.base_branch}"
+            )
+            net_diff = self._run_git(
+                ["diff", diff_target, "--", ".", *lockfile_excludes],
+                cwd=handle.worktree_path,
+                check=False,
+            )
+            if net_diff.stdout.strip():
+                chunks.append(net_diff.stdout.strip())
+        else:
+            wt_diff = self._run_git(
+                ["diff", "HEAD", "--", ".", *lockfile_excludes],
+                cwd=handle.worktree_path,
+                check=False,
+            )
+            if wt_diff.stdout.strip():
+                chunks.append(wt_diff.stdout.strip())
 
         untracked = self._run_git(
             ["ls-files", "--others", "--exclude-standard"],
@@ -264,6 +299,15 @@ class GitWorktreeRunner:
             check=False,
         )
         for rel_path in [line.strip() for line in untracked.stdout.splitlines() if line.strip()]:
+            if Path(rel_path).name in {
+                "Cargo.lock",
+                "package-lock.json",
+                "yarn.lock",
+                "pnpm-lock.yaml",
+                "poetry.lock",
+                "uv.lock",
+            }:
+                continue
             file_path = handle.worktree_path / rel_path
             if file_path.is_file():
                 content = file_path.read_text(encoding="utf-8", errors="replace")[:4000]

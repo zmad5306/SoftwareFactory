@@ -36,8 +36,12 @@ _BLOCKED_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "force-pushing or pushing directly to main/master is forbidden",
     ),
     (
-        re.compile(r"\bgit\s+reset\s+--hard\s+origin/(main|master)\b"),
-        "resetting branch history onto main/master is forbidden",
+        re.compile(r"\bgit\s+reset\s+--hard\b"),
+        "hard-resetting the worktree is forbidden (would discard uncommitted edits)",
+    ),
+    (
+        re.compile(r"\bgit\s+(?:checkout\s+(?:--\s+)?\.|restore\s+(?:--\s+)?\.)(?:\s|$|[;&|])"),
+        "wholesale worktree revert (`git checkout -- .` / `git restore .`) is forbidden",
     ),
     (
         re.compile(r"\b(printenv|env\b|set\b)\s*$"),
@@ -114,10 +118,10 @@ class CostBudgetTracker:
         self.check()
 
     def check(self) -> None:
-        if self.usage.total_tokens > self.guardrails.max_tokens_per_issue:
+        if self.usage.uncached_tokens > self.guardrails.max_tokens_per_issue:
             raise BudgetExceededError(
-                f"Token cap exceeded: {self.usage.total_tokens} > "
-                f"{self.guardrails.max_tokens_per_issue}"
+                f"Token cap exceeded: {self.usage.uncached_tokens} uncached tokens "
+                f"({self.usage.total_tokens} total) > {self.guardrails.max_tokens_per_issue}"
             )
         if self.usage.estimated_cost_usd > self.guardrails.max_cost_usd_per_issue:
             raise BudgetExceededError(

@@ -7,7 +7,7 @@ from typing import Any
 
 from software_factory.config import FactoryConfig, TargetRepoConfig
 from software_factory.github_client import STATUS_COMMENT_MARKER
-from software_factory.llm import LLMGateway, parse_structured_output, run_bounded_tool_loop
+from software_factory.llm import LLMGateway, run_structured_role_loop
 from software_factory.models import (
     ArchitectOutput,
     CodeReviewOutput,
@@ -93,16 +93,16 @@ def run_product_owner(
         f"## Comments\n{_format_external_feedback(issue, None)}\n\n"
         "Inspect repository docs if helpful, then output your Product Owner JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=ProductOwnerOutput,
         toolbox=toolbox,
     )
-    output = parse_structured_output(raw, ProductOwnerOutput)
     if not output.acceptance_criteria and metadata.acceptance_criteria:
         output.acceptance_criteria = list(metadata.acceptance_criteria)
     return output, transcript, usage
@@ -156,16 +156,16 @@ def run_architect(
         )
         + "Inspect the repository files as needed, check for missing code prerequisites, and output your Architect JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    return run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=ArchitectOutput,
         toolbox=toolbox,
     )
-    return parse_structured_output(raw, ArchitectOutput), transcript, usage
 
 
 def run_developer(
@@ -208,16 +208,19 @@ def run_developer(
         "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands, "
         "and output your Developer JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    dev_model_cfg = config.role_config(role)
+    if rework_cycle >= 1 and dev_model_cfg.reasoning_effort == "low":
+        dev_model_cfg = dev_model_cfg.model_copy(update={"reasoning_effort": "high"})
+    return run_structured_role_loop(
         gateway=gateway,
         role=role,
-        model_config=config.role_config(role),
+        model_config=dev_model_cfg,
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=DeveloperOutput,
         toolbox=toolbox,
     )
-    return parse_structured_output(raw, DeveloperOutput), transcript, usage
 
 
 def run_qa_tester(
@@ -297,16 +300,16 @@ def run_qa_tester(
         "Verify coverage against the Acceptance Criteria, run any extra edge-case checks if needed, "
         "and output your QATestOutput JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=QATestOutput,
         toolbox=toolbox,
     )
-    output = parse_structured_output(raw, QATestOutput)
     output.command_evidence = deterministic_evidence
     return output, transcript, usage
 
@@ -346,16 +349,16 @@ def run_specialist_reviewer(
         f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
         "Review the diff cold and output your CodeReviewOutput JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=CodeReviewOutput,
         toolbox=toolbox,
     )
-    output = parse_structured_output(raw, CodeReviewOutput)
     if unresolved and output.decision == "approve":
         output.decision = "reject"
         output.summary = (
@@ -413,6 +416,7 @@ def run_internal_uat(
     qa_compact = {
         "decision": qa_output.decision,
         "summary": qa_output.summary,
+        "notes": qa_output.notes,
         "commands": [
             {"name": ev.name, "command": ev.command, "exit_code": ev.exit_code}
             for ev in qa_output.command_evidence
@@ -430,16 +434,16 @@ def run_internal_uat(
         f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
         "Verify every Acceptance Criterion strictly and output your InternalUATOutput JSON."
     )
-    raw, transcript, usage = run_bounded_tool_loop(
+    output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
         system_prompt=ROLE_SYSTEM_PROMPTS[role],
         user_prompt=user_prompt,
         budget=budget,
+        schema_cls=InternalUATOutput,
         toolbox=toolbox,
     )
-    output = parse_structured_output(raw, InternalUATOutput)
     if any(not item.passed for item in output.criteria_results):
         output.decision = "reject"
     return output, transcript, usage
