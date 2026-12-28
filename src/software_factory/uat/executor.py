@@ -1,0 +1,410 @@
+"""External UAT execution coordinator and deterministic GitHub contract enforcer."""
+
+from __future__ import annotations
+
+import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.github_client import GitHubControlPlane
+from software_factory.models import (
+    GitHubIssue,
+    ParsedIssueMetadata,
+    PullRequestInfo,
+    RoleName,
+    StatusLabel,
+    TokenUsage,
+)
+from software_factory.uat.antigravity import AntigravityCLIProvider
+from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
+from software_factory.uat.custom_command import CustomCommandUATProvider, MockExternalUATProvider
+from software_factory.uat.models import (
+    UAT_APPROVAL_MARKER,
+    UAT_COMMENT_MARKER,
+    UAT_REJECTION_MARKER,
+    ExternalUATRequest,
+    ExternalUATRunResult,
+    ResolvedUATSettings,
+)
+from software_factory.uat.skill import build_uat_prompt, resolve_uat_settings
+from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+
+logger = logging.getLogger(__name__)
+
+
+def build_default_uat_registry() -> UATProviderRegistry:
+    """Create the default `UATProviderRegistry` with built-in providers registered."""
+    registry = UATProviderRegistry()
+    registry.register("antigravity", AntigravityCLIProvider, aliases=("agy", "antigravity-cli"))
+    registry.register("command", CustomCommandUATProvider, aliases=("cli", "custom", "shell"))
+    registry.register("mock", MockExternalUATProvider)
+    return registry
+
+
+default_uat_registry = build_default_uat_registry()
+
+
+def count_prior_uat_rejections(issue: GitHubIssue, pr: PullRequestInfo | None) -> int:
+    """Count prior automated external UAT `request_changes` rounds on this issue/PR."""
+    count = 0
+    seen_ids: set[int] = set()
+    for comment in issue.comments:
+        if comment.id in seen_ids:
+            continue
+        seen_ids.add(comment.id)
+        if UAT_REJECTION_MARKER in comment.body:
+            count += 1
+    if pr is not None:
+        for comment in pr.comments:
+            if comment.id in seen_ids:
+                continue
+            seen_ids.add(comment.id)
+            if UAT_REJECTION_MARKER in comment.body:
+                count += 1
+    return count
+
+
+def render_uat_pr_comment(
+    result: ExternalUATRunResult,
+    *,
+    merged: bool,
+    auto_merge_enabled: bool,
+    escalated_reason: str = "",
+) -> str:
+    """Render a clean, structured GitHub PR comment recording the external UAT verdict."""
+    verdict = result.verdict
+    marker = UAT_APPROVAL_MARKER if verdict.decision == "approve" else UAT_REJECTION_MARKER
+    badge = "APPROVED" if verdict.decision == "approve" else "CHANGES REQUESTED"
+    skill_desc = (
+        f"`{result.skill_name}` ({result.skill_path})"
+        if result.skill_name and result.skill_path
+        else (f"`{result.skill_name}`" if result.skill_name else "_(default contract)_")
+    )
+
+    lines = [
+        UAT_COMMENT_MARKER,
+        marker,
+        f"### External UAT Verdict — **{badge}**",
+        f"- **Provider / Model:** `{result.provider}` / `{result.model}` (effort: `{result.effort}`)",
+        f"- **Skill:** {skill_desc}",
+        f"- **Duration:** {result.duration_seconds:.1f}s",
+    ]
+    if verdict.confidence:
+        lines.append(f"- **Confidence:** `{verdict.confidence}`")
+    if verdict.decision == "approve":
+        if merged:
+            lines.append("- **Action:** PR merged automatically by SoftwareFactory.")
+        elif not auto_merge_enabled:
+            lines.append("- **Action:** Approved (`auto_merge: false`; ready for manual merge).")
+    elif escalated_reason:
+        lines.append(f"- **Action:** Escalated to `status:needs-human` ({escalated_reason}).")
+    else:
+        lines.append(
+            "- **Action:** Transitioned issue to `status:changes-requested` for autonomous rework."
+        )
+
+    if verdict.summary:
+        lines.extend(["", "#### Summary", verdict.summary])
+
+    if verdict.criteria_results:
+        lines.extend(["", "#### Acceptance Criteria"])
+        for item in verdict.criteria_results:
+            box = "x" if item.passed else " "
+            ev = f" — {item.evidence}" if item.evidence else ""
+            lines.append(f"- [{box}] {item.criterion}{ev}")
+
+    if verdict.findings:
+        lines.extend(["", "#### Findings"])
+        for f in verdict.findings:
+            loc = f"`{f.file}:{f.line}`" if f.file and f.line else (f"`{f.file}`" if f.file else "")
+            loc_prefix = f" {loc}:" if loc else ""
+            suggestion = f" _(Suggestion: {f.suggestion})_" if f.suggestion else ""
+            lines.append(f"- **[{f.severity}]**{loc_prefix} {f.message}{suggestion}")
+
+    if verdict.feedback and verdict.decision == "request_changes":
+        lines.extend(["", "#### Rework Instructions", verdict.feedback])
+
+    if verdict.checks_run:
+        lines.extend(["", "#### Checks Run"])
+        for check in verdict.checks_run:
+            lines.append(f"- `{check}`")
+
+    return "\n".join(lines)
+
+
+@dataclass
+class ExternalUATExecutionOutcome:
+    """Outcome of running external UAT and enforcing the GitHub merge/rework contract."""
+
+    final_status: StatusLabel
+    decision: str
+    merged: bool = False
+    skipped: bool = False
+    reason: str = ""
+    settings: ResolvedUATSettings | None = None
+    result: ExternalUATRunResult | None = None
+
+
+def execute_external_uat(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    github: GitHubControlPlane,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    audit: AuditStore,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    pr: PullRequestInfo,
+    run_id: str,
+    iteration: int,
+    registry: UATProviderRegistry | None = None,
+    provider_override: ExternalUATProvider | None = None,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+    cli_skill: str | None = None,
+    force_enabled: bool = False,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> ExternalUATExecutionOutcome:
+    """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
+    settings = resolve_uat_settings(
+        factory_uat=config.external_uat,
+        target_config=target_config,
+        issue_metadata=metadata,
+        worktree_path=handle.worktree_path,
+        cli_provider=cli_provider,
+        cli_model=cli_model,
+        cli_effort=cli_effort,
+        cli_skill=cli_skill,
+        force_enabled=force_enabled,
+    )
+
+    if not settings.enabled:
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.READY_FOR_UAT,
+            decision="skipped",
+            skipped=True,
+            reason="External UAT is disabled.",
+            settings=settings,
+        )
+
+    if settings.require_skill and settings.skill is None:
+        logger.info(
+            "Skipping external UAT for #%d: require_skill=true and no UAT skill found in repo.",
+            issue.number,
+        )
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.READY_FOR_UAT,
+            decision="skipped",
+            skipped=True,
+            reason="No repository UAT skill found (require_skill=true); left in status:ready-for-uat.",
+            settings=settings,
+        )
+
+    changed_files = workspace.get_changed_files(handle)
+    diff_text = workspace.get_diff(handle, against_base=True)
+    prompt = build_uat_prompt(
+        repo_name=config.target_repo,
+        issue=issue,
+        metadata=metadata,
+        pr=pr,
+        changed_files=changed_files,
+        diff_text=diff_text,
+        target_config=target_config,
+        skill=settings.skill,
+    )
+    request = ExternalUATRequest(
+        repo_name=config.target_repo,
+        worktree_path=handle.worktree_path,
+        issue=issue,
+        metadata=metadata,
+        pr=pr,
+        diff_text=diff_text,
+        changed_files=changed_files,
+        target_config=target_config,
+        settings=settings,
+        prompt=prompt,
+    )
+
+    active_registry = registry or default_uat_registry
+    try:
+        if provider_override is not None:
+            provider = provider_override
+        else:
+            provider_opts = config.external_uat.provider_options(settings.provider)
+            provider = active_registry.create(settings.provider, options=provider_opts)
+
+        logger.info(
+            "=== External UAT: provider=%s model=%s effort=%s skill=%s (issue #%d, PR #%d) ===",
+            provider.name,
+            provider.normalize_model(settings.model),
+            provider.normalize_effort(settings.effort),
+            settings.skill.name if settings.skill else "(default)",
+            issue.number,
+            pr.number,
+        )
+        result = provider.run_uat(request, on_event=on_event)
+    except Exception as exc:  # noqa: BLE001
+        err_msg = f"External UAT provider '{settings.provider}' failed: {exc}"
+        logger.error(err_msg)
+        model_label = f"{settings.provider}/{settings.model} ({settings.effort})"
+        audit.record_role_event(
+            run_id=run_id,
+            role=RoleName.EXTERNAL_UAT,
+            model=model_label,
+            iteration=iteration,
+            decision="error",
+            usage=TokenUsage(),
+            transcript=[{"role": "system", "content": err_msg}],
+            structured_output={
+                "error": err_msg,
+                "settings": settings.model_dump(mode="json"),
+            },
+        )
+        fallback_status = (
+            StatusLabel.NEEDS_HUMAN
+            if settings.on_provider_error == "needs_human"
+            else StatusLabel.READY_FOR_UAT
+        )
+        github.set_status_label(issue.number, fallback_status)
+        return ExternalUATExecutionOutcome(
+            final_status=fallback_status,
+            decision="error",
+            reason=err_msg,
+            settings=settings,
+        )
+
+    verdict = result.verdict
+    model_label = f"{result.provider}/{result.model} ({result.effort})"
+    transcript: list[dict[str, Any]] = [
+        {"role": "user", "content": prompt[:12_000]},
+        {
+            "role": "assistant",
+            "content": result.raw_stdout[:16_000] if result.raw_stdout else verdict.model_dump_json(indent=2),
+        },
+    ]
+    if result.raw_stderr.strip():
+        transcript.append({"role": "stderr", "content": result.raw_stderr[:4_000]})
+
+    audit.record_role_event(
+        run_id=run_id,
+        role=RoleName.EXTERNAL_UAT,
+        model=model_label,
+        iteration=iteration,
+        decision=verdict.decision,
+        usage=result.usage,
+        transcript=transcript,
+        structured_output={
+            "verdict": verdict.model_dump(),
+            "provider": result.provider,
+            "model": result.model,
+            "effort": result.effort,
+            "skill_name": result.skill_name,
+            "skill_path": result.skill_path,
+            "duration_seconds": result.duration_seconds,
+            "conversation_id": result.conversation_id,
+            "settings_sources": settings.sources,
+        },
+    )
+
+    if verdict.decision == "approve":
+        merged = False
+        merge_error = ""
+        if settings.auto_merge:
+            try:
+                github.merge_pr(
+                    pr.number,
+                    merge_method=settings.merge_method,
+                    commit_title=f"{pr.title} (#{pr.number})",
+                    delete_branch=settings.delete_branch_on_merge,
+                )
+                merged = True
+            except Exception as exc:  # noqa: BLE001
+                merge_error = str(exc)
+                logger.error("Failed to merge approved PR #%d: %s", pr.number, merge_error)
+
+        comment_body = render_uat_pr_comment(
+            result,
+            merged=merged,
+            auto_merge_enabled=settings.auto_merge,
+            escalated_reason=f"Merge failed: {merge_error}" if merge_error else "",
+        )
+        github.add_pr_comment(pr.number, comment_body)
+
+        if merge_error:
+            github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+            return ExternalUATExecutionOutcome(
+                final_status=StatusLabel.NEEDS_HUMAN,
+                decision="approve_merge_failed",
+                merged=False,
+                reason=f"External UAT approved PR #{pr.number}, but merge failed: {merge_error}",
+                settings=settings,
+                result=result,
+            )
+
+        if merged:
+            github.set_status_label(issue.number, StatusLabel.DONE)
+            return ExternalUATExecutionOutcome(
+                final_status=StatusLabel.DONE,
+                decision="approve",
+                merged=True,
+                reason=f"External UAT approved ({model_label}) and merged PR #{pr.number}.",
+                settings=settings,
+                result=result,
+            )
+
+        github.set_status_label(issue.number, StatusLabel.READY_FOR_UAT)
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.READY_FOR_UAT,
+            decision="approve",
+            merged=False,
+            reason=f"External UAT approved PR #{pr.number} ({model_label}); auto_merge disabled.",
+            settings=settings,
+            result=result,
+        )
+
+    # decision == "request_changes"
+    prior_rejections = count_prior_uat_rejections(issue, pr)
+    next_round = prior_rejections + 1
+    exceeded_rounds = settings.max_uat_rounds > 0 and next_round > settings.max_uat_rounds
+    escalated_reason = (
+        f"Exceeded max external UAT rework rounds ({settings.max_uat_rounds})"
+        if exceeded_rounds
+        else ""
+    )
+
+    comment_body = render_uat_pr_comment(
+        result,
+        merged=False,
+        auto_merge_enabled=settings.auto_merge,
+        escalated_reason=escalated_reason,
+    )
+    github.add_pr_comment(pr.number, comment_body)
+
+    if exceeded_rounds:
+        github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.NEEDS_HUMAN,
+            decision="request_changes",
+            merged=False,
+            reason=f"{escalated_reason}. Last UAT summary: {verdict.summary}",
+            settings=settings,
+            result=result,
+        )
+
+    github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+    return ExternalUATExecutionOutcome(
+        final_status=StatusLabel.CHANGES_REQUESTED,
+        decision="request_changes",
+        merged=False,
+        reason=(
+            f"External UAT requested changes (round {next_round}/{settings.max_uat_rounds}, "
+            f"{model_label}): {verdict.summary}"
+        ),
+        settings=settings,
+        result=result,
+    )

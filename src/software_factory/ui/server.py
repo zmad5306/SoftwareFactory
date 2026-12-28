@@ -29,6 +29,15 @@ class RunIssueRequest(BaseModel):
     profile: str | None = None
 
 
+class RunUATRequest(BaseModel):
+    issue_number: int
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    skill: str | None = None
+    auto_merge: bool | None = None
+
+
 class DaemonStartRequest(BaseModel):
     interval_seconds: int | None = None
     profile: str | None = None
@@ -192,6 +201,22 @@ def create_app(
                 issue_number=body.issue_number,
                 force_rework=body.force_rework,
                 profile=body.profile,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/actions/run-uat")
+    def api_run_uat(body: RunUATRequest) -> dict[str, Any]:
+        try:
+            return runtime.start_run_uat(
+                issue_number=body.issue_number,
+                provider=body.provider,
+                model=body.model,
+                effort=body.effort,
+                skill=body.skill,
+                auto_merge=body.auto_merge,
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc

@@ -95,7 +95,11 @@ factory status --config factory.yml
 # Run the next highest-priority eligible issue (or a specific --issue N)
 factory run --config factory.yml
 
-# Or run continuously as a polling daemon
+# Run automated external UAT acceptance review on an open PR (defaults to Antigravity Neon High)
+factory uat --config factory.yml --issue 42
+factory uat --list-providers
+
+# Or run continuously as a polling daemon (also picks up status:ready-for-uat when external_uat.enabled=true)
 factory daemon --config factory.yml
 
 # Inspect local SQLite audit trail & token/USD cost breakdown
@@ -105,6 +109,15 @@ factory audit --config factory.yml
 factory ui --config factory.yml
 factory ui --demo
 ```
+
+## Automated External UAT (Antigravity CLI + Extensible Providers)
+
+Enable `external_uat.enabled: true` in `factory.yml` (or `uat.enabled: true` in a target repo's `.factory.yml`) to automate final PR acceptance:
+
+- **Extensible CLI Provider Framework:** Ships with **Antigravity CLI (`agy`)** out of the box (smart default: **Gemini Neon** `gemini-4-neon` at **`high`** effort), plus a config-driven `command` provider for plugging in any local CLI tool and a Python `UATProviderRegistry` for custom integrations.
+- **Convention or Config Repo Skills:** Target repositories define their UAT acceptance skill at `.agents/skills/factory-uat/SKILL.md` (auto-discovered by convention) or configure `uat.skill` in `.factory.yml`. See this repo's template [`.agents/skills/factory-uat/SKILL.md`](./.agents/skills/factory-uat/SKILL.md) and [`prompts/upstream/uat_skill_contract.md`](./prompts/upstream/uat_skill_contract.md).
+- **Per-Issue Model & Effort Overrides:** Specify `uat: { provider, model, effort, skill }` inside `<!-- factory-meta ... -->` or via `uat-model:*` / `uat-effort:*` GitHub labels.
+- **Deterministic Merge / Rework Contract:** On `approve`, SoftwareFactory posts the UAT report, merges the PR, and closes the issue (unblocking dependents). On `request_changes`, SoftwareFactory posts actionable findings and transitions the issue to `status:changes-requested` for autonomous rework.
 
 ## Web Dashboard (`factory ui`)
 

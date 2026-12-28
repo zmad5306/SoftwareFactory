@@ -41,6 +41,13 @@ export interface RunBrief {
   finished_at: string
 }
 
+export interface IssueUATOverrides {
+  provider: string | null
+  model: string | null
+  effort: string | null
+  skill: string | null
+}
+
 export interface BoardIssue {
   number: number
   title: string
@@ -55,6 +62,7 @@ export interface BoardIssue {
   unmet_dependencies: number[]
   dependents: number[]
   acceptance_criteria_count: number
+  uat_overrides?: IssueUATOverrides | null
   html_url: string
   existing_pr: PullRequestBrief | null
   reason: string
@@ -102,6 +110,7 @@ export interface IssueDetail {
   priority: string
   html_url: string
   acceptance_criteria: string[]
+  uat_overrides?: IssueUATOverrides | null
   dependencies: {
     number: number
     title: string
@@ -243,6 +252,19 @@ export interface RuntimeState {
   recent_logs: LogEntry[]
 }
 
+export interface ExternalUATOverview {
+  enabled: boolean
+  provider: string
+  model: string
+  effort: string
+  skill: string | null
+  run_inline: boolean
+  run_in_daemon: boolean
+  auto_merge: boolean
+  merge_method: string
+  available_providers: string[]
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -260,6 +282,7 @@ export interface OverviewPayload {
     max_cost_usd_per_issue: number
     command_timeout_seconds: number
   }
+  external_uat?: ExternalUATOverview
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
   runtime: RuntimeState
 }
@@ -271,6 +294,7 @@ export interface RepoEntry {
   local_path: string | null
   has_factory_yml: boolean
   has_agents_md: boolean
+  has_uat_skill?: boolean
   active: boolean
   removable: boolean
 }

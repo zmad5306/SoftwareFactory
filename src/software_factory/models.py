@@ -18,6 +18,7 @@ class StatusLabel(StrEnum):
     CHANGES_REQUESTED = "status:changes-requested"
     BLOCKED = "status:blocked"
     NEEDS_HUMAN = "status:needs-human"
+    DONE = "status:done"
 
     @classmethod
     def all_values(cls) -> set[str]:
@@ -53,7 +54,7 @@ class Priority(IntEnum):
 
 
 class RoleName(StrEnum):
-    """Roles in the LangGraph pipeline (including conditional specialist reviewers)."""
+    """Roles in the LangGraph pipeline (including conditional specialist reviewers & external UAT)."""
 
     PRODUCT_OWNER = "product_owner"
     ARCHITECT = "architect"
@@ -63,6 +64,7 @@ class RoleName(StrEnum):
     UX_UI_REVIEWER = "ux_ui_reviewer"
     QA_TESTER = "qa_tester"
     INTERNAL_UAT = "internal_uat"
+    EXTERNAL_UAT = "external_uat"
 
 
 class IssueComment(BaseModel):
@@ -104,12 +106,29 @@ class PullRequestInfo(BaseModel):
     comments: list[IssueComment] = Field(default_factory=list)
 
 
+class IssueUATConfig(BaseModel):
+    """Optional per-issue overrides for the external UAT / acceptance agent."""
+
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    skill: str | None = None
+
+    @property
+    def has_overrides(self) -> bool:
+        return any(
+            value is not None and str(value).strip() != ""
+            for value in (self.provider, self.model, self.effort, self.skill)
+        )
+
+
 class ParsedIssueMetadata(BaseModel):
     """Structured metadata extracted from issue labels and body."""
 
     priority: Priority = Priority.P2
     depends_on: list[int] = Field(default_factory=list)
     acceptance_criteria: list[str] = Field(default_factory=list)
+    uat: IssueUATConfig = Field(default_factory=IssueUATConfig)
     extra: dict[str, Any] = Field(default_factory=dict)
 
 

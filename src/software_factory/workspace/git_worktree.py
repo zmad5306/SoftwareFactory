@@ -254,6 +254,58 @@ class GitWorktreeRunner:
             conflict_info=conflict_info,
         )
 
+    def prepare_review_workspace(
+        self,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str = "main",
+    ) -> WorkspaceHandle:
+        """Check out an existing PR branch in a clean worktree for external UAT without merging main."""
+        self._ensure_base_clone()
+        worktree_path = self.worktrees_dir / f"uat-issue-{issue_number}"
+
+        if worktree_path.exists():
+            self._run_git(
+                ["worktree", "remove", "--force", str(worktree_path)],
+                cwd=self.base_clone_path,
+                check=False,
+            )
+            if worktree_path.exists():
+                shutil.rmtree(worktree_path)
+        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+        remote_branch = f"refs/remotes/origin/{branch_name}"
+        local_branch = f"refs/heads/{branch_name}"
+        if self._branch_exists(remote_branch):
+            self._run_git(
+                [
+                    "worktree",
+                    "add",
+                    "--detach",
+                    str(worktree_path),
+                    f"origin/{branch_name}",
+                ],
+                cwd=self.base_clone_path,
+            )
+        elif self._branch_exists(local_branch):
+            self._run_git(
+                ["worktree", "add", "--detach", str(worktree_path), branch_name],
+                cwd=self.base_clone_path,
+            )
+        else:
+            raise RuntimeError(
+                f"Cannot prepare UAT workspace: branch '{branch_name}' not found on origin or locally."
+            )
+
+        return WorkspaceHandle(
+            issue_number=issue_number,
+            worktree_path=worktree_path,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            is_rework=False,
+            conflict_info=None,
+        )
+
     def run_command(
         self,
         handle: WorkspaceHandle,

@@ -4,12 +4,16 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field
 
 from software_factory.models import RoleName
+
+DEFAULT_UAT_PROVIDER = "antigravity"
+DEFAULT_UAT_MODEL = "gemini-4-neon"
+DEFAULT_UAT_EFFORT = "high"
 
 
 class RoleModelConfig(BaseModel):
@@ -57,6 +61,45 @@ class GuardrailsConfig(BaseModel):
     max_tokens_per_issue: int = 250_000
     max_cost_usd_per_issue: float = 2.50
     command_timeout_seconds: int = 120
+
+
+def _default_uat_providers() -> dict[str, dict[str, Any]]:
+    return {
+        "antigravity": {
+            "binary": "agy",
+            "mode": "auto",
+            "dangerously_skip_permissions": False,
+            "sandbox": False,
+            "extra_args": [],
+        }
+    }
+
+
+class ExternalUATConfig(BaseModel):
+    """Configuration for automated external UAT / acceptance via a CLI agent."""
+
+    enabled: bool = False
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    skill: str | None = None
+    run_inline: bool = True
+    run_in_daemon: bool = True
+    auto_merge: bool = True
+    merge_method: Literal["squash", "merge", "rebase"] = "squash"
+    delete_branch_on_merge: bool = True
+    require_skill: bool = False
+    timeout_seconds: int = 900
+    max_uat_rounds: int = 3
+    on_provider_error: Literal["leave_ready_for_uat", "needs_human"] = "leave_ready_for_uat"
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in defaults if applicable."""
+        key = provider_name.strip().lower()
+        defaults = _default_uat_providers().get(key, {})
+        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
+        return {**defaults, **configured}
 
 
 def _default_profiles() -> dict[str, ModelProfile]:
@@ -152,6 +195,7 @@ class FactoryConfig(BaseModel):
     active_profile: str = "local"
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
 
@@ -232,6 +276,24 @@ class TargetRepoTimeouts(BaseModel):
     command_seconds: int = 120
 
 
+class TargetRepoUATConfig(BaseModel):
+    """Optional `.factory.yml` configuration for external UAT / acceptance review."""
+
+    enabled: bool | None = None
+    skill: str | None = None
+    skill_path: str | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    auto_merge: bool | None = None
+    merge_method: Literal["squash", "merge", "rebase"] | None = None
+    timeout_seconds: int | None = None
+
+    @property
+    def configured_skill(self) -> str | None:
+        return self.skill_path or self.skill
+
+
 class TargetRepoConfig(BaseModel):
     """Contract loaded from `.factory.yml` or auto-detected from repository files."""
 
@@ -239,6 +301,7 @@ class TargetRepoConfig(BaseModel):
     commands: TargetRepoCommands = Field(default_factory=TargetRepoCommands)
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
+    uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     source: str = "auto-detected"
 
     @classmethod

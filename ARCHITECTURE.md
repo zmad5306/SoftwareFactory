@@ -46,6 +46,7 @@ GitHub Issues, Labels, and Pull Requests serve as the single source of truth.
 | `status:changes-requested` | Out-of-band review left feedback; preempts new work and re-enters the factory on the existing PR branch. | Upstream (Human / Frontier Model) |
 | `status:blocked` | Out-of-order issue or missing prerequisite detected by PO/Architect; factory skips it and moves to the next ready issue. | Factory |
 | `status:needs-human` | Factory exhausted its rework/cost budget or hit an unrecoverable error; requires human triage. | Factory |
+| `status:done` | PR approved and merged via automated external UAT (issue closed). | External UAT / Factory |
 
 ```mermaid
 stateDiagram-v2
@@ -55,26 +56,30 @@ stateDiagram-v2
     Blocked --> Ready: Blocker resolved & relabeled
     InProgress --> NeedsHuman: Max rework cycles or budget exceeded
     InProgress --> ReadyForUAT: Internal UAT passes & PR opened/updated
-    ReadyForUAT --> Done: Upstream reviewer merges PR
-    ReadyForUAT --> ChangesRequested: Upstream reviewer comments + status:changes-requested
+    ReadyForUAT --> Done: Human or External UAT approves & merges PR
+    ReadyForUAT --> ChangesRequested: Human or External UAT comments + status:changes-requested
     ChangesRequested --> InProgress: Preempts queue, syncs main & re-enters Architect
     Done --> [*]
 ```
 
-### 3.2 Merge Authority
-- **The factory NEVER merges to `main`.**
-- It creates or updates a branch (`factory/issue-<number>-<slug>`) and opens/updates a Pull Request referencing `Closes #<number>`.
-- Merging the PR (promoting the issue to Done) is strictly an out-of-band gate controlled by the upstream reviewer (human or frontier model).
+### 3.2 Merge Authority & External UAT Contract
+- **Internal pipeline roles never merge to `main`.** They create or update `factory/issue-<number>-<slug>` and open/update a Pull Request referencing `Closes #<number>`.
+- Merging the PR (promoting the issue to **Done**) is controlled strictly by the **External UAT Gate** — either a human reviewer or an automated external CLI agent (default: **Antigravity CLI `agy`** running **Gemini Neon** at **`high`** effort) executing the target repository's UAT skill under the v1.0 JSON verdict contract (`approve` → merge PR; `request_changes` → comment feedback + `status:changes-requested`).
 
 ### 3.3 Hybrid Issue Contract
 Upstream issues combine standard GitHub labels with lightweight, human-readable body metadata:
 
 - **Priority Labels:** `priority:P0` (highest), `priority:P1`, `priority:P2`, `priority:P3` (default if omitted: `P2`).
-- **Issue Body Metadata:** Lightweight dependency declaration + explicit Acceptance Criteria:
+- **Optional External UAT Labels:** `uat-provider:<name>`, `uat-model:<model>`, `uat-effort:<effort>`, `uat-skill:<skill>` (override body metadata and defaults).
+- **Issue Body Metadata:** Lightweight dependency declaration, optional per-issue UAT agent settings, and explicit Acceptance Criteria:
 
 ```markdown
 <!-- factory-meta
 depends_on: [#12, #15]
+uat:
+  provider: antigravity
+  model: neon
+  effort: high
 -->
 
 ## Summary
@@ -90,7 +95,7 @@ Implement JWT authentication middleware for protected API routes.
 See `ARCHITECTURE.md` §Auth. Depends on #12 (User model) and #15 (Token signing utility).
 ```
 
-*(The parser also recognizes plain markdown `Depends on: #12, #15` / `Blocked by #12` lines as a fallback so hand-written issues work seamlessly.)*
+*(The parser also recognizes plain markdown `Depends on: #12, #15` / `Blocked by #12` and `UAT Model:` / `UAT Effort:` lines as fallbacks so hand-written issues work seamlessly.)*
 
 ---
 

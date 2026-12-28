@@ -1257,11 +1257,169 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             "affected_dependents": unblocked,
         }
 
+    def _run_simulated_uat(
+        issue_number: int,
+        provider: str | None,
+        model: str | None,
+        effort: str | None,
+        skill: str | None,
+        auto_merge: bool | None,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> RunSummary:
+        started_at = datetime.now(UTC).isoformat()
+        issue = github.get_issue(issue_number)
+        meta = parse_issue_metadata(issue)
+        pr = github.find_open_pr_for_issue(issue_number)
+        if pr is None:
+            raise RuntimeError(f"No open Pull Request found for issue #{issue_number}.")
+
+        resolved_provider = provider or meta.uat.provider or config.external_uat.provider
+        resolved_model = model or meta.uat.model or config.external_uat.model
+        resolved_effort = effort or meta.uat.effort or config.external_uat.effort
+        resolved_skill = skill or meta.uat.skill or "factory-uat"
+        should_merge = config.external_uat.auto_merge if auto_merge is None else auto_merge
+        run_id = f"uat-{issue.number}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:4]}"
+
+        audit.start_run(
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=False,
+            branch_name=pr.head_branch,
+            target_repo=github.repo,
+        )
+        emit(
+            {
+                "type": "run_started",
+                "timestamp": started_at,
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "issue_title": issue.title,
+                "branch_name": pr.head_branch,
+                "is_rework": False,
+                "profile": config.active_profile,
+            }
+        )
+        emit(
+            {
+                "type": "stage_started",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "stage": "external_uat",
+                "rework_cycles": 0,
+            }
+        )
+        emit(
+            {
+                "type": "uat_cli_started",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "effort": resolved_effort,
+                "skill": resolved_skill,
+                "binary": "agy",
+            }
+        )
+        time.sleep(0.25)
+
+        model_label = f"{resolved_provider}/{resolved_model} ({resolved_effort})"
+        verdict_data = {
+            "decision": "approve",
+            "summary": f"Demo external UAT via `{resolved_skill}` verified all acceptance criteria.",
+            "feedback": "",
+            "criteria_results": [
+                {"criterion": ac, "passed": True, "evidence": "Verified in demo sandbox."}
+                for ac in meta.acceptance_criteria
+            ],
+            "findings": [],
+            "checks_run": ["pytest -q", "ruff check ."],
+            "confidence": "high",
+        }
+        audit.record_role_event(
+            run_id=run_id,
+            role=RoleName.EXTERNAL_UAT,
+            model=model_label,
+            iteration=1,
+            decision="approve",
+            usage=TokenUsage(),
+            transcript=[{"role": "assistant", "content": verdict_data["summary"]}],
+            structured_output={
+                "verdict": verdict_data,
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "effort": resolved_effort,
+                "skill_name": resolved_skill,
+            },
+        )
+        github.add_pr_comment(
+            pr.number,
+            f"<!-- software-factory-uat -->\n### External UAT Verdict — **APPROVED**\n"
+            f"- **Provider / Model:** `{resolved_provider}` / `{resolved_model}` (effort: `{resolved_effort}`)\n"
+            f"- **Skill:** `{resolved_skill}`\n\n{verdict_data['summary']}",
+            author="software-factory-uat",
+        )
+        if should_merge:
+            github.merge_pr(pr.number)
+            github.set_status_label(issue.number, StatusLabel.DONE)
+            final_status = StatusLabel.DONE
+            reason = f"External UAT approved ({model_label}) and merged PR #{pr.number}."
+        else:
+            final_status = StatusLabel.READY_FOR_UAT
+            reason = f"External UAT approved PR #{pr.number} ({model_label}); auto_merge disabled."
+
+        emit(
+            {
+                "type": "stage_completed",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "role": RoleName.EXTERNAL_UAT.value,
+                "stage": RoleName.EXTERNAL_UAT.value,
+                "model": model_label,
+                "iteration": 1,
+                "decision": "approve",
+                "rework_cycles": 0,
+                "usage": TokenUsage().model_dump(),
+                "total_usage": TokenUsage().model_dump(),
+                "summary": reason,
+            }
+        )
+        summary = RunSummary(
+            run_id=run_id,
+            target_repo=github.repo,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=False,
+            final_status=final_status,
+            branch_name=pr.head_branch,
+            pr_number=pr.number,
+            pr_url=pr.html_url,
+            rework_cycles=0,
+            usage=TokenUsage(),
+            reason=reason,
+            started_at=started_at,
+            finished_at=datetime.now(UTC).isoformat(),
+        )
+        audit.finish_run(summary)
+        emit(
+            {
+                "type": "run_finished",
+                "timestamp": summary.finished_at,
+                "run_id": run_id,
+                "summary": summary.model_dump(),
+            }
+        )
+        return summary
+
     return FactoryRuntimeManager(
         config=config,
         github=github,
         audit=audit,
         custom_runner=_run_simulated,
+        custom_uat_runner=_run_simulated_uat,
         demo_mode=True,
         demo_merge_fn=_demo_merge_pr,
         board_cache_ttl_seconds=0.0,

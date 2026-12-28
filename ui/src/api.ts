@@ -97,6 +97,30 @@ export const api = {
         profile: profile || null,
       }),
     }),
+  runUat: (
+    issueNumber: number,
+    opts?: {
+      provider?: string | null
+      model?: string | null
+      effort?: string | null
+      skill?: string | null
+      auto_merge?: boolean | null
+    },
+  ) =>
+    requestJson<{ started: boolean; issue_number: number; provider: string; model: string; effort: string }>(
+      '/api/actions/run-uat',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          issue_number: issueNumber,
+          provider: opts?.provider ?? null,
+          model: opts?.model ?? null,
+          effort: opts?.effort ?? null,
+          skill: opts?.skill ?? null,
+          auto_merge: opts?.auto_merge ?? null,
+        }),
+      },
+    ),
   startDaemon: (intervalSeconds?: number, profile?: string) =>
     requestJson<DaemonState>('/api/actions/daemon/start', {
       method: 'POST',

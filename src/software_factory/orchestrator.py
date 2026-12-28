@@ -17,12 +17,24 @@ from software_factory.config import (
     load_repo_agent_instructions,
 )
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
-from software_factory.graph import PipelineContext, execute_issue_pipeline
+from software_factory.graph import (
+    PipelineContext,
+    execute_issue_pipeline,
+    render_status_comment,
+)
 from software_factory.issue_parser import branch_name_for_issue, parse_issue_metadata
 from software_factory.llm import LiteLLMGateway, LLMGateway
-from software_factory.models import RunSummary, ScheduledWorkItem, StatusLabel
+from software_factory.models import (
+    RoleName,
+    RunSummary,
+    ScheduledWorkItem,
+    StatusLabel,
+    TokenUsage,
+)
 from software_factory.safety import CostBudgetTracker
-from software_factory.scheduler import QueueSnapshot, build_queue_snapshot, select_next_work_item
+from software_factory.scheduler import QueueSnapshot, build_queue_snapshot
+from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
+from software_factory.uat.executor import execute_external_uat
 from software_factory.workspace.base import WorkspaceRunner
 from software_factory.workspace.git_worktree import GitWorktreeRunner
 
@@ -36,7 +48,7 @@ def _default_clone_url(config: FactoryConfig) -> str:
 
 
 class FactoryOrchestrator:
-    """Runs single issues, executes the next scheduled item, or polls GitHub continuously."""
+    """Runs single issues, executes the next scheduled item, runs external UAT, or polls GitHub."""
 
     def __init__(
         self,
@@ -47,6 +59,8 @@ class FactoryOrchestrator:
         audit: AuditStore | None = None,
         keep_worktree: bool = False,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        uat_registry: UATProviderRegistry | None = None,
+        uat_provider: ExternalUATProvider | None = None,
     ) -> None:
         self.config = config
         self.github: GitHubControlPlane = github or RestGitHubClient(repo=config.target_repo)
@@ -62,13 +76,38 @@ class FactoryOrchestrator:
         )
         self.keep_worktree = keep_worktree
         self.on_event = on_event
+        self.uat_registry = uat_registry
+        self.uat_provider = uat_provider
+
+    def _emit(self, event_type: str, **payload: Any) -> None:
+        if self.on_event is None:
+            return
+        try:
+            self.on_event(
+                {
+                    "type": event_type,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    **payload,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Ignoring orchestrator event listener error for %s", event_type, exc_info=True)
 
     def queue_status(self) -> QueueSnapshot:
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
         return build_queue_snapshot(issues, open_prs=open_prs)
 
-    def _execute_work_item(self, work_item: ScheduledWorkItem) -> RunSummary:
+    def _execute_work_item(
+        self,
+        work_item: ScheduledWorkItem,
+        *,
+        skip_external_uat: bool = False,
+        uat_provider_name: str | None = None,
+        uat_model: str | None = None,
+        uat_effort: str | None = None,
+        uat_skill: str | None = None,
+    ) -> RunSummary:
         # Refresh full issue (including comments) and open PR review comments.
         issue = self.github.get_issue(work_item.issue.number)
         metadata = parse_issue_metadata(issue)
@@ -86,26 +125,22 @@ class FactoryOrchestrator:
             f"{uuid.uuid4().hex[:6]}"
         )
 
-        if self.on_event is not None:
-            self.on_event(
-                {
-                    "type": "workspace_prep",
-                    "timestamp": datetime.now(UTC).isoformat(),
-                    "run_id": run_id,
-                    "issue_number": issue.number,
-                    "issue_title": issue.title,
-                    "branch_name": branch_name,
-                    "is_rework": is_rework,
-                    "profile": self.config.active_profile,
-                    "max_rework_cycles": self.config.guardrails.max_rework_cycles,
-                    "max_stagnant_cycles": self.config.guardrails.max_stagnant_cycles,
-                    "max_wall_time_seconds": self.config.guardrails.max_wall_time_seconds,
-                    "max_tokens": self.config.guardrails.max_tokens_per_issue,
-                    "max_cost_usd": self.config.guardrails.max_cost_usd_per_issue,
-                    "phase": "preparing_worktree",
-                    "message": f"Preparing isolated git worktree ({branch_name})...",
-                }
-            )
+        self._emit(
+            "workspace_prep",
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            branch_name=branch_name,
+            is_rework=is_rework,
+            profile=self.config.active_profile,
+            max_rework_cycles=self.config.guardrails.max_rework_cycles,
+            max_stagnant_cycles=self.config.guardrails.max_stagnant_cycles,
+            max_wall_time_seconds=self.config.guardrails.max_wall_time_seconds,
+            max_tokens=self.config.guardrails.max_tokens_per_issue,
+            max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
+            phase="preparing_worktree",
+            message=f"Preparing isolated git worktree ({branch_name})...",
+        )
 
         handle = self.workspace.prepare_issue_workspace(
             issue_number=issue.number,
@@ -122,28 +157,24 @@ class FactoryOrchestrator:
             instructions_source, instructions_text = load_repo_agent_instructions(
                 handle.worktree_path
             )
-            if self.on_event is not None:
-                self.on_event(
-                    {
-                        "type": "workspace_prep",
-                        "timestamp": datetime.now(UTC).isoformat(),
-                        "run_id": run_id,
-                        "issue_number": issue.number,
-                        "issue_title": issue.title,
-                        "branch_name": branch_name,
-                        "is_rework": is_rework,
-                        "phase": "workspace_ready",
-                        "message": (
-                            f"Worktree ready (stack={target_config.stack}"
-                            + (
-                                f", instructions={instructions_source}"
-                                if instructions_source
-                                else ""
-                            )
-                            + ")"
-                        ),
-                    }
-                )
+            self._emit(
+                "workspace_prep",
+                run_id=run_id,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                branch_name=branch_name,
+                is_rework=is_rework,
+                phase="workspace_ready",
+                message=(
+                    f"Worktree ready (stack={target_config.stack}"
+                    + (
+                        f", instructions={instructions_source}"
+                        if instructions_source
+                        else ""
+                    )
+                    + ")"
+                ),
+            )
             budget = CostBudgetTracker(self.config.guardrails)
             ctx = PipelineContext(
                 config=self.config,
@@ -160,14 +191,31 @@ class FactoryOrchestrator:
                 repo_instructions_source=instructions_source,
                 repo_instructions=instructions_text,
                 on_event=self.on_event,
+                uat_registry=self.uat_registry,
+                uat_provider=self.uat_provider,
+                skip_external_uat=skip_external_uat,
+                uat_provider_name=uat_provider_name,
+                uat_model=uat_model,
+                uat_effort=uat_effort,
+                uat_skill=uat_skill,
             )
             return execute_issue_pipeline(ctx, run_id=run_id)
         finally:
             if not self.keep_worktree:
                 self.workspace.cleanup_workspace(handle)
 
-    def run_issue(self, issue_number: int, force_rework: bool = False) -> RunSummary:
-        """Execute the 6-role pipeline directly for a specific GitHub issue."""
+    def run_issue(
+        self,
+        issue_number: int,
+        force_rework: bool = False,
+        *,
+        skip_external_uat: bool = False,
+        uat_provider_name: str | None = None,
+        uat_model: str | None = None,
+        uat_effort: str | None = None,
+        uat_skill: str | None = None,
+    ) -> RunSummary:
+        """Execute the pipeline directly for a specific GitHub issue."""
         issue = self.github.get_issue(issue_number)
         metadata = parse_issue_metadata(issue)
         existing_pr = self.github.find_open_pr_for_issue(issue_number)
@@ -178,16 +226,238 @@ class FactoryOrchestrator:
             is_rework=is_rework,
             existing_pr=existing_pr,
         )
-        return self._execute_work_item(work_item)
+        return self._execute_work_item(
+            work_item,
+            skip_external_uat=skip_external_uat,
+            uat_provider_name=uat_provider_name,
+            uat_model=uat_model,
+            uat_effort=uat_effort,
+            uat_skill=uat_skill,
+        )
 
-    def run_next(self) -> RunSummary | None:
-        """Select the highest-priority eligible issue from GitHub and run it."""
+    def run_uat(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> RunSummary:
+        """Run standalone external UAT acceptance review against an issue's open Pull Request."""
+        started_at = datetime.now(UTC).isoformat()
+        issue = self.github.get_issue(issue_number)
+        metadata = parse_issue_metadata(issue)
+        pr = self.github.find_open_pr_for_issue(issue_number)
+        if pr is None:
+            raise RuntimeError(
+                f"No open Pull Request found for issue #{issue_number}. "
+                "Run the factory pipeline first to open a PR before running external UAT."
+            )
+
+        run_id = (
+            f"uat-{issue.number}-"
+            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+            f"{uuid.uuid4().hex[:6]}"
+        )
+        self.audit.start_run(
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=False,
+            branch_name=pr.head_branch,
+            target_repo=self.config.target_repo,
+        )
+        self._emit(
+            "run_started",
+            run_id=run_id,
+            target_repo=self.config.target_repo,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=False,
+            branch_name=pr.head_branch,
+            profile=self.config.active_profile,
+            max_rework_cycles=self.config.guardrails.max_rework_cycles,
+            max_tokens=self.config.guardrails.max_tokens_per_issue,
+            max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
+        )
+        self._emit(
+            "workspace_prep",
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            branch_name=pr.head_branch,
+            is_rework=False,
+            phase="preparing_worktree",
+            message=f"Checking out PR #{pr.number} branch ({pr.head_branch}) for external UAT...",
+        )
+
+        handle = self.workspace.prepare_review_workspace(
+            issue_number=issue.number,
+            branch_name=pr.head_branch,
+            base_branch=pr.base_branch,
+        )
+        try:
+            target_config = TargetRepoConfig.load_or_detect(
+                handle.worktree_path,
+                override_path=self.config.target_repo_config_override,
+            )
+            diff_text = self.workspace.get_diff(handle, against_base=True)
+            self.audit.save_diff_artifact(run_id, diff_text)
+
+            effective_config = self.config
+            if auto_merge is not None:
+                effective_config = self.config.model_copy(deep=True)
+                effective_config.external_uat.auto_merge = auto_merge
+
+            self._emit(
+                "stage_started",
+                run_id=run_id,
+                issue_number=issue.number,
+                stage="external_uat",
+                rework_cycles=0,
+                usage=TokenUsage().model_dump(),
+            )
+            self.github.upsert_status_comment(
+                issue.number,
+                render_status_comment(
+                    run_id=run_id,
+                    stage="external_uat",
+                    status=StatusLabel.IN_PROGRESS,
+                    branch_name=pr.head_branch,
+                    rework_cycles=0,
+                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                    pr_url=pr.html_url,
+                    detail="Running external UAT acceptance review...",
+                ),
+            )
+
+            outcome = execute_external_uat(
+                config=effective_config,
+                target_config=target_config,
+                github=self.github,
+                workspace=self.workspace,
+                handle=handle,
+                audit=self.audit,
+                issue=issue,
+                metadata=metadata,
+                pr=pr,
+                run_id=run_id,
+                iteration=1,
+                registry=self.uat_registry,
+                provider_override=self.uat_provider,
+                cli_provider=provider,
+                cli_model=model,
+                cli_effort=effort,
+                cli_skill=skill,
+                force_enabled=True,
+                on_event=self.on_event,
+            )
+            usage = outcome.result.usage if outcome.result is not None else TokenUsage()
+            model_label = (
+                f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
+                if outcome.result is not None
+                else (
+                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
+                    if outcome.settings is not None
+                    else "external_uat"
+                )
+            )
+            self._emit(
+                "stage_completed",
+                run_id=run_id,
+                issue_number=issue.number,
+                role=RoleName.EXTERNAL_UAT.value,
+                stage=RoleName.EXTERNAL_UAT.value,
+                model=model_label,
+                iteration=1,
+                decision=outcome.decision,
+                rework_cycles=0,
+                usage=usage.model_dump(),
+                total_usage=usage.model_dump(),
+                summary=outcome.reason,
+            )
+            self.github.upsert_status_comment(
+                issue.number,
+                render_status_comment(
+                    run_id=run_id,
+                    stage="external_uat",
+                    status=outcome.final_status,
+                    branch_name=pr.head_branch,
+                    rework_cycles=0,
+                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                    pr_url=pr.html_url,
+                    detail=outcome.reason,
+                ),
+            )
+
+            summary = RunSummary(
+                run_id=run_id,
+                target_repo=self.config.target_repo,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=False,
+                final_status=outcome.final_status,
+                branch_name=pr.head_branch,
+                pr_number=pr.number,
+                pr_url=pr.html_url,
+                rework_cycles=0,
+                usage=usage,
+                reason=outcome.reason,
+                started_at=started_at,
+                finished_at=datetime.now(UTC).isoformat(),
+            )
+            self.audit.finish_run(summary)
+            self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
+            return summary
+        finally:
+            if not self.keep_worktree:
+                self.workspace.cleanup_workspace(handle)
+
+    def run_next_uat(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> RunSummary | None:
+        """Find the first `status:ready-for-uat` issue with an open PR and run external UAT."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
-        work_item = select_next_work_item(issues, open_prs=open_prs)
-        if work_item is None:
-            return None
-        return self._execute_work_item(work_item)
+        snapshot = build_queue_snapshot(issues, open_prs=open_prs)
+        for issue_num in snapshot.ready_for_uat:
+            if self.github.find_open_pr_for_issue(issue_num) is not None:
+                return self.run_uat(
+                    issue_num,
+                    provider=provider,
+                    model=model,
+                    effort=effort,
+                    skill=skill,
+                    auto_merge=auto_merge,
+                )
+        return None
+
+    def run_next(self) -> RunSummary | None:
+        """Select the highest-priority eligible work item (rework > external UAT > ready)."""
+        issues = self.github.list_issues(state="all")
+        open_prs = self.github.list_open_prs()
+        snapshot = build_queue_snapshot(issues, open_prs=open_prs)
+
+        if snapshot.changes_requested:
+            return self._execute_work_item(snapshot.changes_requested[0])
+
+        if self.config.external_uat.enabled and self.config.external_uat.run_in_daemon:
+            for issue_num in snapshot.ready_for_uat:
+                if self.github.find_open_pr_for_issue(issue_num) is not None:
+                    return self.run_uat(issue_num)
+
+        if snapshot.ready_eligible:
+            return self._execute_work_item(snapshot.ready_eligible[0])
+
+        return None
 
     def run_daemon(
         self,
@@ -209,7 +479,12 @@ class FactoryOrchestrator:
                     completed.append(summary)
                     if on_summary is not None:
                         on_summary(summary)
-                    continue
+                    # Avoid tight-looping if a standalone UAT run errored or left the issue in ready-for-uat.
+                    if not (
+                        summary.run_id.startswith("uat-")
+                        and summary.final_status == StatusLabel.READY_FOR_UAT
+                    ):
+                        continue
             except KeyboardInterrupt:
                 logger.info("SoftwareFactory daemon interrupted; shutting down cleanly.")
                 break

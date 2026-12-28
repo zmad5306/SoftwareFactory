@@ -91,6 +91,22 @@ def cmd_run(
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Override active model profile")
     ] = None,
+    skip_external_uat: Annotated[
+        bool,
+        typer.Option("--skip-external-uat", help="Skip inline external UAT even if enabled"),
+    ] = False,
+    uat_provider: Annotated[
+        str | None, typer.Option("--uat-provider", help="Override external UAT provider")
+    ] = None,
+    uat_model: Annotated[
+        str | None, typer.Option("--uat-model", help="Override external UAT model")
+    ] = None,
+    uat_effort: Annotated[
+        str | None, typer.Option("--uat-effort", help="Override external UAT effort level")
+    ] = None,
+    uat_skill: Annotated[
+        str | None, typer.Option("--uat-skill", help="Override external UAT skill name or path")
+    ] = None,
     keep_worktree: Annotated[
         bool, typer.Option("--keep-worktree", help="Preserve git worktree after run")
     ] = False,
@@ -102,11 +118,106 @@ def cmd_run(
     orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
     summary: RunSummary | None
     if issue is not None:
-        summary = orchestrator.run_issue(issue, force_rework=rework)
+        summary = orchestrator.run_issue(
+            issue,
+            force_rework=rework,
+            skip_external_uat=skip_external_uat,
+            uat_provider_name=uat_provider,
+            uat_model=uat_model,
+            uat_effort=uat_effort,
+            uat_skill=uat_skill,
+        )
     else:
         summary = orchestrator.run_next()
         if summary is None:
             console.print("[yellow]No eligible issues found in queue.[/yellow]")
+            return
+    _print_run_summary(summary)
+
+
+@app.command("uat")
+def cmd_uat(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None,
+        typer.Option(
+            "--issue",
+            "-i",
+            help="Run external UAT on a specific issue's PR (defaults to first ready-for-uat issue)",
+        ),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="External UAT provider (e.g. antigravity, command, mock)"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="UAT model override (e.g. neon, gemini-4-neon, carbon)"),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="UAT effort override (low, medium, high, xhigh, max)"),
+    ] = None,
+    skill: Annotated[
+        str | None,
+        typer.Option("--skill", "-s", help="UAT skill name or relative SKILL.md path"),
+    ] = None,
+    no_merge: Annotated[
+        bool,
+        typer.Option("--no-merge", help="Evaluate and post PR comment without auto-merging"),
+    ] = False,
+    list_providers: Annotated[
+        bool,
+        typer.Option("--list-providers", help="List registered external UAT providers and exit"),
+    ] = False,
+    keep_worktree: Annotated[
+        bool, typer.Option("--keep-worktree", help="Preserve git worktree after UAT run")
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run automated external UAT acceptance review on an open Pull Request."""
+    from software_factory.uat.executor import default_uat_registry
+
+    if list_providers:
+        table = Table(title="Registered External UAT Providers")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Default Model")
+        table.add_column("Default Effort")
+        table.add_column("Availability")
+        for name in default_uat_registry.list_providers():
+            inst = default_uat_registry.create(name)
+            ok, detail = inst.is_available()
+            status_str = f"[green]available[/green] ({detail})" if ok else f"[yellow]unavailable[/yellow] ({detail})"
+            table.add_row(name, inst.default_model, inst.default_effort, status_str)
+        console.print(table)
+        return
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
+    auto_merge_override = False if no_merge else None
+    summary: RunSummary | None
+    if issue is not None:
+        summary = orchestrator.run_uat(
+            issue,
+            provider=provider,
+            model=model,
+            effort=effort,
+            skill=skill,
+            auto_merge=auto_merge_override,
+        )
+    else:
+        summary = orchestrator.run_next_uat(
+            provider=provider,
+            model=model,
+            effort=effort,
+            skill=skill,
+            auto_merge=auto_merge_override,
+        )
+        if summary is None:
+            console.print("[yellow]No status:ready-for-uat issues with open PRs found.[/yellow]")
             return
     _print_run_summary(summary)
 
@@ -134,7 +245,8 @@ def cmd_daemon(
         cfg.poll_interval_seconds = interval
     console.print(
         f"[green]Starting SoftwareFactory daemon[/green] for [bold]{cfg.target_repo}[/bold] "
-        f"(profile={cfg.active_profile}, poll={cfg.poll_interval_seconds}s)"
+        f"(profile={cfg.active_profile}, poll={cfg.poll_interval_seconds}s, "
+        f"external_uat={'on' if cfg.external_uat.enabled else 'off'})"
     )
     orchestrator = FactoryOrchestrator(cfg)
     orchestrator.run_daemon(max_polls=max_polls, on_summary=_print_run_summary)

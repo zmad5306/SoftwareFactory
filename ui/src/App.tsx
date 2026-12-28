@@ -353,6 +353,22 @@ export function App() {
     }
   }
 
+  const handleRunUat = async (issueNumber: number) => {
+    setBusyAction(true)
+    setBanner(null)
+    try {
+      await api.runUat(issueNumber)
+      setView('monitor')
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : `Failed to start external UAT for #${issueNumber}`,
+      })
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
   const handleToggleDaemon = async () => {
     setBusyAction(true)
     setBanner(null)
@@ -656,9 +672,11 @@ export function App() {
           issueNumber={selectedIssue}
           demoMode={overview.demo_mode}
           workerBusy={runtime.worker_state === 'running'}
+          externalUatDefaults={overview.external_uat}
           onClose={() => setSelectedIssue(null)}
           onSelectIssue={(num) => setSelectedIssue(num)}
           onRunIssue={handleRunIssue}
+          onRunUat={handleRunUat}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}
         />
