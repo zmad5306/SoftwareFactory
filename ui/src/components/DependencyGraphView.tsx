@@ -133,10 +133,15 @@ export function DependencyGraphView({
   onDemoMergePr,
 }: DependencyGraphViewProps) {
   const [selectedNum, setSelectedNum] = useState<number | null>(() => {
-    const waiting = board.issues.find((i) => i.bucket === 'waiting_on_dependencies')
-    return waiting?.number ?? board.issues[0]?.number ?? null
+    const active =
+      board.issues.find((i) => i.bucket === 'in_progress') ||
+      board.issues.find((i) => i.bucket === 'waiting_on_dependencies') ||
+      board.issues.find((i) => i.depends_on.length > 0 || i.dependents.length > 0)
+    return active?.number ?? board.issues[0]?.number ?? null
   })
   const [onlyBlockers, setOnlyBlockers] = useState(false)
+  const [connectedOnly, setConnectedOnly] = useState(() => board.edges.length > 0)
+  const [phaseFilter, setPhaseFilter] = useState<string>('ALL')
   const [zoom, setZoom] = useState(0.75)
   const [pan, setPan] = useState({ x: 12, y: 12 })
   const viewportRef = useRef<HTMLDivElement | null>(null)
@@ -144,13 +149,37 @@ export function DependencyGraphView({
     null,
   )
 
+  const phaseLabels = useMemo(() => {
+    const phases = new Set<string>()
+    for (const issue of board.issues) {
+      for (const lbl of issue.labels) {
+        if (/^phase[-_:]?\d+/i.test(lbl)) {
+          phases.add(lbl)
+        }
+      }
+    }
+    return Array.from(phases).sort()
+  }, [board.issues])
+
   const issuesByNum = useMemo(() => {
     const map = new Map<number, BoardIssue>()
     board.issues.forEach((i) => map.set(i.number, i))
     return map
   }, [board.issues])
 
-  const layout = useMemo(() => computeDagLayout(board.issues), [board.issues])
+  const visibleIssues = useMemo(() => {
+    return board.issues.filter((issue) => {
+      if (connectedOnly && issue.depends_on.length === 0 && issue.dependents.length === 0) {
+        return false
+      }
+      if (phaseFilter !== 'ALL' && !issue.labels.includes(phaseFilter)) {
+        return false
+      }
+      return true
+    })
+  }, [board.issues, connectedOnly, phaseFilter])
+
+  const layout = useMemo(() => computeDagLayout(visibleIssues), [visibleIssues])
   const nodePosMap = useMemo(() => {
     const map = new Map<number, PositionedNode>()
     layout.nodes.forEach((n) => map.set(n.issue.number, n))
@@ -164,7 +193,7 @@ export function DependencyGraphView({
     const vh = el.clientHeight || 560
     const scaleX = (vw - 24) / Math.max(1, layout.width)
     const scaleY = (vh - 24) / Math.max(1, layout.height)
-    const nextZoom = Number(Math.max(0.42, Math.min(1.0, Math.min(scaleX, scaleY))).toFixed(2))
+    const nextZoom = Number(Math.max(0.2, Math.min(1.0, Math.min(scaleX, scaleY))).toFixed(2))
     const offsetX = Math.max(12, Math.round((vw - layout.width * nextZoom) / 2))
     const offsetY = Math.max(12, Math.round((vh - layout.height * nextZoom) / 2))
     setZoom(nextZoom)
@@ -209,6 +238,12 @@ export function DependencyGraphView({
     dragRef.current = null
   }
 
+  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const delta = e.deltaY < 0 ? 0.08 : -0.08
+    setZoom((z) => Number(Math.max(0.2, Math.min(1.6, z + delta)).toFixed(2)))
+  }
+
   const resetView = () => {
     fitToViewport()
   }
@@ -234,7 +269,7 @@ export function DependencyGraphView({
           <h1 className="page-title">Dependency &amp; Blocker Graph</h1>
           <p className="page-subtitle">
             Trace <span className="mono">depends_on</span> chains left-to-right. Click any node to
-            highlight its upstream blockers and downstream issues it unblocks.
+            highlight its upstream blockers and downstream issues it unblocks. Drag to pan, scroll to zoom.
           </p>
         </div>
       </div>
@@ -260,13 +295,37 @@ export function DependencyGraphView({
                 <AlertOctagon size={13} />
                 <span>Highlight Unmet Blockers</span>
               </button>
+              <button
+                id="btn-dag-connected-only"
+                type="button"
+                className={`toggle-chip ${connectedOnly ? 'active' : ''}`}
+                onClick={() => setConnectedOnly((v) => !v)}
+              >
+                <span>{connectedOnly ? 'Connected Only' : 'All Issues'}</span>
+              </button>
+              {phaseLabels.length > 0 && (
+                <select
+                  id="dag-phase-filter"
+                  className="select"
+                  aria-label="Filter DAG by phase"
+                  value={phaseFilter}
+                  onChange={(e) => setPhaseFilter(e.target.value)}
+                >
+                  <option value="ALL">All Phases</option>
+                  {phaseLabels.map((ph) => (
+                    <option key={ph} value={ph}>
+                      {ph}
+                    </option>
+                  ))}
+                </select>
+              )}
             </div>
 
             <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
               <button
                 type="button"
                 className="btn btn-sm btn-icon"
-                onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.1).toFixed(2))))}
+                onClick={() => setZoom((z) => Math.max(0.2, Number((z - 0.1).toFixed(2))))}
                 title="Zoom out"
               >
                 <ZoomOut size={14} />
@@ -301,6 +360,7 @@ export function DependencyGraphView({
             onMouseMove={handleMouseMove}
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
+            onWheel={handleWheel}
           >
             <svg
               width="100%"

@@ -30,22 +30,51 @@ export function BoardView({
 }: BoardViewProps) {
   const [query, setQuery] = useState('')
   const [priorityFilter, setPriorityFilter] = useState<string>('ALL')
-  const [showDone, setShowDone] = useState(false)
+  const [phaseFilter, setPhaseFilter] = useState<string>('ALL')
+  const [showDone, setShowDone] = useState(() => board.counts.done > 0 && board.totals.eligible_count === 0)
+  const [showBacklog, setShowBacklog] = useState(() => board.counts.untracked > 0)
+  const [hideEpics, setHideEpics] = useState(() =>
+    board.issues.some((i) => i.labels.some((l) => l.toLowerCase() === 'epic')) &&
+    board.issues.some((i) => i.labels.some((l) => l.toLowerCase() === 'story')),
+  )
+
+  const phaseLabels = useMemo(() => {
+    const phases = new Set<string>()
+    for (const issue of board.issues) {
+      for (const lbl of issue.labels) {
+        if (/^phase[-_:]?\d+/i.test(lbl)) {
+          phases.add(lbl)
+        }
+      }
+    }
+    return Array.from(phases).sort()
+  }, [board.issues])
+
+  const hasEpics = useMemo(
+    () => board.issues.some((i) => i.labels.some((l) => l.toLowerCase() === 'epic')),
+    [board.issues],
+  )
 
   const filteredIssues = useMemo(() => {
     const q = query.trim().toLowerCase()
     return board.issues.filter((item) => {
+      if (hideEpics && item.labels.some((l) => l.toLowerCase() === 'epic')) return false
       if (priorityFilter !== 'ALL' && item.priority !== priorityFilter) return false
+      if (phaseFilter !== 'ALL' && !item.labels.includes(phaseFilter)) return false
       if (!q) return true
       return (
         item.title.toLowerCase().includes(q) ||
         `#${item.number}`.includes(q) ||
-        item.reason.toLowerCase().includes(q)
+        item.reason.toLowerCase().includes(q) ||
+        item.labels.some((l) => l.toLowerCase().includes(q))
       )
     })
-  }, [board.issues, query, priorityFilter])
+  }, [board.issues, query, priorityFilter, phaseFilter, hideEpics])
 
   const byBucket = useMemo(() => {
+    const untracked = filteredIssues
+      .filter((i) => i.bucket === 'untracked')
+      .sort((a, b) => a.number - b.number)
     const changesRequested = filteredIssues
       .filter((i) => i.bucket === 'changes_requested')
       .sort((a, b) => (a.queue_position ?? 999) - (b.queue_position ?? 999))
@@ -62,6 +91,7 @@ export function BoardView({
     const readyForUat = filteredIssues.filter((i) => i.bucket === 'ready_for_uat')
     const done = filteredIssues.filter((i) => i.bucket === 'done')
     return {
+      untracked,
       changesRequested,
       readyEligible,
       waitingDeps,
@@ -300,9 +330,45 @@ export function BoardView({
               {p === 'ALL' ? 'All Priorities' : p}
             </button>
           ))}
+          {phaseLabels.length > 0 && (
+            <select
+              id="board-phase-filter"
+              className="select"
+              aria-label="Filter by phase"
+              value={phaseFilter}
+              onChange={(e) => setPhaseFilter(e.target.value)}
+            >
+              <option value="ALL">All Phases</option>
+              {phaseLabels.map((ph) => (
+                <option key={ph} value={ph}>
+                  {ph}
+                </option>
+              ))}
+            </select>
+          )}
         </div>
 
         <div className="toolbar-group">
+          {hasEpics && (
+            <button
+              id="btn-toggle-epics"
+              type="button"
+              className={`toggle-chip ${hideEpics ? 'active' : ''}`}
+              onClick={() => setHideEpics((v) => !v)}
+            >
+              <span>{hideEpics ? 'Stories Only' : 'Showing Epics'}</span>
+            </button>
+          )}
+          {board.counts.untracked > 0 && (
+            <button
+              id="btn-toggle-backlog-col"
+              type="button"
+              className={`toggle-chip ${showBacklog ? 'active' : ''}`}
+              onClick={() => setShowBacklog((v) => !v)}
+            >
+              <span>Backlog ({byBucket.untracked.length})</span>
+            </button>
+          )}
           <button
             id="btn-toggle-done-col"
             type="button"
@@ -310,13 +376,38 @@ export function BoardView({
             onClick={() => setShowDone((v) => !v)}
           >
             <CheckCircle2 size={13} />
-            <span>Show Done ({board.counts.done})</span>
+            <span>Show Done ({byBucket.done.length})</span>
           </button>
         </div>
       </div>
 
       {/* Kanban Columns */}
-      <div className={`board-grid ${showDone ? 'with-done' : ''}`}>
+      <div
+        className="board-grid"
+        style={{
+          gridTemplateColumns: `repeat(${
+            5 + (showBacklog && board.counts.untracked > 0 ? 1 : 0) + (showDone ? 1 : 0)
+          }, minmax(215px, 1fr))`,
+        }}
+      >
+        {/* Optional Backlog / Unlabeled Column */}
+        {showBacklog && board.counts.untracked > 0 && (
+          <div className="board-col">
+            <div className="col-header">
+              <div className="col-title-wrap">
+                <span className="col-dot" style={{ background: 'var(--tone-slate-fg)' }} />
+                <h2 className="col-title">Backlog</h2>
+              </div>
+              <span className="col-count">{byBucket.untracked.length}</span>
+            </div>
+            {byBucket.untracked.length === 0 ? (
+              <div className="col-empty">No matching backlog issues.</div>
+            ) : (
+              byBucket.untracked.map(renderCard)
+            )}
+          </div>
+        )}
+
         {/* Column 1: Changes Requested */}
         <div className="board-col">
           <div className="col-header">
