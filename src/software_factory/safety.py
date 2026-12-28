@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import shlex
+import shutil
 from pathlib import Path
 
-from software_factory.config import GuardrailsConfig
-from software_factory.models import TokenUsage
+from software_factory.config import GuardrailsConfig, TargetRepoCommands
+from software_factory.models import CommandEvidence, TokenUsage
 
 
 class SafetyViolationError(RuntimeError):
@@ -15,6 +17,138 @@ class SafetyViolationError(RuntimeError):
 
 class BudgetExceededError(RuntimeError):
     """Raised when an issue run exceeds its configured token or USD cost ceiling."""
+
+
+class EnvironmentToolchainError(RuntimeError):
+    """Raised when a required verification toolchain binary is missing from the host environment."""
+
+
+_SHELL_OPERATORS = {"&&", "||", ";", "|", "&"}
+_SHELL_PREFIX_WRAPPERS = {"!", "env", "time", "nice", "command", "nohup", "exec"}
+_SHELL_BUILTINS = {
+    "cd",
+    "export",
+    "set",
+    "unset",
+    "true",
+    "false",
+    "test",
+    "[",
+    "[[",
+    "if",
+    "then",
+    "elif",
+    "else",
+    "fi",
+    "for",
+    "while",
+    "until",
+    "do",
+    "done",
+    "case",
+    "esac",
+    "echo",
+    "printf",
+    "exit",
+    "return",
+    "source",
+    ".",
+    ":",
+    "pwd",
+    "shift",
+    "eval",
+    "local",
+    "readonly",
+    "trap",
+    "umask",
+    "wait",
+    "kill",
+    "read",
+    "type",
+    "hash",
+    "ulimit",
+    "alias",
+    "unalias",
+    "builtin",
+    "declare",
+    "typeset",
+}
+
+
+def extract_leading_executables(command: str) -> list[str]:
+    """Extract bare executable names from a shell verification command."""
+    stripped = command.strip()
+    if not stripped:
+        return []
+    try:
+        lexer = shlex.shlex(stripped, posix=True, punctuation_chars=";&|")
+        lexer.whitespace_split = True
+        tokens = list(lexer)
+    except ValueError:
+        return []
+
+    executables: list[str] = []
+    seen: set[str] = set()
+    expect_cmd = True
+
+    for tok in tokens:
+        if tok in _SHELL_OPERATORS:
+            expect_cmd = True
+            continue
+        if not expect_cmd:
+            continue
+
+        # Skip leading environment variable assignments like RUST_BACKTRACE=1
+        if "=" in tok and not tok.startswith("="):
+            var_name = tok.split("=", 1)[0]
+            if var_name.isidentifier():
+                continue
+
+        if tok in _SHELL_PREFIX_WRAPPERS:
+            continue
+
+        expect_cmd = False
+        if (
+            tok in _SHELL_BUILTINS
+            or "/" in tok
+            or tok.startswith(("$", "(", ")", "{", "}", "-"))
+        ):
+            continue
+        if tok not in seen:
+            seen.add(tok)
+            executables.append(tok)
+
+    return executables
+
+
+def is_missing_command_evidence(evidence: CommandEvidence) -> bool:
+    """Return True when a verification command failed with POSIX exit 127 (command not found)."""
+    return evidence.exit_code == 127
+
+
+def check_toolchain_preflight(
+    commands: TargetRepoCommands,
+    env_path: str | None = None,
+) -> list[str]:
+    """Verify required toolchain binaries exist on PATH before spending Developer tokens."""
+    steps: list[tuple[str, str]]
+    if commands.install.strip():
+        # When an install command is configured, only preflight the installer itself
+        # because downstream tools (pytest, ruff, etc.) may be installed by it.
+        steps = [("install", commands.install.strip())]
+    else:
+        steps = commands.ordered_verification_steps()
+
+    missing: list[str] = []
+    seen_missing: set[str] = set()
+    for step_name, cmd in steps:
+        for exe in extract_leading_executables(cmd):
+            if exe in seen_missing:
+                continue
+            if shutil.which(exe, path=env_path) is None:
+                seen_missing.add(exe)
+                missing.append(f"`{exe}` (required by `{step_name}`: `{cmd}`)")
+    return missing
 
 
 _BLOCKED_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [

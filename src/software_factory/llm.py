@@ -218,6 +218,9 @@ def _normalize_tool_sig(tool_name: str, arguments: dict[str, Any] | str) -> tupl
     return (tool_name, collapsed[:140])
 
 
+CompletionGate = Callable[[], str | None]
+
+
 def run_bounded_tool_loop(
     gateway: LLMGateway,
     role: RoleName,
@@ -227,6 +230,7 @@ def run_bounded_tool_loop(
     budget: CostBudgetTracker,
     toolbox: WorkspaceToolbox | None = None,
     on_event: ProgressCallback | None = None,
+    completion_gate: CompletionGate | None = None,
 ) -> tuple[str, list[dict[str, Any]], TokenUsage]:
     """Execute a fresh-context role conversation with bounded tool steps and budget checks."""
     messages: list[dict[str, Any]] = [
@@ -392,6 +396,26 @@ def run_bounded_tool_loop(
                 )
             continue
 
+        # Before allowing the role to exit early, run any completion gate (e.g. Developer
+        # self-verification) while at least one tool turn + one final turn remain.
+        if (
+            completion_gate is not None
+            and toolbox is not None
+            and not is_final_turn
+            and step < max_steps - 2
+        ):
+            gate_feedback = completion_gate()
+            if gate_feedback:
+                logger.info(
+                    "[%s] completion gate rejected finish at step %d/%d; continuing in-context",
+                    role.value,
+                    step + 1,
+                    max_steps,
+                )
+                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "user", "content": gate_feedback})
+                continue
+
         logger.info(
             "[%s] final turn step %d/%d (%.1fs, +%d tok)",
             role.value,
@@ -417,6 +441,7 @@ def run_structured_role_loop[TModel: BaseModel](
     toolbox: WorkspaceToolbox | None = None,
     max_parse_retries: int = 1,
     on_event: ProgressCallback | None = None,
+    completion_gate: CompletionGate | None = None,
 ) -> tuple[TModel, list[dict[str, Any]], TokenUsage]:
     """Run a bounded tool loop and parse its structured output with a bounded JSON-repair retry."""
     raw, messages, role_usage = run_bounded_tool_loop(
@@ -428,6 +453,7 @@ def run_structured_role_loop[TModel: BaseModel](
         budget=budget,
         toolbox=toolbox,
         on_event=on_event,
+        completion_gate=completion_gate,
     )
 
     last_error: Exception | None = None

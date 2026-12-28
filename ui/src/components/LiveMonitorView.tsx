@@ -133,6 +133,7 @@ export function LiveMonitorView({
   const maxSteps = activeRun?.max_steps ?? 0
   const stepPct = maxSteps > 0 ? Math.min(100, Math.round((stepNum / maxSteps) * 100)) : 0
   const recentActivities = [...(activeRun?.activities || [])].reverse()
+  const devCommands = activeRun?.dev_commands || []
   const qaCommands = activeRun?.qa_commands || []
   const routing = activeRun?.review_routing || null
 
@@ -246,9 +247,11 @@ export function LiveMonitorView({
                     <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
                       {activeRun.current_phase === 'tool_running' ? (
                         <Wrench size={15} color="var(--tone-cobalt-fg)" />
-                      ) : activeRun.current_phase === 'qa_command' ? (
+                      ) : activeRun.current_phase === 'qa_command' ||
+                        activeRun.current_phase === 'dev_command' ? (
                         <Terminal size={15} color="var(--tone-teal-fg)" />
-                      ) : activeRun.current_phase === 'json_repair' ? (
+                      ) : activeRun.current_phase === 'json_repair' ||
+                        activeRun.current_phase === 'dev_fixing' ? (
                         <AlertTriangle size={15} color="var(--tone-amber-fg)" />
                       ) : (
                         <Cpu size={15} color="var(--tone-cobalt-fg)" />
@@ -291,9 +294,46 @@ export function LiveMonitorView({
                     </div>
                   )}
 
+                  {/* Live Developer Local Verification Pills */}
+                  {devCommands.length > 0 && activeRun.current_stage === 'developer' && (
+                    <div className="qa-pill-row">
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                        Local checks:
+                      </span>
+                      {devCommands.map((cmd, idx) => (
+                        <span
+                          key={`dev-${cmd.name}-${idx}`}
+                          className={`badge badge-${
+                            cmd.status === 'passed'
+                              ? 'emerald'
+                              : cmd.status === 'failed'
+                                ? 'crimson'
+                                : 'cobalt'
+                          } mono`}
+                          title={cmd.command}
+                        >
+                          {cmd.status === 'running' ? (
+                            <Loader2 size={11} className="spin" />
+                          ) : cmd.status === 'passed' ? (
+                            <CheckCircle2 size={11} />
+                          ) : (
+                            <XCircle size={11} />
+                          )}
+                          <span>{cmd.name}</span>
+                          {cmd.duration_seconds !== null && (
+                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
                   {/* Live Deterministic QA Command Pills */}
                   {qaCommands.length > 0 && (
                     <div className="qa-pill-row">
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                        QA checks:
+                      </span>
                       {qaCommands.map((cmd, idx) => (
                         <span
                           key={`${cmd.name}-${idx}`}
@@ -458,7 +498,7 @@ export function LiveMonitorView({
                                   ? 'amber'
                                   : item.kind === 'tool'
                                     ? 'slate'
-                                    : item.kind === 'qa'
+                                    : item.kind === 'qa' || item.kind === 'check'
                                       ? 'teal'
                                       : 'emerald'
                             }`}
