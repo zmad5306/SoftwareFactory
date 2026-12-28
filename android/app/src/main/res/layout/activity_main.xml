@@ -219,18 +219,20 @@
         </LinearLayout>
     </ScrollView>
 
-    <!-- Fallback Floating Server Button (hidden automatically once web TopBar bridge is ready) -->
-    <com.google.android.material.floatingactionbutton.ExtendedFloatingActionButton
+    <!-- Compact Fallback Floating Server Button (hidden automatically once web TopBar bridge is ready) -->
+    <com.google.android.material.floatingactionbutton.FloatingActionButton
         android:id="@+id/fabServerSettings"
         android:layout_width="wrap_content"
         android:layout_height="wrap_content"
         android:layout_gravity="bottom|end"
-        android:layout_margin="16dp"
-        android:text="@string/action_server_chip"
-        android:textColor="@color/sf_on_accent"
+        android:layout_margin="14dp"
+        android:contentDescription="@string/action_server_settings"
         android:visibility="gone"
-        app:backgroundTint="@color/sf_accent"
-        app:icon="@drawable/ic_server"
-        app:iconTint="@color/sf_on_accent" />
+        app:backgroundTint="@color/sf_surface"
+        app:borderWidth="1dp"
+        app:elevation="4dp"
+        app:fabSize="mini"
+        app:srcCompat="@drawable/ic_server"
+        app:tint="@color/sf_text_primary" />
 
 </FrameLayout>
