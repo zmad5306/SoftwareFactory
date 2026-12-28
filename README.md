@@ -2,7 +2,7 @@
 
 An autonomous, GitHub-driven **6-role software factory** built with **Python**, **LangGraph**, and **LiteLLM**.
 
-Hand it structured GitHub Issues (planned by a frontier model such as Neon), and SoftwareFactory schedules work by priority and dependency order, implements and tests changes in isolated git worktrees, runs fresh-context internal reviews and UAT, and opens Pull Requests ready for out-of-band acceptance—automatically reworking feedback and resolving merge conflicts without human intervention.
+Hand it structured GitHub Issues (planned by a frontier model or human), and SoftwareFactory schedules work by priority and dependency order, implements and tests changes in isolated git worktrees, runs fresh-context internal reviews and UAT, and opens Pull Requests ready for out-of-band acceptance—automatically reworking feedback and resolving merge conflicts without human intervention.
 
 ## Key Highlights
 
@@ -15,7 +15,7 @@ Hand it structured GitHub Issues (planned by a frontier model such as Neon), and
 
 ```mermaid
 flowchart TD
-    subgraph UP["1. Upstream Planning (You / Neon)"]
+    subgraph UP["1. Upstream Planning (Human / Frontier Model)"]
         PLAN["Requirements & Architecture"] --> ISSUES["GitHub Issues (status:ready, priority:P0..P3, depends_on)"]
     end
 
@@ -59,7 +59,7 @@ flowchart TD
         RETRY -->|"No"| HUM
     end
 
-    subgraph OOB["3. Out-of-Band UAT (You / Neon)"]
+    subgraph OOB["3. Out-of-Band UAT (Human / Frontier Model)"]
         REVIEW["Review PR Diff, QA Logs & UAT Checklist"]
         DONE["Merge PR -> Issue Closed (unblocks dependent issues)"]
         REWORK["Comment feedback + label status:changes-requested"]
@@ -113,4 +113,4 @@ python scripts/run_sandbox_e2e.py
 ## Documentation & Prompts
 
 - Full v1 engineering specification: [`ARCHITECTURE.md`](./ARCHITECTURE.md)
-- Upstream Neon Prompt Kit (issue planner & out-of-band UAT reviewer): [`prompts/neon/README.md`](./prompts/neon/README.md)
+- Upstream Prompt Kit (issue planner & out-of-band UAT reviewer): [`prompts/upstream/README.md`](./prompts/upstream/README.md)

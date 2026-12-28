@@ -33,7 +33,7 @@ def _format_external_feedback(
     issue: GitHubIssue,
     existing_pr: PullRequestInfo | None,
 ) -> str:
-    """Collect non-factory comments from the issue and open PR (Neon/human review feedback)."""
+    """Collect non-factory comments from the issue and open PR (out-of-band review feedback)."""
     lines: list[str] = []
     for comment in issue.comments:
         if STATUS_COMMENT_MARKER in comment.body:
@@ -136,7 +136,7 @@ def run_architect(
         f"## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body}\n\n"
-        f"## Out-of-Band Feedback (Neon / Human)\n{_format_external_feedback(issue, existing_pr)}\n\n"
+        f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
         f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
         + (
             f"## Current Branch Diff (truncated)\n```diff\n{current_diff}\n```\n\n"

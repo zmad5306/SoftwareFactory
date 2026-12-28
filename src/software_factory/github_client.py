@@ -379,7 +379,7 @@ class InMemoryGitHubControlPlane:
         self,
         issue_number: int,
         body: str,
-        author: str = "neon-reviewer",
+        author: str = "upstream-reviewer",
     ) -> IssueComment:
         comment = IssueComment(
             id=self._next_comment_id,
@@ -395,7 +395,7 @@ class InMemoryGitHubControlPlane:
         self,
         pr_number: int,
         body: str,
-        author: str = "neon-reviewer",
+        author: str = "upstream-reviewer",
     ) -> IssueComment:
         comment = IssueComment(
             id=self._next_comment_id,

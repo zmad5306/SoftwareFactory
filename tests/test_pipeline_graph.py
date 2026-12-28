@@ -498,25 +498,25 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
         labels=[StatusLabel.READY.value, "priority:P0"],
     )
 
-    # Out-of-band Neon reviewer requests changes on PR #100 and flips label to changes-requested.
+    # Out-of-band reviewer requests changes on PR #100 and flips label to changes-requested.
     github.add_pr_comment(
         100,
         body="Please add a docstring to multiply() and ensure negative inputs are tested.",
-        author="neon-reviewer",
+        author="upstream-reviewer",
     )
     github.set_status_label(1, StatusLabel.CHANGES_REQUESTED)
 
     saw_conflict_in_architect = False
-    saw_neon_feedback_in_architect = False
+    saw_external_feedback_in_architect = False
 
     def pass2_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-        nonlocal saw_conflict_in_architect, saw_neon_feedback_in_architect
+        nonlocal saw_conflict_in_architect, saw_external_feedback_in_architect
         if role == RoleName.PRODUCT_OWNER:
             raise AssertionError("Rework must re-enter at Architect, skipping Product Owner!")
         if role == RoleName.ARCHITECT:
             prompt_text = messages[-1]["content"]
             saw_conflict_in_architect = "calculator.py" in prompt_text and "<<<<<<<" in prompt_text
-            saw_neon_feedback_in_architect = "docstring to multiply" in prompt_text
+            saw_external_feedback_in_architect = "docstring to multiply" in prompt_text
             return _ok_architect(
                 conflict_strategy="Preserve subtract() from main and multiply() from feature branch."
             )
@@ -583,7 +583,7 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     assert res2.final_status == StatusLabel.READY_FOR_UAT
     assert res2.pr_number == 100  # Updated existing PR in place!
     assert saw_conflict_in_architect is True
-    assert saw_neon_feedback_in_architect is True
+    assert saw_external_feedback_in_architect is True
 
     updated_pr = github.find_open_pr_for_issue(1)
     assert updated_pr is not None

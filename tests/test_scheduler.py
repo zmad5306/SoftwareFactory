@@ -50,7 +50,7 @@ def test_changes_requested_always_preempts_new_ready_issues() -> None:
         ),
         GitHubIssue(
             number=7,
-            title="Low priority PR with Neon feedback",
+            title="Low priority PR with review feedback",
             labels=[StatusLabel.CHANGES_REQUESTED.value, "priority:P3"],
         ),
     ]

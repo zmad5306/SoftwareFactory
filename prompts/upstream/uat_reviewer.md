@@ -1,6 +1,6 @@
-# Neon Prompt Template — Out-of-Band UAT Reviewer
+# Upstream Prompt Template — Out-of-Band UAT Reviewer
 
-Use this prompt with your frontier cloud model (e.g., Neon) when an issue reaches `status:ready-for-uat` to review the Pull Request diff, QA evidence, and Acceptance Criteria out-of-band.
+Use this prompt with your chosen frontier cloud model when an issue reaches `status:ready-for-uat` to review the Pull Request diff, QA evidence, and Acceptance Criteria out-of-band.
 
 ---
 

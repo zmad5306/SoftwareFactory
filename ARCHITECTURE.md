@@ -9,7 +9,7 @@
 
 SoftwareFactory separates **high-level reasoning & acceptance** from **autonomous implementation & verification**:
 
-1. **Upstream Planner & Out-of-Band Reviewer (Frontier Cloud Model, e.g., Neon + Human):**
+1. **Upstream Planner & Out-of-Band Reviewer (Human / Frontier Cloud Model):**
    - Defines requirements, system architecture (`ARCHITECTURE.md` / ADRs), and structured GitHub Issues with explicit priorities, dependencies, and Acceptance Criteria.
    - Performs out-of-band UAT on Pull Requests opened by the factory—either merging the PR to promote the issue to **Done**, or posting actionable feedback and applying `status:changes-requested` to trigger autonomous rework.
 2. **Execution Factory (Local AI Server):**
@@ -40,10 +40,10 @@ GitHub Issues, Labels, and Pull Requests serve as the single source of truth.
 
 | Label | Meaning | Owned / Applied By |
 |---|---|---|
-| `status:ready` | Queued and eligible for factory pickup once dependencies are closed. | Upstream (You / Neon) |
+| `status:ready` | Queued and eligible for factory pickup once dependencies are closed. | Upstream (Human / Frontier Model) |
 | `status:in-progress` | Actively being worked by the factory pipeline. | Factory |
 | `status:ready-for-uat` | PR is open/updated and all internal gates (Reviewer, QA, Internal UAT) passed. Awaiting out-of-band review. | Factory |
-| `status:changes-requested` | Out-of-band review left feedback; preempts new work and re-enters the factory on the existing PR branch. | Upstream (You / Neon) |
+| `status:changes-requested` | Out-of-band review left feedback; preempts new work and re-enters the factory on the existing PR branch. | Upstream (Human / Frontier Model) |
 | `status:blocked` | Out-of-order issue or missing prerequisite detected by PO/Architect; factory skips it and moves to the next ready issue. | Factory |
 | `status:needs-human` | Factory exhausted its rework/cost budget or hit an unrecoverable error; requires human triage. | Factory |
 
@@ -55,8 +55,8 @@ stateDiagram-v2
     Blocked --> Ready: Blocker resolved & relabeled
     InProgress --> NeedsHuman: Max rework cycles or budget exceeded
     InProgress --> ReadyForUAT: Internal UAT passes & PR opened/updated
-    ReadyForUAT --> Done: Human/Neon merges PR
-    ReadyForUAT --> ChangesRequested: Human/Neon comments + status:changes-requested
+    ReadyForUAT --> Done: Upstream reviewer merges PR
+    ReadyForUAT --> ChangesRequested: Upstream reviewer comments + status:changes-requested
     ChangesRequested --> InProgress: Preempts queue, syncs main & re-enters Architect
     Done --> [*]
 ```
@@ -64,10 +64,10 @@ stateDiagram-v2
 ### 3.2 Merge Authority
 - **The factory NEVER merges to `main`.**
 - It creates or updates a branch (`factory/issue-<number>-<slug>`) and opens/updates a Pull Request referencing `Closes #<number>`.
-- Merging the PR (promoting the issue to Done) is strictly an out-of-band gate controlled by you / Neon.
+- Merging the PR (promoting the issue to Done) is strictly an out-of-band gate controlled by the upstream reviewer (human or frontier model).
 
 ### 3.3 Hybrid Issue Contract
-Issues created by Neon combine standard GitHub labels with lightweight, human-readable body metadata:
+Upstream issues combine standard GitHub labels with lightweight, human-readable body metadata:
 
 - **Priority Labels:** `priority:P0` (highest), `priority:P1`, `priority:P2`, `priority:P3` (default if omitted: `P2`).
 - **Issue Body Metadata:** Lightweight dependency declaration + explicit Acceptance Criteria:
@@ -145,7 +145,7 @@ All models are configurable per role in YAML (`factory.yml`), targeting a single
 | # | Role | Role Focus | Tool Access | Inputs | Outputs / Gate |
 |---|---|---|---|---|---|
 | 1 | **Product Owner** | Requirements & scope | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
-| 2 | **Architect** | Design & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + PO spec + current repo state (+ Neon review feedback & conflict state on rework) | Concrete file-level implementation & test plan, or `BLOCKED` if required codebase prerequisites do not exist yet (out-of-order detection). |
+| 2 | **Architect** | Design & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + PO spec + current repo state (+ out-of-band review feedback & conflict state on rework) | Concrete file-level implementation & test plan, or `BLOCKED` if required codebase prerequisites do not exist yet (out-of-order detection). |
 | 3 | **Developer** | Code, tests & conflict resolution | Read/Write/Exec in worktree (`read_file`, `edit_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Architect plan + any prior Reviewer/QA/UAT feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
 | 4 | **Code Reviewer** | Cold-context diff review | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + PO spec + Architect plan + `git diff` (cold context, no Dev scratchpad) | `APPROVE` or `REJECT` with concrete, file/line-referenced findings. |
 | 5 | **QA Tester** | Build, lint & test execution | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + PO Acceptance Criteria + `git diff` + `.factory.yml` commands | Executes build, lint, unit/integration tests (and adds targeted edge-case checks if needed); emits `PASS`/`FAIL` + captured command logs. |
@@ -218,8 +218,8 @@ If `.factory.yml` is absent, SoftwareFactory auto-detects common stacks (`pyproj
    - `WorkspaceRunner` interface + `GitWorktreeRunner` implementation with autonomous `git merge origin/main` conflict capture.
    - 6-role LangGraph state machine with SQLite checkpointing, guardrails, and local audit logging.
    - CLI (`factory run`, `factory daemon`, `factory status`, `factory audit`, `factory init-labels`).
-3. **Neon Prompt Kit (`prompts/neon/`):**
-   - Reusable system/task prompt templates so Neon outputs factory-ready GitHub Issues (`priority` labels, `depends_on`, verifiable Acceptance Criteria) and structured out-of-band UAT reviews (`changes-requested` feedback).
+3. **Upstream Prompt Kit (`prompts/upstream/`):**
+   - Reusable system/task prompt templates so any upstream frontier model outputs factory-ready GitHub Issues (`priority` labels, `depends_on`, verifiable Acceptance Criteria) and structured out-of-band UAT reviews (`changes-requested` feedback).
 4. **Verification Suite:**
    - Automated unit & mocked-LLM LangGraph tests covering priority ordering, dependency blocking, PO/Architect out-of-order detection, internal self-review loops, retry-cap escalation, autonomous merge conflict resolution, and `status:changes-requested` rework.
    - Sandbox test-repo harness script to validate the full end-to-end loop against a disposable target repository.

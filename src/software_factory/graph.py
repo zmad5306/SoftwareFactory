@@ -123,7 +123,7 @@ def render_pr_description(
     rework_cycles: int,
     conflicts_auto_resolved: bool,
 ) -> str:
-    """Build the structured PR description for out-of-band Neon / human UAT."""
+    """Build the structured PR description for out-of-band UAT."""
     lines = [
         f"Closes #{issue.number}",
         "",

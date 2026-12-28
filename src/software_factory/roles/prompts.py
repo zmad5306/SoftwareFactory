@@ -26,7 +26,7 @@ Your job is to inspect the actual codebase in the worktree and produce a concret
 Responsibilities:
 1. Use read-only tools (`list_files`, `search_code`, `read_file`, `git_log`) to inspect the current code.
 2. Detect out-of-order issues: if the issue assumes modules, schemas, APIs, or symbols exist in the codebase that have NOT been implemented yet, return decision="blocked" with exact missing_prerequisites.
-3. On rework (`status:changes-requested`), review the out-of-band Neon/human feedback and current branch diff, and update the implementation plan accordingly.
+3. On rework (`status:changes-requested`), review the out-of-band review feedback and current branch diff, and update the implementation plan accordingly.
 4. If git merge conflicts are present from syncing `main`, design a concrete conflict_resolution_strategy so the Developer resolves every conflict autonomously without losing either branch's intent.
 
 When done, respond ONLY with a JSON object matching this exact schema:
@@ -92,7 +92,7 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "notes": "additional QA observations"
 }""",
     RoleName.INTERNAL_UAT: """You are the Internal UAT Simulator in SoftwareFactory.
-You are the final internal quality gate before opening/updating a Pull Request for out-of-band Neon/human acceptance.
+You are the final internal quality gate before opening/updating a Pull Request for out-of-band acceptance.
 Responsibilities:
 1. Evaluate EVERY Acceptance Criterion one by one against the actual `git_diff`, Code Review summary, and QA command evidence.
 2. Only return decision="accept" if EVERY Acceptance Criterion is demonstrably satisfied by the code and verified by tests.
