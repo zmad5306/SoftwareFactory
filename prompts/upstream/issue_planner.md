@@ -19,11 +19,17 @@ Decompose the requested product/feature into:
 - **Explicit priority label:** Assign exactly one of `priority:P0` (critical/foundation), `priority:P1` (high), `priority:P2` (normal), or `priority:P3` (low).
 - **Explicit queue label:** Add `status:ready` to every issue ready for factory pickup.
 - **Explicit dependencies:** Use a `<!-- factory-meta ... -->` block at the top of the issue body listing all prerequisite issue numbers (`depends_on: [#1, #2]`). Never create circular dependencies.
+- **Optional External UAT overrides:** For high-risk or specialized issues, optionally include a `uat:` block (`provider`, `model`, `effort`, `skill`) in `<!-- factory-meta ... -->` (omit to use SoftwareFactory's smart default: Antigravity Gemini Neon at `high` effort).
 - **Verifiable Acceptance Criteria:** Every criterion under `## Acceptance Criteria` must be concrete, observable, and directly testable by automated tests or diff inspection.
 
 ### Required GitHub Issue Body Format
 <!-- factory-meta
 depends_on: [#1]
+# Optional per-issue external UAT override (defaults to antigravity / gemini-4-neon / high):
+# uat:
+#   provider: antigravity
+#   model: neon
+#   effort: xhigh
 -->
 
 ## Summary

@@ -6,6 +6,7 @@ import {
   GitPullRequest,
   History,
   Play,
+  ShieldCheck,
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -17,15 +18,17 @@ import {
   formatUsd,
   statusTone,
 } from '../format'
-import type { IssueDetail } from '../types'
+import type { ExternalUATOverview, IssueDetail } from '../types'
 
 interface IssueDrawerProps {
   issueNumber: number
   demoMode: boolean
   workerBusy: boolean
+  externalUatDefaults?: ExternalUATOverview
   onClose: () => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
+  onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string) => void
 }
@@ -34,9 +37,11 @@ export function IssueDrawer({
   issueNumber,
   demoMode,
   workerBusy,
+  externalUatDefaults,
   onClose,
   onSelectIssue,
   onRunIssue,
+  onRunUat,
   onDemoMergePr,
   onInspectRun,
 }: IssueDrawerProps) {
@@ -236,6 +241,46 @@ export function IssueDrawer({
                 </div>
               )}
 
+              {/* External UAT Agent Settings */}
+              {(detail.uat_overrides || detail.existing_pr) && (
+                <div>
+                  <h3 className="drawer-section-title">External UAT Agent</h3>
+                  <div
+                    style={{
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '8px 12px',
+                      background: 'var(--bg-subtle)',
+                      display: 'flex',
+                      flexWrap: 'wrap',
+                      gap: 8,
+                      alignItems: 'center',
+                      fontSize: 12,
+                    }}
+                  >
+                    <span className="badge badge-teal mono">
+                      provider: {detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'}
+                    </span>
+                    <span className="badge badge-cobalt mono">
+                      model: {detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'}
+                    </span>
+                    <span className="badge badge-slate mono">
+                      effort: {detail.uat_overrides?.effort || externalUatDefaults?.effort || 'high'}
+                    </span>
+                    {(detail.uat_overrides?.skill || externalUatDefaults?.skill) && (
+                      <span className="badge badge-emerald mono">
+                        skill: {detail.uat_overrides?.skill || externalUatDefaults?.skill}
+                      </span>
+                    )}
+                    {detail.uat_overrides && (
+                      <span style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+                        (issue override)
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* Acceptance Criteria */}
               {detail.acceptance_criteria.length > 0 && (
                 <div>
@@ -373,11 +418,33 @@ export function IssueDrawer({
               )}
             </div>
 
-            <div style={{ display: 'flex', gap: 8 }}>
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              {detail.state === 'open' && detail.existing_pr && (
+                <button
+                  id="drawer-btn-run-uat"
+                  type="button"
+                  className="btn btn-emerald"
+                  disabled={workerBusy}
+                  title={`Run external UAT (${
+                    detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
+                  } / ${
+                    detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'
+                  }, effort=${
+                    detail.uat_overrides?.effort || externalUatDefaults?.effort || 'high'
+                  })`}
+                  onClick={() => {
+                    onRunUat(detail.number)
+                    onClose()
+                  }}
+                >
+                  <ShieldCheck size={14} />
+                  <span>Run External UAT</span>
+                </button>
+              )}
               {demoMode && detail.status_label === 'status:ready-for-uat' && detail.state === 'open' && (
                 <button
                   type="button"
-                  className="btn btn-emerald"
+                  className="btn"
                   onClick={() => {
                     onDemoMergePr(detail.number)
                     onClose()

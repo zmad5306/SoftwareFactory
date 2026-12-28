@@ -66,8 +66,9 @@ export const PIPELINE_STAGES = [
   { key: 'developer', label: 'Developer', short: 'Developer', role: 'developer' },
   { key: 'qa_gate', label: 'Pre-Review QA', short: 'QA Gate', role: 'qa_tester' },
   { key: 'specialist_reviewers', label: 'Specialists', short: 'Reviewers', role: 'code_reviewer' },
-  { key: 'internal_uat', label: 'Internal UAT', short: 'UAT', role: 'internal_uat' },
+  { key: 'internal_uat', label: 'Internal UAT', short: 'Int. UAT', role: 'internal_uat' },
   { key: 'publish_pr', label: 'Publish PR', short: 'PR', role: 'publish_pr' },
+  { key: 'external_uat', label: 'External UAT', short: 'Ext. UAT', role: 'external_uat' },
 ] as const
 
 export function normalizeStageKey(stage: string): string {
@@ -81,6 +82,7 @@ export function normalizeStageKey(stage: string): string {
     return 'specialist_reviewers'
   }
   if (stage === 'ready_for_uat' || stage === 'publish_pr') return 'publish_pr'
+  if (stage === 'external_uat') return 'external_uat'
   return stage
 }
 
@@ -91,7 +93,7 @@ export interface ResolvedStageState {
   lastDecision: string | null
 }
 
-const REJECTING_DECISIONS = new Set(['fail', 'reject', 'blocked', 'error'])
+const REJECTING_DECISIONS = new Set(['fail', 'reject', 'blocked', 'error', 'request_changes'])
 
 export function resolvePipelineStageStates(
   activeRun: ActiveRunState | null | undefined,
@@ -100,10 +102,15 @@ export function resolvePipelineStageStates(
   const result: Record<string, ResolvedStageState> = {}
 
   if (!activeRun) {
-    const completedAll = lastRun?.final_status === 'status:ready-for-uat'
+    const completedAll =
+      lastRun?.final_status === 'status:ready-for-uat' || lastRun?.final_status === 'status:done'
     for (const stage of PIPELINE_STAGES) {
+      const done =
+        stage.key === 'external_uat'
+          ? lastRun?.final_status === 'status:done'
+          : completedAll
       result[stage.key] = {
-        status: completedAll ? 'done' : 'pending',
+        status: done ? 'done' : 'pending',
         lastDecision: null,
       }
     }
@@ -186,6 +193,7 @@ export function formatRoleName(role: string): string {
     ux_ui_reviewer: 'UX/UI Reviewer',
     specialist_reviewers: 'Specialist Reviewers',
     internal_uat: 'Internal UAT',
+    external_uat: 'External UAT',
     publish_pr: 'Publish PR',
     rework_router: 'Rework Router',
     ready_for_uat: 'Ready for UAT',
@@ -205,18 +213,20 @@ export function formatStatusLabel(status: string | null): string {
     'changes-requested': 'Changes Requested',
     blocked: 'Blocked',
     'needs-human': 'Needs Human',
+    done: 'Done',
   }
   return map[clean] || clean
 }
 
 export function statusTone(status: string): string {
   const s = status.toLowerCase()
+  if (s.includes('done')) return 'sage'
   if (s.includes('ready-for-uat') || s === 'accept' || s === 'approve' || s === 'pass') return 'teal'
   if (s.includes('ready') || s === 'proceed' || s === 'completed') return 'emerald'
-  if (s.includes('changes-requested')) return 'amber'
+  if (s.includes('changes-requested') || s === 'request_changes') return 'amber'
   if (s.includes('in-progress')) return 'cobalt'
   if (s.includes('blocked')) return 'ochre'
-  if (s.includes('needs-human') || s === 'fail' || s === 'reject') return 'crimson'
+  if (s.includes('needs-human') || s === 'fail' || s === 'reject' || s === 'error') return 'crimson'
   return 'slate'
 }
 

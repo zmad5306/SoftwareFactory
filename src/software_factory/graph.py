@@ -47,6 +47,8 @@ from software_factory.safety import (
     compute_diff_fingerprint,
     compute_failure_fingerprint,
 )
+from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
+from software_factory.uat.executor import execute_external_uat
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 
 logger = logging.getLogger(__name__)
@@ -81,6 +83,7 @@ class FactoryGraphState(TypedDict, total=False):
     qa_output: dict[str, Any] | None
     review_bundle: dict[str, Any] | None
     uat_output: dict[str, Any] | None
+    external_uat_reason: str
     blocked_reason: str
     missing_prerequisites: list[str]
     escalation_reason: str
@@ -107,6 +110,13 @@ class PipelineContext:
     repo_instructions_source: str = ""
     repo_instructions: str = ""
     on_event: Callable[[dict[str, Any]], None] | None = None
+    uat_registry: UATProviderRegistry | None = None
+    uat_provider: ExternalUATProvider | None = None
+    skip_external_uat: bool = False
+    uat_provider_name: str | None = None
+    uat_model: str | None = None
+    uat_effort: str | None = None
+    uat_skill: str | None = None
 
 
 def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
@@ -1090,6 +1100,117 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "needs_human",
         }
 
+    def _inline_external_uat_enabled() -> bool:
+        if ctx.skip_external_uat or not ctx.config.external_uat.run_inline:
+            return False
+        if ctx.target_config.uat.enabled is not None:
+            return ctx.target_config.uat.enabled
+        return ctx.config.external_uat.enabled
+
+    def node_external_uat(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        rework_cycles = state.get("rework_cycles", 0)
+        pr_number = state.get("pr_number")
+        pr_url = state.get("pr_url") or ""
+
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="external_uat",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=rework_cycles,
+            pr_url=pr_url,
+            detail="Running automated external UAT acceptance review...",
+        )
+
+        # Refresh issue & PR so prior UAT rejection counts and PR body/comments are up to date.
+        fresh_issue = ctx.github.get_issue(ctx.issue.number)
+        pr = ctx.github.find_open_pr_for_issue(ctx.issue.number)
+        if pr is None and pr_number is not None:
+            pr = PullRequestInfo(
+                number=int(pr_number),
+                title=f"[Factory #{ctx.issue.number}] {ctx.issue.title}",
+                head_branch=ctx.handle.branch_name,
+                base_branch=ctx.handle.base_branch,
+                html_url=pr_url,
+                state="open",
+            )
+        if pr is None:
+            reason = "External UAT skipped: could not locate open Pull Request."
+            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_UAT)
+            return {
+                "step_counter": step,
+                "current_stage": "external_uat",
+                "final_status": StatusLabel.READY_FOR_UAT.value,
+                "external_uat_reason": reason,
+            }
+
+        outcome = execute_external_uat(
+            config=ctx.config,
+            target_config=ctx.target_config,
+            github=ctx.github,
+            workspace=ctx.workspace,
+            handle=ctx.handle,
+            audit=ctx.audit,
+            issue=fresh_issue,
+            metadata=ctx.metadata,
+            pr=pr,
+            run_id=state["run_id"],
+            iteration=step,
+            registry=ctx.uat_registry,
+            provider_override=ctx.uat_provider,
+            cli_provider=ctx.uat_provider_name,
+            cli_model=ctx.uat_model,
+            cli_effort=ctx.uat_effort,
+            cli_skill=ctx.uat_skill,
+            on_event=_role_event_forwarder(ctx, state["run_id"]),
+        )
+
+        if outcome.result is not None:
+            ctx.budget.usage = ctx.budget.usage.add(outcome.result.usage)
+
+        if not outcome.skipped:
+            model_label = (
+                f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
+                if outcome.result is not None
+                else (
+                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
+                    if outcome.settings is not None
+                    else "external_uat"
+                )
+            )
+            _emit_event(
+                ctx,
+                "stage_completed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                role=RoleName.EXTERNAL_UAT.value,
+                stage=RoleName.EXTERNAL_UAT.value,
+                model=model_label,
+                iteration=step,
+                decision=outcome.decision,
+                rework_cycles=rework_cycles,
+                usage=(outcome.result.usage.model_dump() if outcome.result else {}),
+                total_usage=ctx.budget.usage.model_dump(),
+                summary=outcome.reason,
+            )
+
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="external_uat",
+            status=outcome.final_status,
+            rework_cycles=rework_cycles,
+            pr_url=pr_url,
+            detail=outcome.reason,
+        )
+        return {
+            "step_counter": step,
+            "current_stage": "external_uat",
+            "final_status": outcome.final_status.value,
+            "external_uat_reason": outcome.reason,
+        }
+
     # Register nodes
     graph.add_node("product_owner", node_product_owner)
     graph.add_node("architect", node_architect)
@@ -1099,6 +1220,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_node("internal_uat", node_internal_uat)
     graph.add_node("rework_router", node_rework_router)
     graph.add_node("publish_pr", node_publish_pr)
+    graph.add_node("external_uat", node_external_uat)
     graph.add_node("mark_blocked", node_mark_blocked)
     graph.add_node("mark_needs_human", node_mark_needs_human)
 
@@ -1157,6 +1279,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_publish(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
+        if _inline_external_uat_enabled():
+            return "external_uat"
         return END
 
     graph.add_conditional_edges(START, route_entry, ["product_owner", "architect"])
@@ -1185,7 +1309,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_conditional_edges(
         "rework_router", route_after_rework, ["developer", "mark_needs_human"]
     )
-    graph.add_conditional_edges("publish_pr", route_after_publish, ["mark_needs_human", END])
+    graph.add_conditional_edges(
+        "publish_pr", route_after_publish, ["external_uat", "mark_needs_human", END]
+    )
+    graph.add_edge("external_uat", END)
     graph.add_edge("mark_blocked", END)
     graph.add_edge("mark_needs_human", END)
 
@@ -1235,6 +1362,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "current_stage": "init",
         "rework_feedback": "",
         "last_rejecting_gate": "",
+        "external_uat_reason": "",
         "blocked_reason": "",
         "missing_prerequisites": [],
         "escalation_reason": "",
@@ -1252,6 +1380,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
     reason = (
         final_state.get("blocked_reason")
         or final_state.get("escalation_reason")
+        or final_state.get("external_uat_reason")
         or ("Ready for out-of-band UAT" if final_status == StatusLabel.READY_FOR_UAT else "")
     )
     summary = RunSummary(

@@ -32,6 +32,13 @@ class WorkspaceRunner(Protocol):
         is_rework: bool = False,
     ) -> WorkspaceHandle: ...
 
+    def prepare_review_workspace(
+        self,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str = "main",
+    ) -> WorkspaceHandle: ...
+
     def run_command(
         self,
         handle: WorkspaceHandle,

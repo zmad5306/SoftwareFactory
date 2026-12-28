@@ -32,6 +32,18 @@ CustomRunnerFn = Callable[
     [int | None, bool, str, Callable[[dict[str, Any]], None]],
     RunSummary | None,
 ]
+CustomUATRunnerFn = Callable[
+    [
+        int,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        bool | None,
+        Callable[[dict[str, Any]], None],
+    ],
+    RunSummary,
+]
 
 
 class _RuntimeLogHandler(logging.Handler):
@@ -66,6 +78,7 @@ class FactoryRuntimeManager:
         ]
         | None = None,
         custom_runner: CustomRunnerFn | None = None,
+        custom_uat_runner: CustomUATRunnerFn | None = None,
         demo_mode: bool = False,
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
         board_cache_ttl_seconds: float | None = None,
@@ -73,6 +86,7 @@ class FactoryRuntimeManager:
         self.config = config
         self.demo_mode = demo_mode
         self._custom_runner = custom_runner
+        self._custom_uat_runner = custom_uat_runner
         self._demo_merge_fn = demo_merge_fn
         self._orchestrator_factory = orchestrator_factory
 
@@ -629,6 +643,31 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "uat_cli_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                skill = str(event.get("skill") or "")
+                self._active_run["current_stage"] = "external_uat"
+                self._active_run["current_phase"] = "uat_cli_running"
+                self._active_run["active_model"] = f"{provider}/{model} ({effort})"
+                skill_part = f" via /{skill}" if skill else ""
+                self._active_run["current_action"] = (
+                    f"Running external UAT ({provider}/{model}, effort={effort}{skill_part})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "qa",
+                        "role": "external_uat",
+                        "label": f"External UAT: {provider}/{model} ({effort})",
+                        "detail": f"Skill: {skill}" if skill else "Default UAT contract",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "stage_completed" and self._active_run is not None:
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
@@ -655,7 +694,8 @@ class FactoryRuntimeManager:
                         "detail": str(event.get("summary") or ""),
                         "status": (
                             "error"
-                            if event.get("decision") in {"fail", "reject", "blocked"}
+                            if event.get("decision")
+                            in {"fail", "reject", "blocked", "request_changes", "error"}
                             else "ok"
                         ),
                         "timestamp": ts,
@@ -714,6 +754,8 @@ class FactoryRuntimeManager:
             self._invalidate_board_cache_unlocked()
 
     def get_overview(self) -> dict[str, Any]:
+        from software_factory.uat.executor import default_uat_registry
+
         with self._lock:
             active_profile = self.config.get_active_profile()
             roles_summary = {
@@ -723,7 +765,9 @@ class FactoryRuntimeManager:
                     "max_tokens": active_profile.resolve_role(role).max_tokens,
                 }
                 for role in RoleName
+                if role != RoleName.EXTERNAL_UAT
             }
+            ext_uat = self.config.external_uat
             return {
                 "target_repo": self.config.target_repo,
                 "default_branch": self.config.default_branch,
@@ -733,6 +777,18 @@ class FactoryRuntimeManager:
                 "available_profiles": sorted(self.config.profiles.keys()),
                 "poll_interval_seconds": self.config.poll_interval_seconds,
                 "guardrails": self.config.guardrails.model_dump(),
+                "external_uat": {
+                    "enabled": ext_uat.enabled,
+                    "provider": ext_uat.provider,
+                    "model": ext_uat.model,
+                    "effort": ext_uat.effort,
+                    "skill": ext_uat.skill,
+                    "run_inline": ext_uat.run_inline,
+                    "run_in_daemon": ext_uat.run_in_daemon,
+                    "auto_merge": ext_uat.auto_merge,
+                    "merge_method": ext_uat.merge_method,
+                    "available_providers": default_uat_registry.list_providers(),
+                },
                 "roles": roles_summary,
                 "runtime": self.get_runtime_state(),
             }
@@ -1243,6 +1299,110 @@ class FactoryRuntimeManager:
         return self._launch_single_run(
             issue_number=issue_number, force_rework=force_rework, profile=profile
         )
+
+    def start_run_uat(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._worker_running:
+                active = self._active_run
+                msg = (
+                    f"Factory worker is already running issue #{active['issue_number']}"
+                    if active
+                    else "Factory worker is currently busy"
+                )
+                raise RuntimeError(msg)
+            self._worker_running = True
+            self._last_error = None
+
+        self.broadcast(
+            {
+                "type": "worker_state",
+                "worker_state": "running",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        def _uat_worker() -> None:
+            try:
+                cfg = self.config.model_copy(deep=True)
+
+                def _event_wrapper(ev: dict[str, Any]) -> None:
+                    self.handle_pipeline_event(ev)
+
+                if self._custom_uat_runner is not None:
+                    self._custom_uat_runner(
+                        issue_number,
+                        provider,
+                        model,
+                        effort,
+                        skill,
+                        auto_merge,
+                        _event_wrapper,
+                    )
+                else:
+                    if self._orchestrator_factory is not None:
+                        orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                    else:
+                        orchestrator = FactoryOrchestrator(
+                            config=cfg,
+                            github=self.github,
+                            audit=self.audit,
+                            on_event=_event_wrapper,
+                        )
+                    orchestrator.run_uat(
+                        issue_number,
+                        provider=provider,
+                        model=model,
+                        effort=effort,
+                        skill=skill,
+                        auto_merge=auto_merge,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("External UAT run failed: %s", exc)
+                with self._lock:
+                    self._last_error = str(exc)
+                    self._active_run = None
+                self.broadcast(
+                    {
+                        "type": "run_error",
+                        "error": str(exc),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            finally:
+                with self._lock:
+                    self._worker_running = False
+                    self._invalidate_board_cache_unlocked()
+                self.broadcast(
+                    {
+                        "type": "worker_state",
+                        "worker_state": "idle",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.broadcast(
+                    {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
+                )
+
+        thread = threading.Thread(target=_uat_worker, name="factory-ui-uat-worker", daemon=True)
+        self._worker_thread = thread
+        thread.start()
+        return {
+            "started": True,
+            "mode": "external_uat",
+            "issue_number": issue_number,
+            "provider": provider or self.config.external_uat.provider,
+            "model": model or self.config.external_uat.model,
+            "effort": effort or self.config.external_uat.effort,
+        }
 
     def start_daemon(
         self,

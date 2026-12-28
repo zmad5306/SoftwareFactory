@@ -27,6 +27,7 @@ FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
     StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Out-of-band review requested rework"),
     StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
     StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
+    StatusLabel.DONE.value: ("1f883d", "Accepted and merged via automated UAT"),
     Priority.P0.label: ("b60205", "Critical priority"),
     Priority.P1.label: ("d93f0b", "High priority"),
     Priority.P2.label: ("fbca04", "Normal priority"),
@@ -49,6 +50,8 @@ class GitHubControlPlane(Protocol):
 
     def upsert_status_comment(self, issue_number: int, body: str) -> int: ...
 
+    def add_pr_comment(self, pr_number: int, body: str) -> IssueComment: ...
+
     def open_or_update_pr(
         self,
         head_branch: str,
@@ -56,6 +59,15 @@ class GitHubControlPlane(Protocol):
         title: str,
         body: str,
     ) -> PullRequestInfo: ...
+
+    def merge_pr(
+        self,
+        pr_number: int,
+        *,
+        merge_method: str = "squash",
+        commit_title: str = "",
+        delete_branch: bool = True,
+    ) -> bool: ...
 
     def ensure_factory_labels(self) -> list[str]: ...
 
@@ -319,6 +331,50 @@ class RestGitHubClient:
             state="open",
         )
 
+    def add_pr_comment(self, pr_number: int, body: str) -> IssueComment:
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/issues/{pr_number}/comments",
+            json={"body": body},
+        )
+        return IssueComment(
+            id=int(created["id"]),
+            author=(created.get("user") or {}).get("login", ""),
+            body=created.get("body") or body,
+            created_at=created.get("created_at") or "",
+        )
+
+    def merge_pr(
+        self,
+        pr_number: int,
+        *,
+        merge_method: str = "squash",
+        commit_title: str = "",
+        delete_branch: bool = True,
+    ) -> bool:
+        head_branch = ""
+        if delete_branch:
+            pr_raw = self._request("GET", f"/repos/{self.repo}/pulls/{pr_number}")
+            head_branch = str((pr_raw.get("head") or {}).get("ref") or "")
+
+        payload: dict[str, Any] = {"merge_method": merge_method}
+        if commit_title:
+            payload["commit_title"] = commit_title
+        merged_resp = self._request(
+            "PUT",
+            f"/repos/{self.repo}/pulls/{pr_number}/merge",
+            json=payload,
+        )
+        merged = bool((merged_resp or {}).get("merged", True))
+        if merged and delete_branch and head_branch.startswith("factory/"):
+            try:
+                self._request("DELETE", f"/repos/{self.repo}/git/refs/heads/{head_branch}")
+            except httpx.HTTPStatusError as exc:
+                # Ignore 404/422 if GitHub auto-deleted the branch on merge.
+                if exc.response.status_code not in {404, 422}:
+                    raise
+        return merged
+
     def ensure_factory_labels(self) -> list[str]:
         existing_raw = self._request(
             "GET",
@@ -475,6 +531,24 @@ class InMemoryGitHubControlPlane:
         )
         self._prs[pr_num] = pr
         return pr.model_copy(deep=True)
+
+    def merge_pr(
+        self,
+        pr_number: int,
+        *,
+        merge_method: str = "squash",
+        commit_title: str = "",
+        delete_branch: bool = True,
+    ) -> bool:
+        del merge_method, commit_title, delete_branch
+        if pr_number not in self._prs:
+            raise KeyError(f"Pull Request #{pr_number} not found")
+        pr = self._prs[pr_number]
+        pr.state = "merged"
+        for issue_num, issue in self._issues.items():
+            if _pr_matches_issue(pr, issue_num):
+                issue.state = "closed"
+        return True
 
     def ensure_factory_labels(self) -> list[str]:
         created: list[str] = []

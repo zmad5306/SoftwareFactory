@@ -84,6 +84,15 @@ def _inspect_git_checkout(repo_path: Path) -> dict[str, Any] | None:
         or (repo_path / ".factory.yaml").is_file(),
         "has_agents_md": (repo_path / "AGENTS.md").is_file()
         or (repo_path / "CLAUDE.md").is_file(),
+        "has_uat_skill": any(
+            (repo_path / rel).is_file()
+            for rel in (
+                ".agents/skills/factory-uat/SKILL.md",
+                ".agents/skills/uat-review/SKILL.md",
+                ".agents/skills/uat/SKILL.md",
+                ".factory/skills/uat/SKILL.md",
+            )
+        ),
     }
 
 

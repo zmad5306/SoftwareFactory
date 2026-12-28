@@ -7,7 +7,12 @@ from typing import Any
 
 import yaml
 
-from software_factory.models import GitHubIssue, ParsedIssueMetadata, Priority
+from software_factory.models import (
+    GitHubIssue,
+    IssueUATConfig,
+    ParsedIssueMetadata,
+    Priority,
+)
 
 _FACTORY_META_RE = re.compile(
     r"<!--\s*factory-meta\s*\n(.*?)\n?\s*-->",
@@ -17,10 +22,24 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 _DEPENDS_LINE_RE = re.compile(
     r"(?im)^[\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*(.+)$"
 )
+_UAT_LINE_RE = re.compile(
+    r"(?im)^[\t >*-]*(?:uat|review)[ _-]?(provider|agent|model|effort|skill)\s*:\s*(.+)$"
+)
+_UAT_LABEL_RE = re.compile(
+    r"^(?:uat|review)[-:](provider|agent|model|effort|skill)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
 _AC_HEADING_RE = re.compile(r"(?im)^#{2,4}\s+acceptance\s+criteria\s*$")
 _NEXT_HEADING_RE = re.compile(r"(?m)^#{1,4}\s+")
 _BULLET_PREFIX_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+(?:\[[ xX]\]\s+)?")
+
+
+def _clean_optional_str(value: Any) -> str | None:
+    if value is None:
+        return None
+    text = str(value).strip().strip("`\"'")
+    return text or None
 
 
 def _extract_meta_block(body: str) -> dict[str, Any]:
@@ -80,8 +99,104 @@ def _extract_acceptance_criteria(body: str) -> list[str]:
     return criteria
 
 
+def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATConfig:
+    """Extract per-issue UAT overrides from markdown lines, meta block, and labels.
+
+    Precedence (highest wins): GitHub labels > structured meta block > plain markdown lines.
+    """
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    skill: str | None = None
+
+    # 1. Lowest precedence: plain markdown lines (`UAT Model: neon`, `UAT Effort: xhigh`, ...)
+    for match in _UAT_LINE_RE.finditer(issue.body):
+        field = match.group(1).lower()
+        val = _clean_optional_str(match.group(2))
+        if not val:
+            continue
+        if field in {"provider", "agent"}:
+            provider = val
+        elif field == "model":
+            model = val
+        elif field == "effort":
+            effort = val
+        elif field == "skill":
+            skill = val
+
+    # 2. Structured metadata block (`<!-- factory-meta ... -->` or YAML frontmatter)
+    nested = meta.get("uat") or meta.get("uat_agent") or meta.get("review")
+    if isinstance(nested, dict):
+        provider = _clean_optional_str(nested.get("provider") or nested.get("agent")) or provider
+        model = _clean_optional_str(nested.get("model")) or model
+        effort = _clean_optional_str(nested.get("effort")) or effort
+        skill = _clean_optional_str(nested.get("skill") or nested.get("skill_path")) or skill
+
+    for key in ("uat_provider", "uat_agent", "review_provider", "review_agent"):
+        val = _clean_optional_str(meta.get(key))
+        if val:
+            provider = val
+    for key in ("uat_model", "review_model"):
+        val = _clean_optional_str(meta.get(key))
+        if val:
+            model = val
+    for key in ("uat_effort", "review_effort"):
+        val = _clean_optional_str(meta.get(key))
+        if val:
+            effort = val
+    for key in ("uat_skill", "uat_skill_path", "review_skill"):
+        val = _clean_optional_str(meta.get(key))
+        if val:
+            skill = val
+
+    # 3. Highest precedence: explicit GitHub labels (`uat-model:neon`, `uat-effort:xhigh`, ...)
+    for label in issue.labels:
+        m = _UAT_LABEL_RE.match(label.strip())
+        if not m:
+            continue
+        field = m.group(1).lower()
+        val = _clean_optional_str(m.group(2))
+        if not val:
+            continue
+        if field in {"provider", "agent"}:
+            provider = val
+        elif field == "model":
+            model = val
+        elif field == "effort":
+            effort = val
+        elif field == "skill":
+            skill = val
+
+    return IssueUATConfig(
+        provider=provider,
+        model=model,
+        effort=effort,
+        skill=skill,
+    )
+
+
+_CONSUMED_META_KEYS = {
+    "priority",
+    "depends_on",
+    "blocked_by",
+    "uat",
+    "uat_agent",
+    "review",
+    "uat_provider",
+    "review_provider",
+    "review_agent",
+    "uat_model",
+    "review_model",
+    "uat_effort",
+    "review_effort",
+    "uat_skill",
+    "uat_skill_path",
+    "review_skill",
+}
+
+
 def parse_issue_metadata(issue: GitHubIssue) -> ParsedIssueMetadata:
-    """Parse priority, depends_on, and acceptance criteria from a GitHubIssue."""
+    """Parse priority, depends_on, UAT overrides, and acceptance criteria from a GitHubIssue."""
     meta = _extract_meta_block(issue.body)
 
     # Priority: explicit GitHub label takes precedence, then metadata block, else P2.
@@ -110,12 +225,14 @@ def parse_issue_metadata(issue: GitHubIssue) -> ParsedIssueMetadata:
     dep_set.discard(issue.number)
 
     acceptance_criteria = _extract_acceptance_criteria(issue.body)
-    extra = {k: v for k, v in meta.items() if k not in {"priority", "depends_on", "blocked_by"}}
+    uat_config = _extract_uat_config(issue, meta)
+    extra = {k: v for k, v in meta.items() if k not in _CONSUMED_META_KEYS}
 
     return ParsedIssueMetadata(
         priority=priority,
         depends_on=sorted(dep_set),
         acceptance_criteria=acceptance_criteria,
+        uat=uat_config,
         extra=extra,
     )
 
