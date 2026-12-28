@@ -98,30 +98,30 @@ def plan_specialist_reviews(
     security_files = [f for f in normalized_files if _is_security_sensitive_file(f)]
     ui_files = [f for f in normalized_files if _is_ui_file(f)]
 
-    reviewers: list[RoleName] = [RoleName.CODE_REVIEWER]
+    reviewers: list[RoleName] = [RoleName.CODE_REVIEW]
     reasons: dict[str, str] = {
-        RoleName.CODE_REVIEWER.value: "Always required for code correctness, design, and test quality.",
+        RoleName.CODE_REVIEW.value: "Always required for code correctness, design, and test quality.",
     }
 
     if protected_hits or security_files or "security" in risk_flags:
-        reviewers.append(RoleName.SECURITY_REVIEWER)
+        reviewers.append(RoleName.SECURITY_REVIEW)
         why_parts: list[str] = []
         if protected_hits:
             why_parts.append(f"protected paths touched ({', '.join(protected_hits)})")
         if security_files:
             why_parts.append(f"security-sensitive files ({', '.join(security_files[:4])})")
         if "security" in risk_flags:
-            why_parts.append("flagged by Architect risk_surfaces")
-        reasons[RoleName.SECURITY_REVIEWER.value] = "; ".join(why_parts)
+            why_parts.append("flagged by Plan risk_surfaces")
+        reasons[RoleName.SECURITY_REVIEW.value] = "; ".join(why_parts)
 
     if ui_files or "ui" in risk_flags:
-        reviewers.append(RoleName.UX_UI_REVIEWER)
+        reviewers.append(RoleName.UX_UI_REVIEW)
         why_parts = []
         if ui_files:
             why_parts.append(f"UI files touched ({', '.join(ui_files[:4])})")
         if "ui" in risk_flags:
-            why_parts.append("flagged by Architect risk_surfaces")
-        reasons[RoleName.UX_UI_REVIEWER.value] = "; ".join(why_parts)
+            why_parts.append("flagged by Plan risk_surfaces")
+        reasons[RoleName.UX_UI_REVIEW.value] = "; ".join(why_parts)
 
     return ReviewRoutingPlan(
         reviewers=reviewers,

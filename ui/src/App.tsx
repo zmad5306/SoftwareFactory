@@ -418,7 +418,7 @@ export function App() {
     } catch (err) {
       setBanner({
         kind: 'error',
-        message: err instanceof Error ? err.message : `Failed to start external UAT for #${issueNumber}`,
+        message: err instanceof Error ? err.message : `Failed to start Merge gate for #${issueNumber}`,
       })
     } finally {
       setBusyAction(false)

@@ -169,18 +169,18 @@ def test_full_six_role_happy_path_and_audit_trail(factory_config: FactoryConfig)
 
     # Verify GitHub state: label transitioned, 1 updating status comment, structured PR body.
     issue = github.get_issue(1)
-    assert issue.has_label(StatusLabel.READY_FOR_UAT.value)
+    assert issue.has_label(StatusLabel.READY_FOR_MERGE.value)
     status_comments = [c for c in issue.comments if STATUS_COMMENT_MARKER in c.body]
     assert len(status_comments) == 1
-    assert "ready-for-uat" in status_comments[0].body
+    assert "ready-for-merge" in status_comments[0].body
 
     pr = github.find_open_pr_for_issue(1)
     assert pr is not None
     assert "Closes #1" in pr.body
-    assert "## Pre-Review QA Verification Gate" in pr.body
+    assert "## Test Verification" in pr.body
     assert "PASS" in pr.body
-    assert "## Specialist Reviews (Fresh Context)" in pr.body
-    assert "## Internal UAT Checklist" in pr.body
+    assert "## Review (Fresh Context)" in pr.body
+    assert "## Accept Checklist" in pr.body
 
     # Verify QA pre-review gate ran BEFORE Code Reviewer, and only Code Reviewer ran for plain Python.
     executed_roles = [r for r, _ in gateway.calls]
@@ -722,9 +722,9 @@ def test_protected_paths_specialists_and_agents_md_ingestion(
     assert pr is not None
     assert "Protected Path Modified" in pr.body
     assert "`auth/tokens.py`" in pr.body
-    assert "`code_reviewer`" in pr.body
-    assert "`security_reviewer`" in pr.body
-    assert "`ux_ui_reviewer`" in pr.body
+    assert "`code_review`" in pr.body
+    assert "`security_review`" in pr.body
+    assert "`ux_ui_review`" in pr.body
 
 
 def test_developer_self_verification_fixes_failure_in_place_without_rework_cycle(
@@ -927,12 +927,12 @@ def test_developer_local_verification_failure_reworks_without_entering_qa(
     # and NEVER burning formal rework_cycles!
     rework_events = [e for e in captured if e["type"] == "rework_triggered"]
     assert len(rework_events) == 1
-    assert rework_events[0]["rejecting_gate"] == "developer_verification"
+    assert rework_events[0]["rejecting_gate"] == "build_verification"
     assert rework_events[0]["is_dev_retry"] is True
     assert rework_events[0]["dev_retry_cycles"] == 1
     assert rework_events[0]["rework_cycles"] == 0
     qa_started_events = [
-        e for e in captured if e["type"] == "stage_started" and e.get("stage") == "qa_gate"
+        e for e in captured if e["type"] == "stage_started" and e.get("stage") == "test"
     ]
     assert len(qa_started_events) == 1
 

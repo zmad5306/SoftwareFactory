@@ -37,11 +37,11 @@ STATUS_COMMENT_MARKER = "<!-- software-factory-status -->"
 FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
     StatusLabel.READY.value: ("0e8a16", "Queued and ready for SoftwareFactory pickup"),
     StatusLabel.IN_PROGRESS.value: ("1d76db", "Actively worked by SoftwareFactory"),
-    StatusLabel.READY_FOR_UAT.value: ("5319e7", "PR open and ready for out-of-band UAT"),
-    StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Out-of-band review requested rework"),
+    StatusLabel.READY_FOR_MERGE.value: ("5319e7", "PR open and ready for final review & merge"),
+    StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Merge gate or human review requested rework"),
     StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
     StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
-    StatusLabel.DONE.value: ("1f883d", "Accepted and merged via automated UAT"),
+    StatusLabel.DONE.value: ("1f883d", "Accepted and merged"),
     Priority.P0.label: ("b60205", "Critical priority"),
     Priority.P1.label: ("d93f0b", "High priority"),
     Priority.P2.label: ("fbca04", "Normal priority"),
@@ -280,7 +280,7 @@ class RestGitHubClient:
     def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None:
         raw = self._request("GET", f"/repos/{self.repo}/issues/{issue_number}")
         existing_labels = [lbl["name"] for lbl in raw.get("labels", []) if isinstance(lbl, dict)]
-        status_values = StatusLabel.all_values()
+        status_values = StatusLabel.all_managed_values()
         updated = [lbl for lbl in existing_labels if lbl.lower() not in status_values]
         updated.append(new_status.value)
         self._request(
@@ -512,7 +512,7 @@ class InMemoryGitHubControlPlane:
 
     def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None:
         issue = self._issues[issue_number]
-        status_values = StatusLabel.all_values()
+        status_values = StatusLabel.all_managed_values()
         issue.labels = [lbl for lbl in issue.labels if lbl.lower() not in status_values]
         issue.labels.append(new_status.value)
 

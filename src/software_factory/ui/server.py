@@ -328,6 +328,7 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.post("/api/actions/run-merge")
     @app.post("/api/actions/run-uat")
     def api_run_uat(body: RunUATRequest) -> dict[str, Any]:
         try:

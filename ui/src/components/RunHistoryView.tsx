@@ -111,14 +111,28 @@ export function RunHistoryView({
   }
 
   const filteredRuns = runs.filter(
-    (r) => statusFilter === 'ALL' || r.final_status === statusFilter,
+    (r) =>
+      statusFilter === 'ALL' ||
+      r.final_status === statusFilter ||
+      (statusFilter === 'status:ready-for-merge' && r.final_status === 'status:ready-for-uat'),
   )
 
-  const qaEvents = (detail?.events || []).filter((e) => e.role === 'qa_tester')
-  const reviewerEvents = (detail?.events || []).filter((e) =>
-    ['code_reviewer', 'security_reviewer', 'ux_ui_reviewer'].includes(e.role),
+  const qaEvents = (detail?.events || []).filter((e) =>
+    ['test', 'qa_tester', 'qa_gate'].includes(e.role),
   )
-  const uatEvents = (detail?.events || []).filter((e) => e.role === 'internal_uat')
+  const reviewerEvents = (detail?.events || []).filter((e) =>
+    [
+      'code_review',
+      'security_review',
+      'ux_ui_review',
+      'code_reviewer',
+      'security_reviewer',
+      'ux_ui_reviewer',
+    ].includes(e.role),
+  )
+  const uatEvents = (detail?.events || []).filter((e) =>
+    ['accept', 'internal_uat'].includes(e.role),
+  )
 
   const copyDiff = async () => {
     if (!diffText) return
@@ -137,8 +151,8 @@ export function RunHistoryView({
         <div>
           <h1 className="page-title">Run History &amp; Artifact Inspector</h1>
           <p className="page-subtitle">
-            Local SQLite audit trail with per-role transcripts, deterministic QA command logs,
-            specialist review findings, UAT checklists, and final diffs.
+            Local SQLite audit trail with per-phase transcripts, deterministic Test logs,
+            Review findings, Accept checklists, and final diffs.
           </p>
         </div>
 
@@ -164,7 +178,7 @@ export function RunHistoryView({
           <span className="scope-divider" aria-hidden="true" />
           {[
             { key: 'ALL', label: 'All Statuses' },
-            { key: 'status:ready-for-uat', label: 'Ready for UAT' },
+            { key: 'status:ready-for-merge', label: 'Ready for Merge' },
             { key: 'status:blocked', label: 'Blocked' },
             { key: 'status:needs-human', label: 'Needs Human' },
           ].map((f) => (
@@ -351,7 +365,7 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'timeline' ? 'active' : ''}`}
                   onClick={() => setActiveTab('timeline')}
                 >
-                  Role Timeline &amp; Transcripts ({detail.events.length})
+                  Phase Timeline &amp; Transcripts ({detail.events.length})
                 </button>
                 <button
                   id="tab-run-qa"
@@ -361,7 +375,7 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'qa' ? 'active' : ''}`}
                   onClick={() => setActiveTab('qa')}
                 >
-                  QA Gate ({qaEvents.length})
+                  Test ({qaEvents.length})
                 </button>
                 <button
                   id="tab-run-reviews"
@@ -371,7 +385,7 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'reviews' ? 'active' : ''}`}
                   onClick={() => setActiveTab('reviews')}
                 >
-                  Reviews &amp; UAT ({reviewerEvents.length + uatEvents.length})
+                  Review &amp; Accept ({reviewerEvents.length + uatEvents.length})
                 </button>
                 <button
                   id="tab-run-diff"
@@ -484,11 +498,11 @@ export function RunHistoryView({
                   </div>
                 )}
 
-                {/* Tab 2: QA Gate Evidence */}
+                {/* Tab 2: Test Verification Evidence */}
                 {activeTab === 'qa' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     {qaEvents.length === 0 ? (
-                      <div className="col-empty">No QA verification events recorded for this run.</div>
+                      <div className="col-empty">No Test verification events recorded for this run.</div>
                     ) : (
                       qaEvents.map((ev) => {
                         const out = ev.structured_output as {
@@ -521,7 +535,7 @@ export function RunHistoryView({
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                <strong>Step #{ev.iteration} — Pre-Review QA Gate</strong>
+                                <strong>Step #{ev.iteration} — Test Gate</strong>
                                 <span className={`badge badge-${statusTone(ev.decision)}`}>
                                   {ev.decision}
                                 </span>
@@ -571,12 +585,12 @@ export function RunHistoryView({
                   </div>
                 )}
 
-                {/* Tab 3: Specialist Reviews & Internal UAT */}
+                {/* Tab 3: Review & Accept */}
                 {activeTab === 'reviews' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     {reviewerEvents.length === 0 && uatEvents.length === 0 && (
                       <div className="col-empty">
-                        Pipeline exited before Specialist Reviews and Internal UAT.
+                        Pipeline exited before Review and Accept phases.
                       </div>
                     )}
 
@@ -602,7 +616,7 @@ export function RunHistoryView({
                         >
                           <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
                             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              {ev.role === 'security_reviewer' && (
+                              {(ev.role === 'security_review' || ev.role === 'security_reviewer') && (
                                 <ShieldAlert size={15} color="var(--tone-amber-fg)" />
                               )}
                               <strong>{formatRoleName(ev.role)}</strong>
@@ -661,7 +675,7 @@ export function RunHistoryView({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                            <strong>Internal UAT Verification</strong>
+                            <strong>Accept Phase Verification</strong>
                             <span className={`badge badge-${statusTone(ev.decision)}`}>
                               {ev.decision}
                             </span>
@@ -712,7 +726,7 @@ export function RunHistoryView({
                   <div>
                     {!diffText ? (
                       <div className="col-empty">
-                        No final diff artifact recorded for this run (runs that stop before Publish PR
+                        No final diff artifact recorded for this run (runs that stop before Publish
                         do not produce a final diff).
                       </div>
                     ) : (

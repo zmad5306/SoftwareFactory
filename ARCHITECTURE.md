@@ -42,41 +42,41 @@ GitHub Issues, Labels, and Pull Requests serve as the single source of truth.
 |---|---|---|
 | `status:ready` | Queued and eligible for factory pickup once dependencies are closed. | Upstream (Human / Frontier Model) |
 | `status:in-progress` | Actively being worked by the factory pipeline. | Factory |
-| `status:ready-for-uat` | PR is open/updated and all internal gates (Reviewer, QA, Internal UAT) passed. Awaiting out-of-band review. | Factory |
-| `status:changes-requested` | Out-of-band review left feedback; preempts new work and re-enters the factory on the existing PR branch. | Upstream (Human / Frontier Model) |
-| `status:blocked` | Out-of-order issue or missing prerequisite detected by PO/Architect; factory skips it and moves to the next ready issue. | Factory |
-| `status:needs-human` | Factory exhausted its rework/cost budget or hit an unrecoverable error; requires human triage. | Factory |
-| `status:done` | PR approved and merged via automated external UAT (issue closed). | External UAT / Factory |
+| `status:ready-for-merge` | PR is published and internal gates (Test, Review, Accept) passed. Awaiting Merge gate / human review. | Factory |
+| `status:changes-requested` | Merge gate or human review left feedback; preempts new work and re-enters Plan on the existing PR branch. | Merge Gate / Human |
+| `status:blocked` | Out-of-order issue or missing prerequisite detected in Spec or Plan; factory skips it and moves to the next ready issue. | Factory |
+| `status:needs-human` | Factory exhausted its stagnation/rework/cost budget or hit an unrecoverable error; requires human triage. | Factory |
+| `status:done` | PR approved and merged via Merge gate (issue closed). | Merge Gate / Factory |
 
 ```mermaid
 stateDiagram-v2
     [*] --> Ready: Issue created (status:ready)
     Ready --> InProgress: Scheduler picks issue
-    InProgress --> Blocked: PO/Architect detects missing prereq
+    InProgress --> Blocked: Spec/Plan detects missing prereq
     Blocked --> Ready: Blocker resolved & relabeled
-    InProgress --> NeedsHuman: Max rework cycles or budget exceeded
-    InProgress --> ReadyForUAT: Internal UAT passes & PR opened/updated
-    ReadyForUAT --> Done: Human or External UAT approves & merges PR
-    ReadyForUAT --> ChangesRequested: Human or External UAT comments + status:changes-requested
-    ChangesRequested --> InProgress: Preempts queue, syncs main & re-enters Architect
+    InProgress --> NeedsHuman: Stagnation, rework, or budget cap exceeded
+    InProgress --> ReadyForMerge: Accept passes & Publish opens/updates PR
+    ReadyForMerge --> Done: Merge gate or human approves & merges PR
+    ReadyForMerge --> ChangesRequested: Merge gate or human comments + status:changes-requested
+    ChangesRequested --> InProgress: Preempts queue, syncs main & re-enters Plan
     Done --> [*]
 ```
 
-### 3.2 Merge Authority & External UAT Contract
-- **Internal pipeline roles never merge to `main`.** They create or update `factory/issue-<number>-<slug>` and open/update a Pull Request referencing `Closes #<number>`.
-- Merging the PR (promoting the issue to **Done**) is controlled strictly by the **External UAT Gate** — either a human reviewer or an automated external CLI agent (default: **Antigravity CLI `agy`** running **Gemini Neon** at **`high`** effort) executing the target repository's UAT skill under the v1.0 JSON verdict contract (`approve` → merge PR; `request_changes` → comment feedback + `status:changes-requested`).
+### 3.2 Merge Authority & Merge Gate Contract
+- **Internal pipeline phases never merge to `main`.** They create or update `factory/issue-<number>-<slug>` and publish a Pull Request referencing `Closes #<number>`.
+- Merging the PR (promoting the issue to **Done**) is controlled strictly by the **Merge** phase — either a human reviewer or an automated CLI agent (default: **Antigravity CLI `agy`** running **Gemini Neon** at **`high`** effort) executing the target repository's Merge skill (`.agents/skills/factory-merge/SKILL.md` or legacy `factory-uat`) under the v1.0 JSON verdict contract (`approve` → merge PR; `request_changes` → comment feedback + `status:changes-requested`).
 
 ### 3.3 Hybrid Issue Contract
 Upstream issues combine standard GitHub labels with lightweight, human-readable body metadata:
 
 - **Priority Labels:** `priority:P0` (highest), `priority:P1`, `priority:P2`, `priority:P3` (default if omitted: `P2`).
-- **Optional External UAT Labels:** `uat-provider:<name>`, `uat-model:<model>`, `uat-effort:<effort>`, `uat-skill:<skill>` (override body metadata and defaults).
-- **Issue Body Metadata:** Lightweight dependency declaration, optional per-issue UAT agent settings, and explicit Acceptance Criteria:
+- **Optional Merge Gate Labels:** `merge-provider:<name>`, `merge-model:<model>`, `merge-effort:<effort>`, `merge-skill:<skill>` (legacy `uat-*` labels also supported).
+- **Issue Body Metadata:** Lightweight dependency declaration, optional per-issue Merge gate settings, and explicit Acceptance Criteria:
 
 ```markdown
 <!-- factory-meta
 depends_on: [#12, #15]
-uat:
+merge:
   provider: antigravity
   model: neon
   effort: high
@@ -95,7 +95,7 @@ Implement JWT authentication middleware for protected API routes.
 See `ARCHITECTURE.md` §Auth. Depends on #12 (User model) and #15 (Token signing utility).
 ```
 
-*(The parser also recognizes plain markdown `Depends on: #12, #15` / `Blocked by #12` and `UAT Model:` / `UAT Effort:` lines as fallbacks so hand-written issues work seamlessly.)*
+*(The parser also recognizes plain markdown `Depends on: #12, #15` / `Blocked by #12` and `Merge Model:` / `Merge Effort:` lines as fallbacks so hand-written issues work seamlessly.)*
 
 ---
 
@@ -109,54 +109,58 @@ The scheduler runs deterministically before invoking any LLM:
    - Issues with open dependencies are silently skipped until their dependencies close.
 2. **Branch Sync & Autonomous Merge Conflict Resolution (No Human Conflict Sorting):**
    - When picking up a `status:changes-requested` issue on an existing PR branch, the factory fetches and runs `git merge origin/main` inside the issue's git worktree (preferring `merge` over `rebase` to preserve PR review comment history and avoid force-pushes).
-   - **If merge conflicts occur, the factory does NOT punt to a human.** Instead, it captures the conflict context (conflicting file list, conflict markers, recent `main` commit summary, and the original issue/PR context) and feeds it directly into the **Architect → Developer** stages to resolve autonomously, verify against the full test suite, and pass through Code Reviewer → QA → Internal UAT.
-   - Escalation to `status:needs-human` occurs only if the factory exhausts its full rework/cost budget and still cannot produce a green, verified branch.
+   - **If merge conflicts occur, the factory does NOT punt to a human.** Instead, it captures the conflict context (conflicting file list, conflict markers, recent `main` commit summary, and the original issue/PR context) and feeds it directly into the **Plan → Build** phases to resolve autonomously, verify against the full test suite, and pass through **Test → Review → Accept**.
+   - Escalation to `status:needs-human` occurs only if the factory exhausts its stagnation/rework/cost budget and still cannot produce a green, verified branch.
 
 ---
 
-## 5. The LangGraph Pipeline (Pre-Review QA Gate + Specialist Reviewers)
+## 5. The 8-Phase LangGraph Pipeline (`Spec → Plan → Build → Test → Review → Accept → Publish → Merge`)
 
-Every stage executes in a **fresh context window** fed structured handoff artifacts from prior stages (never one unbounded chat transcript). Crucially, the deterministic **Pre-Review QA Gate runs immediately after Developer** so broken builds or failing tests short-circuit back to Developer without wasting local AI server inference on LLM reviews.
+Every phase executes in a **fresh context window** fed structured handoff artifacts from prior phases (never one unbounded chat transcript). Crucially, the deterministic **Test** gate runs immediately after **Build** so broken builds or failing tests short-circuit back to **Build** without wasting local AI server inference on LLM reviews.
 
 ```mermaid
 flowchart TD
-    S["Scheduler (Deterministic)"] -->|"New status:ready"| PO["1. Product Owner"]
-    S -->|"Rework status:changes-requested\n(+ git merge main)"| ARCH["2. Architect"]
+    S["Scheduler (Deterministic)"] -->|"New status:ready"| SPEC["1. Spec"]
+    S -->|"Rework status:changes-requested\n(+ git merge main)"| PLAN["2. Plan"]
 
-    PO -->|"Missing prereq / unclear"| BLK["Label status:blocked\n& move to next issue"]
-    PO -->|"Structured AC"| ARCH
+    SPEC -->|"Missing prereq / unclear"| BLK["Label status:blocked\n& move to next issue"]
+    SPEC -->|"Structured AC"| PLAN
 
-    ARCH -->|"Out-of-order / missing code prereq"| BLK
-    ARCH -->|"Implementation & Test Plan\n(+ risk_surfaces & conflict plan)"| DEV["3. Developer"]
+    PLAN -->|"Out-of-order / missing code prereq"| BLK
+    PLAN -->|"Implementation & Test Plan\n(+ risk_surfaces & conflict plan)"| BUILD["3. Build"]
 
-    DEV -->|"Branch diff"| QA["4. Pre-Review QA Gate\n(deterministic checks -> QA Tester)"]
-    QA -->|"Checks/tests failed\n(skip LLM reviewers)"| BUDGET{"Rework cycles < 3\n& within budget?"}
-    QA -->|"All checks passed + evidence"| REV["5. Specialist Reviewers\n(Code + conditional Security & UX/UI)"]
+    BUILD -->|"Branch diff"| TEST["4. Test\n(deterministic checks -> Test verification)"]
+    TEST -->|"Checks/tests failed\n(skip LLM reviewers)"| BUDGET{"Within stagnation &\nbudget limits?"}
+    TEST -->|"All checks passed + evidence"| REV["5. Review\n(Code + conditional Security & UX/UI)"]
 
-    REV -->|"Any specialist rejects"| BUDGET
-    REV -->|"All approve"| UAT["6. Internal UAT Simulator"]
+    REV -->|"Any reviewer rejects"| BUDGET
+    REV -->|"All approve"| ACC["6. Accept"]
 
-    UAT -->|"AC gap found"| BUDGET
-    UAT -->|"All AC verified"| PR["Open/Update PR\n(+ protected-path banner if hit)\nLabel status:ready-for-uat"]
+    ACC -->|"AC gap found"| BUDGET
+    ACC -->|"All AC verified"| PUB["7. Publish\nOpen/Update PR (+ protected-path banner)\nLabel status:ready-for-merge"]
 
-    BUDGET -->|"Yes: route structured feedback"| DEV
+    PUB -->|"Merge gate enabled"| MERGE["8. Merge\n(CLI agent or human verdict)"]
+
+    BUDGET -->|"Yes: route structured feedback"| BUILD
     BUDGET -->|"No"| HUM["Label status:needs-human\nwith diagnostic report"]
 ```
 
-### 5.1 Role Responsibilities & Specialist Reviewer Routing
+### 5.1 Phase Responsibilities & Specialist Review Routing
 
-All models are configurable per role in YAML (`factory.yml`), targeting a single resident local AI server model by default (with optional per-role overrides via `profile: local-split`):
+All models are configurable per phase in YAML (`factory.yml`), targeting a single resident local AI server model by default (with optional per-phase overrides via `profile: local-split`):
 
-| Stage | Role | Role Focus | Tool Access | Inputs | Outputs / Gate |
+| Phase | Key | Focus | Tool Access | Inputs | Outputs / Gate |
 |---|---|---|---|---|---|
-| 1 | **Product Owner** | Requirements & scope | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
-| 2 | **Architect** | Design, risk tagging & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + PO spec + `AGENTS.md` + current repo state (+ out-of-band review feedback & conflict state on rework) | Concrete file-level implementation & test plan, `risk_surfaces` (`security`, `ui`), or `BLOCKED` if required codebase prerequisites do not exist yet. |
-| 3 | **Developer** | Code, tests & conflict resolution | Read/Write/Exec in worktree (`read_file`, `edit_file`, `write_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Architect plan + `AGENTS.md` + any prior QA/Reviewer/UAT feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
-| 4 | **QA Tester (Pre-Review Gate)** | Deterministic build, lint & test verification | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + PO Acceptance Criteria + `.factory.yml` commands | Runs deterministic checks first and **short-circuits directly to rework on failure** (0 LLM tokens wasted); once green, runs QA verification and emits `PASS`/`FAIL` + command logs. |
-| 5a | **Code Reviewer** _(always)_ | Cold-context engineering quality review | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + PO spec + Architect plan + `git diff` (cold context) | `APPROVE` or `REJECT` with file/line-referenced findings. |
-| 5b | **Security Reviewer** _(conditional)_ | Vulnerabilities, auth, secrets & protected paths | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches `protected_paths`, auth/security/migration/billing paths, or Architect flags `"security"` | `APPROVE` or `REJECT` with security findings & mitigations. |
-| 5c | **UX/UI Reviewer** _(conditional)_ | User flow, accessibility, states & visual consistency | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches UI/frontend paths (`*.tsx`, `*.vue`, `*.css`, `components/`, etc.) or Architect flags `"ui"` | `APPROVE` or `REJECT` with UX/UI findings. |
-| 6 | **Internal UAT Simulator** | Acceptance criteria gate | Read-only (`git_diff`, `read_file`) | Original Issue + PO Acceptance Criteria + `git diff` + Specialist Reviews & QA evidence | Criterion-by-criterion checklist verdict (`ACCEPT` → open/update PR & `status:ready-for-uat`, or `REJECT` → back to Developer). |
+| 1 | **`spec`** | Requirements & scope | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
+| 2 | **`plan`** | Design, risk tagging & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + Spec + `AGENTS.md` + current repo state (+ review feedback & conflict state on rework) | Concrete file-level implementation & test plan, `risk_surfaces` (`security`, `ui`), or `BLOCKED` if required codebase prerequisites do not exist yet. |
+| 3 | **`build`** | Code, tests & conflict resolution | Read/Write/Exec in worktree (`read_file`, `edit_file`, `write_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Plan + `AGENTS.md` + any prior Test/Review/Accept feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
+| 4 | **`test`** | Deterministic build, lint & test verification | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + Acceptance Criteria + `.factory.yml` commands | Runs deterministic checks first and **short-circuits directly to rework on failure** (0 LLM tokens wasted); once green, verifies test coverage and emits `PASS`/`FAIL` + command logs. |
+| 5a | **`code_review`** _(always)_ | Cold-context engineering quality review | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + Spec + Plan + `git diff` (cold context) | `APPROVE` or `REJECT` with file/line-referenced findings. |
+| 5b | **`security_review`** _(conditional)_ | Vulnerabilities, auth, secrets & protected paths | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches `protected_paths`, auth/security/migration/billing paths, or Plan flags `"security"` | `APPROVE` or `REJECT` with security findings & mitigations. |
+| 5c | **`ux_ui_review`** _(conditional)_ | User flow, accessibility, states & visual consistency | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches UI/frontend paths (`*.tsx`, `*.vue`, `*.css`, `components/`, etc.) or Plan flags `"ui"` | `APPROVE` or `REJECT` with UX/UI findings. |
+| 6 | **`accept`** | Pre-PR acceptance criteria gate | Read-only (`git_diff`, `read_file`) | Original Issue + Acceptance Criteria + `git diff` + Review & Test evidence | Criterion-by-criterion checklist verdict (`ACCEPT` → Publish PR & `status:ready-for-merge`, or `REJECT` → back to Build). |
+| 7 | **`publish`** | Push branch & open/update Pull Request | Git + GitHub API | Verified worktree branch + phase handoff reports | Pushes branch, opens/updates PR with Test/Review/Accept summary, and sets `status:ready-for-merge`. |
+| 8 | **`merge`** | Final external acceptance gate & merge | Isolated worktree + CLI agent / human | Published PR, diff, repo `.agents/skills/factory-merge/SKILL.md` | `approve` → merges PR & sets `status:done`; `request_changes` → comments feedback & sets `status:changes-requested`. |
 
 ### 5.2 Rework & Re-entry Rules
 - **Internal Rejections (QA Gate, Specialist Reviewers, Internal UAT):** Route back to **Developer** with structured critique under a **shared cap of 3 rework cycles per run**. Exceeding 3 cycles (or the per-issue cost/token budget) labels the issue `status:needs-human` with a concise diagnostic report.

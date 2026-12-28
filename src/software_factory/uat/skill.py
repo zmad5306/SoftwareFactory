@@ -26,6 +26,10 @@ from software_factory.uat.models import (
 
 # Convention paths checked in order inside a target repository worktree.
 CONVENTION_SKILL_PATHS: tuple[str, ...] = (
+    ".agents/skills/factory-merge/SKILL.md",
+    ".agents/skills/merge-review/SKILL.md",
+    ".agents/skills/merge/SKILL.md",
+    ".factory/skills/merge/SKILL.md",
     ".agents/skills/factory-uat/SKILL.md",
     ".agents/skills/uat-review/SKILL.md",
     ".agents/skills/uat/SKILL.md",
@@ -149,7 +153,7 @@ def _scan_frontmatter_uat_role(repo_path: Path) -> Path | None:
             continue
         if isinstance(fm, dict):
             role_val = str(fm.get("factory_role") or fm.get("software_factory_role") or "").strip().lower()
-            if role_val in {"uat", "external_uat", "acceptance", "code_review"}:
+            if role_val in {"merge", "merge_gate", "uat", "external_uat", "acceptance", "code_review"}:
                 return skill_md
     return None
 

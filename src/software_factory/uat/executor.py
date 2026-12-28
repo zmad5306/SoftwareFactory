@@ -185,23 +185,23 @@ def execute_external_uat(
 
     if not settings.enabled:
         return ExternalUATExecutionOutcome(
-            final_status=StatusLabel.READY_FOR_UAT,
+            final_status=StatusLabel.READY_FOR_MERGE,
             decision="skipped",
             skipped=True,
-            reason="External UAT is disabled.",
+            reason="Automated Merge gate is disabled.",
             settings=settings,
         )
 
     if settings.require_skill and settings.skill is None:
         logger.info(
-            "Skipping external UAT for #%d: require_skill=true and no UAT skill found in repo.",
+            "Skipping Merge gate for #%d: require_skill=true and no Merge skill found in repo.",
             issue.number,
         )
         return ExternalUATExecutionOutcome(
-            final_status=StatusLabel.READY_FOR_UAT,
+            final_status=StatusLabel.READY_FOR_MERGE,
             decision="skipped",
             skipped=True,
-            reason="No repository UAT skill found (require_skill=true); left in status:ready-for-uat.",
+            reason="No repository Merge skill found (require_skill=true); left in status:ready-for-merge.",
             settings=settings,
         )
 
@@ -239,7 +239,7 @@ def execute_external_uat(
             provider = active_registry.create(settings.provider, options=provider_opts)
 
         logger.info(
-            "=== External UAT: provider=%s model=%s effort=%s skill=%s (issue #%d, PR #%d) ===",
+            "=== Merge Gate: provider=%s model=%s effort=%s skill=%s (issue #%d, PR #%d) ===",
             provider.name,
             provider.normalize_model(settings.model),
             provider.normalize_effort(settings.effort),
@@ -249,12 +249,12 @@ def execute_external_uat(
         )
         result = provider.run_uat(request, on_event=on_event)
     except Exception as exc:  # noqa: BLE001
-        err_msg = f"External UAT provider '{settings.provider}' failed: {exc}"
+        err_msg = f"Merge gate provider '{settings.provider}' failed: {exc}"
         logger.error(err_msg)
         model_label = f"{settings.provider}/{settings.model} ({settings.effort})"
         audit.record_role_event(
             run_id=run_id,
-            role=RoleName.EXTERNAL_UAT,
+            role=RoleName.MERGE,
             model=model_label,
             iteration=iteration,
             decision="error",
@@ -268,7 +268,7 @@ def execute_external_uat(
         fallback_status = (
             StatusLabel.NEEDS_HUMAN
             if settings.on_provider_error == "needs_human"
-            else StatusLabel.READY_FOR_UAT
+            else StatusLabel.READY_FOR_MERGE
         )
         github.set_status_label(issue.number, fallback_status)
         return ExternalUATExecutionOutcome(
@@ -292,7 +292,7 @@ def execute_external_uat(
 
     audit.record_role_event(
         run_id=run_id,
-        role=RoleName.EXTERNAL_UAT,
+        role=RoleName.MERGE,
         model=model_label,
         iteration=iteration,
         decision=verdict.decision,
@@ -341,7 +341,7 @@ def execute_external_uat(
                 final_status=StatusLabel.NEEDS_HUMAN,
                 decision="approve_merge_failed",
                 merged=False,
-                reason=f"External UAT approved PR #{pr.number}, but merge failed: {merge_error}",
+                reason=f"Merge gate approved PR #{pr.number}, but merge failed: {merge_error}",
                 settings=settings,
                 result=result,
             )
@@ -352,17 +352,17 @@ def execute_external_uat(
                 final_status=StatusLabel.DONE,
                 decision="approve",
                 merged=True,
-                reason=f"External UAT approved ({model_label}) and merged PR #{pr.number}.",
+                reason=f"Merge gate approved ({model_label}) and merged PR #{pr.number}.",
                 settings=settings,
                 result=result,
             )
 
-        github.set_status_label(issue.number, StatusLabel.READY_FOR_UAT)
+        github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
         return ExternalUATExecutionOutcome(
-            final_status=StatusLabel.READY_FOR_UAT,
+            final_status=StatusLabel.READY_FOR_MERGE,
             decision="approve",
             merged=False,
-            reason=f"External UAT approved PR #{pr.number} ({model_label}); auto_merge disabled.",
+            reason=f"Merge gate approved PR #{pr.number} ({model_label}); auto_merge disabled.",
             settings=settings,
             result=result,
         )

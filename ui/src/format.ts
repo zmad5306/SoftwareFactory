@@ -7,7 +7,7 @@ export const BUCKET_META: Record<
   changes_requested: {
     label: 'Changes Requested',
     shortLabel: 'Rework',
-    description: 'Preempts new work; re-enters Architect on existing PR branch',
+    description: 'Preempts new work; re-enters Plan on existing PR branch',
     tone: 'amber',
   },
   ready_eligible: {
@@ -25,19 +25,19 @@ export const BUCKET_META: Record<
   in_progress: {
     label: 'In Progress',
     shortLabel: 'Running',
-    description: 'Actively executing in the 6-role LangGraph pipeline',
+    description: 'Actively executing in the 8-phase LangGraph pipeline',
     tone: 'cobalt',
   },
-  ready_for_uat: {
-    label: 'Ready for UAT',
-    shortLabel: 'UAT',
-    description: 'PR open & internal gates passed; awaiting out-of-band merge',
+  ready_for_merge: {
+    label: 'Ready for Merge',
+    shortLabel: 'Merge',
+    description: 'PR published & internal gates passed; awaiting final Merge gate',
     tone: 'teal',
   },
   blocked: {
     label: 'Blocked',
     shortLabel: 'Blocked',
-    description: 'Missing prerequisite detected by PO or Architect',
+    description: 'Missing prerequisite detected in Spec or Plan',
     tone: 'ochre',
   },
   needs_human: {
@@ -61,28 +61,45 @@ export const BUCKET_META: Record<
 }
 
 export const PIPELINE_STAGES = [
-  { key: 'product_owner', label: 'Product Owner', short: 'PO', role: 'product_owner' },
-  { key: 'architect', label: 'Architect', short: 'Architect', role: 'architect' },
-  { key: 'developer', label: 'Developer', short: 'Developer', role: 'developer' },
-  { key: 'qa_gate', label: 'Pre-Review QA', short: 'QA Gate', role: 'qa_tester' },
-  { key: 'specialist_reviewers', label: 'Specialists', short: 'Reviewers', role: 'code_reviewer' },
-  { key: 'internal_uat', label: 'Internal UAT', short: 'Int. UAT', role: 'internal_uat' },
-  { key: 'publish_pr', label: 'Publish PR', short: 'PR', role: 'publish_pr' },
-  { key: 'external_uat', label: 'External UAT', short: 'Ext. UAT', role: 'external_uat' },
+  { key: 'spec', label: 'Spec — Requirements & Scope', short: 'Spec', role: 'spec' },
+  { key: 'plan', label: 'Plan — Architecture & Test Plan', short: 'Plan', role: 'plan' },
+  { key: 'build', label: 'Build — Implementation & Local Checks', short: 'Build', role: 'build' },
+  { key: 'test', label: 'Test — Automated Verification Gate', short: 'Test', role: 'test' },
+  { key: 'review', label: 'Review — Code, Security & UX/UI', short: 'Review', role: 'code_review' },
+  { key: 'accept', label: 'Accept — Criteria Verification', short: 'Accept', role: 'accept' },
+  { key: 'publish', label: 'Publish — Open/Update Pull Request', short: 'Publish', role: 'publish' },
+  { key: 'merge', label: 'Merge — Final Gate & Merge', short: 'Merge', role: 'merge' },
 ] as const
 
 export function normalizeStageKey(stage: string): string {
-  if (stage === 'qa_tester' || stage === 'qa_gate') return 'qa_gate'
+  if (stage === 'spec' || stage === 'product_owner') return 'spec'
+  if (stage === 'plan' || stage === 'architect') return 'plan'
+  if (stage === 'build' || stage === 'developer' || stage === 'build_verification' || stage === 'developer_verification') {
+    return 'build'
+  }
+  if (stage === 'test' || stage === 'qa_tester' || stage === 'qa_gate') return 'test'
   if (
+    stage === 'review' ||
+    stage === 'code_review' ||
+    stage === 'security_review' ||
+    stage === 'ux_ui_review' ||
     stage === 'code_reviewer' ||
     stage === 'security_reviewer' ||
     stage === 'ux_ui_reviewer' ||
     stage === 'specialist_reviewers'
   ) {
-    return 'specialist_reviewers'
+    return 'review'
   }
-  if (stage === 'ready_for_uat' || stage === 'publish_pr') return 'publish_pr'
-  if (stage === 'external_uat') return 'external_uat'
+  if (stage === 'accept' || stage === 'internal_uat') return 'accept'
+  if (
+    stage === 'publish' ||
+    stage === 'publish_pr' ||
+    stage === 'ready_for_merge' ||
+    stage === 'ready_for_uat'
+  ) {
+    return 'publish'
+  }
+  if (stage === 'merge' || stage === 'external_uat') return 'merge'
   return stage
 }
 
@@ -103,12 +120,12 @@ export function resolvePipelineStageStates(
 
   if (!activeRun) {
     const completedAll =
-      lastRun?.final_status === 'status:ready-for-uat' || lastRun?.final_status === 'status:done'
+      lastRun?.final_status === 'status:ready-for-merge' ||
+      lastRun?.final_status === 'status:ready-for-uat' ||
+      lastRun?.final_status === 'status:done'
     for (const stage of PIPELINE_STAGES) {
       const done =
-        stage.key === 'external_uat'
-          ? lastRun?.final_status === 'status:done'
-          : completedAll
+        stage.key === 'merge' ? lastRun?.final_status === 'status:done' : completedAll
       result[stage.key] = {
         status: done ? 'done' : 'pending',
         lastDecision: null,
@@ -120,10 +137,10 @@ export function resolvePipelineStageStates(
   const currentStageKey = normalizeStageKey(activeRun.current_stage)
   const currentIdx = PIPELINE_STAGES.findIndex((s) => s.key === currentStageKey)
 
-  // Group stage completions by normalized stage key and track decisions from the
-  // most recent rework cycle that reached each stage. If multiple specialists run
+  // Group stage completions by normalized phase key and track decisions from the
+  // most recent rework cycle that reached each phase. If multiple reviewers run
   // in the same cycle, any rejecting decision takes precedence over an approve;
-  // for sequential stages (e.g. developer fresh-context retries sharing a rework
+  // for sequential phases (e.g. Build fresh-context retries sharing a rework
   // cycle), always use the latest decision.
   const latestCycleByStage = new Map<string, number>()
   const decisionByStage = new Map<string, string>()
@@ -138,7 +155,7 @@ export function resolvePipelineStageStates(
       latestCycleByStage.set(key, cycle)
       decisionByStage.set(key, decision)
     } else if (cycle === prevCycle) {
-      if (key === 'specialist_reviewers') {
+      if (key === 'review') {
         const prevDecision = decisionByStage.get(key) || ''
         if (REJECTING_DECISIONS.has(decision) || !REJECTING_DECISIONS.has(prevDecision)) {
           decisionByStage.set(key, decision)
@@ -158,7 +175,7 @@ export function resolvePipelineStageStates(
       continue
     }
 
-    if (stage.key === 'product_owner' && activeRun.is_rework && !lastDecision) {
+    if (stage.key === 'spec' && activeRun.is_rework && !lastDecision) {
       result[stage.key] = { status: 'skipped', lastDecision: null }
       continue
     }
@@ -169,8 +186,8 @@ export function resolvePipelineStageStates(
     }
 
     if (lastDecision) {
-      // If execution looped back to an earlier stage (e.g. Developer reworking
-      // after a downstream rejection), downstream stages that passed in a prior
+      // If execution looped back to an earlier phase (e.g. Build reworking
+      // after a downstream rejection), downstream phases that passed in a prior
       // cycle are stale until re-verified — never show a green checkmark.
       if (currentIdx >= 0 && idx > currentIdx) {
         result[stage.key] = { status: 'stale', lastDecision }
@@ -188,23 +205,37 @@ export function resolvePipelineStageStates(
 
 export function formatRoleName(role: string): string {
   const map: Record<string, string> = {
-    product_owner: 'Product Owner',
-    architect: 'Architect',
-    developer: 'Developer',
-    developer_verification: 'Developer Local Checks',
-    qa_tester: 'QA Gate / Tester',
-    qa_gate: 'QA Gate',
-    code_reviewer: 'Code Reviewer',
-    security_reviewer: 'Security Reviewer',
-    ux_ui_reviewer: 'UX/UI Reviewer',
-    specialist_reviewers: 'Specialist Reviewers',
-    internal_uat: 'Internal UAT',
-    external_uat: 'External UAT',
-    publish_pr: 'Publish PR',
+    spec: 'Spec',
+    plan: 'Plan',
+    build: 'Build',
+    build_verification: 'Build Local Checks',
+    test: 'Test',
+    code_review: 'Code Review',
+    security_review: 'Security Review',
+    ux_ui_review: 'UX/UI Review',
+    review: 'Review',
+    accept: 'Accept',
+    publish: 'Publish',
+    merge: 'Merge',
     rework_router: 'Rework Router',
-    ready_for_uat: 'Ready for UAT',
+    ready_for_merge: 'Ready for Merge',
     blocked: 'Blocked',
     needs_human: 'Needs Human',
+    // Legacy aliases for historical SQLite runs
+    product_owner: 'Spec',
+    architect: 'Plan',
+    developer: 'Build',
+    developer_verification: 'Build Local Checks',
+    qa_tester: 'Test',
+    qa_gate: 'Test',
+    code_reviewer: 'Code Review',
+    security_reviewer: 'Security Review',
+    ux_ui_reviewer: 'UX/UI Review',
+    specialist_reviewers: 'Review',
+    internal_uat: 'Accept',
+    external_uat: 'Merge',
+    publish_pr: 'Publish',
+    ready_for_uat: 'Ready for Merge',
   }
   return map[role] || role.replace(/_/g, ' ')
 }
@@ -215,7 +246,8 @@ export function formatStatusLabel(status: string | null): string {
   const map: Record<string, string> = {
     ready: 'Ready',
     'in-progress': 'In Progress',
-    'ready-for-uat': 'Ready for UAT',
+    'ready-for-merge': 'Ready for Merge',
+    'ready-for-uat': 'Ready for Merge',
     'changes-requested': 'Changes Requested',
     blocked: 'Blocked',
     'needs-human': 'Needs Human',
@@ -227,7 +259,15 @@ export function formatStatusLabel(status: string | null): string {
 export function statusTone(status: string): string {
   const s = status.toLowerCase()
   if (s.includes('done')) return 'sage'
-  if (s.includes('ready-for-uat') || s === 'accept' || s === 'approve' || s === 'pass') return 'teal'
+  if (
+    s.includes('ready-for-merge') ||
+    s.includes('ready-for-uat') ||
+    s === 'accept' ||
+    s === 'approve' ||
+    s === 'pass'
+  ) {
+    return 'teal'
+  }
   if (s.includes('ready') || s === 'proceed' || s === 'completed') return 'emerald'
   if (s.includes('changes-requested') || s === 'request_changes') return 'amber'
   if (s.includes('in-progress')) return 'cobalt'

@@ -6,7 +6,11 @@ from datetime import UTC, datetime
 from enum import IntEnum, StrEnum
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+
+LEGACY_STATUS_LABEL_ALIASES: dict[str, str] = {
+    "status:ready-for-uat": "status:ready-for-merge",
+}
 
 
 class StatusLabel(StrEnum):
@@ -14,15 +18,35 @@ class StatusLabel(StrEnum):
 
     READY = "status:ready"
     IN_PROGRESS = "status:in-progress"
-    READY_FOR_UAT = "status:ready-for-uat"
+    READY_FOR_MERGE = "status:ready-for-merge"
     CHANGES_REQUESTED = "status:changes-requested"
     BLOCKED = "status:blocked"
     NEEDS_HUMAN = "status:needs-human"
     DONE = "status:done"
 
+    # Legacy enum alias pointing to canonical READY_FOR_MERGE.
+    READY_FOR_UAT = "status:ready-for-merge"
+
     @classmethod
     def all_values(cls) -> set[str]:
         return {member.value for member in cls}
+
+    @classmethod
+    def all_managed_values(cls) -> set[str]:
+        """Return canonical status label values plus legacy status aliases."""
+        return cls.all_values() | set(LEGACY_STATUS_LABEL_ALIASES.keys())
+
+    @classmethod
+    def from_value(cls, value: str) -> StatusLabel:
+        """Parse a canonical or legacy status label string into StatusLabel."""
+        normalized = value.strip().lower()
+        canonical = LEGACY_STATUS_LABEL_ALIASES.get(normalized, normalized)
+        return cls(canonical)
+
+    @classmethod
+    def is_ready_for_merge(cls, label: str) -> bool:
+        normalized = label.strip().lower()
+        return normalized in {cls.READY_FOR_MERGE.value, "status:ready-for-uat"}
 
 
 class Priority(IntEnum):
@@ -54,17 +78,52 @@ class Priority(IntEnum):
 
 
 class RoleName(StrEnum):
-    """Roles in the LangGraph pipeline (including conditional specialist reviewers & external UAT)."""
+    """Pipeline phases & specialist review roles (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)."""
 
-    PRODUCT_OWNER = "product_owner"
-    ARCHITECT = "architect"
-    DEVELOPER = "developer"
-    CODE_REVIEWER = "code_reviewer"
-    SECURITY_REVIEWER = "security_reviewer"
-    UX_UI_REVIEWER = "ux_ui_reviewer"
-    QA_TESTER = "qa_tester"
-    INTERNAL_UAT = "internal_uat"
-    EXTERNAL_UAT = "external_uat"
+    SPEC = "spec"
+    PLAN = "plan"
+    BUILD = "build"
+    TEST = "test"
+    CODE_REVIEW = "code_review"
+    SECURITY_REVIEW = "security_review"
+    UX_UI_REVIEW = "ux_ui_review"
+    ACCEPT = "accept"
+    MERGE = "merge"
+
+    # Legacy enum aliases pointing to canonical phase keys.
+    PRODUCT_OWNER = "spec"
+    ARCHITECT = "plan"
+    DEVELOPER = "build"
+    QA_TESTER = "test"
+    CODE_REVIEWER = "code_review"
+    SECURITY_REVIEWER = "security_review"
+    UX_UI_REVIEWER = "ux_ui_review"
+    INTERNAL_UAT = "accept"
+    EXTERNAL_UAT = "merge"
+
+    @classmethod
+    def normalize(cls, value: str | RoleName) -> RoleName:
+        if isinstance(value, cls):
+            return value
+        normalized = str(value).strip().lower()
+        legacy = LEGACY_ROLE_NAME_ALIASES.get(normalized)
+        if legacy is not None:
+            return legacy
+        return cls(normalized)
+
+
+LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
+    "product_owner": RoleName.SPEC,
+    "architect": RoleName.PLAN,
+    "developer": RoleName.BUILD,
+    "qa_tester": RoleName.TEST,
+    "qa_gate": RoleName.TEST,
+    "code_reviewer": RoleName.CODE_REVIEW,
+    "security_reviewer": RoleName.SECURITY_REVIEW,
+    "ux_ui_reviewer": RoleName.UX_UI_REVIEW,
+    "internal_uat": RoleName.ACCEPT,
+    "external_uat": RoleName.MERGE,
+}
 
 
 class IssueComment(BaseModel):
@@ -323,3 +382,10 @@ class RunSummary(BaseModel):
     reason: str = ""
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+    @field_validator("final_status", mode="before")
+    @classmethod
+    def _normalize_final_status(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            return StatusLabel.from_value(value)
+        return value

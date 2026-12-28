@@ -21,9 +21,14 @@ class QueueSnapshot(BaseModel):
     ready_eligible: list[ScheduledWorkItem] = Field(default_factory=list)
     waiting_on_dependencies: list[tuple[int, list[int]]] = Field(default_factory=list)
     in_progress: list[int] = Field(default_factory=list)
-    ready_for_uat: list[int] = Field(default_factory=list)
+    ready_for_merge: list[int] = Field(default_factory=list)
     blocked: list[int] = Field(default_factory=list)
     needs_human: list[int] = Field(default_factory=list)
+
+    @property
+    def ready_for_uat(self) -> list[int]:
+        """Legacy alias for ready_for_merge."""
+        return self.ready_for_merge
 
 
 def _find_matching_pr(issue_number: int, open_prs: list[PullRequestInfo]) -> PullRequestInfo | None:
@@ -61,8 +66,8 @@ def build_queue_snapshot(
         if issue.has_label(StatusLabel.IN_PROGRESS.value):
             snapshot.in_progress.append(issue.number)
             continue
-        if issue.has_label(StatusLabel.READY_FOR_UAT.value):
-            snapshot.ready_for_uat.append(issue.number)
+        if any(StatusLabel.is_ready_for_merge(lbl) for lbl in issue.labels):
+            snapshot.ready_for_merge.append(issue.number)
             continue
         if issue.has_label(StatusLabel.BLOCKED.value):
             snapshot.blocked.append(issue.number)
@@ -102,7 +107,7 @@ def build_queue_snapshot(
     snapshot.ready_eligible.sort(key=lambda w: (w.metadata.priority.value, w.issue.number))
     snapshot.waiting_on_dependencies.sort(key=lambda pair: pair[0])
     snapshot.in_progress.sort()
-    snapshot.ready_for_uat.sort()
+    snapshot.ready_for_merge.sort()
     snapshot.blocked.sort()
     snapshot.needs_human.sort()
     return snapshot

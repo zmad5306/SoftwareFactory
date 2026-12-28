@@ -210,7 +210,7 @@ class AuditStore:
             issue_number=row["issue_number"],
             issue_title=row["issue_title"],
             is_rework=bool(row["is_rework"]),
-            final_status=StatusLabel(row["final_status"]),
+            final_status=StatusLabel.from_value(row["final_status"]),
             branch_name=row["branch_name"],
             pr_number=row["pr_number"],
             pr_url=row["pr_url"],

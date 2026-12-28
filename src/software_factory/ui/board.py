@@ -23,10 +23,10 @@ _BLOCKED_REASON_RE = re.compile(
 
 
 def _extract_status_label(issue: GitHubIssue) -> str | None:
-    status_values = StatusLabel.all_values()
+    status_values = StatusLabel.all_managed_values()
     for lbl in issue.labels:
         if lbl.lower() in status_values:
-            return lbl.lower()
+            return StatusLabel.from_value(lbl).value
     return None
 
 
@@ -121,7 +121,7 @@ def build_board_payload(
         "ready_eligible": 0,
         "waiting_on_dependencies": 0,
         "in_progress": 0,
-        "ready_for_uat": 0,
+        "ready_for_merge": 0,
         "blocked": 0,
         "needs_human": 0,
         "done": 0,
@@ -147,8 +147,8 @@ def build_board_payload(
             bucket = "done"
         elif issue.number in snapshot.in_progress:
             bucket = "in_progress"
-        elif issue.number in snapshot.ready_for_uat:
-            bucket = "ready_for_uat"
+        elif issue.number in snapshot.ready_for_merge:
+            bucket = "ready_for_merge"
         elif issue.number in snapshot.blocked:
             bucket = "blocked"
         elif issue.number in snapshot.needs_human:

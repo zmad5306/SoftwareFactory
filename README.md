@@ -1,15 +1,15 @@
 # SoftwareFactory
 
-An autonomous, GitHub-driven **6-role software factory** built with **Python**, **LangGraph**, and **LiteLLM**.
+An autonomous, GitHub-driven **8-phase software factory** (`Spec → Plan → Build → Test → Review → Accept → Publish → Merge`) built with **Python**, **LangGraph**, and **LiteLLM**.
 
-Hand it structured GitHub Issues (planned by a frontier model or human), and SoftwareFactory schedules work by priority and dependency order, implements and tests changes in isolated git worktrees, runs fresh-context internal reviews and UAT, and opens Pull Requests ready for out-of-band acceptance—automatically reworking feedback and resolving merge conflicts without human intervention.
+Hand it structured GitHub Issues (planned by a frontier model or human), and SoftwareFactory schedules work by priority and dependency order, specs and plans changes, builds and tests them in isolated git worktrees, runs fresh-context internal reviews and acceptance checks, publishes Pull Requests (`status:ready-for-merge`), and executes the final Merge gate—automatically reworking feedback and resolving merge conflicts without human intervention.
 
 ## Key Highlights
 
-- **Two-Tier Model Architecture:** Designed for frontier planning & out-of-band review paired with a **local AI server** (any OpenAI-compatible endpoint via LiteLLM) for autonomous execution and verification.
-- **Pre-Review QA Gate + Conditional Specialist Reviewers:** Runs deterministic `.factory.yml` build/lint/test checks *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Quality Review** plus conditional **Security** and **UX/UI** reviewers based on touched files, `protected_paths`, and Architect risk flags.
-- **Repo-Aware Engineering Context:** Automatically ingests target-repo `AGENTS.md` (or `CLAUDE.md`) instructions into Architect and Developer, and flags `protected_paths` with a prominent PR warning banner for out-of-band UAT.
-- **GitHub Control Plane & Autonomous Rework:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:changes-requested`, `status:blocked`, `status:ready-for-uat`, `status:needs-human`) and PRs—never auto-merging to `main`, and resolving merge conflicts autonomously on rework.
+- **Two-Tier Model Architecture:** Designed for frontier planning & Merge-gate review paired with a **local AI server** (any OpenAI-compatible endpoint via LiteLLM) for autonomous execution and verification.
+- **Test Gate Before Review + Conditional Specialists:** Runs deterministic `.factory.yml` build/lint/test checks in the **Test** phase *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Review** plus conditional **Security Review** and **UX/UI Review** based on touched files, `protected_paths`, and Plan risk flags.
+- **Repo-Aware Engineering Context:** Automatically ingests target-repo `AGENTS.md` (or `CLAUDE.md`) instructions into Plan and Build, and flags `protected_paths` with a prominent PR warning banner before Merge.
+- **GitHub Control Plane & Autonomous Rework:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:blocked`, `status:needs-human`, `status:done`) and PRs—resolving merge conflicts autonomously on rework.
 
 ## How It Works
 
@@ -23,53 +23,53 @@ flowchart TD
         SCHED["Deterministic DAG Scheduler (changes-requested preempts ready; skips unmet deps)"]
         WT["Isolated Git Worktree + Load .factory.yml & AGENTS.md (rework merges main + captures conflicts)"]
 
-        PO["1. Product Owner (validate scope & AC)"]
-        ARCH["2. Architect (inspect repo, flag risk surfaces, plan edits & conflicts)"]
-        DEV["3. Developer (implement, resolve conflicts, write tests)"]
-        QA["4. Pre-Review QA Gate (run .factory.yml build/lint/tests; short-circuit on fail)"]
-        REV["5. Specialist Reviewers (Code always + Security on protected/auth + UX/UI on UI)"]
-        UAT["6. Internal UAT (verify every AC vs diff, reviews & QA evidence)"]
+        SPEC["1. Spec (validate scope & AC)"]
+        P_PLAN["2. Plan (inspect repo, flag risk surfaces, plan edits & conflicts)"]
+        BUILD["3. Build (implement, resolve conflicts, run local checks)"]
+        TEST["4. Test (run .factory.yml build/lint/tests; short-circuit on fail)"]
+        REV["5. Review (Code always + Security on protected/auth + UX/UI on UI)"]
+        ACC["6. Accept (verify every AC vs diff, reviews & test evidence)"]
 
-        RETRY{"Rework cycles <= 3 & within budget?"}
+        RETRY{"Within stagnation & budget caps?"}
         BLK["Label status:blocked & move to next issue"]
         HUM["Label status:needs-human with diagnostic report"]
-        PR["Push branch, open/update PR (+ protected-path warning if hit) & label status:ready-for-uat"]
+        PUB["7. Publish (push branch, open/update PR & label status:ready-for-merge)"]
 
         SCHED --> WT
-        WT -->|"New status:ready"| PO
-        WT -->|"Rework status:changes-requested"| ARCH
+        WT -->|"New status:ready"| SPEC
+        WT -->|"Rework status:changes-requested"| P_PLAN
 
-        PO -->|"Missing prereq"| BLK
-        PO -->|"Proceed"| ARCH
+        SPEC -->|"Missing prereq"| BLK
+        SPEC -->|"Proceed"| P_PLAN
 
-        ARCH -->|"Out-of-order / missing code"| BLK
-        ARCH -->|"Plan ready"| DEV
+        P_PLAN -->|"Out-of-order / missing code"| BLK
+        P_PLAN -->|"Plan ready"| BUILD
 
-        DEV --> QA
-        QA -->|"Pass"| REV
-        QA -->|"Fail (skip LLM review)"| RETRY
+        BUILD --> TEST
+        TEST -->|"Pass"| REV
+        TEST -->|"Fail (skip LLM review)"| RETRY
 
-        REV -->|"All Approve"| UAT
+        REV -->|"All Approve"| ACC
         REV -->|"Any Reject"| RETRY
 
-        UAT -->|"Accept"| PR
-        UAT -->|"Reject"| RETRY
+        ACC -->|"Accept"| PUB
+        ACC -->|"Reject"| RETRY
 
-        RETRY -->|"Yes: structured critique"| DEV
+        RETRY -->|"Yes: structured critique"| BUILD
         RETRY -->|"No"| HUM
     end
 
-    subgraph OOB["3. Out-of-Band UAT (Human / Frontier Model)"]
-        REVIEW["Review PR Diff, Protected-Path Alerts, Specialist Reviews & QA Logs"]
-        DONE["Merge PR -> Issue Closed (unblocks dependent issues)"]
+    subgraph MERGE["3. Merge Phase (Automated Merge Gate or Human)"]
+        M_REV["8. Merge (inspect PR diff, protected-path alerts, Review & Test logs)"]
+        DONE["Merge PR -> Issue Closed (status:done, unblocks dependents)"]
         REWORK["Comment feedback + label status:changes-requested"]
 
-        REVIEW -->|"Approve"| DONE
-        REVIEW -->|"Request changes"| REWORK
+        M_REV -->|"Approve"| DONE
+        M_REV -->|"Request changes"| REWORK
     end
 
     ISSUES --> SCHED
-    PR --> REVIEW
+    PUB --> M_REV
     REWORK --> SCHED
 ```
 
@@ -100,11 +100,11 @@ factory status --config factory.yml
 # Run the next highest-priority eligible issue (or a specific --issue N)
 factory run --config factory.yml
 
-# Run automated external UAT acceptance review on an open PR (defaults to Antigravity Neon High)
-factory uat --config factory.yml --issue 42
-factory uat --list-providers
+# Run the automated Merge gate on an open PR (defaults to Antigravity Neon High)
+factory merge --config factory.yml --issue 42
+factory merge --list-providers
 
-# Or run continuously as a polling daemon (also picks up status:ready-for-uat when external_uat.enabled=true)
+# Or run continuously as a polling daemon (also picks up status:ready-for-merge when merge.enabled=true)
 factory daemon --config factory.yml
 
 # Inspect local SQLite audit trail & token/USD cost breakdown
@@ -115,14 +115,14 @@ factory ui --config factory.yml
 factory ui --demo
 ```
 
-## Automated External UAT (Antigravity CLI + Extensible Providers)
+## Automated Merge Gate (Antigravity CLI + Extensible Providers)
 
-Enable `external_uat.enabled: true` in `factory.yml` (or `uat.enabled: true` in a target repo's `.factory.yml`) to automate final PR acceptance:
+Enable `merge.enabled: true` in `factory.yml` (or `merge.enabled: true` in a target repo's `.factory.yml`; legacy `external_uat:` / `uat:` keys remain supported) to automate the final **Merge** phase:
 
 - **Extensible CLI Provider Framework:** Ships with **Antigravity CLI (`agy`)** out of the box (smart default: **Gemini Neon** `gemini-4-neon` at **`high`** effort), plus a config-driven `command` provider for plugging in any local CLI tool and a Python `UATProviderRegistry` for custom integrations.
-- **Convention or Config Repo Skills:** Target repositories define their UAT acceptance skill at `.agents/skills/factory-uat/SKILL.md` (auto-discovered by convention) or configure `uat.skill` in `.factory.yml`. See this repo's template [`.agents/skills/factory-uat/SKILL.md`](./.agents/skills/factory-uat/SKILL.md) and [`prompts/upstream/uat_skill_contract.md`](./prompts/upstream/uat_skill_contract.md).
-- **Per-Issue Model & Effort Overrides:** Specify `uat: { provider, model, effort, skill }` inside `<!-- factory-meta ... -->` or via `uat-model:*` / `uat-effort:*` GitHub labels.
-- **Deterministic Merge / Rework Contract:** On `approve`, SoftwareFactory posts the UAT report, merges the PR, and closes the issue (unblocking dependents). On `request_changes`, SoftwareFactory posts actionable findings and transitions the issue to `status:changes-requested` for autonomous rework.
+- **Convention or Config Repo Skills:** Target repositories define their Merge gate skill at `.agents/skills/factory-merge/SKILL.md` (or legacy `.agents/skills/factory-uat/SKILL.md`, auto-discovered by convention) or configure `merge.skill` in `.factory.yml`. See [`prompts/upstream/uat_skill_contract.md`](./prompts/upstream/uat_skill_contract.md).
+- **Per-Issue Model & Effort Overrides:** Specify `merge: { provider, model, effort, skill }` inside `<!-- factory-meta ... -->` or via `merge-model:*` / `merge-effort:*` GitHub labels (legacy `uat-*` labels remain supported).
+- **Deterministic Merge / Rework Contract:** On `approve`, SoftwareFactory posts the verdict report, merges the PR, and closes the issue (`status:done`, unblocking dependents). On `request_changes`, SoftwareFactory posts actionable findings and transitions the issue to `status:changes-requested` for autonomous rework starting at **Plan**.
 
 ## GitHub App Integration
 
