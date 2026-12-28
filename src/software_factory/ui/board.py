@@ -83,6 +83,7 @@ def build_board_payload(
     issues: list[GitHubIssue],
     open_prs: list[PullRequestInfo],
     audit: AuditStore,
+    target_repo: str | None = None,
 ) -> dict[str, Any]:
     """Build enriched issue list, queue ordering, dependency DAG edges, and bucket metrics."""
     non_pr_issues = [i for i in issues if not i.is_pull_request]
@@ -96,8 +97,8 @@ def build_board_payload(
     queue_pos_map = {num: idx + 1 for idx, num in enumerate(queue_order)}
     waiting_map = {num: deps for num, deps in snapshot.waiting_on_dependencies}
 
-    # Index latest audit run per issue + aggregate spend.
-    recent_runs = audit.list_runs(limit=100)
+    # Index latest audit run per issue + aggregate spend for this repository.
+    recent_runs = audit.list_runs(limit=100, target_repo=target_repo)
     latest_run_by_issue: dict[int, RunSummary] = {}
     for run in recent_runs:
         if run.issue_number not in latest_run_by_issue:
@@ -240,12 +241,13 @@ def build_issue_detail_payload(
     all_issues: list[GitHubIssue],
     open_prs: list[PullRequestInfo],
     audit: AuditStore,
+    target_repo: str | None = None,
 ) -> dict[str, Any]:
     """Return full issue detail including body, AC, comments, dependency objects, PR, and runs."""
     meta = parse_issue_metadata(issue)
     issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
     pr = _find_matching_pr(issue.number, open_prs)
-    runs = audit.list_runs_for_issue(issue.number, limit=20)
+    runs = audit.list_runs_for_issue(issue.number, limit=20, target_repo=target_repo)
 
     deps_detail = []
     for dep_num in meta.depends_on:

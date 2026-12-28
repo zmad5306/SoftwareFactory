@@ -1,5 +1,6 @@
 import {
   Activity,
+  ChevronDown,
   GitBranch,
   Moon,
   Play,
@@ -16,6 +17,7 @@ interface TopBarProps {
   connected: boolean
   selectedProfile: string
   onProfileChange: (profile: string) => void
+  onOpenRepoModal: () => void
   onRunNext: () => void
   onToggleDaemon: () => void
   onRefresh: () => void
@@ -31,6 +33,7 @@ export function TopBar({
   connected,
   selectedProfile,
   onProfileChange,
+  onOpenRepoModal,
   onRunNext,
   onToggleDaemon,
   onRefresh,
@@ -55,11 +58,18 @@ export function TopBar({
         </div>
 
         {overview && (
-          <div className="repo-pill" title="Target GitHub repository">
+          <button
+            id="btn-repo-switcher"
+            type="button"
+            className="repo-switcher-btn"
+            onClick={onOpenRepoModal}
+            title="Switch active repository or configure root repos directory"
+          >
             <GitBranch size={13} />
             <span>{overview.target_repo}</span>
             <span className="repo-branch">/{overview.default_branch}</span>
-          </div>
+            <ChevronDown size={13} style={{ color: 'var(--text-muted)', marginLeft: 2 }} />
+          </button>
         )}
 
         {overview?.demo_mode && (

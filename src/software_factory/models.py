@@ -289,6 +289,7 @@ class RunSummary(BaseModel):
     """Summary of a completed factory run for a single issue."""
 
     run_id: str
+    target_repo: str = ""
     issue_number: int
     issue_title: str
     is_rework: bool

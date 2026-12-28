@@ -1,8 +1,10 @@
 import type {
   BoardPayload,
   DaemonState,
+  GitHubRepoEntry,
   IssueDetail,
   OverviewPayload,
+  ReposPayload,
   RoleEventArtifact,
   RunDetailPayload,
   RunSummary,
@@ -35,6 +37,43 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getOverview: () => requestJson<OverviewPayload>('/api/overview'),
+  listRepos: () => requestJson<ReposPayload>('/api/repos'),
+  listGitHubRepos: () => requestJson<{ repos: GitHubRepoEntry[] }>('/api/repos/github'),
+  selectRepo: (fullName: string, defaultBranch?: string) =>
+    requestJson<ReposPayload>('/api/repos/select', {
+      method: 'POST',
+      body: JSON.stringify({
+        full_name: fullName,
+        default_branch: defaultBranch || null,
+      }),
+    }),
+  updateReposDir: (reposDir: string | null) =>
+    requestJson<ReposPayload>('/api/repos/settings', {
+      method: 'POST',
+      body: JSON.stringify({ repos_dir: reposDir }),
+    }),
+  addCustomRepo: (
+    fullName: string,
+    defaultBranch = 'main',
+    activate = true,
+    source = 'custom',
+  ) =>
+    requestJson<ReposPayload>('/api/repos/custom', {
+      method: 'POST',
+      body: JSON.stringify({
+        full_name: fullName,
+        default_branch: defaultBranch,
+        activate,
+        source,
+      }),
+    }),
+  removeCustomRepo: (fullName: string) => {
+    const [owner, repo] = fullName.split('/')
+    return requestJson<ReposPayload>(
+      `/api/repos/custom/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`,
+      { method: 'DELETE' },
+    )
+  },
   getBoard: (refresh = false) =>
     requestJson<BoardPayload>(`/api/board${refresh ? '?refresh=true' : ''}`),
   getIssueDetail: (issueNumber: number) =>
@@ -74,8 +113,8 @@ export const api = {
       `/api/demo/merge-pr/${issueNumber}`,
       { method: 'POST' },
     ),
-  listRuns: (limit = 50) =>
-    requestJson<{ runs: RunSummary[] }>(`/api/runs?limit=${limit}`),
+  listRuns: (limit = 50, scope: 'repo' | 'all' = 'repo') =>
+    requestJson<{ runs: RunSummary[] }>(`/api/runs?limit=${limit}&scope=${scope}`),
   getRunDetail: (runId: string) =>
     requestJson<RunDetailPayload>(`/api/runs/${encodeURIComponent(runId)}`),
   getRunEvent: (runId: string, eventId: number) =>

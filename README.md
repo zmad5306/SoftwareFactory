@@ -110,10 +110,11 @@ factory ui --demo
 
 SoftwareFactory ships with a bundled local web dashboard (FastAPI + React/Vite SPA) served directly from the Python package:
 
+- **Repository Switcher & Local Root Scanner:** Click the repository pill in the top bar to switch target repositories on the fly—either auto-discovered from a configurable local `repos_dir` (scanning 1–2 levels deep for GitHub checkouts) or added/browsed directly from your GitHub account. Selections persist in `.factory-state/ui_settings.json` without mutating `factory.yml`.
 - **Queue & Pipeline Board:** Priority-ordered Kanban view showing `status:changes-requested` preemption, eligible `status:ready` queue order, issues waiting on dependencies, blockers/escalations, and open PRs ready for UAT.
 - **Dependency & Blocker DAG:** Interactive pan/zoom dependency graph highlighting upstream blockers, unmet `depends_on` edges, and downstream issues unblocked by each task.
-- **Live Pipeline Monitor:** Real-time Server-Sent Events (SSE) progress across all 6 roles, rework cycle tracking, live token/cost budget gauges, streaming logs, and Run Next / Run Issue / Polling Daemon controls.
-- **Run History & Artifact Inspector:** Browse SQLite audit runs with expandable per-role transcripts, deterministic QA command logs, specialist review findings, Internal UAT checklists, and syntax-colored unified diffs.
+- **Live Pipeline Monitor:** Real-time Server-Sent Events (SSE) progress across all 6 roles, live intra-stage step/tool progress & heartbeat status, rework cycle tracking, live token/cost budget gauges, streaming logs, and Run Next / Run Issue / Polling Daemon controls.
+- **Run History & Artifact Inspector:** Browse SQLite audit runs (scoped to the active repo or across all repos) with expandable per-role transcripts, deterministic QA command logs, specialist review findings, Internal UAT checklists, and syntax-colored unified diffs.
 
 Try it immediately without a GitHub token or local LLM:
 

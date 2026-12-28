@@ -34,6 +34,22 @@ class DaemonStartRequest(BaseModel):
     profile: str | None = None
 
 
+class SelectRepoRequest(BaseModel):
+    full_name: str
+    default_branch: str | None = None
+
+
+class RepoSettingsRequest(BaseModel):
+    repos_dir: str | None = None
+
+
+class CustomRepoRequest(BaseModel):
+    full_name: str
+    default_branch: str = "main"
+    activate: bool = True
+    source: str = "custom"
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -62,12 +78,69 @@ def create_app(
     app.state.runtime = runtime
 
     # ------------------------------------------------------------------
-    # Overview, Board & Issues
+    # Overview, Repositories, Board & Issues
     # ------------------------------------------------------------------
 
     @app.get("/api/overview")
     def api_overview() -> dict[str, Any]:
         return runtime.get_overview()
+
+    @app.get("/api/repos")
+    def api_list_repos() -> dict[str, Any]:
+        return runtime.list_repos()
+
+    @app.get("/api/repos/github")
+    def api_list_github_repos() -> dict[str, Any]:
+        try:
+            return {"repos": runtime.list_github_repos()}
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502, detail=f"Failed to list GitHub repositories: {exc}"
+            ) from exc
+
+    @app.post("/api/repos/select")
+    def api_select_repo(body: SelectRepoRequest) -> dict[str, Any]:
+        try:
+            return runtime.switch_repo(
+                full_name=body.full_name,
+                default_branch=body.default_branch,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/repos/settings")
+    def api_repo_settings(body: RepoSettingsRequest) -> dict[str, Any]:
+        try:
+            return runtime.update_repos_dir(body.repos_dir)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/repos/custom")
+    def api_add_custom_repo(body: CustomRepoRequest) -> dict[str, Any]:
+        try:
+            return runtime.add_custom_repo(
+                full_name=body.full_name,
+                default_branch=body.default_branch,
+                activate=body.activate,
+                source=body.source,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete("/api/repos/custom/{owner}/{repo}")
+    def api_remove_custom_repo(owner: str, repo: str) -> dict[str, Any]:
+        try:
+            return runtime.remove_custom_repo(f"{owner}/{repo}")
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/board")
     def api_board(refresh: bool = Query(default=False)) -> dict[str, Any]:
@@ -149,14 +222,18 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/api/runs")
-    def api_list_runs(limit: int = Query(default=40, ge=1, le=200)) -> dict[str, Any]:
-        runs = runtime.audit.list_runs(limit=limit)
+    def api_list_runs(
+        limit: int = Query(default=40, ge=1, le=200),
+        scope: str = Query(default="repo"),
+    ) -> dict[str, Any]:
+        target_repo = runtime.config.target_repo if scope == "repo" else None
+        runs = runtime.audit.list_runs(limit=limit, target_repo=target_repo)
         items = []
         for run in runs:
             data = run.model_dump()
             data["has_diff"] = runtime.audit.has_diff_artifact(run.run_id)
             items.append(data)
-        return {"runs": items}
+        return {"runs": items, "scope": scope, "target_repo": runtime.config.target_repo}
 
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str) -> dict[str, Any]:
