@@ -148,6 +148,7 @@ export function DependencyGraphView({
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
     null,
   )
+  const pinchRef = useRef<{ startDist: number; origZoom: number } | null>(null)
 
   const phaseLabels = useMemo(() => {
     const phases = new Set<string>()
@@ -242,6 +243,55 @@ export function DependencyGraphView({
     e.preventDefault()
     const delta = e.deltaY < 0 ? 0.08 : -0.08
     setZoom((z) => Number(Math.max(0.2, Math.min(1.6, z + delta)).toFixed(2)))
+  }
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      dragRef.current = null
+      const dx = e.touches[0].clientX - e.touches[1].clientX
+      const dy = e.touches[0].clientY - e.touches[1].clientY
+      pinchRef.current = {
+        startDist: Math.hypot(dx, dy) || 1,
+        origZoom: zoom,
+      }
+      return
+    }
+    if (e.touches.length === 1) {
+      if ((e.target as HTMLElement).closest('[data-dag-node]')) return
+      const touch = e.touches[0]
+      dragRef.current = {
+        startX: touch.clientX,
+        startY: touch.clientY,
+        origX: pan.x,
+        origY: pan.y,
+      }
+    }
+  }
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2 && pinchRef.current) {
+      const dx = e.touches[0].clientX - e.touches[1].clientX
+      const dy = e.touches[0].clientY - e.touches[1].clientY
+      const dist = Math.hypot(dx, dy)
+      const ratio = dist / pinchRef.current.startDist
+      const nextZoom = Number(
+        Math.max(0.2, Math.min(1.6, pinchRef.current.origZoom * ratio)).toFixed(2),
+      )
+      setZoom(nextZoom)
+      return
+    }
+    if (e.touches.length === 1 && dragRef.current) {
+      const touch = e.touches[0]
+      setPan({
+        x: dragRef.current.origX + (touch.clientX - dragRef.current.startX),
+        y: dragRef.current.origY + (touch.clientY - dragRef.current.startY),
+      })
+    }
+  }
+
+  const handleTouchEnd = () => {
+    dragRef.current = null
+    pinchRef.current = null
   }
 
   const resetView = () => {
@@ -361,6 +411,10 @@ export function DependencyGraphView({
             onMouseUp={handleMouseUp}
             onMouseLeave={handleMouseUp}
             onWheel={handleWheel}
+            onTouchStart={handleTouchStart}
+            onTouchMove={handleTouchMove}
+            onTouchEnd={handleTouchEnd}
+            onTouchCancel={handleTouchEnd}
           >
             <svg
               width="100%"

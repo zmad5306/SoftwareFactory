@@ -6,9 +6,11 @@ import {
   Play,
   Radio,
   RefreshCw,
+  Server,
   Square,
   Sun,
 } from 'lucide-react'
+import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
 import type { OverviewPayload, RuntimeState } from '../types'
 
 interface TopBarProps {
@@ -44,6 +46,7 @@ export function TopBar({
 }: TopBarProps) {
   const isRunning = runtime?.worker_state === 'running'
   const daemonRunning = runtime?.daemon.running ?? false
+  const inAndroidApp = isAndroidApp()
 
   return (
     <header className="topbar">
@@ -163,6 +166,19 @@ export function TopBar({
         >
           {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
         </button>
+
+        {inAndroidApp && (
+          <button
+            id="btn-android-server-settings"
+            type="button"
+            className="btn btn-icon btn-ghost"
+            onClick={openAndroidServerSettings}
+            title="Switch SoftwareFactory server or app settings"
+            aria-label="Server settings"
+          >
+            <Server size={15} />
+          </button>
+        )}
       </div>
     </header>
   )

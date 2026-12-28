@@ -128,6 +128,22 @@ To iterate on the frontend source in `ui/`:
 cd ui && npm install && npm run build
 ```
 
+## Android App (`android/`)
+
+Use the full SoftwareFactory dashboard on Android phones and tablets via the native Kotlin WebView app in [`android/`](./android/README.md):
+
+- **Server Manager & Live Health Check:** Connect to any LAN, Tailscale, emulator (`10.0.2.2:8420`), ADB-forwarded (`127.0.0.1:8420`), or HTTPS `factory ui` instance.
+- **Native Polish:** Edge-to-edge layout synced with Light/Dark themes, touch pan/pinch on the Dependency DAG, gesture-safe pull-to-refresh, smart Back navigation, Chrome Custom Tabs for GitHub PR/issue links, and optional Keep Screen Awake mode.
+- **Automated GitHub Releases:** Pushing changes in `android/` to `main` automatically runs Android unit tests, builds a signed release APK, and publishes it as a GitHub Release via [`.github/workflows/android-release.yml`](./.github/workflows/android-release.yml).
+
+Expose the dashboard on your local network so your Android device can connect:
+
+```bash
+factory ui --host 0.0.0.0 --port 8420
+# or demo mode with zero API keys:
+factory ui --demo --host 0.0.0.0
+```
+
 ## Sandbox End-to-End Verification (No API Key Required)
 
 Run the disposable local git repository harness to watch the full 6-role LangGraph loop—including priority scheduling, dependency blocking, out-of-order detection, self-review rework, and autonomous merge conflict resolution—execute locally:
