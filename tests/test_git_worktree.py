@@ -228,3 +228,60 @@ def test_cleanup_workspace_preserves_local_branch_when_requested(
     runner.cleanup_workspace(resumed)
     assert not runner._branch_exists("refs/heads/factory/issue-12-wip")
 
+
+def test_prune_orphaned_worktrees_preserves_wip_checkpoint_branches_by_default(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _ = disposable_repo
+    workspaces_dir = tmp_path / "workspaces"
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=workspaces_dir,
+        repo_slug="sandbox/calculator",
+    )
+
+    # Create a preserved escalation WIP branch (as node_mark_needs_human does) and remove its worktree.
+    wip_handle = runner.prepare_issue_workspace(
+        issue_number=10,
+        branch_name="factory/issue-10-wip-checkpoint",
+        base_branch="main",
+    )
+    (wip_handle.worktree_path / "wip.py").write_text("WIP = True\n", encoding="utf-8")
+    assert runner.commit_all(wip_handle, "wip: checkpoint before escalation (#10)")
+    wip_handle.preserve_branch = True
+    runner.cleanup_workspace(wip_handle)
+
+    # Also create a normal orphaned branch/worktree (without WIP checkpoint commit).
+    stale_handle = runner.prepare_issue_workspace(
+        issue_number=11,
+        branch_name="factory/issue-11-stale",
+        base_branch="main",
+    )
+    (stale_handle.worktree_path / "junk.bin").write_bytes(b"z" * 2048)
+
+    # Default GC (startup / daemon / `factory cleanup`): removes stale worktree & stale branch,
+    # while keeping the escalation WIP checkpoint branch intact.
+    res = prune_orphaned_worktrees(workspaces_dir)
+    assert not stale_handle.worktree_path.exists()
+    assert "factory/issue-11-stale" in res.deleted_branches
+    assert not runner._branch_exists("refs/heads/factory/issue-11-stale")
+    assert "factory/issue-10-wip-checkpoint" in res.preserved_wip_branches
+    assert runner._branch_exists("refs/heads/factory/issue-10-wip-checkpoint")
+
+    # Resuming via rework still gets the preserved WIP file after a restart/GC sweep.
+    resumed = runner.prepare_issue_workspace(
+        issue_number=10,
+        branch_name="factory/issue-10-wip-checkpoint",
+        base_branch="main",
+        is_rework=True,
+    )
+    assert (resumed.worktree_path / "wip.py").read_text(encoding="utf-8") == "WIP = True\n"
+    resumed.preserve_branch = True
+    runner.cleanup_workspace(resumed)
+
+    # Explicit opt-in (`keep_wip_branches=False` / `--include-wip`) deletes WIP branches too.
+    res_all = prune_orphaned_worktrees(workspaces_dir, keep_wip_branches=False)
+    assert "factory/issue-10-wip-checkpoint" in res_all.deleted_branches
+    assert not runner._branch_exists("refs/heads/factory/issue-10-wip-checkpoint")
+

@@ -17,7 +17,7 @@ from urllib.parse import urlsplit
 
 from software_factory.models import CommandEvidence, MergeConflictFile, MergeConflictInfo
 from software_factory.safety import SafetyViolationError, validate_shell_command
-from software_factory.workspace.base import WorkspaceHandle
+from software_factory.workspace.base import WIP_CHECKPOINT_COMMIT_PREFIX, WorkspaceHandle
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +30,7 @@ class WorktreeCleanupResult:
 
     removed_worktrees: list[str] = field(default_factory=list)
     deleted_branches: list[str] = field(default_factory=list)
+    preserved_wip_branches: list[str] = field(default_factory=list)
     reclaimed_bytes: int = 0
 
     @property
@@ -742,8 +743,15 @@ def _checked_out_branches(repo_dir: Path) -> set[str]:
 def prune_orphaned_worktrees(
     workspaces_dir: Path,
     keep_paths: Collection[Path] | None = None,
+    *,
+    keep_wip_branches: bool = True,
 ) -> WorktreeCleanupResult:
-    """Remove leftover issue/UAT worktrees and stale local `factory/*` branches across all repos."""
+    """Remove leftover issue/UAT worktrees and stale local `factory/*` branches across all repos.
+
+    When `keep_wip_branches` is True (the default), local `factory/*` branches whose HEAD commit
+    is an escalation WIP checkpoint (`wip: checkpoint before escalation ...`) are preserved so
+    UI restarts and periodic daemon GC do not erase recoverable work before a rework launch.
+    """
     result = WorktreeCleanupResult()
     root = workspaces_dir.resolve()
     if not root.is_dir():
@@ -792,15 +800,28 @@ def prune_orphaned_worktrees(
             )
             in_use = _checked_out_branches(base_clone)
             branch_proc = subprocess.run(
-                ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/factory/"],
+                [
+                    "git",
+                    "for-each-ref",
+                    "--format=%(refname:short)\t%(subject)",
+                    "refs/heads/factory/",
+                ],
                 cwd=str(base_clone),
                 capture_output=True,
                 text=True,
                 check=False,
                 timeout=30,
             )
-            for branch in [b.strip() for b in branch_proc.stdout.splitlines() if b.strip()]:
-                if branch in in_use or branch in {"main", "master"}:
+            for raw_line in branch_proc.stdout.splitlines():
+                if not raw_line.strip():
+                    continue
+                branch, _, subject = raw_line.partition("\t")
+                branch = branch.strip()
+                subject = subject.strip()
+                if not branch or branch in in_use or branch in {"main", "master"}:
+                    continue
+                if keep_wip_branches and subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX):
+                    result.preserved_wip_branches.append(branch)
                     continue
                 del_proc = subprocess.run(
                     ["git", "branch", "-D", branch],
@@ -822,11 +843,17 @@ def prune_orphaned_worktrees(
                 timeout=60,
             )
 
-    if result.removed_worktrees or result.deleted_branches:
+    if result.removed_worktrees or result.deleted_branches or result.preserved_wip_branches:
+        wip_note = (
+            f"; preserved {len(result.preserved_wip_branches)} WIP checkpoint branch(es)"
+            if result.preserved_wip_branches
+            else ""
+        )
         logger.info(
-            "Pruned %d orphaned worktree(s) and %d stale local branch(es) (reclaimed %.2f MB)",
+            "Pruned %d orphaned worktree(s) and %d stale local branch(es) (reclaimed %.2f MB)%s",
             len(result.removed_worktrees),
             len(result.deleted_branches),
             result.reclaimed_mb,
+            wip_note,
         )
     return result
