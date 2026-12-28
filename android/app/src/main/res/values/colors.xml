@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sf_canvas">#F5F4EF</color>
+    <color name="sf_surface">#FFFFFF</color>
+    <color name="sf_subtle">#FAF9F6</color>
+    <color name="sf_border">#E5E2D9</color>
+    <color name="sf_text_primary">#15171C</color>
+    <color name="sf_text_secondary">#535966</color>
+    <color name="sf_text_muted">#767D8C</color>
+    <color name="sf_accent">#16181D</color>
+    <color name="sf_on_accent">#FFFFFF</color>
+    <color name="sf_emerald">#0C6B49</color>
+    <color name="sf_emerald_bg">#E7F6EF</color>
+    <color name="sf_crimson">#B42318</color>
+    <color name="sf_crimson_bg">#FEF0EE</color>
+    <color name="sf_cobalt">#1D4ED8</color>
+    <color name="sf_code_bg">#17191F</color>
+    <color name="sf_code_text">#E6E8EE</color>
+</resources>

@@ -1,0 +1,12 @@
+# Android build outputs & local overrides
+.gradle/
+.kotlin/
+local.properties
+app/build/
+build/
+dist/
+*.iml
+*.keystore
+*.jks
+captures/
+.cxx/

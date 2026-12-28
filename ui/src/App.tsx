@@ -6,6 +6,11 @@ import {
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useState } from 'react'
+import {
+  notifyAndroidBridgeReady,
+  notifyAndroidTheme,
+  setAndroidSwipeRefreshEnabled,
+} from './androidBridge'
 import { api, subscribeEvents } from './api'
 import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
@@ -52,7 +57,37 @@ export function App() {
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
     window.localStorage.setItem('sf-theme', theme)
+    notifyAndroidTheme(theme)
   }, [theme])
+
+  useEffect(() => {
+    notifyAndroidBridgeReady()
+  }, [])
+
+  useEffect(() => {
+    setAndroidSwipeRefreshEnabled(view !== 'dag' && selectedIssue === null && !repoModalOpen)
+  }, [view, selectedIssue, repoModalOpen])
+
+  useEffect(() => {
+    window.__sfHandleBack = () => {
+      if (repoModalOpen) {
+        setRepoModalOpen(false)
+        return true
+      }
+      if (selectedIssue !== null) {
+        setSelectedIssue(null)
+        return true
+      }
+      if (view !== 'board') {
+        setView('board')
+        return true
+      }
+      return false
+    }
+    return () => {
+      delete window.__sfHandleBack
+    }
+  }, [repoModalOpen, selectedIssue, view])
 
   const loadBoardAndRuns = useCallback(
     async (forceRefresh = false, scopeOverride?: 'repo' | 'all') => {
