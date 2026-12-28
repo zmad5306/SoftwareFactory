@@ -23,6 +23,7 @@ class QueueSnapshot(BaseModel):
     in_progress: list[int] = Field(default_factory=list)
     ready_for_merge: list[int] = Field(default_factory=list)
     blocked: list[int] = Field(default_factory=list)
+    needs_rescope: list[int] = Field(default_factory=list)
     needs_human: list[int] = Field(default_factory=list)
 
     @property
@@ -72,6 +73,9 @@ def build_queue_snapshot(
         if issue.has_label(StatusLabel.BLOCKED.value):
             snapshot.blocked.append(issue.number)
             continue
+        if issue.has_label(StatusLabel.NEEDS_RESCOPE.value):
+            snapshot.needs_rescope.append(issue.number)
+            continue
         if issue.has_label(StatusLabel.NEEDS_HUMAN.value):
             snapshot.needs_human.append(issue.number)
             continue
@@ -109,6 +113,7 @@ def build_queue_snapshot(
     snapshot.in_progress.sort()
     snapshot.ready_for_merge.sort()
     snapshot.blocked.sort()
+    snapshot.needs_rescope.sort()
     snapshot.needs_human.sort()
     return snapshot
 

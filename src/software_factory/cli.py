@@ -287,6 +287,111 @@ def cmd_uat(
     )
 
 
+@app.command("rescope")
+def cmd_rescope(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None,
+        typer.Option(
+            "--issue",
+            "-i",
+            help="Rescope a specific issue number (defaults to first status:needs-rescope issue)",
+        ),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Rescope provider (e.g. antigravity, command, mock)"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Rescope model override (e.g. neon, gemini-4-neon)"),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="Rescope effort override (low, medium, high, xhigh, max)"),
+    ] = None,
+    skill: Annotated[
+        str | None,
+        typer.Option("--skill", "-s", help="Issue planner skill name or relative SKILL.md path"),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Post proposed decomposition as a comment without creating child issues"),
+    ] = False,
+    apply: Annotated[
+        bool,
+        typer.Option("--apply", help="Force auto-creating child issues and re-wiring depends_on"),
+    ] = False,
+    list_providers: Annotated[
+        bool,
+        typer.Option("--list-providers", help="List registered rescope providers and exit"),
+    ] = False,
+    keep_worktree: Annotated[
+        bool, typer.Option("--keep-worktree", help="Preserve git worktree after rescope run")
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Decompose an oversized GitHub issue into atomic, SoftwareFactory-ready child stories."""
+    from software_factory.rescope import create_default_rescope_registry
+
+    if list_providers:
+        reg = create_default_rescope_registry()
+        table = Table(title="Registered Issue Rescope Providers")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Default Model")
+        table.add_column("Default Effort")
+        table.add_column("Availability")
+        for name in reg.list_providers():
+            inst = reg.create(name)
+            ok, detail = inst.is_available()
+            status_str = (
+                f"[green]available[/green] ({detail})"
+                if ok
+                else f"[yellow]unavailable[/yellow] ({detail})"
+            )
+            table.add_row(name, inst.default_model, inst.default_effort, status_str)
+        console.print(table)
+        return
+
+    if dry_run and apply:
+        console.print("[red]Error:[/red] Pass only one of --dry-run or --apply.")
+        raise typer.Exit(code=2)
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
+    auto_apply_override: bool | None = None
+    if dry_run:
+        auto_apply_override = False
+    elif apply:
+        auto_apply_override = True
+
+    summary: RunSummary | None
+    if issue is not None:
+        summary = orchestrator.run_rescope(
+            issue,
+            provider=provider,
+            model=model,
+            effort=effort,
+            skill=skill,
+            auto_apply=auto_apply_override,
+        )
+    else:
+        summary = orchestrator.run_next_rescope(
+            provider=provider,
+            model=model,
+            effort=effort,
+            skill=skill,
+            auto_apply=auto_apply_override,
+        )
+        if summary is None:
+            console.print("[yellow]No status:needs-rescope issues found.[/yellow]")
+            return
+    _print_run_summary(summary)
+
+
 @app.command("daemon")
 def cmd_daemon(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(

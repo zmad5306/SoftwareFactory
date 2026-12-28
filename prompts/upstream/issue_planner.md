@@ -15,12 +15,14 @@ Decompose the requested product/feature into:
 2. A sequence of small, independently testable GitHub Issues ordered from foundational prerequisites to higher-level features.
 
 ### Rules for Every GitHub Issue
-- **Small & atomic:** Each issue should touch a focused set of files and be verifiable in a single Pull Request.
+- **Small, single-responsibility & atomic (passes SoftwareFactory Scope Check):** Target **1 cohesive capability**, **~150–400 LOC**, **2–5 focused files**, and **2–5 concrete Acceptance Criteria** verifiable in a single Pull Request.
+- **No bundled multi-subsystem `&` stories:** Never combine unrelated subsystems, multiple cloud/storage drivers, backend + full frontend CRUD, or raw `unsafe` OS FFI + an OS/Valgrind test harness in one issue—split them into sequential dependent stories (`A → B → C`).
 - **Explicit priority label:** Assign exactly one of `priority:P0` (critical/foundation), `priority:P1` (high), `priority:P2` (normal), or `priority:P3` (low).
 - **Explicit queue label:** Add `status:ready` to every issue ready for factory pickup.
 - **Explicit dependencies:** Use a `<!-- factory-meta ... -->` block at the top of the issue body listing all prerequisite issue numbers (`depends_on: [#1, #2]`). Never create circular dependencies.
 - **Optional External UAT overrides:** For high-risk or specialized issues, optionally include a `uat:` block (`provider`, `model`, `effort`, `skill`) in `<!-- factory-meta ... -->` (omit to use SoftwareFactory's smart default: Antigravity Gemini Neon at `high` effort).
-- **Verifiable Acceptance Criteria:** Every criterion under `## Acceptance Criteria` must be concrete, observable, and directly testable by automated tests or diff inspection.
+- **Verifiable Acceptance Criteria:** Every criterion under `## Acceptance Criteria` must be concrete, observable, and directly testable by automated tests or an explicit command/script.
+- **Skill reference:** See `.agents/skills/factory-issue-planner/SKILL.md` for full sizing heuristics and anti-pattern split examples.
 
 ### Required GitHub Issue Body Format
 <!-- factory-meta

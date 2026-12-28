@@ -21,6 +21,7 @@ class StatusLabel(StrEnum):
     READY_FOR_MERGE = "status:ready-for-merge"
     CHANGES_REQUESTED = "status:changes-requested"
     BLOCKED = "status:blocked"
+    NEEDS_RESCOPE = "status:needs-rescope"
     NEEDS_HUMAN = "status:needs-human"
     DONE = "status:done"
 
@@ -89,6 +90,7 @@ class RoleName(StrEnum):
     UX_UI_REVIEW = "ux_ui_review"
     ACCEPT = "accept"
     MERGE = "merge"
+    RESCOPER = "rescoper"
 
     # Legacy enum aliases pointing to canonical phase keys.
     PRODUCT_OWNER = "spec"
@@ -254,12 +256,14 @@ class TokenUsage(BaseModel):
 class ProductOwnerOutput(BaseModel):
     """Structured handoff produced by the Product Owner role."""
 
-    decision: Literal["proceed", "blocked"] = "proceed"
+    decision: Literal["proceed", "blocked", "needs_rescope"] = "proceed"
     summary: str = ""
     acceptance_criteria: list[str] = Field(default_factory=list)
     out_of_scope: list[str] = Field(default_factory=list)
     blocked_reason: str = ""
     missing_prerequisites: list[str] = Field(default_factory=list)
+    scope_issues: list[str] = Field(default_factory=list)
+    suggested_splits: list[str] = Field(default_factory=list)
 
 
 class ArchitectOutput(BaseModel):

@@ -40,6 +40,10 @@ FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
     StatusLabel.READY_FOR_MERGE.value: ("5319e7", "PR open and ready for final review & merge"),
     StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Merge gate or human review requested rework"),
     StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
+    StatusLabel.NEEDS_RESCOPE.value: (
+        "e07a5f",
+        "Oversized or poorly scoped issue; needs decomposition into atomic stories",
+    ),
     StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
     StatusLabel.DONE.value: ("1f883d", "Accepted and merged"),
     Priority.P0.label: ("b60205", "Critical priority"),
@@ -63,6 +67,25 @@ class GitHubControlPlane(Protocol):
     def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None: ...
 
     def upsert_status_comment(self, issue_number: int, body: str) -> int: ...
+
+    def add_issue_comment(self, issue_number: int, body: str) -> IssueComment: ...
+
+    def create_issue(
+        self,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+    ) -> GitHubIssue: ...
+
+    def update_issue(
+        self,
+        issue_number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        labels: list[str] | None = None,
+    ) -> GitHubIssue: ...
 
     def add_pr_comment(self, pr_number: int, body: str) -> IssueComment: ...
 
@@ -308,6 +331,82 @@ class RestGitHubClient:
         )
         return int(created["id"])
 
+    def add_issue_comment(self, issue_number: int, body: str) -> IssueComment:
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/issues/{issue_number}/comments",
+            json={"body": body},
+        )
+        return IssueComment(
+            id=int(created["id"]),
+            author=(created.get("user") or {}).get("login", ""),
+            body=created.get("body") or body,
+            created_at=created.get("created_at") or "",
+        )
+
+    def create_issue(
+        self,
+        title: str,
+        body: str = "",
+        labels: list[str] | None = None,
+    ) -> GitHubIssue:
+        payload: dict[str, Any] = {"title": title, "body": body}
+        if labels:
+            payload["labels"] = list(labels)
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/issues",
+            json=payload,
+        )
+        return GitHubIssue(
+            number=int(created["number"]),
+            title=created.get("title") or title,
+            body=created.get("body") or body,
+            state="closed" if created.get("state") == "closed" else "open",
+            labels=[
+                lbl["name"]
+                for lbl in created.get("labels", [])
+                if isinstance(lbl, dict) and lbl.get("name")
+            ],
+            html_url=created.get("html_url") or "",
+        )
+
+    def update_issue(
+        self,
+        issue_number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        labels: list[str] | None = None,
+    ) -> GitHubIssue:
+        payload: dict[str, Any] = {}
+        if title is not None:
+            payload["title"] = title
+        if body is not None:
+            payload["body"] = body
+        if state is not None:
+            payload["state"] = state
+        if labels is not None:
+            payload["labels"] = list(labels)
+        updated = self._request(
+            "PATCH",
+            f"/repos/{self.repo}/issues/{issue_number}",
+            json=payload,
+        )
+        return GitHubIssue(
+            number=int(updated["number"]),
+            title=updated.get("title") or "",
+            body=updated.get("body") or "",
+            state="closed" if updated.get("state") == "closed" else "open",
+            labels=[
+                lbl["name"]
+                for lbl in updated.get("labels", [])
+                if isinstance(lbl, dict) and lbl.get("name")
+            ],
+            html_url=updated.get("html_url") or "",
+        )
+
     def open_or_update_pr(
         self,
         head_branch: str,
@@ -451,6 +550,26 @@ class InMemoryGitHubControlPlane:
 
     def close_issue(self, issue_number: int) -> None:
         self._issues[issue_number].state = "closed"
+
+    def update_issue(
+        self,
+        issue_number: int,
+        *,
+        title: str | None = None,
+        body: str | None = None,
+        state: str | None = None,
+        labels: list[str] | None = None,
+    ) -> GitHubIssue:
+        issue = self._issues[issue_number]
+        if title is not None:
+            issue.title = title
+        if body is not None:
+            issue.body = body
+        if state is not None:
+            issue.state = "closed" if state == "closed" else "open"
+        if labels is not None:
+            issue.labels = list(labels)
+        return issue.model_copy(deep=True)
 
     def add_issue_comment(
         self,

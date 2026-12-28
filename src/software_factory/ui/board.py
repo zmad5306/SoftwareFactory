@@ -149,7 +149,7 @@ def build_board_payload(
             bucket = "in_progress"
         elif issue.number in snapshot.ready_for_merge:
             bucket = "ready_for_merge"
-        elif issue.number in snapshot.blocked:
+        elif issue.number in snapshot.blocked or issue.number in snapshot.needs_rescope:
             bucket = "blocked"
         elif issue.number in snapshot.needs_human:
             bucket = "needs_human"

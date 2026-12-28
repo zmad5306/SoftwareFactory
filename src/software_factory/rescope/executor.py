@@ -1,0 +1,695 @@
+"""End-to-end orchestrator for automated issue rescoping, child creation, and DAG re-wiring."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable
+from pathlib import Path
+from typing import Any
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.github_client import GitHubControlPlane
+from software_factory.issue_parser import parse_issue_metadata
+from software_factory.models import (
+    GitHubIssue,
+    ParsedIssueMetadata,
+    Priority,
+    RoleName,
+    StatusLabel,
+)
+from software_factory.rescope.base import RescopeProvider, RescopeProviderRegistry
+from software_factory.rescope.models import (
+    RESCOPE_COMMENT_MARKER,
+    RescopedChildIssue,
+    RescopeExecutionOutcome,
+    RescopePlan,
+    RescopeProviderError,
+    RescopeRequest,
+    RescopeRunResult,
+    ResolvedRescopeSettings,
+    ResolvedRescopeSkill,
+)
+
+logger = logging.getLogger(__name__)
+
+DEFAULT_ISSUE_PLANNER_SKILL_PATHS = (
+    Path(".agents/skills/factory-issue-planner/SKILL.md"),
+    Path(".agents/skills/issue-planner/SKILL.md"),
+)
+
+_FACTORY_META_BLOCK_RE = re.compile(
+    r"(<!--\s*factory-meta\s*\n)(.*?)(\n?\s*-->)",
+    re.DOTALL | re.IGNORECASE,
+)
+_DEPENDS_LINE_RE = re.compile(
+    r"(?im)^([\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*)(.+)$"
+)
+
+
+def discover_issue_planner_skill(
+    worktree_path: Path,
+    configured_skill: str | None = None,
+) -> ResolvedRescopeSkill | None:
+    """Locate an issue-planner SKILL.md inside the target repo (or SoftwareFactory fallback)."""
+    candidates: list[tuple[Path, str]] = []
+    if configured_skill and configured_skill.strip():
+        raw = Path(configured_skill.strip())
+        if raw.is_absolute():
+            candidates.append((raw, "config"))
+        else:
+            candidates.append((worktree_path / raw, "config"))
+            candidates.append((worktree_path / ".agents/skills" / raw / "SKILL.md", "config"))
+
+    for rel in DEFAULT_ISSUE_PLANNER_SKILL_PATHS:
+        candidates.append((worktree_path / rel, "repo_convention"))
+
+    # Also check SoftwareFactory's bundled template skill if target repo hasn't added one yet.
+    bundled_root = Path(__file__).resolve().parents[3]
+    for rel in DEFAULT_ISSUE_PLANNER_SKILL_PATHS:
+        candidates.append((bundled_root / rel, "bundled_template"))
+
+    for path, source in candidates:
+        if path.is_file():
+            try:
+                content = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            name = path.parent.name if path.name.upper() == "SKILL.MD" else path.stem
+            return ResolvedRescopeSkill(
+                name=name,
+                source=source,
+                path=str(path),
+                instructions=content,
+            )
+    return None
+
+
+def resolve_rescope_settings(
+    config: FactoryConfig,
+    worktree_path: Path,
+    *,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+    cli_skill: str | None = None,
+    cli_auto_apply: bool | None = None,
+) -> ResolvedRescopeSettings:
+    """Resolve effective rescoper settings from config + CLI overrides."""
+    rc = config.rescope
+    provider = (cli_provider or rc.provider or "antigravity").strip().lower()
+    model = (cli_model or rc.model).strip()
+    effort = (cli_effort or rc.effort).strip().lower()
+    skill = discover_issue_planner_skill(worktree_path, configured_skill=cli_skill or rc.skill)
+    auto_apply = rc.auto_apply if cli_auto_apply is None else cli_auto_apply
+    return ResolvedRescopeSettings(
+        provider=provider,
+        model=model,
+        effort=effort,
+        skill=skill,
+        auto_apply=auto_apply,
+        timeout_seconds=rc.timeout_seconds,
+        max_child_issues=rc.max_child_issues,
+        on_provider_error=rc.on_provider_error,
+        provider_options=rc.provider_options(provider),
+    )
+
+
+def _toposort_children(children: list[RescopedChildIssue]) -> list[RescopedChildIssue]:
+    """Topologically sort child issues by `depends_on_keys` and reject cyclic/unknown keys."""
+    by_key: dict[str, RescopedChildIssue] = {}
+    for child in children:
+        key = child.key.strip()
+        if not key:
+            raise RescopeProviderError("Every rescoped child issue must have a non-empty `key`.")
+        if key in by_key:
+            raise RescopeProviderError(f"Duplicate child issue key '{key}' in RescopePlan.")
+        by_key[key] = child
+
+    in_degree: dict[str, int] = {k: 0 for k in by_key}
+    dependents: dict[str, list[str]] = {k: [] for k in by_key}
+    for key, child in by_key.items():
+        seen_deps: set[str] = set()
+        for dep_key in child.depends_on_keys:
+            dep_clean = dep_key.strip()
+            if not dep_clean or dep_clean in seen_deps:
+                continue
+            if dep_clean not in by_key:
+                raise RescopeProviderError(
+                    f"Child issue '{key}' references unknown depends_on_key '{dep_clean}'."
+                )
+            if dep_clean == key:
+                raise RescopeProviderError(f"Child issue '{key}' cannot depend on itself.")
+            seen_deps.add(dep_clean)
+            in_degree[key] += 1
+            dependents[dep_clean].append(key)
+
+    # Preserve input order as tie-breaker for deterministic creation order.
+    order_index = {child.key.strip(): idx for idx, child in enumerate(children)}
+    ready = sorted([k for k, deg in in_degree.items() if deg == 0], key=lambda k: order_index[k])
+    ordered: list[RescopedChildIssue] = []
+
+    while ready:
+        current = ready.pop(0)
+        ordered.append(by_key[current])
+        for nxt in dependents[current]:
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                ready.append(nxt)
+                ready.sort(key=lambda k: order_index[k])
+
+    if len(ordered) != len(children):
+        raise RescopeProviderError("Circular dependency detected among rescoped child issues.")
+    return ordered
+
+
+def _compute_terminal_keys(plan: RescopePlan, ordered: list[RescopedChildIssue]) -> list[str]:
+    """Return child keys that downstream dependents of the parent should now depend on."""
+    valid_keys = {c.key.strip() for c in ordered}
+    explicit = [k.strip() for k in plan.terminal_keys if k.strip() in valid_keys]
+    if explicit:
+        return list(dict.fromkeys(explicit))
+
+    # Default: all leaf/sink nodes that no other sibling child depends on.
+    depended_on: set[str] = set()
+    for child in ordered:
+        for dep in child.depends_on_keys:
+            depended_on.add(dep.strip())
+    leaves = [c.key.strip() for c in ordered if c.key.strip() not in depended_on]
+    return leaves or [ordered[-1].key.strip()]
+
+
+def rewrite_issue_depends_on(
+    body: str,
+    old_issue: int,
+    replacement_issues: list[int],
+) -> str:
+    """Replace `#old_issue` with `#r1, #r2, ...` inside `depends_on` metadata and text lines."""
+    if not replacement_issues:
+        return body
+
+    repl_refs = [f"#{n}" for n in dict.fromkeys(replacement_issues)]
+    token_re = re.compile(rf"(?<!\d)#{old_issue}\b")
+    bare_re = re.compile(rf"(?<!\d){old_issue}\b")
+
+    def _replace_list_segment(seg: str) -> str:
+        # Preserve existing `#N` tokens while expanding `#old_issue` and deduplicating.
+        if token_re.search(seg):
+            updated = token_re.sub(", ".join(repl_refs), seg)
+        else:
+            updated = bare_re.sub(", ".join(repl_refs), seg)
+        # Deduplicate `#N` references in the segment while preserving order.
+        seen: set[str] = set()
+
+        def _dedup(m: re.Match[str]) -> str:
+            tok = m.group(0)
+            if tok in seen:
+                return ""
+            seen.add(tok)
+            return tok
+
+        updated = re.sub(r"#\d+", _dedup, updated)
+        updated = re.sub(r",\s*,+", ", ", updated)
+        updated = re.sub(r"\[\s*,\s*", "[", updated)
+        updated = re.sub(r",\s*\]", "]", updated)
+        return updated.strip(" ,")
+
+    def _rewrite_meta(match: re.Match[str]) -> str:
+        prefix, inner, suffix = match.group(1), match.group(2), match.group(3)
+        new_lines: list[str] = []
+        for line in inner.splitlines():
+            if re.match(r"^\s*(?:depends_on|blocked_by)\s*:", line, re.IGNORECASE):
+                key_part, sep, val_part = line.partition(":")
+                if token_re.search(val_part) or bare_re.search(val_part):
+                    new_val = _replace_list_segment(val_part)
+                    line = f"{key_part}{sep} {new_val}"
+            new_lines.append(line)
+        return prefix + "\n".join(new_lines) + suffix
+
+    updated_body = _FACTORY_META_BLOCK_RE.sub(_rewrite_meta, body)
+
+    def _rewrite_dep_line(match: re.Match[str]) -> str:
+        prefix, val_part = match.group(1), match.group(2)
+        if not token_re.search(val_part):
+            return match.group(0)
+        return f"{prefix}{_replace_list_segment(val_part)}"
+
+    updated_body = _DEPENDS_LINE_RE.sub(_rewrite_dep_line, updated_body)
+    return updated_body
+
+
+def _inherited_labels(parent: GitHubIssue, child: RescopedChildIssue) -> list[str]:
+    """Compute labels for a created child issue: preserve non-status labels + apply priority + status:ready."""
+    status_vals = StatusLabel.all_values()
+    result: list[str] = []
+    seen_lower: set[str] = set()
+
+    def _add(lbl: str) -> None:
+        clean = lbl.strip()
+        if not clean or clean.lower() in seen_lower:
+            return
+        seen_lower.add(clean.lower())
+        result.append(clean)
+
+    for lbl in parent.labels:
+        low = lbl.lower()
+        if low in status_vals or low == "epic":
+            continue
+        if child.priority is not None and Priority.from_label(lbl) is not None:
+            continue
+        _add(lbl)
+
+    if child.priority is not None:
+        _add(f"priority:{child.priority}")
+    for lbl in child.extra_labels:
+        if lbl.lower() not in status_vals:
+            _add(lbl)
+
+    _add(StatusLabel.READY.value)
+    return result
+
+
+def render_child_issue_body(
+    parent: GitHubIssue,
+    child: RescopedChildIssue,
+    resolved_deps: list[int],
+) -> str:
+    """Render a SoftwareFactory-ready GitHub issue body for a rescoped child story."""
+    deps_yaml = "[" + ", ".join(f"#{n}" for n in resolved_deps) + "]"
+    lines: list[str] = [
+        "<!-- factory-meta",
+        f"depends_on: {deps_yaml}",
+        f"split_from: #{parent.number}",
+        "-->",
+        "",
+        f"> Split from #{parent.number} (`{parent.title}`)",
+        "",
+        "## Summary",
+        child.summary.strip() or child.title,
+        "",
+        "## Acceptance Criteria",
+    ]
+    if child.acceptance_criteria:
+        lines.extend(f"- [ ] {ac}" for ac in child.acceptance_criteria)
+    else:
+        lines.append("- [ ] Implementation satisfies the story summary with automated tests.")
+
+    if child.technical_notes:
+        lines.extend(["", "## Technical Notes"])
+        lines.extend(f"- {note}" for note in child.technical_notes)
+
+    if child.out_of_scope:
+        lines.extend(["", "## Out of Scope"])
+        lines.extend(f"- {item}" for item in child.out_of_scope)
+
+    return "\n".join(lines).strip() + "\n"
+
+
+def render_rescope_comment(
+    *,
+    parent: GitHubIssue,
+    result: RescopeRunResult,
+    applied: bool,
+    created_issues: list[GitHubIssue],
+    rewired_dependents: list[int],
+    scope_issues: list[str],
+) -> str:
+    """Build a structured GitHub comment documenting a rescope decomposition or dry-run proposal."""
+    plan = result.plan
+    heading = (
+        "### SoftwareFactory Automated Rescope — Applied"
+        if applied
+        else "### SoftwareFactory Automated Rescope — Proposed Split (Dry Run)"
+    )
+    lines = [
+        RESCOPE_COMMENT_MARKER,
+        heading,
+        f"- **Provider:** `{result.provider}` (`{result.model}`, effort=`{result.effort}`)",
+        f"- **Decision:** `{plan.decision}` (confidence: `{plan.confidence}`)",
+    ]
+    if result.skill_used:
+        lines.append(f"- **Skill:** `{result.skill_used}`")
+    if scope_issues:
+        lines.append("")
+        lines.append("**Scope Check Findings:**")
+        lines.extend(f"- {item}" for item in scope_issues)
+    if plan.rationale:
+        lines.append("")
+        lines.append(f"**Rationale:** {plan.rationale}")
+
+    if applied and created_issues:
+        lines.append("")
+        lines.append("**Created Atomic Child Issues:**")
+        for issue in created_issues:
+            ref = f"#{issue.number}"
+            if issue.html_url:
+                ref = f"[#{issue.number}]({issue.html_url})"
+            lines.append(f"- {ref} — {issue.title}")
+        if rewired_dependents:
+            rewired_str = ", ".join(f"#{n}" for n in rewired_dependents)
+            lines.append("")
+            lines.append(
+                f"**Re-wired Downstream Dependencies:** Updated `depends_on` references in {rewired_str}."
+            )
+    elif not applied and plan.children:
+        lines.append("")
+        lines.append("**Proposed Child Issues (not yet created; `rescope.auto_apply: false`):**")
+        for child in plan.children:
+            deps = ", ".join(child.depends_on_keys) if child.depends_on_keys else "none"
+            lines.append(f"- **`[{child.key}]` {child.title}** _(depends on: {deps})_")
+            if child.summary:
+                lines.append(f"  - {child.summary}")
+
+    return "\n".join(lines)
+
+
+def build_rescope_prompt(
+    *,
+    repo_name: str,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    scope_issues: list[str],
+    suggested_splits: list[str],
+    open_issues: list[GitHubIssue],
+    skill: ResolvedRescopeSkill | None,
+) -> str:
+    """Build the headless prompt sent to the RescopeProvider."""
+    lines = [
+        f"# SoftwareFactory Automated Issue Rescoping — {repo_name} #{issue.number}",
+        "",
+        "You are decomposing an oversized or multi-concern GitHub issue into small, atomic, "
+        "independently testable child stories suitable for a local-model 6-role autonomous engineering pipeline.",
+        "",
+        "## Hard Rules",
+        "- Do NOT run `gh issue create`, `gh issue edit`, `git push`, or mutate GitHub directly — "
+        "SoftwareFactory deterministically creates the child issues and re-wires `depends_on` from your JSON output.",
+        "- Do NOT modify any files in the repository worktree.",
+        "- Target 1 cohesive capability per child story (~150-400 LOC, 2-5 files, 2-5 concrete Acceptance Criteria).",
+        "- Never bundle multiple unrelated subsystems, drivers, or an OS/Valgrind test harness with raw FFI in one child.",
+        "- Ensure `depends_on_keys` forms a valid acyclic DAG (no cycles).",
+        "",
+    ]
+
+    if skill and skill.instructions:
+        lines.extend(
+            [
+                f"## Issue Planner Skill (`{skill.name}`)",
+                skill.instructions[:12000],
+                "",
+            ]
+        )
+
+    lines.extend(
+        [
+            f"## Oversized Issue #{issue.number}: {issue.title}",
+            f"- **Labels:** {', '.join(issue.labels) or '(none)'}",
+            f"- **Current `depends_on`:** {metadata.depends_on}",
+            "",
+            "### Body",
+            issue.body or "(empty)",
+            "",
+        ]
+    )
+
+    if scope_issues:
+        lines.append("## Product Owner Scope Check Findings")
+        lines.extend(f"- {item}" for item in scope_issues)
+        lines.append("")
+
+    if suggested_splits:
+        lines.append("## Product Owner Suggested Splits (Hint)")
+        lines.extend(f"- {item}" for item in suggested_splits)
+        lines.append("")
+
+    downstream = [
+        other
+        for other in open_issues
+        if other.number != issue.number and issue.number in parse_issue_metadata(other).depends_on
+    ]
+    if downstream:
+        lines.append("## Downstream Issues Currently Depending on This Issue")
+        lines.extend(f"- #{d.number}: {d.title}" for d in downstream[:20])
+        lines.append("")
+
+    lines.extend(
+        [
+            "## Required Output",
+            "Inspect the repository if helpful (read-only), then respond ONLY with valid JSON "
+            "matching the RescopePlan schema (`decision`, `rationale`, `children`, `terminal_keys`, `confidence`).",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def execute_rescope(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig | None,
+    github: GitHubControlPlane,
+    worktree_path: Path,
+    audit: AuditStore,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    run_id: str,
+    iteration: int,
+    scope_issues: list[str] | None = None,
+    suggested_splits: list[str] | None = None,
+    registry: RescopeProviderRegistry | None = None,
+    provider_override: RescopeProvider | None = None,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+    cli_skill: str | None = None,
+    cli_auto_apply: bool | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> RescopeExecutionOutcome:
+    """Run an extensible rescope provider and apply (or propose) the split on GitHub."""
+    del target_config
+    from software_factory.rescope import create_default_rescope_registry
+
+    settings = resolve_rescope_settings(
+        config,
+        worktree_path,
+        cli_provider=cli_provider,
+        cli_model=cli_model,
+        cli_effort=cli_effort,
+        cli_skill=cli_skill,
+        cli_auto_apply=cli_auto_apply,
+    )
+
+    if provider_override is not None:
+        provider = provider_override
+    else:
+        reg = registry or create_default_rescope_registry()
+        try:
+            provider = reg.create(settings.provider, settings.provider_options)
+        except RescopeProviderError as exc:
+            return _handle_provider_failure(
+                github=github,
+                issue=issue,
+                settings=settings,
+                error_msg=str(exc),
+            )
+
+    available, avail_detail = provider.is_available()
+    if not available:
+        return _handle_provider_failure(
+            github=github,
+            issue=issue,
+            settings=settings,
+            error_msg=avail_detail,
+        )
+
+    open_issues = github.list_issues(state="open")
+    prompt = build_rescope_prompt(
+        repo_name=config.target_repo,
+        issue=issue,
+        metadata=metadata,
+        scope_issues=list(scope_issues or []),
+        suggested_splits=list(suggested_splits or []),
+        open_issues=open_issues,
+        skill=settings.skill,
+    )
+    request = RescopeRequest(
+        repo_name=config.target_repo,
+        worktree_path=worktree_path,
+        issue=issue,
+        metadata=metadata,
+        scope_issues=list(scope_issues or []),
+        suggested_splits=list(suggested_splits or []),
+        prompt=prompt,
+        settings=settings,
+    )
+
+    try:
+        result = provider.run_rescope(request, on_event=on_event)
+        plan = result.plan
+        if plan.decision == "split":
+            if len(plan.children) < 2:
+                raise RescopeProviderError(
+                    f"RescopePlan decision='split' must produce at least 2 child issues (got {len(plan.children)})."
+                )
+            if settings.max_child_issues > 0 and len(plan.children) > settings.max_child_issues:
+                raise RescopeProviderError(
+                    f"RescopePlan produced {len(plan.children)} child issues, exceeding "
+                    f"max_child_issues={settings.max_child_issues}."
+                )
+            ordered_children = _toposort_children(plan.children)
+        else:
+            ordered_children = []
+    except Exception as exc:  # noqa: BLE001
+        return _handle_provider_failure(
+            github=github,
+            issue=issue,
+            settings=settings,
+            error_msg=f"Rescope provider '{provider.name}' failed: {exc}",
+        )
+
+    audit.record_role_event(
+        run_id=run_id,
+        role=RoleName.RESCOPER,
+        model=f"{result.provider}/{result.model} ({result.effort})",
+        iteration=iteration,
+        decision=plan.decision,
+        usage=result.usage,
+        transcript=[{"role": "assistant", "content": result.raw_stdout[:20000]}],
+        structured_output=plan.model_dump(),
+    )
+
+    if plan.decision == "keep_as_is":
+        github.add_issue_comment(
+            issue.number,
+            render_rescope_comment(
+                parent=issue,
+                result=result,
+                applied=False,
+                created_issues=[],
+                rewired_dependents=[],
+                scope_issues=list(scope_issues or []),
+            ),
+        )
+        github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+        return RescopeExecutionOutcome(
+            executed=True,
+            decision="keep_as_is",
+            final_status=StatusLabel.NEEDS_HUMAN,
+            reason=f"Rescoper declined to split #{issue.number}: {plan.rationale}",
+            result=result,
+            settings=settings,
+        )
+
+    if not settings.auto_apply:
+        github.add_issue_comment(
+            issue.number,
+            render_rescope_comment(
+                parent=issue,
+                result=result,
+                applied=False,
+                created_issues=[],
+                rewired_dependents=[],
+                scope_issues=list(scope_issues or []),
+            ),
+        )
+        github.set_status_label(issue.number, StatusLabel.NEEDS_RESCOPE)
+        return RescopeExecutionOutcome(
+            executed=True,
+            decision="split_proposed",
+            final_status=StatusLabel.NEEDS_RESCOPE,
+            reason=(
+                f"Proposed {len(ordered_children)} atomic child issues for #{issue.number} "
+                "(dry-run; set rescope.auto_apply=true or pass --apply to create)."
+            ),
+            result=result,
+            settings=settings,
+        )
+
+    # auto_apply=True: create child issues in topological order, re-wire dependents, close parent.
+    key_to_number: dict[str, int] = {}
+    created_issues: list[GitHubIssue] = []
+
+    for child in ordered_children:
+        resolved_deps: list[int] = []
+        # Root children (no sibling depends_on_keys) inherit the parent's prerequisites.
+        if not child.depends_on_keys:
+            resolved_deps.extend(metadata.depends_on)
+        for dep_key in child.depends_on_keys:
+            resolved_deps.append(key_to_number[dep_key.strip()])
+        resolved_deps.extend(child.depends_on_issues)
+        resolved_deps = list(dict.fromkeys(d for d in resolved_deps if d != issue.number))
+
+        child_body = render_child_issue_body(issue, child, resolved_deps)
+        child_labels = _inherited_labels(issue, child)
+        created = github.create_issue(
+            title=child.title,
+            body=child_body,
+            labels=child_labels,
+        )
+        key_to_number[child.key.strip()] = created.number
+        created_issues.append(created)
+
+    terminal_keys = _compute_terminal_keys(plan, ordered_children)
+    terminal_numbers = [key_to_number[k] for k in terminal_keys if k in key_to_number]
+
+    rewired_dependents: list[int] = []
+    for other in open_issues:
+        if other.number == issue.number:
+            continue
+        other_meta = parse_issue_metadata(other)
+        if issue.number not in other_meta.depends_on:
+            continue
+        new_body = rewrite_issue_depends_on(other.body, issue.number, terminal_numbers)
+        if new_body != other.body:
+            github.update_issue(other.number, body=new_body)
+            rewired_dependents.append(other.number)
+
+    github.add_issue_comment(
+        issue.number,
+        render_rescope_comment(
+            parent=issue,
+            result=result,
+            applied=True,
+            created_issues=created_issues,
+            rewired_dependents=rewired_dependents,
+            scope_issues=list(scope_issues or []),
+        ),
+    )
+    github.set_status_label(issue.number, StatusLabel.DONE)
+    github.update_issue(issue.number, state="closed")
+
+    child_refs = ", ".join(f"#{c.number}" for c in created_issues)
+    return RescopeExecutionOutcome(
+        executed=True,
+        decision="split_applied",
+        final_status=StatusLabel.DONE,
+        reason=(
+            f"Rescoped oversized issue #{issue.number} into {len(created_issues)} atomic "
+            f"child issue(s): {child_refs}."
+        ),
+        created_issues=created_issues,
+        rewired_dependents=rewired_dependents,
+        result=result,
+        settings=settings,
+    )
+
+
+def _handle_provider_failure(
+    *,
+    github: GitHubControlPlane,
+    issue: GitHubIssue,
+    settings: ResolvedRescopeSettings,
+    error_msg: str,
+) -> RescopeExecutionOutcome:
+    target_status = (
+        StatusLabel.NEEDS_HUMAN
+        if settings.on_provider_error == "needs_human"
+        else StatusLabel.NEEDS_RESCOPE
+    )
+    github.set_status_label(issue.number, target_status)
+    return RescopeExecutionOutcome(
+        executed=False,
+        decision="error",
+        final_status=target_status,
+        reason=error_msg,
+        settings=settings,
+    )

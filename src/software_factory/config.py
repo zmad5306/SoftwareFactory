@@ -94,6 +94,30 @@ def _default_uat_providers() -> dict[str, dict[str, Any]]:
     }
 
 
+class RescopeConfig(BaseModel):
+    """Configuration for automated rescoping/decomposition of oversized issues via a CLI agent."""
+
+    enabled: bool = False
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    skill: str | None = None
+    auto_apply: bool = True
+    run_inline: bool = True
+    run_in_daemon: bool = True
+    timeout_seconds: int = 600
+    max_child_issues: int = 8
+    on_provider_error: Literal["leave_needs_rescope", "needs_human"] = "leave_needs_rescope"
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in defaults if applicable."""
+        key = provider_name.strip().lower()
+        defaults = _default_uat_providers().get(key, {})
+        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
+        return {**defaults, **configured}
+
+
 class ExternalUATConfig(BaseModel):
     """Configuration for the automated Merge gate (external acceptance review via a CLI agent)."""
 
@@ -245,6 +269,7 @@ class FactoryConfig(BaseModel):
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
+    rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None

@@ -30,6 +30,8 @@ from software_factory.models import (
     SpecialistReviewBundle,
     StatusLabel,
 )
+from software_factory.rescope.base import RescopeProvider, RescopeProviderRegistry
+from software_factory.rescope.executor import execute_rescope
 from software_factory.roles.runner import (
     format_verification_failures,
     run_architect,
@@ -94,6 +96,7 @@ class FactoryGraphState(TypedDict, total=False):
     review_bundle: dict[str, Any] | None
     uat_output: dict[str, Any] | None
     external_uat_reason: str
+    rescope_reason: str
     blocked_reason: str
     missing_prerequisites: list[str]
     escalation_reason: str
@@ -122,6 +125,8 @@ class PipelineContext:
     on_event: Callable[[dict[str, Any]], None] | None = None
     uat_registry: UATProviderRegistry | None = None
     uat_provider: ExternalUATProvider | None = None
+    rescope_registry: RescopeProviderRegistry | None = None
+    rescope_provider: RescopeProvider | None = None
     skip_external_uat: bool = False
     uat_provider_name: str | None = None
     uat_model: str | None = None
@@ -423,6 +428,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if output.decision == "blocked":
                 updates["blocked_reason"] = output.blocked_reason or "Blocked in Spec phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
+            elif output.decision == "needs_rescope":
+                updates["rescope_reason"] = (
+                    output.blocked_reason
+                    or ("; ".join(output.scope_issues) if output.scope_issues else "")
+                    or "Rejected by Product Owner Scope Check: issue is too broad for a single PR."
+                )
             return updates
         except BudgetExceededError as exc:
             return {
@@ -1278,6 +1289,110 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "external_uat_reason": outcome.reason,
         }
 
+    def node_rescope(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        po_raw = state.get("po_output") or {}
+        scope_issues = list(po_raw.get("scope_issues") or [])
+        suggested_splits = list(po_raw.get("suggested_splits") or [])
+        base_reason = (
+            state.get("rescope_reason")
+            or ("; ".join(scope_issues) if scope_issues else "")
+            or "Issue rejected by Spec Scope Check; needs decomposition into smaller stories."
+        )
+
+        if not (ctx.config.rescope.enabled and ctx.config.rescope.run_inline):
+            detail_lines = [f"**Scope Check Rejected:** {base_reason}"]
+            if scope_issues:
+                detail_lines.append("**Scope Issues:**")
+                detail_lines.extend(f"- {item}" for item in scope_issues)
+            if suggested_splits:
+                detail_lines.append("**Suggested Atomic Splits:**")
+                detail_lines.extend(f"- {item}" for item in suggested_splits)
+            detail_lines.append(
+                f"\n_Run `factory rescope --issue {ctx.issue.number}` (or enable `rescope.enabled: true` in `factory.yml`) to decompose automatically._"
+            )
+            ctx.github.set_status_label(ctx.issue.number, StatusLabel.NEEDS_RESCOPE)
+            _update_issue_status(
+                ctx,
+                run_id=state["run_id"],
+                stage="rescope",
+                status=StatusLabel.NEEDS_RESCOPE,
+                rework_cycles=state.get("rework_cycles", 0),
+                detail="\n".join(detail_lines),
+            )
+            return {
+                "step_counter": step,
+                "current_stage": "rescope",
+                "final_status": StatusLabel.NEEDS_RESCOPE.value,
+                "rescope_reason": base_reason,
+            }
+
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="rescope",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+            detail="Handing oversized issue to extensible Rescoper for atomic decomposition...",
+        )
+        outcome = execute_rescope(
+            config=ctx.config,
+            target_config=ctx.target_config,
+            github=ctx.github,
+            worktree_path=ctx.handle.worktree_path,
+            audit=ctx.audit,
+            issue=ctx.issue,
+            metadata=ctx.metadata,
+            run_id=state["run_id"],
+            iteration=step,
+            scope_issues=scope_issues,
+            suggested_splits=suggested_splits,
+            registry=ctx.rescope_registry,
+            provider_override=ctx.rescope_provider,
+            on_event=_role_event_forwarder(ctx, state["run_id"]),
+        )
+        if outcome.result is not None:
+            ctx.budget.usage = ctx.budget.usage.add(outcome.result.usage)
+
+        model_label = (
+            f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
+            if outcome.result is not None
+            else (
+                f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
+                if outcome.settings is not None
+                else "rescoper"
+            )
+        )
+        _emit_event(
+            ctx,
+            "stage_completed",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            role=RoleName.RESCOPER.value,
+            stage=RoleName.RESCOPER.value,
+            model=model_label,
+            iteration=step,
+            decision=outcome.decision,
+            rework_cycles=state.get("rework_cycles", 0),
+            usage=(outcome.result.usage.model_dump() if outcome.result else {}),
+            total_usage=ctx.budget.usage.model_dump(),
+            summary=outcome.reason,
+        )
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="rescope",
+            status=outcome.final_status,
+            rework_cycles=state.get("rework_cycles", 0),
+            detail=outcome.reason,
+        )
+        return {
+            "step_counter": step,
+            "current_stage": "rescope",
+            "final_status": outcome.final_status.value,
+            "rescope_reason": outcome.reason,
+        }
+
     # Register nodes (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
     graph.add_node("spec", node_spec)
     graph.add_node("plan", node_plan)
@@ -1288,6 +1403,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_node("rework_router", node_rework_router)
     graph.add_node("publish", node_publish)
     graph.add_node("merge", node_merge)
+    graph.add_node("rescope", node_rescope)
     graph.add_node("mark_blocked", node_mark_blocked)
     graph.add_node("mark_needs_human", node_mark_needs_human)
 
@@ -1298,8 +1414,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_spec(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
-        if (state.get("po_output") or {}).get("decision") == "blocked":
+        decision = (state.get("po_output") or {}).get("decision")
+        if decision == "blocked":
             return "mark_blocked"
+        if decision == "needs_rescope":
+            return "rescope"
         return "plan"
 
     def route_after_plan(state: FactoryGraphState) -> str:
@@ -1352,7 +1471,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     graph.add_conditional_edges(START, route_entry, ["spec", "plan"])
     graph.add_conditional_edges(
-        "spec", route_after_spec, ["plan", "mark_blocked", "mark_needs_human"]
+        "spec", route_after_spec, ["plan", "rescope", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
         "plan", route_after_plan, ["build", "mark_blocked", "mark_needs_human"]
@@ -1380,6 +1499,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "publish", route_after_publish, ["merge", "mark_needs_human", END]
     )
     graph.add_edge("merge", END)
+    graph.add_edge("rescope", END)
     graph.add_edge("mark_blocked", END)
     graph.add_edge("mark_needs_human", END)
 
@@ -1431,6 +1551,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "rework_feedback": "",
         "last_rejecting_gate": "",
         "external_uat_reason": "",
+        "rescope_reason": "",
         "blocked_reason": "",
         "missing_prerequisites": [],
         "escalation_reason": "",
@@ -1450,6 +1571,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
     reason = (
         final_state.get("blocked_reason")
         or final_state.get("escalation_reason")
+        or final_state.get("rescope_reason")
         or final_state.get("external_uat_reason")
         or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
     )
