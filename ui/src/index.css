@@ -1540,6 +1540,7 @@ body {
   background: rgba(16, 18, 22, 0.42);
   display: flex;
   justify-content: flex-end;
+  overscroll-behavior: contain;
 }
 
 .drawer-panel {
@@ -1577,6 +1578,7 @@ body {
 .drawer-body {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 18px 20px 28px;
   display: flex;
   flex-direction: column;
@@ -1647,6 +1649,7 @@ body {
   align-items: center;
   justify-content: center;
   padding: 20px;
+  overscroll-behavior: contain;
 }
 
 .modal-panel {
@@ -1677,6 +1680,7 @@ body {
 .modal-body {
   flex: 1;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 16px 20px 20px;
   display: flex;
   flex-direction: column;
@@ -1699,6 +1703,7 @@ body {
   gap: 6px;
   max-height: 360px;
   overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .repo-item-row {
