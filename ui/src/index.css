@@ -1202,7 +1202,7 @@ body {
 
 .stage-stepper {
   display: grid;
-  grid-template-columns: repeat(7, minmax(0, 1fr));
+  grid-template-columns: repeat(var(--stage-count, 8), minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 16px;
 }
@@ -1211,7 +1211,8 @@ body {
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
   border-radius: var(--radius-sm);
-  padding: 10px 8px;
+  padding: 10px 6px;
+  min-width: 0;
   text-align: center;
   display: flex;
   flex-direction: column;
@@ -1250,12 +1251,20 @@ body {
   font-size: 12px;
   font-weight: 600;
   color: var(--text-primary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .stage-node-status {
   font-family: var(--font-mono);
   font-size: 10.5px;
   color: var(--text-secondary);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Active Role Sub-Progress Card */
