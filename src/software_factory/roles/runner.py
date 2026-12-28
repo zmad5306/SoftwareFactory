@@ -1,4 +1,4 @@
-"""Individual execution helpers for the 6 SoftwareFactory roles."""
+"""Individual execution helpers for all SoftwareFactory roles and specialist reviewers."""
 
 from __future__ import annotations
 
@@ -21,6 +21,7 @@ from software_factory.models import (
     PullRequestInfo,
     QATestOutput,
     RoleName,
+    SpecialistReviewBundle,
     TokenUsage,
 )
 from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
@@ -58,6 +59,12 @@ def _format_conflict_block(conflict_info: MergeConflictInfo | None) -> str:
     for cf in conflict_info.conflicting_files:
         parts.append(f"### Conflicting file: `{cf.path}`\n```\n{cf.content_snippet[:3000]}\n```")
     return "\n\n".join(parts)
+
+
+def _format_repo_instructions(source_name: str, instructions: str) -> str:
+    if not instructions:
+        return ""
+    return f"## Repository Agent Instructions (`{source_name}`)\n{instructions}\n\n"
 
 
 def run_product_owner(
@@ -114,6 +121,8 @@ def run_architect(
     conflict_info: MergeConflictInfo | None,
     is_rework: bool,
     budget: CostBudgetTracker,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.ARCHITECT
     toolbox = WorkspaceToolbox(
@@ -132,8 +141,10 @@ def run_architect(
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Mode: {'REWORK (status:changes-requested)' if is_rework else 'NEW IMPLEMENTATION'}\n"
         f"Detected Stack: {target_config.stack} (source: {target_config.source})\n"
-        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
-        f"## Acceptance Criteria\n"
+        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
+        f"Protected Paths: {json.dumps(target_config.protected_paths)}\n\n"
+        + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body}\n\n"
         f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
@@ -170,6 +181,8 @@ def run_developer(
     rework_feedback: str,
     rework_cycle: int,
     budget: CostBudgetTracker,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     toolbox = WorkspaceToolbox(
@@ -186,11 +199,12 @@ def run_developer(
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Rework Cycle: {rework_cycle}\n"
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
-        f"## Acceptance Criteria\n"
+        + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
-        f"## Prior Gate Feedback (Code Review / QA / UAT)\n{rework_feedback or '(first attempt)'}\n\n"
+        f"## Prior Gate Feedback (QA / Specialist Reviewers / UAT)\n{rework_feedback or '(first attempt)'}\n\n"
         "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands, "
         "and output your Developer JSON."
     )
@@ -206,7 +220,99 @@ def run_developer(
     return parse_structured_output(raw, DeveloperOutput), transcript, usage
 
 
-def run_code_reviewer(
+def run_qa_tester(
+    gateway: LLMGateway,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    budget: CostBudgetTracker,
+) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
+    """Pre-review verification gate: runs deterministic checks first and short-circuits on failure."""
+    role = RoleName.QA_TESTER
+    timeout = min(
+        config.guardrails.command_timeout_seconds,
+        target_config.timeouts.command_seconds,
+    )
+
+    # 1. Deterministically run configured / auto-detected verification commands BEFORE any LLM call.
+    deterministic_evidence: list[CommandEvidence] = []
+    if target_config.commands.install.strip():
+        deterministic_evidence.append(
+            workspace.run_command(
+                handle,
+                command=target_config.commands.install.strip(),
+                name="install",
+                timeout_seconds=timeout,
+            )
+        )
+    for step_name, cmd in target_config.commands.ordered_verification_steps():
+        deterministic_evidence.append(
+            workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        )
+
+    unresolved = workspace.find_unresolved_conflicts(handle)
+    failed_cmds = [ev for ev in deterministic_evidence if not ev.passed]
+
+    # Short-circuit: never spend LLM reviewer or QA-agent turns on a failing build/test/conflict state!
+    if failed_cmds or unresolved:
+        failures = [
+            f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
+            for ev in failed_cmds
+        ]
+        if unresolved:
+            failures.append(f"Unresolved merge conflicts remain in: {', '.join(unresolved)}")
+        output = QATestOutput(
+            decision="fail",
+            summary="Deterministic pre-review verification gate failed; returning to Developer.",
+            command_evidence=deterministic_evidence,
+            failures=failures,
+            notes="Short-circuited before LLM review to save inference budget.",
+        )
+        return output, [], TokenUsage()
+
+    evidence_summary = (
+        "\n\n".join(
+            f"### `{ev.name}` (`{ev.command}`) -> exit_code={ev.exit_code} ({ev.duration_seconds}s)\n"
+            f"STDOUT:\n{ev.stdout[:2500]}\nSTDERR:\n{ev.stderr[:2500]}"
+            for ev in deterministic_evidence
+        )
+        or "(no automated commands configured or auto-detected)"
+    )
+
+    toolbox = WorkspaceToolbox(
+        workspace=workspace,
+        handle=handle,
+        allowed_tools=WRITE_EXEC_TOOLS,
+        command_timeout_seconds=timeout,
+    )
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    user_prompt = (
+        f"# Pre-Review QA Gate for Issue #{issue.number}: {issue.title}\n\n"
+        f"## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+        + f"\n\n## Deterministic Verification Results (ALL PASSED)\n{evidence_summary}\n\n"
+        "Verify coverage against the Acceptance Criteria, run any extra edge-case checks if needed, "
+        "and output your QATestOutput JSON."
+    )
+    raw, transcript, usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=role,
+        model_config=config.role_config(role),
+        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        user_prompt=user_prompt,
+        budget=budget,
+        toolbox=toolbox,
+    )
+    output = parse_structured_output(raw, QATestOutput)
+    output.command_evidence = deterministic_evidence
+    return output, transcript, usage
+
+
+def run_specialist_reviewer(
+    role: RoleName,
     gateway: LLMGateway,
     config: FactoryConfig,
     workspace: WorkspaceRunner,
@@ -215,8 +321,10 @@ def run_code_reviewer(
     po_output: ProductOwnerOutput | None,
     architect_output: ArchitectOutput,
     budget: CostBudgetTracker,
+    protected_paths_hit: list[str] | None = None,
+    trigger_reason: str = "",
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
-    role = RoleName.CODE_REVIEWER
+    """Run a fresh-context specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer)."""
     toolbox = WorkspaceToolbox(
         workspace=workspace,
         handle=handle,
@@ -226,9 +334,12 @@ def run_code_reviewer(
     diff_text = workspace.get_diff(handle, against_base=True)[:16000]
     unresolved = workspace.find_unresolved_conflicts(handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
+    protected_list = protected_paths_hit or []
     user_prompt = (
-        f"# Independent Code Review for Issue #{issue.number}: {issue.title}\n\n"
-        f"## Acceptance Criteria\n"
+        f"# Independent Specialist Review ({role.value}) for Issue #{issue.number}: {issue.title}\n"
+        + (f"Trigger Reason: {trigger_reason}\n" if trigger_reason else "")
+        + (f"Protected Paths Modified: {protected_list}\n" if protected_list else "")
+        + "\n## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
@@ -254,88 +365,28 @@ def run_code_reviewer(
     return output, transcript, usage
 
 
-def run_qa_tester(
+def run_code_reviewer(
     gateway: LLMGateway,
     config: FactoryConfig,
     workspace: WorkspaceRunner,
     handle: WorkspaceHandle,
-    target_config: TargetRepoConfig,
     issue: GitHubIssue,
     po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput,
     budget: CostBudgetTracker,
-) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
-    role = RoleName.QA_TESTER
-    timeout = min(
-        config.guardrails.command_timeout_seconds,
-        target_config.timeouts.command_seconds,
-    )
-
-    # 1. Deterministically run configured / auto-detected verification commands first.
-    deterministic_evidence: list[CommandEvidence] = []
-    if target_config.commands.install.strip():
-        deterministic_evidence.append(
-            workspace.run_command(
-                handle,
-                command=target_config.commands.install.strip(),
-                name="install",
-                timeout_seconds=timeout,
-            )
-        )
-    for step_name, cmd in target_config.commands.ordered_verification_steps():
-        deterministic_evidence.append(
-            workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
-        )
-
-    unresolved = workspace.find_unresolved_conflicts(handle)
-    evidence_summary = (
-        "\n\n".join(
-            f"### `{ev.name}` (`{ev.command}`) -> exit_code={ev.exit_code} ({ev.duration_seconds}s)\n"
-            f"STDOUT:\n{ev.stdout[:2500]}\nSTDERR:\n{ev.stderr[:2500]}"
-            for ev in deterministic_evidence
-        )
-        or "(no automated commands configured or auto-detected)"
-    )
-
-    toolbox = WorkspaceToolbox(
+) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
+    """Convenience wrapper for running the core Code Quality Reviewer."""
+    return run_specialist_reviewer(
+        role=RoleName.CODE_REVIEWER,
+        gateway=gateway,
+        config=config,
         workspace=workspace,
         handle=handle,
-        allowed_tools=WRITE_EXEC_TOOLS,
-        command_timeout_seconds=timeout,
-    )
-    ac_list = po_output.acceptance_criteria if po_output is not None else []
-    user_prompt = (
-        f"# QA Verification for Issue #{issue.number}: {issue.title}\n\n"
-        f"## Acceptance Criteria\n"
-        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
-        + f"\n\n## Unresolved Merge Conflicts\n{unresolved or 'None'}\n\n"
-        f"## Deterministic Verification Results\n{evidence_summary}\n\n"
-        "Inspect results, run any additional edge-case checks if needed, and output your QATestOutput JSON."
-    )
-    raw, transcript, usage = run_bounded_tool_loop(
-        gateway=gateway,
-        role=role,
-        model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
-        user_prompt=user_prompt,
+        issue=issue,
+        po_output=po_output,
+        architect_output=architect_output,
         budget=budget,
-        toolbox=toolbox,
     )
-    output = parse_structured_output(raw, QATestOutput)
-    output.command_evidence = deterministic_evidence
-
-    # Enforce deterministic ground truth: QA cannot pass if commands failed or conflicts remain.
-    failed_cmds = [ev for ev in deterministic_evidence if not ev.passed]
-    if failed_cmds or unresolved:
-        output.decision = "fail"
-        for ev in failed_cmds:
-            msg = f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
-            if msg not in output.failures:
-                output.failures.append(msg)
-        if unresolved:
-            conflict_msg = f"Unresolved merge conflicts remain in: {', '.join(unresolved)}"
-            if conflict_msg not in output.failures:
-                output.failures.append(conflict_msg)
-    return output, transcript, usage
 
 
 def run_internal_uat(
@@ -345,7 +396,7 @@ def run_internal_uat(
     handle: WorkspaceHandle,
     issue: GitHubIssue,
     po_output: ProductOwnerOutput | None,
-    review_output: CodeReviewOutput,
+    review_bundle: SpecialistReviewBundle,
     qa_output: QATestOutput,
     existing_pr: PullRequestInfo | None,
     budget: CostBudgetTracker,
@@ -374,7 +425,7 @@ def run_internal_uat(
         f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
         f"## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
-        + f"\n\n## Code Review Summary\n{json.dumps(review_output.model_dump(), indent=2)}\n\n"
+        + f"\n\n## Specialist Review Summary\n{json.dumps(review_bundle.model_dump(), indent=2)}\n\n"
         f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
         f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
         "Verify every Acceptance Criterion strictly and output your InternalUATOutput JSON."

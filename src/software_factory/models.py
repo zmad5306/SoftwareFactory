@@ -53,12 +53,14 @@ class Priority(IntEnum):
 
 
 class RoleName(StrEnum):
-    """The six sequential/cyclic roles in the v1 LangGraph pipeline."""
+    """Roles in the LangGraph pipeline (including conditional specialist reviewers)."""
 
     PRODUCT_OWNER = "product_owner"
     ARCHITECT = "architect"
     DEVELOPER = "developer"
     CODE_REVIEWER = "code_reviewer"
+    SECURITY_REVIEWER = "security_reviewer"
+    UX_UI_REVIEWER = "ux_ui_reviewer"
     QA_TESTER = "qa_tester"
     INTERNAL_UAT = "internal_uat"
 
@@ -184,6 +186,7 @@ class ArchitectOutput(BaseModel):
     plan_summary: str = ""
     files_to_modify: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
+    risk_surfaces: list[Literal["security", "ui"]] = Field(default_factory=list)
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""
     missing_prerequisites: list[str] = Field(default_factory=list)
@@ -200,7 +203,7 @@ class DeveloperOutput(BaseModel):
 
 
 class CodeReviewFinding(BaseModel):
-    """Single actionable finding from Code Reviewer."""
+    """Single actionable finding from a specialist reviewer."""
 
     severity: Literal["critical", "major", "minor"] = "major"
     file: str = ""
@@ -210,11 +213,29 @@ class CodeReviewFinding(BaseModel):
 
 
 class CodeReviewOutput(BaseModel):
-    """Structured verdict produced by the fresh-context Code Reviewer."""
+    """Structured verdict produced by a fresh-context specialist reviewer."""
 
     decision: Literal["approve", "reject"] = "approve"
     summary: str = ""
     findings: list[CodeReviewFinding] = Field(default_factory=list)
+
+
+class ReviewRoutingPlan(BaseModel):
+    """Deterministic specialist reviewer selection based on diff paths and risk surfaces."""
+
+    reviewers: list[RoleName] = Field(default_factory=lambda: [RoleName.CODE_REVIEWER])
+    touched_files: list[str] = Field(default_factory=list)
+    protected_paths_hit: list[str] = Field(default_factory=list)
+    reasons: dict[str, str] = Field(default_factory=dict)
+
+
+class SpecialistReviewBundle(BaseModel):
+    """Aggregated verdicts across all conditionally triggered specialist reviewers."""
+
+    decision: Literal["approve", "reject"] = "approve"
+    routing: ReviewRoutingPlan = Field(default_factory=ReviewRoutingPlan)
+    reviews: dict[str, CodeReviewOutput] = Field(default_factory=dict)
+    summary: str = ""
 
 
 class CommandEvidence(BaseModel):

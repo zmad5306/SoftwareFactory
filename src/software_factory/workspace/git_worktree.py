@@ -271,6 +271,20 @@ class GitWorktreeRunner:
 
         return "\n\n".join(chunks)
 
+    def get_changed_files(self, handle: WorkspaceHandle) -> list[str]:
+        """Return sorted list of files added or modified vs base branch and working tree."""
+        changed: set[str] = set()
+        for git_args in (
+            ["diff", "--name-only", f"origin/{handle.base_branch}...HEAD"],
+            ["diff", "--name-only", "HEAD"],
+            ["ls-files", "--others", "--exclude-standard"],
+        ):
+            proc = self._run_git(git_args, cwd=handle.worktree_path, check=False)
+            for line in proc.stdout.splitlines():
+                if line.strip():
+                    changed.add(line.strip())
+        return sorted(changed)
+
     def get_status(self, handle: WorkspaceHandle) -> str:
         proc = self._run_git(["status", "--short"], cwd=handle.worktree_path, check=False)
         return proc.stdout.strip()
