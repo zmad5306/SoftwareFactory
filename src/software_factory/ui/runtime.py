@@ -182,6 +182,15 @@ class FactoryRuntimeManager:
         if recent:
             self._last_run = recent[0].model_dump()
 
+        # Reclaim any orphaned worktrees left behind by prior crashes/restarts.
+        if not demo_mode:
+            from software_factory.workspace.git_worktree import prune_orphaned_worktrees
+
+            try:
+                prune_orphaned_worktrees(self.config.workspaces_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Startup orphaned worktree cleanup failed: %s", exc)
+
     @property
     def github_auth(self) -> GitHubAuthProvider | None:
         if self.demo_mode:

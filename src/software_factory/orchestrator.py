@@ -40,7 +40,10 @@ from software_factory.scheduler import QueueSnapshot, build_queue_snapshot
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
 from software_factory.uat.executor import execute_external_uat
 from software_factory.workspace.base import WorkspaceRunner
-from software_factory.workspace.git_worktree import GitWorktreeRunner
+from software_factory.workspace.git_worktree import (
+    GitWorktreeRunner,
+    prune_orphaned_worktrees,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -227,7 +230,12 @@ class FactoryOrchestrator:
             return execute_issue_pipeline(ctx, run_id=run_id)
         finally:
             if not self.keep_worktree:
-                self.workspace.cleanup_workspace(handle)
+                try:
+                    self.workspace.cleanup_workspace(handle)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clean up worktree %s: %s", handle.worktree_path, exc
+                    )
 
     def run_issue(
         self,
@@ -438,7 +446,12 @@ class FactoryOrchestrator:
             return summary
         finally:
             if not self.keep_worktree:
-                self.workspace.cleanup_workspace(handle)
+                try:
+                    self.workspace.cleanup_workspace(handle)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clean up UAT worktree %s: %s", handle.worktree_path, exc
+                    )
 
     def run_next_uat(
         self,
@@ -492,6 +505,12 @@ class FactoryOrchestrator:
         stop_event: threading.Event | None = None,
     ) -> list[RunSummary]:
         """Continuously poll GitHub for eligible work one issue at a time."""
+        if not self.keep_worktree:
+            try:
+                prune_orphaned_worktrees(self.config.workspaces_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Daemon startup orphaned worktree cleanup failed: %s", exc)
+
         completed: list[RunSummary] = []
         polls = 0
         while (max_polls is None or polls < max_polls) and (
