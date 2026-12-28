@@ -35,7 +35,7 @@ from software_factory.safety import (
     EnvironmentToolchainError,
     check_toolchain_preflight,
     compute_failure_fingerprint,
-    is_missing_command_evidence,
+    detect_environment_toolchain_error,
 )
 from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
@@ -104,12 +104,13 @@ def _run_deterministic_checks(
             passed=ev.passed,
             duration_seconds=ev.duration_seconds,
         )
-        if is_missing_command_evidence(ev):
+        toolchain_diagnosis = detect_environment_toolchain_error(ev)
+        if toolchain_diagnosis is not None:
             detail = (ev.stderr or ev.stdout).strip()[:400]
+            detail_suffix = f"\nOutput snippet: {detail}" if detail else ""
             raise EnvironmentToolchainError(
-                f"Environment toolchain error during `{step_name}` (`{cmd}`): "
-                f"command exited with code {ev.exit_code} ({detail or 'command not found'}). "
-                "Install the required toolchain or add its directory to PATH on the SoftwareFactory host."
+                f"Environment toolchain error during `{step_name}` (`{cmd}`, exit {ev.exit_code}): "
+                f"{toolchain_diagnosis}.{detail_suffix}"
             )
 
     unresolved = workspace.find_unresolved_conflicts(handle)
@@ -442,7 +443,12 @@ def run_developer(
             return None
 
         verify_attempts += 1
-        fp = compute_failure_fingerprint("developer_verification", latest_failures, failure_msg)
+        fp = compute_failure_fingerprint(
+            "developer_verification",
+            latest_failures,
+            failure_msg,
+            worktree_root=handle.worktree_path,
+        )
         if fp == last_failure_fingerprint:
             same_failure_streak += 1
         else:
