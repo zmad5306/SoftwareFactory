@@ -554,8 +554,19 @@ export function LiveMonitorView({
                     >
                       <RotateCcw size={14} />
                       <span>
-                        <strong>Rework Cycle {rw.rework_cycles}</strong> from{' '}
-                        <span className="mono">{rw.rejecting_gate}</span>: {rw.feedback}
+                        {rw.is_dev_retry ? (
+                          <>
+                            <strong>
+                              Dev Fresh-Context Retry #{rw.dev_retry_cycles || idx + 1}
+                            </strong>{' '}
+                            (does not count as QA rework): {rw.feedback}
+                          </>
+                        ) : (
+                          <>
+                            <strong>Rework Cycle {rw.rework_cycles}</strong> from{' '}
+                            <span className="mono">{rw.rejecting_gate}</span>: {rw.feedback}
+                          </>
+                        )}
                       </span>
                     </div>
                   ))}

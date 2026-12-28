@@ -68,6 +68,7 @@ class FactoryGraphState(TypedDict, total=False):
     issue_number: int
     is_rework: bool
     rework_cycles: int
+    dev_retry_cycles: int
     stagnant_cycles: int
     furthest_stage_rank: int
     last_diff_fingerprint: str
@@ -504,11 +505,13 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def node_developer(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         rework_cycles = state.get("rework_cycles", 0)
+        dev_retry_cycles = state.get("dev_retry_cycles", 0)
         logger.info(
-            "=== Stage %d: Developer (issue #%d, rework=%d) ===",
+            "=== Stage %d: Developer (issue #%d, rework=%d, dev_retry=%d) ===",
             step,
             ctx.issue.number,
             rework_cycles,
+            dev_retry_cycles,
         )
         _update_issue_status(
             ctx,
@@ -523,6 +526,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             else None
         )
         arch_out = ArchitectOutput.model_validate(state["architect_output"])
+        prev_dev_out = (
+            DeveloperOutput.model_validate(state["developer_output"])
+            if state.get("developer_output")
+            else None
+        )
         try:
             output, transcript, usage = run_developer(
                 gateway=ctx.gateway,
@@ -536,6 +544,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 conflict_info=ctx.handle.conflict_info,
                 rework_feedback=state.get("rework_feedback", ""),
                 rework_cycle=rework_cycles,
+                dev_retry_cycle=dev_retry_cycles,
+                previous_developer_output=prev_dev_out,
                 budget=ctx.budget,
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
@@ -906,8 +916,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             }
 
     def node_rework_router(state: FactoryGraphState) -> FactoryGraphState:
-        next_cycles = state.get("rework_cycles", 0) + 1
         gate = state.get("last_rejecting_gate", "unknown")
+        is_dev_retry = gate == "developer_verification"
+        next_cycles = state.get("rework_cycles", 0) + (0 if is_dev_retry else 1)
+        next_dev_retries = state.get("dev_retry_cycles", 0) + (1 if is_dev_retry else 0)
         feedback = state.get("rework_feedback", "")
         max_cycles = ctx.config.guardrails.max_rework_cycles
         max_stagnant = ctx.config.guardrails.max_stagnant_cycles
@@ -933,6 +945,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
         updates: FactoryGraphState = {
             "rework_cycles": next_cycles,
+            "dev_retry_cycles": next_dev_retries,
             "stagnant_cycles": next_stagnant,
             "furthest_stage_rank": max(prev_furthest_rank, gate_rank),
             "last_diff_fingerprint": diff_fp,
@@ -946,6 +959,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             run_id=state["run_id"],
             issue_number=ctx.issue.number,
             rework_cycles=next_cycles,
+            dev_retry_cycles=next_dev_retries,
+            is_dev_retry=is_dev_retry,
             max_rework_cycles=max_cycles,
             stagnant_cycles=next_stagnant,
             max_stagnant_cycles=max_stagnant,
@@ -962,11 +977,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
         if max_stagnant > 0 and next_stagnant >= max_stagnant:
             updates["escalation_reason"] = (
-                f"Pipeline stalled: {next_stagnant} consecutive rework cycle(s) without forward "
-                f"progress at `{gate}` (total rework cycles: {next_cycles}).\n\n"
+                f"Pipeline stalled: {next_stagnant} consecutive cycle(s) without forward "
+                f"progress at `{gate}` (rework cycles: {next_cycles}, dev retries: {next_dev_retries}).\n\n"
                 f"Last feedback:\n{feedback}"
             )
-        elif max_cycles > 0 and next_cycles > max_cycles:
+        elif not is_dev_retry and max_cycles > 0 and next_cycles > max_cycles:
             updates["escalation_reason"] = (
                 f"Exceeded maximum rework cycles ({max_cycles}) after rejection from "
                 f"`{gate}`.\n\n"
@@ -1353,6 +1368,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "issue_number": ctx.issue.number,
         "is_rework": ctx.handle.is_rework,
         "rework_cycles": 0,
+        "dev_retry_cycles": 0,
         "stagnant_cycles": 0,
         "furthest_stage_rank": 0,
         "last_diff_fingerprint": "",

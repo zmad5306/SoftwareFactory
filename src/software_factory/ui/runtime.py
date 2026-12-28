@@ -279,6 +279,7 @@ class FactoryRuntimeManager:
             "max_steps": 0,
             "active_model": "",
             "rework_cycles": 0,
+            "dev_retry_cycles": 0,
             "stagnant_cycles": 0,
             "max_rework_cycles": event.get(
                 "max_rework_cycles", self.config.guardrails.max_rework_cycles
@@ -741,11 +742,15 @@ class FactoryRuntimeManager:
                 self._active_run["rework_cycles"] = event.get(
                     "rework_cycles", self._active_run["rework_cycles"]
                 )
+                if "dev_retry_cycles" in event:
+                    self._active_run["dev_retry_cycles"] = event["dev_retry_cycles"]
                 if "stagnant_cycles" in event:
                     self._active_run["stagnant_cycles"] = event["stagnant_cycles"]
                 self._active_run["rework_events"].append(
                     {
                         "rework_cycles": event.get("rework_cycles", 0),
+                        "dev_retry_cycles": event.get("dev_retry_cycles", 0),
+                        "is_dev_retry": bool(event.get("is_dev_retry", False)),
                         "stagnant_cycles": event.get("stagnant_cycles", 0),
                         "made_progress": event.get("made_progress", True),
                         "rejecting_gate": event.get("rejecting_gate", ""),
