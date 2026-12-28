@@ -377,8 +377,10 @@ def run_developer(
         + closing_instruction
     )
     dev_model_cfg = config.role_config(role)
-    if (rework_cycle >= 1 or dev_retry_cycle >= 1) and dev_model_cfg.reasoning_effort == "low":
-        dev_model_cfg = dev_model_cfg.model_copy(update={"reasoning_effort": "high"})
+    if (rework_cycle >= 1 or dev_retry_cycle >= 1) and dev_model_cfg.retry_reasoning_effort:
+        dev_model_cfg = dev_model_cfg.model_copy(
+            update={"reasoning_effort": dev_model_cfg.retry_reasoning_effort}
+        )
 
     active_target_config = target_config
     latest_evidence: list[CommandEvidence] = []

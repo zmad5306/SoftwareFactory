@@ -53,6 +53,9 @@ profiles:
         temperature: 0.0
         max_tokens: 8192
         max_tool_steps: 25
+        # Optional: override reasoning_effort on Developer retries / rework cycles
+        # (omit to keep `reasoning_effort` unchanged and avoid thinking-token spikes).
+        # retry_reasoning_effort: "medium"
       code_reviewer:
         max_tool_steps: 10
       security_reviewer:
@@ -110,9 +113,10 @@ guardrails:
   max_consecutive_same_local_failures: 2
   max_rework_cycles: 0 # 0 = unbounded (bounded by stagnation, wall-time & budget)
   max_wall_time_seconds: 2700 # 45 minutes per issue (0 = unlimited)
-  max_tokens_per_issue: 250000
+  max_tokens_per_issue: 1000000 # Uncached tokens across all roles + rework (0 = unlimited)
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
+  preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
 
 # Automated external UAT / acceptance review via an installed CLI agent.
 # Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.

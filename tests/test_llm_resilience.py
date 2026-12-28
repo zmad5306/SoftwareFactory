@@ -90,15 +90,23 @@ def test_local_api_base_skips_cloud_cost_lookup_and_profile_merges_reasoning_eff
             RoleName.ARCHITECT: {
                 "reasoning_effort": "high",
                 "extra_body": {"num_ctx": 65536},
-            }
+            },
+            RoleName.DEVELOPER: {
+                "retry_reasoning_effort": "medium",
+            },
         },
     )
     arch = profile.resolve_role(RoleName.ARCHITECT)
     dev = profile.resolve_role(RoleName.DEVELOPER)
+    qa = profile.resolve_role(RoleName.QA_TESTER)
     assert arch.reasoning_effort == "high"
+    assert arch.retry_reasoning_effort is None
     assert arch.extra_body == {"keep_alive": "15m", "num_ctx": 65536}
     assert dev.reasoning_effort == "low"
+    assert dev.retry_reasoning_effort == "medium"
     assert dev.extra_body == {"keep_alive": "15m"}
+    assert qa.reasoning_effort == "low"
+    assert qa.retry_reasoning_effort is None
 
 
 def test_tool_args_preview_puts_path_first() -> None:

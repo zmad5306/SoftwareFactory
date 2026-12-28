@@ -19,6 +19,7 @@ class WorkspaceHandle:
     base_branch: str
     is_rework: bool = False
     conflict_info: MergeConflictInfo | None = None
+    preserve_branch: bool = False
 
 
 class WorkspaceRunner(Protocol):
