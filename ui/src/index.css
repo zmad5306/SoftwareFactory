@@ -448,6 +448,12 @@ body {
   border-color: var(--tone-cobalt-fg);
 }
 
+.mini-stage.failed {
+  background: var(--tone-crimson-bg);
+  color: var(--tone-crimson-fg);
+  border-color: var(--tone-crimson-bd);
+}
+
 /* Buttons & Inputs */
 .btn {
   display: inline-flex;
@@ -1158,8 +1164,13 @@ body {
 }
 
 .stage-node.rejected {
-  background: var(--tone-amber-bg);
-  border-color: var(--tone-amber-bd);
+  background: var(--tone-crimson-bg);
+  border-color: var(--tone-crimson-bd);
+}
+
+.stage-node.rejected .stage-node-name,
+.stage-node.rejected .stage-node-status {
+  color: var(--tone-crimson-fg);
 }
 
 .stage-node-index {
