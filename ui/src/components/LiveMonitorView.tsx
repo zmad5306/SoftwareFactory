@@ -230,8 +230,11 @@ export function LiveMonitorView({
             </div>
 
             <div className="panel-body">
-              {/* 7-Step Visual Stage Stepper */}
-              <div className="stage-stepper">
+              {/* Visual Pipeline Stage Stepper */}
+              <div
+                className="stage-stepper"
+                style={{ ['--stage-count' as string]: PIPELINE_STAGES.length }}
+              >
                 {PIPELINE_STAGES.map((stage, idx) => {
                   const resolved = stageStates[stage.key]
                   const status = resolved?.status ?? 'pending'
@@ -246,8 +249,14 @@ export function LiveMonitorView({
                           : ''
 
                   return (
-                    <div key={stage.key} className={`stage-node ${nodeClass}`}>
-                      <span className="stage-node-index">0{idx + 1}</span>
+                    <div
+                      key={stage.key}
+                      className={`stage-node ${nodeClass}`}
+                      title={stage.label}
+                    >
+                      <span className="stage-node-index">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
                       <span className="stage-node-name">{stage.short}</span>
                       <span className="stage-node-status">
                         {status === 'active'
