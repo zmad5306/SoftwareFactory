@@ -932,7 +932,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
         gate_rank = _GATE_STAGE_RANK.get(gate, 0)
         diff_fp = compute_diff_fingerprint(ctx.workspace.get_diff(ctx.handle, against_base=True))
-        fail_fp = compute_failure_fingerprint(gate, [], feedback)
+        fail_fp = compute_failure_fingerprint(
+            gate,
+            [],
+            feedback,
+            worktree_root=ctx.handle.worktree_path,
+        )
         state_key = f"{gate}:{fail_fp}"
 
         advanced_stage = gate_rank > prev_furthest_rank

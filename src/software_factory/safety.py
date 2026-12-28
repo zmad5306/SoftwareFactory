@@ -3,10 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import os
 import re
 import shlex
 import shutil
+import subprocess
+import sys
+import tempfile
 import time
+import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
 
@@ -77,6 +82,52 @@ _SHELL_BUILTINS = {
     "typeset",
 }
 
+_RUST_C_LINKER_DRIVERS = ("cc", "gcc", "clang")
+_CARGO_LINKER_FALLBACK_RE = re.compile(
+    r'^\s*linker\s*=\s*["\']([^"\']+)["\']',
+    re.MULTILINE,
+)
+
+# High-precision deterministic host/toolchain runtime error patterns (beyond exit 127).
+_TOOLCHAIN_RUNTIME_ERROR_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+    (
+        re.compile(r"error:\s*linker\s+[`'\"][^`'\"]+[`'\"]\s+not\s+found", re.IGNORECASE),
+        "C linker driver required by Rust/Cargo was not found on the host "
+        "(install `build-essential`, `gcc`, or `clang`, and check `~/.cargo/config.toml`)",
+    ),
+    (
+        re.compile(r"cannot execute:\s*required file not found", re.IGNORECASE),
+        "compiled binary or toolchain wrapper could not be executed due to a missing dynamic "
+        "loader/interpreter (verify a C compiler driver like `cc`/`gcc` is installed and "
+        "`~/.cargo/config.toml` does not set `linker = \"ld\"` or a broken wrapper)",
+    ),
+    (
+        re.compile(
+            r"could not execute process\s+[`'\"]?[^\n`'\"]*build-script-build.{0,300}?"
+            r"(?:No such file or directory|os error 2)",
+            re.IGNORECASE | re.DOTALL,
+        ),
+        "Cargo could not execute a compiled `build-script-build` binary (`No such file or "
+        "directory` / `os error 2`), typically caused by a missing C linker or broken "
+        "`~/.cargo/config.toml` linker override (such as `linker = \"ld\"`)",
+    ),
+    (
+        re.compile(
+            r"^\s*(?:bash|sh|zsh|/bin/(?:ba)?sh):(?:\s*line\s*\d+:)?\s*"
+            r"[A-Za-z0-9._-]+:\s*(?:command\s+)?not\s+found\b",
+            re.IGNORECASE | re.MULTILINE,
+        ),
+        "a required verification binary was not found on PATH during script execution",
+    ),
+    (
+        re.compile(
+            r"error while loading shared libraries:\s*[^\n:]+:\s*cannot open shared object file",
+            re.IGNORECASE,
+        ),
+        "a required host shared library is missing on the SoftwareFactory host",
+    ),
+]
+
 
 def extract_leading_executables(command: str) -> list[str]:
     """Extract bare executable names from a shell verification command."""
@@ -124,14 +175,234 @@ def extract_leading_executables(command: str) -> list[str]:
     return executables
 
 
+def detect_environment_toolchain_error(evidence: CommandEvidence) -> str | None:
+    """Return an actionable host-fix diagnosis if `evidence` failed due to a missing/broken toolchain."""
+    if evidence.passed:
+        return None
+    if evidence.exit_code == 127:
+        return (
+            "command not found (exit 127); install the required toolchain or add its directory "
+            "to PATH on the SoftwareFactory host"
+        )
+    combined = f"{evidence.stderr}\n{evidence.stdout}"
+    for pattern, diagnosis in _TOOLCHAIN_RUNTIME_ERROR_PATTERNS:
+        if pattern.search(combined):
+            return diagnosis
+    return None
+
+
 def is_missing_command_evidence(evidence: CommandEvidence) -> bool:
-    """Return True when a verification command failed with POSIX exit 127 (command not found)."""
-    return evidence.exit_code == 127
+    """Return True when a verification command failed due to a missing command or host toolchain error."""
+    return detect_environment_toolchain_error(evidence) is not None
+
+
+def _extract_cargo_config_linkers(cargo_home: Path) -> list[tuple[Path, str, str]]:
+    """Inspect Cargo config files for explicit `linker = "..."` overrides."""
+    entries: list[tuple[Path, str, str]] = []
+    for filename in ("config.toml", "config"):
+        cfg_path = cargo_home / filename
+        if not cfg_path.is_file():
+            continue
+        try:
+            raw_text = cfg_path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        try:
+            parsed = tomllib.loads(raw_text)
+        except tomllib.TOMLDecodeError:
+            for match in _CARGO_LINKER_FALLBACK_RE.findall(raw_text):
+                linker_val = match.strip()
+                if linker_val:
+                    entries.append((cfg_path, "config", linker_val))
+            continue
+
+        target_tbl = parsed.get("target")
+        if isinstance(target_tbl, dict):
+            for target_spec, target_cfg in target_tbl.items():
+                if isinstance(target_cfg, dict):
+                    linker_val = target_cfg.get("linker")
+                    if isinstance(linker_val, str) and linker_val.strip():
+                        entries.append((cfg_path, f"target.{target_spec}", linker_val.strip()))
+
+        host_tbl = parsed.get("host")
+        if isinstance(host_tbl, dict):
+            linker_val = host_tbl.get("linker")
+            if isinstance(linker_val, str) and linker_val.strip():
+                entries.append((cfg_path, "host", linker_val.strip()))
+    return entries
+
+
+_MACHO_MAGICS = (
+    b"\xfe\xed\xfa\xce",
+    b"\xfe\xed\xfa\xcf",
+    b"\xce\xfa\xed\xfe",
+    b"\xcf\xfa\xed\xfe",
+    b"\xca\xfe\xba\xbe",
+    b"\xbe\xba\xfe\xca",
+)
+
+
+def _is_native_binary_file(path: Path, plat: str) -> bool:
+    """Return True if `path` starts with the expected native executable magic (ELF / Mach-O)."""
+    try:
+        with path.open("rb") as fh:
+            header = fh.read(4)
+    except OSError:
+        return False
+    if plat.startswith("linux"):
+        return header == b"\x7fELF"
+    if plat == "darwin":
+        return header in _MACHO_MAGICS
+    return True
+
+
+def _check_rust_sysroot_linkers(
+    rustc_bin: str,
+    env: dict[str, str],
+    plat: str,
+) -> list[str]:
+    """Verify bundled `rust-lld` / `ld.lld` inside the active rustc sysroot are native binaries, not scripts."""
+    if not (plat.startswith("linux") or plat == "darwin"):
+        return []
+    try:
+        proc = subprocess.run(
+            [rustc_bin, "--print", "sysroot"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    if proc.returncode != 0:
+        return []
+    sysroot_str = proc.stdout.strip()
+    if not sysroot_str:
+        return []
+    rustlib_dir = Path(sysroot_str) / "lib" / "rustlib"
+    if not rustlib_dir.is_dir():
+        return []
+
+    expected_format = "ELF" if plat.startswith("linux") else "Mach-O"
+    linker_names = ("rust-lld", "ld.lld", "ld64.lld") if plat == "darwin" else ("rust-lld", "ld.lld")
+    corrupted: list[str] = []
+    for target_dir in sorted(rustlib_dir.iterdir()):
+        bin_dir = target_dir / "bin"
+        if not bin_dir.is_dir():
+            continue
+        candidates = [
+            bin_dir / "rust-lld",
+            *(bin_dir / "gcc-ld" / name for name in linker_names if name != "rust-lld"),
+        ]
+        for candidate in candidates:
+            if candidate.is_file() and not _is_native_binary_file(candidate, plat):
+                corrupted.append(
+                    f"corrupted Rust linker `{candidate}` (expected native {expected_format} binary, "
+                    "found script or non-native file — reinstall toolchain with `rustup toolchain install`)"
+                )
+    return corrupted
+
+
+def _detect_rustc_host_triple(rustc_bin: str, env: dict[str, str]) -> str:
+    try:
+        proc = subprocess.run(
+            [rustc_bin, "-vV"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+            env=env,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    if proc.returncode != 0:
+        return ""
+    for line in proc.stdout.splitlines():
+        if line.startswith("host:"):
+            return line.split(":", 1)[1].strip()
+    return ""
+
+
+def _run_rustc_smoke_link(
+    rustc_bin: str,
+    env: dict[str, str],
+    *,
+    extra_args: Sequence[str] = (),
+    label: str = "default linker",
+    compile_timeout_seconds: int = 15,
+    run_timeout_seconds: int = 5,
+) -> str | None:
+    """Compile, link, and execute a minimal `fn main() {}` binary to catch broken host linkers."""
+    with tempfile.TemporaryDirectory(prefix="sf-rustc-preflight-") as tmp_dir:
+        tmp_path = Path(tmp_dir)
+        src = tmp_path / "smoke.rs"
+        out = tmp_path / ("smoke.exe" if sys.platform == "win32" else "smoke")
+        src.write_text("fn main() {}\n", encoding="utf-8")
+
+        try:
+            comp = subprocess.run(
+                [rustc_bin, *extra_args, str(src), "-o", str(out)],
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+                timeout=compile_timeout_seconds,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return (
+                f"Rust smoke-link check ({label}) timed out after {compile_timeout_seconds}s "
+                "(possible hanging linker wrapper script)"
+            )
+        except OSError as exc:
+            return f"Rust smoke-link check ({label}) failed to invoke `{rustc_bin}`: {exc}"
+
+        if comp.returncode != 0:
+            snippet = (comp.stderr or comp.stdout).strip().replace("\n", " ")[:240]
+            return (
+                f"Rust smoke-link check ({label}) failed (exit {comp.returncode}"
+                f"{f': {snippet}' if snippet else ''})"
+            )
+        if not out.is_file():
+            return f"Rust smoke-link check ({label}) did not produce an executable binary"
+
+        try:
+            run_proc = subprocess.run(
+                [str(out)],
+                cwd=tmp_dir,
+                capture_output=True,
+                text=True,
+                timeout=run_timeout_seconds,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired:
+            return f"Rust smoke-link binary ({label}) timed out during execution"
+        except OSError as exc:
+            return (
+                f"Rust smoke-link binary ({label}) failed to execute ({exc}); "
+                "verify a proper C compiler driver (`cc`/`gcc`/`clang`) is installed and "
+                "`~/.cargo/config.toml` does not configure raw `ld` or a broken linker"
+            )
+
+        if run_proc.returncode != 0:
+            snippet = (run_proc.stderr or run_proc.stdout).strip().replace("\n", " ")[:200]
+            return (
+                f"Rust smoke-link binary ({label}) exited with code {run_proc.returncode}"
+                f"{f': {snippet}' if snippet else ''}"
+            )
+    return None
 
 
 def check_toolchain_preflight(
     commands: TargetRepoCommands,
     env_path: str | None = None,
+    *,
+    platform: str | None = None,
+    home: Path | None = None,
+    cargo_home: Path | None = None,
+    run_smoke_tests: bool = True,
 ) -> list[str]:
     """Verify required toolchain binaries exist on PATH before spending Developer tokens."""
     steps: list[tuple[str, str]]
@@ -144,13 +415,98 @@ def check_toolchain_preflight(
 
     missing: list[str] = []
     seen_missing: set[str] = set()
+    required_exes: set[str] = set()
     for step_name, cmd in steps:
         for exe in extract_leading_executables(cmd):
+            required_exes.add(exe)
             if exe in seen_missing:
                 continue
             if shutil.which(exe, path=env_path) is None:
                 seen_missing.add(exe)
                 missing.append(f"`{exe}` (required by `{step_name}`: `{cmd}`)")
+
+    if required_exes & {"cargo", "rustc"}:
+        plat = platform if platform is not None else sys.platform
+        has_c_linker = True
+        if plat.startswith("linux") or plat == "darwin":
+            has_c_linker = any(
+                shutil.which(driver, path=env_path) is not None
+                for driver in _RUST_C_LINKER_DRIVERS
+            )
+            if not has_c_linker:
+                missing.append(
+                    "C linker driver (`cc`, `gcc`, or `clang`) required by Rust/Cargo "
+                    "to link build scripts and binaries (e.g. install `build-essential` on Ubuntu/Debian)"
+                )
+
+        if cargo_home is not None:
+            resolved_cargo_home = cargo_home
+        elif home is not None:
+            resolved_cargo_home = home / ".cargo"
+        elif os.environ.get("CARGO_HOME"):
+            resolved_cargo_home = Path(os.environ["CARGO_HOME"]).expanduser()
+        else:
+            resolved_cargo_home = Path.home() / ".cargo"
+
+        valid_cargo_linkers: list[tuple[str, str]] = []
+        for cfg_path, section_label, linker_val in _extract_cargo_config_linkers(
+            resolved_cargo_home
+        ):
+            is_path_like = (
+                "/" in linker_val
+                or linker_val.startswith("~")
+                or (os.sep != "/" and os.sep in linker_val)
+            )
+            if is_path_like:
+                linker_path = Path(linker_val).expanduser()
+                if not (linker_path.is_file() and os.access(linker_path, os.X_OK)):
+                    missing.append(
+                        f"custom Cargo linker `{linker_val}` configured in `{cfg_path}` "
+                        f"([{section_label}]) does not exist or is not executable"
+                    )
+                else:
+                    valid_cargo_linkers.append((section_label, linker_val))
+            elif shutil.which(linker_val, path=env_path) is None:
+                missing.append(
+                    f"custom Cargo linker `{linker_val}` configured in `{cfg_path}` "
+                    f"([{section_label}]) was not found on PATH"
+                )
+            else:
+                valid_cargo_linkers.append((section_label, linker_val))
+
+        rustc_bin = shutil.which("rustc", path=env_path)
+        if run_smoke_tests and rustc_bin is not None and has_c_linker:
+            smoke_env = os.environ.copy()
+            if env_path is not None:
+                smoke_env["PATH"] = env_path
+            if home is not None:
+                smoke_env["HOME"] = str(home)
+            smoke_env["CARGO_HOME"] = str(resolved_cargo_home)
+
+            missing.extend(_check_rust_sysroot_linkers(rustc_bin, smoke_env, plat))
+
+            smoke_err = _run_rustc_smoke_link(rustc_bin, smoke_env, label="default linker")
+            if smoke_err is not None:
+                missing.append(smoke_err)
+            elif valid_cargo_linkers:
+                host_triple = _detect_rustc_host_triple(rustc_bin, smoke_env)
+                tested_linkers: set[str] = set()
+                for section_label, linker_val in valid_cargo_linkers:
+                    applies_to_host = section_label == "host" or (
+                        bool(host_triple) and section_label == f"target.{host_triple}"
+                    )
+                    if not applies_to_host or linker_val in tested_linkers:
+                        continue
+                    tested_linkers.add(linker_val)
+                    custom_err = _run_rustc_smoke_link(
+                        rustc_bin,
+                        smoke_env,
+                        extra_args=("-C", f"linker={linker_val}"),
+                        label=f"Cargo config [{section_label}] linker `{linker_val}`",
+                    )
+                    if custom_err is not None:
+                        missing.append(custom_err)
+
     return missing
 
 
@@ -193,6 +549,41 @@ _BLOCKED_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r":\(\)\s*\{"), "fork bomb pattern detected"),
 ]
 
+_WRITE_REDIRECT_OPS = frozenset({">", ">>", ">|", "&>", "&>>", ">&", "<>"})
+_FD_TARGET_RE = re.compile(r"^(?:\d+|-)$")
+_HEREDOC_START_RE = re.compile(r"<<-?\s*(?:'([^']+)'|\"([^\"]+)\"|([A-Za-z_][A-Za-z0-9_-]*))")
+_HOME_ENV_REF_RE = re.compile(
+    r"(?:\$(?:HOME|CARGO_HOME|RUSTUP_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)\b"
+    r"|\$\{(?:HOME|CARGO_HOME|RUSTUP_HOME|XDG_CONFIG_HOME|XDG_DATA_HOME)(?:[^}]*)\})"
+)
+_PWD_PREFIX_RE = re.compile(r"^(?:\$PWD|\$\{PWD\})(?:/(.*))?$")
+_HOST_PACKAGE_MANAGERS = frozenset({"apt", "apt-get", "dpkg", "dpkg-deb"})
+_RUSTUP_READONLY_SUBCOMMANDS = frozenset(
+    {"show", "which", "doc", "man", "completions", "check", "help"}
+)
+_RUSTUP_LIST_GROUPS = frozenset({"toolchain", "target", "component"})
+_PIP_NAME_RE = re.compile(r"^pip3?(?:\.\d+)?$")
+_PYTHON_NAME_RE = re.compile(r"^python3?(?:\.\d+)?$")
+_INLINE_SCRIPT_EXTERNAL_PATH_RE = re.compile(
+    r"(?:~/|\.rustup|\.cargo|\.local/bin|/home/|/Users/|/root/|/usr/|/etc/|/tmp/"
+    r"|Path\.home\s*\(|expanduser|RUSTUP_HOME|CARGO_HOME|os\.environ\s*\[\s*['\"]HOME['\"]\s*\])"
+)
+_INLINE_SCRIPT_MUTATION_RE = re.compile(
+    r"(?:\bopen\s*\([^)]*['\"][wax+]|write_text|write_bytes|\.write\s*\(|\bchmod\b|\bchown\b"
+    r"|\bunlink\b|\bremove\b|\brmdir\b|\bsymlink\b|\brename\b|\breplace\b|\bmkdir\b|\bmakedirs\b"
+    r"|\bshutil\.|\bcopyfile\b"
+    r"|\.(?:writeFile|writeFileSync|appendFile|appendFileSync|chmodSync|chownSync|copyFile|"
+    r"copyFileSync|renameSync|rmSync|unlinkSync|mkdirSync|symlinkSync)\s*\()"
+)
+_FALLBACK_OUTSIDE_REDIRECT_RE = re.compile(
+    r"(?:^|[\s0-9&])(?:>>?|>\||&>>?|>&)\s*['\"]?"
+    r"(~|\$\(|`|\$HOME|\$\{HOME\}|\$CARGO_HOME|\$\{CARGO_HOME\}|\$RUSTUP_HOME|\$\{RUSTUP_HOME\}"
+    r"|/home/|/Users/|/root/|/usr/|/etc/|/tmp/|\.\./)"
+)
+_FALLBACK_HOST_PKG_RE = re.compile(
+    r"(?:^|[;&|\n]\s*)(?:env\s+)?(?:/\S*/)?(apt-get|apt|dpkg|dpkg-deb)\b"
+)
+
 
 def resolve_safe_path(worktree_root: Path, raw_path: str) -> Path:
     """Resolve a path and ensure it remains strictly inside `worktree_root`."""
@@ -215,8 +606,343 @@ def resolve_safe_path(worktree_root: Path, raw_path: str) -> Path:
     return target
 
 
-def validate_shell_command(command: str, worktree_root: Path) -> None:
-    """Validate a shell command against worktree-scoped safety policies."""
+def _is_path_within(path: Path, base: Path) -> bool:
+    try:
+        path.relative_to(base)
+        return True
+    except ValueError:
+        return False
+
+
+def _ensure_allowed_write_target(
+    raw_target: str,
+    root_resolved: Path,
+    current_dir: Path,
+    *,
+    context: str,
+    original_command: str,
+) -> None:
+    """Ensure a shell write/mutation target stays strictly inside `root_resolved` (or `/dev/null`)."""
+    cleaned = raw_target.strip().strip("'\"")
+    if not cleaned or cleaned == "/dev/null":
+        return
+
+    # Permit `$PWD` / `${PWD}/...` only when expanded safely relative to `current_dir`.
+    pwd_match = _PWD_PREFIX_RE.match(cleaned)
+    if pwd_match is not None:
+        cleaned = pwd_match.group(1) or "."
+
+    if (
+        cleaned.startswith(("~", "$", "`"))
+        or "$(" in cleaned
+        or "`" in cleaned
+        or _HOME_ENV_REF_RE.search(cleaned)
+    ):
+        raise SafetyViolationError(
+            f"Blocked shell command ({context} targeting path outside worktree `{cleaned}`): "
+            f"{original_command}"
+        )
+
+    candidate = Path(cleaned)
+    resolved = (
+        candidate.resolve()
+        if candidate.is_absolute()
+        else (current_dir / candidate).resolve()
+    )
+    if _is_path_within(resolved, root_resolved):
+        return
+
+    raise SafetyViolationError(
+        f"Blocked shell command ({context} targeting path outside worktree `{cleaned}`): "
+        f"{original_command}"
+    )
+
+
+def _strip_heredoc_bodies(command: str) -> list[str]:
+    """Return executable shell lines with heredoc body payloads omitted."""
+    lines = command.splitlines()
+    kept: list[str] = []
+    pending_delimiters: list[tuple[str, bool]] = []
+
+    for line in lines:
+        if pending_delimiters:
+            delim, strip_tabs = pending_delimiters[0]
+            check_line = line.lstrip("\t") if strip_tabs else line
+            if check_line.strip() == delim:
+                pending_delimiters.pop(0)
+            continue
+
+        kept.append(line)
+        for match in _HEREDOC_START_RE.finditer(line):
+            delim = match.group(1) or match.group(2) or match.group(3)
+            if delim:
+                strip_tabs = match.group(0).startswith("<<-")
+                pending_delimiters.append((delim, strip_tabs))
+
+    return kept
+
+
+def _tokenize_logical_lines(lines: list[str]) -> list[list[str]]:
+    """Tokenize logical shell lines (preserving quoted multi-line arguments) into segments."""
+    segments: list[list[str]] = []
+    buffer = ""
+
+    for line in lines:
+        stripped_line = line.strip()
+        if not buffer and (not stripped_line or stripped_line.startswith("#")):
+            continue
+        buffer = f"{buffer}\n{line}" if buffer else line
+        try:
+            lexer = shlex.shlex(buffer, posix=True, punctuation_chars=";&|<>")
+            lexer.whitespace_split = True
+            tokens = list(lexer)
+        except ValueError:
+            # Might be a multi-line quoted string; accumulate next line.
+            continue
+
+        buffer = ""
+        current: list[str] = []
+        for tok in tokens:
+            if tok in _SHELL_OPERATORS:
+                if current:
+                    segments.append(current)
+                    current = []
+            else:
+                current.append(tok)
+        if current:
+            segments.append(current)
+
+    if buffer.strip():
+        raise ValueError("Unclosed shell quote")
+
+    return segments
+
+
+def _extract_target_dir_and_positionals(
+    args: list[str],
+    *,
+    options_with_value: frozenset[str] = frozenset(),
+) -> tuple[list[str], list[str]]:
+    """Split command arguments into (`target_dir_values`, `positional_args`)."""
+    target_dirs: list[str] = []
+    positionals: list[str] = []
+    idx = 0
+    end_of_opts = False
+
+    while idx < len(args):
+        tok = args[idx]
+        if end_of_opts:
+            positionals.append(tok)
+            idx += 1
+            continue
+        if tok == "--":
+            end_of_opts = True
+            idx += 1
+            continue
+        if tok in {"-t", "--target-directory"}:
+            if idx + 1 < len(args):
+                target_dirs.append(args[idx + 1])
+                idx += 2
+            else:
+                idx += 1
+            continue
+        if tok.startswith("--target-directory="):
+            target_dirs.append(tok.split("=", 1)[1])
+            idx += 1
+            continue
+        if tok in options_with_value:
+            idx += 2
+            continue
+        if tok.startswith("-") and tok != "-":
+            idx += 1
+            continue
+        positionals.append(tok)
+        idx += 1
+
+    return target_dirs, positionals
+
+
+def _validate_chmod_or_chown(
+    exe_base: str,
+    args: list[str],
+    root_resolved: Path,
+    current_dir: Path,
+    original_command: str,
+) -> None:
+    has_reference = False
+    paths: list[str] = []
+    seen_mode_or_owner = False
+    end_of_opts = False
+    skip_next = False
+    known_flags = {
+        "-R",
+        "--recursive",
+        "-f",
+        "--silent",
+        "--quiet",
+        "-v",
+        "--verbose",
+        "-c",
+        "--changes",
+        "-h",
+        "--no-dereference",
+        "-H",
+        "-L",
+        "-P",
+        "--no-preserve-root",
+        "--preserve-root",
+        "--dereference",
+        "--help",
+        "--version",
+    }
+
+    for tok in args:
+        if skip_next:
+            skip_next = False
+            continue
+        if end_of_opts:
+            if not has_reference and not seen_mode_or_owner:
+                seen_mode_or_owner = True
+            else:
+                paths.append(tok)
+            continue
+        if tok == "--":
+            end_of_opts = True
+            continue
+        if tok.startswith("--reference="):
+            has_reference = True
+            continue
+        if tok == "--reference":
+            has_reference = True
+            skip_next = True
+            continue
+        if tok.startswith("--from="):
+            continue
+        if tok == "--from":
+            skip_next = True
+            continue
+        if tok in known_flags:
+            continue
+        if not has_reference and not seen_mode_or_owner:
+            # First non-flag token is the mode (e.g. +x, 755, -w) or owner (e.g. user:group).
+            seen_mode_or_owner = True
+            continue
+        paths.append(tok)
+
+    for target in paths:
+        _ensure_allowed_write_target(
+            target,
+            root_resolved,
+            current_dir,
+            context=f"`{exe_base}`",
+            original_command=original_command,
+        )
+
+
+def _validate_rustup_command(args: list[str], original_command: str) -> None:
+    """Allow read-only `rustup` queries while blocking toolchain/target/component mutations."""
+    non_flags: list[str] = []
+    for tok in args:
+        if tok in {"--version", "-V", "--help", "-h"} and not non_flags:
+            return
+        if tok.startswith(("+", "-")):
+            continue
+        non_flags.append(tok)
+
+    if not non_flags:
+        return
+    sub = non_flags[0]
+    if sub in _RUSTUP_READONLY_SUBCOMMANDS:
+        return
+    if sub in _RUSTUP_LIST_GROUPS and len(non_flags) >= 2 and non_flags[1] == "list":
+        return
+
+    raise SafetyViolationError(
+        f"Blocked shell command (mutating host Rust toolchain via `rustup {sub}` is not allowed): "
+        f"{original_command}"
+    )
+
+
+def _validate_pip_install(
+    exe_raw: str,
+    exe_base: str,
+    args: list[str],
+    root_resolved: Path,
+    current_dir: Path,
+    venv_activated: bool,
+    original_command: str,
+) -> None:
+    """Reject `pip install` outside a worktree-local virtual environment."""
+    pip_args: list[str] | None = None
+    if _PIP_NAME_RE.match(exe_base):
+        pip_args = args
+    elif _PYTHON_NAME_RE.match(exe_base):
+        for idx, tok in enumerate(args):
+            if tok == "-m" and idx + 1 < len(args) and args[idx + 1] == "pip":
+                pip_args = args[idx + 2 :]
+                break
+            if tok == "-mpip":
+                pip_args = args[idx + 1 :]
+                break
+
+    if pip_args is None:
+        return
+
+    # Find pip subcommand (first non-option argument).
+    subcommand = ""
+    for tok in pip_args:
+        if tok.startswith("-"):
+            continue
+        subcommand = tok
+        break
+    if subcommand != "install":
+        return
+
+    if "--user" in pip_args:
+        raise SafetyViolationError(
+            f"Blocked shell command (`pip install --user` mutates `$HOME` and is not allowed): "
+            f"{original_command}"
+        )
+
+    # Check any explicit `--target` / `-t` destination.
+    for idx, tok in enumerate(pip_args):
+        if tok in {"-t", "--target"} and idx + 1 < len(pip_args):
+            _ensure_allowed_write_target(
+                pip_args[idx + 1],
+                root_resolved,
+                current_dir,
+                context="`pip install --target`",
+                original_command=original_command,
+            )
+        elif tok.startswith("--target="):
+            _ensure_allowed_write_target(
+                tok.split("=", 1)[1],
+                root_resolved,
+                current_dir,
+                context="`pip install --target`",
+                original_command=original_command,
+            )
+
+    # Permit pip install only when invoked via a worktree-local virtualenv binary or activated venv.
+    in_worktree_venv = venv_activated
+    if not in_worktree_venv and "/" in exe_raw:
+        exe_candidate = Path(exe_raw)
+        exe_resolved = (
+            exe_candidate.resolve()
+            if exe_candidate.is_absolute()
+            else (current_dir / exe_candidate).resolve()
+        )
+        if _is_path_within(exe_resolved, root_resolved):
+            in_worktree_venv = True
+
+    if not in_worktree_venv:
+        raise SafetyViolationError(
+            f"Blocked shell command (`pip install` outside a worktree virtualenv is not allowed): "
+            f"{original_command}"
+        )
+
+
+def _validate_shell_command_impl(command: str, worktree_root: Path, *, depth: int) -> None:
     stripped = command.strip()
     if not stripped:
         raise SafetyViolationError("Command must not be empty")
@@ -225,25 +951,471 @@ def validate_shell_command(command: str, worktree_root: Path) -> None:
         if pattern.search(stripped):
             raise SafetyViolationError(f"Blocked shell command ({reason}): {stripped}")
 
-    # Prevent changing directory outside the worktree via explicit `cd /...` or `cd ..`
-    cd_matches = re.findall(r"(?:^|[;&|]\s*)cd\s+([^\s;&|]+)", stripped)
     root_resolved = worktree_root.resolve()
-    for target_dir in cd_matches:
-        cleaned = target_dir.strip("'\"")
-        if cleaned.startswith("~") or cleaned == "-":
-            raise SafetyViolationError(f"Blocked `cd` target outside worktree: {cleaned}")
-        resolved = (
-            Path(cleaned).resolve()
-            if Path(cleaned).is_absolute()
-            else (root_resolved / cleaned).resolve()
-        )
-        try:
-            resolved.relative_to(root_resolved)
-        except ValueError as exc:
-            raise SafetyViolationError(f"Blocked `cd` escaping worktree root: {cleaned}") from exc
+    exec_lines = _strip_heredoc_bodies(stripped)
+
+    try:
+        segments = _tokenize_logical_lines(exec_lines)
+    except ValueError:
+        # Unclosed quote fallback: still enforce regex checks against out-of-worktree writes and host pkgs.
+        joined_exec = "\n".join(exec_lines)
+        if _FALLBACK_OUTSIDE_REDIRECT_RE.search(joined_exec):
+            raise SafetyViolationError(
+                f"Blocked shell command (redirection targeting path outside worktree): {stripped}"
+            ) from None
+        if _FALLBACK_HOST_PKG_RE.search(joined_exec):
+            raise SafetyViolationError(
+                f"Blocked shell command (host package management is not allowed): {stripped}"
+            ) from None
+        cd_matches = re.findall(r"(?:^|[;&|]\s*)cd\s+([^\s;&|]+)", joined_exec)
+        for target_dir in cd_matches:
+            cleaned = target_dir.strip("'\"")
+            if cleaned.startswith("~") or cleaned == "-" or _HOME_ENV_REF_RE.search(cleaned):
+                raise SafetyViolationError(f"Blocked `cd` target outside worktree: {cleaned}") from None
+            resolved = (
+                Path(cleaned).resolve()
+                if Path(cleaned).is_absolute()
+                else (root_resolved / cleaned).resolve()
+            )
+            if not _is_path_within(resolved, root_resolved):
+                raise SafetyViolationError(
+                    f"Blocked `cd` escaping worktree root: {cleaned}"
+                ) from None
+        return
+
+    current_dir = root_resolved
+    venv_activated = False
+
+    for seg in segments:
+        # 1. Inspect and strip shell redirections in this segment.
+        cleaned_tokens: list[str] = []
+        idx = 0
+        while idx < len(seg):
+            tok = seg[idx]
+            if tok in _WRITE_REDIRECT_OPS:
+                # Remove optional leading numeric fd token (e.g. `2` before `>` in `2>/dev/null`).
+                if cleaned_tokens and cleaned_tokens[-1].isdigit():
+                    cleaned_tokens.pop()
+                if idx + 1 < len(seg):
+                    target = seg[idx + 1]
+                    if tok == ">&" and _FD_TARGET_RE.match(target):
+                        idx += 2
+                        continue
+                    if tok == ">" and target == "&" and idx + 2 < len(seg) and _FD_TARGET_RE.match(
+                        seg[idx + 2]
+                    ):
+                        idx += 3
+                        continue
+                    _ensure_allowed_write_target(
+                        target,
+                        root_resolved,
+                        current_dir,
+                        context="shell redirection",
+                        original_command=stripped,
+                    )
+                    idx += 2
+                    continue
+                idx += 1
+                continue
+            if tok in {"<", "<<", "<<-", "<<<", "<&"}:
+                if cleaned_tokens and cleaned_tokens[-1].isdigit():
+                    cleaned_tokens.pop()
+                idx += 2 if idx + 1 < len(seg) else 1
+                continue
+            cleaned_tokens.append(tok)
+            idx += 1
+
+        if not cleaned_tokens:
+            continue
+
+        # 2. Skip leading VAR=val assignments and prefix wrappers (`env`, `time`, etc.).
+        cmd_idx = 0
+        while cmd_idx < len(cleaned_tokens):
+            tok = cleaned_tokens[cmd_idx]
+            if "=" in tok and not tok.startswith("="):
+                var_name, var_val = tok.split("=", 1)
+                if var_name.isidentifier():
+                    if var_name == "VIRTUAL_ENV" and var_val:
+                        venv_candidate = Path(var_val)
+                        venv_resolved = (
+                            venv_candidate.resolve()
+                            if venv_candidate.is_absolute()
+                            else (current_dir / venv_candidate).resolve()
+                        )
+                        if _is_path_within(venv_resolved, root_resolved):
+                            venv_activated = True
+                    cmd_idx += 1
+                    continue
+            if tok in _SHELL_PREFIX_WRAPPERS:
+                wrapper = tok
+                cmd_idx += 1
+                # Skip options (and their arguments) passed to wrappers like `env -u FOO` or `nice -n 10`.
+                while cmd_idx < len(cleaned_tokens) and cleaned_tokens[cmd_idx].startswith("-"):
+                    opt = cleaned_tokens[cmd_idx]
+                    cmd_idx += 1
+                    if (
+                        (wrapper == "env" and opt in {"-u", "--unset", "-C", "--chdir"})
+                        or (wrapper == "nice" and opt in {"-n", "--adjustment"})
+                    ) and cmd_idx < len(cleaned_tokens):
+                        cmd_idx += 1
+                continue
+            break
+
+        if cmd_idx >= len(cleaned_tokens):
+            continue
+
+        exe_raw = cleaned_tokens[cmd_idx].lstrip("(")
+        exe_base = Path(exe_raw).name
+        args = [a.rstrip(")") if a.endswith(")") and "(" not in a else a for a in cleaned_tokens[cmd_idx + 1 :]]
+
+        # Track venv activation (`source .venv/bin/activate` or `. .venv/bin/activate`).
+        if exe_base in {"source", "."} and args:
+            act_candidate = Path(args[0])
+            act_resolved = (
+                act_candidate.resolve()
+                if act_candidate.is_absolute()
+                else (current_dir / act_candidate).resolve()
+            )
+            if _is_path_within(act_resolved, root_resolved) and act_resolved.name == "activate":
+                venv_activated = True
+            continue
+
+        # 3. Validate `cd` containment and track working directory across segments.
+        if exe_base == "cd":
+            cd_targets = [a for a in args if not a.startswith("-") or a == "-"]
+            if not cd_targets:
+                raise SafetyViolationError(
+                    f"Blocked bare `cd` (targets `$HOME` outside worktree): {stripped}"
+                )
+            cleaned_cd = cd_targets[0].strip("'\"")
+            if (
+                cleaned_cd.startswith("~")
+                or cleaned_cd == "-"
+                or _HOME_ENV_REF_RE.search(cleaned_cd)
+            ):
+                raise SafetyViolationError(f"Blocked `cd` target outside worktree: {cleaned_cd}")
+            resolved_cd = (
+                Path(cleaned_cd).resolve()
+                if Path(cleaned_cd).is_absolute()
+                else (current_dir / cleaned_cd).resolve()
+            )
+            if not _is_path_within(resolved_cd, root_resolved):
+                raise SafetyViolationError(f"Blocked `cd` escaping worktree root: {cleaned_cd}")
+            current_dir = resolved_cd
+            continue
+
+        # 4. Block host package managers and toolchain mutations.
+        if exe_base in _HOST_PACKAGE_MANAGERS:
+            raise SafetyViolationError(
+                f"Blocked shell command (host package management `{exe_base}` is not allowed): "
+                f"{stripped}"
+            )
+
+        if exe_base == "rustup":
+            _validate_rustup_command(args, stripped)
+            continue
+
+        if _PIP_NAME_RE.match(exe_base) or _PYTHON_NAME_RE.match(exe_base):
+            _validate_pip_install(
+                exe_raw,
+                exe_base,
+                args,
+                root_resolved,
+                current_dir,
+                venv_activated,
+                stripped,
+            )
+
+        # 5. Validate file-writing and permission-mutating commands stay inside worktree (or /tmp).
+        if exe_base == "tee":
+            _, positionals = _extract_target_dir_and_positionals(args)
+            for target in positionals:
+                _ensure_allowed_write_target(
+                    target,
+                    root_resolved,
+                    current_dir,
+                    context="`tee`",
+                    original_command=stripped,
+                )
+        elif exe_base in {"cp", "ln"}:
+            target_dirs, positionals = _extract_target_dir_and_positionals(
+                args, options_with_value=frozenset({"-S", "--suffix"})
+            )
+            for target_dir in target_dirs:
+                _ensure_allowed_write_target(
+                    target_dir,
+                    root_resolved,
+                    current_dir,
+                    context=f"`{exe_base}`",
+                    original_command=stripped,
+                )
+            if not target_dirs and len(positionals) >= 2:
+                # If an unquoted `$(...)` or backtick spans tokens in the destination, check all
+                # tokens starting from the first dynamic substitution as well as the final token.
+                for tok in positionals[1:]:
+                    if "$(" in tok or "`" in tok:
+                        _ensure_allowed_write_target(
+                            tok,
+                            root_resolved,
+                            current_dir,
+                            context=f"`{exe_base}`",
+                            original_command=stripped,
+                        )
+                _ensure_allowed_write_target(
+                    positionals[-1],
+                    root_resolved,
+                    current_dir,
+                    context=f"`{exe_base}`",
+                    original_command=stripped,
+                )
+        elif exe_base == "mv":
+            target_dirs, positionals = _extract_target_dir_and_positionals(
+                args, options_with_value=frozenset({"-S", "--suffix"})
+            )
+            for target in [*target_dirs, *positionals]:
+                _ensure_allowed_write_target(
+                    target,
+                    root_resolved,
+                    current_dir,
+                    context="`mv`",
+                    original_command=stripped,
+                )
+        elif exe_base == "install":
+            target_dirs, positionals = _extract_target_dir_and_positionals(
+                args, options_with_value=frozenset({"-m", "-o", "-g", "-S", "--mode", "--owner", "--group"})
+            )
+            is_dir_mode = "-d" in args or "--directory" in args
+            targets = (
+                positionals
+                if is_dir_mode
+                else (target_dirs if target_dirs else (positionals[-1:] if len(positionals) >= 2 else []))
+            )
+            for target in targets:
+                _ensure_allowed_write_target(
+                    target,
+                    root_resolved,
+                    current_dir,
+                    context="`install`",
+                    original_command=stripped,
+                )
+        elif exe_base in {"chmod", "chown"}:
+            _validate_chmod_or_chown(exe_base, args, root_resolved, current_dir, stripped)
+        elif exe_base in {"mkdir", "touch", "rm", "truncate"}:
+            opt_vals = {
+                "mkdir": frozenset({"-m", "--mode", "-Z", "--context"}),
+                "touch": frozenset({"-d", "--date", "-r", "--reference", "-t"}),
+                "rm": frozenset(),
+                "truncate": frozenset({"-s", "--size", "-r", "--reference"}),
+            }[exe_base]
+            _, positionals = _extract_target_dir_and_positionals(args, options_with_value=opt_vals)
+            for target in positionals:
+                _ensure_allowed_write_target(
+                    target,
+                    root_resolved,
+                    current_dir,
+                    context=f"`{exe_base}`",
+                    original_command=stripped,
+                )
+        elif exe_base == "dd":
+            for arg in args:
+                if arg.startswith("of="):
+                    _ensure_allowed_write_target(
+                        arg[3:],
+                        root_resolved,
+                        current_dir,
+                        context="`dd`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "sed":
+            in_place = any(
+                a == "--in-place"
+                or a.startswith("--in-place=")
+                or (a.startswith("-") and not a.startswith("--") and "i" in a[1:])
+                for a in args
+            )
+            if in_place:
+                has_expr_flag = any(
+                    a in {"-e", "-f", "--expression", "--file"}
+                    or a.startswith(("--expression=", "--file="))
+                    for a in args
+                )
+                _, positionals = _extract_target_dir_and_positionals(
+                    args, options_with_value=frozenset({"-e", "-f", "--expression", "--file"})
+                )
+                targets = positionals if has_expr_flag else positionals[1:]
+                for target in targets:
+                    _ensure_allowed_write_target(
+                        target,
+                        root_resolved,
+                        current_dir,
+                        context="`sed -i`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "perl":
+            in_place = any(
+                a.startswith("-") and not a.startswith("--") and "i" in a[1:] for a in args
+            )
+            if in_place:
+                _, positionals = _extract_target_dir_and_positionals(
+                    args, options_with_value=frozenset({"-e", "-E", "-I", "-M"})
+                )
+                for target in positionals:
+                    _ensure_allowed_write_target(
+                        target,
+                        root_resolved,
+                        current_dir,
+                        context="`perl -i`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "rsync":
+            _, positionals = _extract_target_dir_and_positionals(
+                args, options_with_value=frozenset({"-e", "--rsh", "--exclude", "--include"})
+            )
+            if len(positionals) >= 2:
+                _ensure_allowed_write_target(
+                    positionals[-1],
+                    root_resolved,
+                    current_dir,
+                    context="`rsync`",
+                    original_command=stripped,
+                )
+        elif exe_base == "curl":
+            for a_idx, arg in enumerate(args):
+                if arg in {"-o", "--output"} and a_idx + 1 < len(args):
+                    _ensure_allowed_write_target(
+                        args[a_idx + 1],
+                        root_resolved,
+                        current_dir,
+                        context="`curl -o`",
+                        original_command=stripped,
+                    )
+                elif arg.startswith("--output="):
+                    _ensure_allowed_write_target(
+                        arg.split("=", 1)[1],
+                        root_resolved,
+                        current_dir,
+                        context="`curl --output`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "wget":
+            for a_idx, arg in enumerate(args):
+                if arg in {"-O", "--output-document", "-P", "--directory-prefix"} and a_idx + 1 < len(
+                    args
+                ):
+                    dest = args[a_idx + 1]
+                    if dest != "-":
+                        _ensure_allowed_write_target(
+                            dest,
+                            root_resolved,
+                            current_dir,
+                            context=f"`wget {arg}`",
+                            original_command=stripped,
+                        )
+                elif arg.startswith(("--output-document=", "--directory-prefix=")):
+                    dest = arg.split("=", 1)[1]
+                    if dest != "-":
+                        _ensure_allowed_write_target(
+                            dest,
+                            root_resolved,
+                            current_dir,
+                            context="`wget`",
+                            original_command=stripped,
+                        )
+        elif exe_base == "tar":
+            for a_idx, arg in enumerate(args):
+                if arg in {"-C", "--directory"} and a_idx + 1 < len(args):
+                    _ensure_allowed_write_target(
+                        args[a_idx + 1],
+                        root_resolved,
+                        current_dir,
+                        context="`tar -C`",
+                        original_command=stripped,
+                    )
+                elif arg.startswith("--directory="):
+                    _ensure_allowed_write_target(
+                        arg.split("=", 1)[1],
+                        root_resolved,
+                        current_dir,
+                        context="`tar --directory`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "unzip":
+            for a_idx, arg in enumerate(args):
+                if arg == "-d" and a_idx + 1 < len(args):
+                    _ensure_allowed_write_target(
+                        args[a_idx + 1],
+                        root_resolved,
+                        current_dir,
+                        context="`unzip -d`",
+                        original_command=stripped,
+                    )
+        elif exe_base == "git":
+            for a_idx, arg in enumerate(args):
+                if arg == "-C" and a_idx + 1 < len(args):
+                    _ensure_allowed_write_target(
+                        args[a_idx + 1],
+                        root_resolved,
+                        current_dir,
+                        context="`git -C`",
+                        original_command=stripped,
+                    )
+            if "config" in args and ("--global" in args or "--system" in args):
+                raise SafetyViolationError(
+                    f"Blocked shell command (mutating global/system git config outside worktree is not allowed): {stripped}"
+                )
+
+        # 6. Inspect inline interpreter scripts (`python -c`, `perl -e`, `ruby -e`, `node -e`)
+        #    for file mutations targeting paths outside the worktree.
+        inline_flag: str | None = None
+        if _PYTHON_NAME_RE.match(exe_base):
+            inline_flag = "-c"
+        elif exe_base in {"perl", "ruby", "node"}:
+            inline_flag = "-e"
+        if inline_flag is not None:
+            for a_idx, arg in enumerate(args):
+                if (
+                    arg == inline_flag
+                    or (inline_flag == "-e" and arg in {"-E", "--eval"})
+                ) and a_idx + 1 < len(args):
+                    code_str = args[a_idx + 1]
+                    if _INLINE_SCRIPT_EXTERNAL_PATH_RE.search(
+                        code_str
+                    ) and _INLINE_SCRIPT_MUTATION_RE.search(code_str):
+                        raise SafetyViolationError(
+                            f"Blocked shell command (inline `{exe_base}` script mutating path outside worktree): {stripped}"
+                        )
+                    break
+
+        # 7. Recursively inspect subshell scripts passed to `bash -c` / `sh -c`.
+        if depth < 4 and exe_base in {"bash", "sh", "zsh", "dash"}:
+            for a_idx, arg in enumerate(args):
+                if (
+                    arg == "-c"
+                    or (arg.startswith("-") and not arg.startswith("--") and "c" in arg[1:])
+                ) and a_idx + 1 < len(args):
+                    _validate_shell_command_impl(
+                        args[a_idx + 1],
+                        worktree_root,
+                        depth=depth + 1,
+                    )
+                    break
+
+
+def validate_shell_command(command: str, worktree_root: Path) -> None:
+    """Validate a shell command against worktree-scoped safety policies."""
+    _validate_shell_command_impl(command, worktree_root, depth=0)
 
 
 _VOLATILE_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_VOLATILE_CARGO_HASH_RE = re.compile(r"(?<=[A-Za-z0-9_])-[0-9a-fA-F]{12,}\b")
+_VOLATILE_CARGO_PROGRESS_LINE_RE = re.compile(
+    r"^\s*(?:Compiling|Checking|Fresh|Downloading|Downloaded|Updating|Locking|"
+    r"Blocking waiting for file lock)\s+[^\n]*$",
+    re.MULTILINE,
+)
+_VOLATILE_WORKTREE_PATH_RE = re.compile(
+    r"(?:/[A-Za-z0-9._-]+)+/(?:\.factory-state/workspaces|workspaces)/[A-Za-z0-9._-]+/[A-Za-z0-9._-]+"
+)
 _VOLATILE_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b", re.IGNORECASE)
 _VOLATILE_TIMESTAMP_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
@@ -251,10 +1423,24 @@ _VOLATILE_TIMESTAMP_RE = re.compile(
 _VOLATILE_WS_RE = re.compile(r"\s+")
 
 
-def _normalize_diagnostic_text(text: str) -> str:
-    """Strip volatile addresses, timestamps, durations, and extra whitespace for comparison."""
-    cleaned = _VOLATILE_TIMESTAMP_RE.sub("<ts>", text)
+def _normalize_diagnostic_text(
+    text: str,
+    *,
+    worktree_root: Path | str | None = None,
+) -> str:
+    """Strip volatile addresses, Cargo artifact hashes, parallel progress chatter, worktree paths, timestamps, and durations."""
+    cleaned = text
+    if worktree_root is not None:
+        raw_root = str(worktree_root).rstrip("/\\")
+        resolved_root = str(Path(worktree_root).resolve()).rstrip("/\\")
+        for prefix in sorted({raw_root, resolved_root}, key=len, reverse=True):
+            if prefix:
+                cleaned = cleaned.replace(prefix, "<worktree>")
+    cleaned = _VOLATILE_WORKTREE_PATH_RE.sub("<worktree>", cleaned)
+    cleaned = _VOLATILE_CARGO_PROGRESS_LINE_RE.sub("", cleaned)
+    cleaned = _VOLATILE_TIMESTAMP_RE.sub("<ts>", cleaned)
     cleaned = _VOLATILE_HEX_RE.sub("<hex>", cleaned)
+    cleaned = _VOLATILE_CARGO_HASH_RE.sub("-<hash>", cleaned)
     cleaned = _VOLATILE_DURATION_RE.sub("<dur>", cleaned)
     cleaned = _VOLATILE_WS_RE.sub(" ", cleaned).strip().lower()
     return cleaned[:2000]
@@ -264,12 +1450,16 @@ def compute_failure_fingerprint(
     gate: str,
     failures: Sequence[str],
     detail: str = "",
+    *,
+    worktree_root: Path | str | None = None,
 ) -> str:
     """Compute a stable short digest for a gate failure to detect stagnation vs forward progress."""
     parts = [gate.strip().lower()]
-    parts.extend(_normalize_diagnostic_text(f) for f in failures if f.strip())
+    parts.extend(
+        _normalize_diagnostic_text(f, worktree_root=worktree_root) for f in failures if f.strip()
+    )
     if detail.strip():
-        parts.append(_normalize_diagnostic_text(detail))
+        parts.append(_normalize_diagnostic_text(detail, worktree_root=worktree_root))
     payload = "\n".join(parts).encode("utf-8", errors="replace")
     return hashlib.sha256(payload).hexdigest()[:16]
 

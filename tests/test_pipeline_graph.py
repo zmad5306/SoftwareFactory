@@ -1334,4 +1334,163 @@ def test_developer_fresh_context_retries_skip_rework_cap_and_receive_worktree_st
         assert "`test_calculator.py`" in prompt
 
 
+def test_stagnation_detects_repeated_cargo_hash_noise_without_dev_retry_cap(
+    factory_config: FactoryConfig,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    _, seed = disposable_repo
+    push_main_commit(
+        seed,
+        {
+            ".factory.yml": (
+                "stack: rust\n"
+                "commands:\n"
+                '  test: "bash scripts/sim_cargo_fail.sh"\n'
+            ),
+            "scripts/sim_cargo_fail.sh": (
+                "#!/usr/bin/env bash\n"
+                "count=$(cat .sim_counter 2>/dev/null || echo 0)\n"
+                "count=$((count + 1))\n"
+                "echo \"$count\" > .sim_counter\n"
+                "if [ $((count % 2)) -eq 0 ]; then\n"
+                "  echo '   Compiling libc v0.2.155' >&2\n"
+                "  echo '   Compiling getrandom v0.2.15' >&2\n"
+                "  hash='a88020d1bb3875d1'\n"
+                "else\n"
+                "  echo '   Compiling getrandom v0.2.15' >&2\n"
+                "  echo '   Compiling libc v0.2.155' >&2\n"
+                "  hash='deadbeefcafebabe'\n"
+                "fi\n"
+                "echo \"error[E0425]: cannot find value in $PWD/target/debug/build/getrandom-${hash}/out.rs\" >&2\n"
+                "exit 101\n"
+            ),
+        },
+        message="chore: simulate deterministic rust failure with changing cargo hashes",
+    )
+
+    factory_config.guardrails.max_stagnant_cycles = 2
+    factory_config.guardrails.max_rework_cycles = 0
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Stagnation catches repeated Cargo hash noise even with edits",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    dev_sessions = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_sessions
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_sessions += 1
+                # Agent edits a file on every retry (changing git diff), yet the underlying
+                # Cargo failure is identical aside from hash suffix + parallel Compiling order.
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"stag_w_{dev_sessions}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": f"# attempt {dev_sessions}\n",
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": f"Attempt {dev_sessions}",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": False,
+                }
+            )
+        raise AssertionError(f"Should not reach {role} when Developer is stagnant")
+
+    captured: list[dict[str, Any]] = []
+    orch = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler), on_event=captured.append
+    )
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert summary.rework_cycles == 0
+    assert "Pipeline stalled" in summary.reason
+    # Cycle 1 reaches developer_verification (stage rank 0->1); cycles 2 & 3 have the same
+    # normalized failure fingerprint -> stagnant_cycles reaches 2 and stops cleanly!
+    assert dev_sessions == 3
+    rework_events = [e for e in captured if e["type"] == "rework_triggered"]
+    assert [e["dev_retry_cycles"] for e in rework_events] == [1, 2, 3]
+    assert [e["stagnant_cycles"] for e in rework_events] == [0, 1, 2]
+
+
+def test_runtime_host_linker_failure_fast_fails_without_developer_retries(
+    factory_config: FactoryConfig,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    _, seed = disposable_repo
+    push_main_commit(
+        seed,
+        {
+            ".factory.yml": (
+                "stack: rust\n"
+                "commands:\n"
+                '  test: "bash scripts/check_rust.sh"\n'
+            ),
+            "scripts/check_rust.sh": (
+                "#!/usr/bin/env bash\n"
+                "echo 'error: linker `cc` not found' >&2\n"
+                "exit 101\n"
+            ),
+        },
+        message="chore: simulate host missing C linker behind bash wrapper",
+    )
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Rust story on host without C linker behind wrapper script",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    dev_sessions = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_sessions
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            dev_sessions += 1
+            return json_response(
+                {
+                    "summary": "Implemented changes but host linker is missing",
+                    "files_changed": [],
+                    "local_checks_passed": False,
+                }
+            )
+        raise AssertionError(f"Should escalate before reaching {role}")
+
+    captured: list[dict[str, Any]] = []
+    orch = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler), on_event=captured.append
+    )
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert summary.rework_cycles == 0
+    assert dev_sessions == 1
+    assert "Environment toolchain error" in summary.reason
+    assert "C linker driver" in summary.reason
+    assert github.get_issue(1).has_label(StatusLabel.NEEDS_HUMAN.value)
+    assert not any(e["type"] == "rework_triggered" for e in captured)
+
+
+
 
