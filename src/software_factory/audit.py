@@ -32,6 +32,7 @@ class AuditStore:
                 """
                 CREATE TABLE IF NOT EXISTS runs (
                     run_id TEXT PRIMARY KEY,
+                    target_repo TEXT NOT NULL DEFAULT '',
                     issue_number INTEGER NOT NULL,
                     issue_title TEXT NOT NULL,
                     is_rework INTEGER NOT NULL,
@@ -66,6 +67,9 @@ class AuditStore:
                 );
                 """
             )
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+            if "target_repo" not in cols:
+                conn.execute("ALTER TABLE runs ADD COLUMN target_repo TEXT NOT NULL DEFAULT ''")
 
     def start_run(
         self,
@@ -74,18 +78,20 @@ class AuditStore:
         issue_title: str,
         is_rework: bool,
         branch_name: str,
+        target_repo: str = "",
     ) -> None:
         now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO runs (
-                    run_id, issue_number, issue_title, is_rework, branch_name,
+                    run_id, target_repo, issue_number, issue_title, is_rework, branch_name,
                     final_status, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, '')
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')
                 """,
                 (
                     run_id,
+                    target_repo,
                     issue_number,
                     issue_title,
                     1 if is_rework else 0,
@@ -161,7 +167,8 @@ class AuditStore:
             conn.execute(
                 """
                 UPDATE runs
-                SET branch_name = ?,
+                SET target_repo = CASE WHEN ? != '' THEN ? ELSE target_repo END,
+                    branch_name = ?,
                     pr_number = ?,
                     pr_url = ?,
                     final_status = ?,
@@ -176,6 +183,8 @@ class AuditStore:
                 WHERE run_id = ?
                 """,
                 (
+                    summary.target_repo,
+                    summary.target_repo,
                     summary.branch_name,
                     summary.pr_number,
                     summary.pr_url,
@@ -194,8 +203,10 @@ class AuditStore:
 
     @staticmethod
     def _row_to_run_summary(row: sqlite3.Row) -> RunSummary:
+        keys = row.keys()
         return RunSummary(
             run_id=row["run_id"],
+            target_repo=row["target_repo"] if "target_repo" in keys else "",
             issue_number=row["issue_number"],
             issue_title=row["issue_title"],
             is_rework=bool(row["is_rework"]),
@@ -215,12 +226,23 @@ class AuditStore:
             finished_at=row["finished_at"],
         )
 
-    def list_runs(self, limit: int = 20) -> list[RunSummary]:
+    def list_runs(
+        self,
+        limit: int = 20,
+        target_repo: str | None = None,
+    ) -> list[RunSummary]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            if target_repo:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE lower(target_repo) = lower(?) "
+                    "ORDER BY started_at DESC LIMIT ?",
+                    (target_repo, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [self._row_to_run_summary(row) for row in rows]
 
     def get_run(self, run_id: str) -> RunSummary | None:
@@ -231,12 +253,24 @@ class AuditStore:
             ).fetchone()
         return self._row_to_run_summary(row) if row is not None else None
 
-    def list_runs_for_issue(self, issue_number: int, limit: int = 20) -> list[RunSummary]:
+    def list_runs_for_issue(
+        self,
+        issue_number: int,
+        limit: int = 20,
+        target_repo: str | None = None,
+    ) -> list[RunSummary]:
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT * FROM runs WHERE issue_number = ? ORDER BY started_at DESC LIMIT ?",
-                (issue_number, limit),
-            ).fetchall()
+            if target_repo:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE issue_number = ? AND lower(target_repo) = lower(?) "
+                    "ORDER BY started_at DESC LIMIT ?",
+                    (issue_number, target_repo, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE issue_number = ? ORDER BY started_at DESC LIMIT ?",
+                    (issue_number, limit),
+                ).fetchall()
         return [self._row_to_run_summary(row) for row in rows]
 
     def get_role_events(self, run_id: str) -> list[dict[str, Any]]:

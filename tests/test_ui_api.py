@@ -379,3 +379,287 @@ def test_runtime_tracks_live_step_progress() -> None:
         assert len(active_final["activities"]) >= 4
     finally:
         runtime.close()
+
+
+def test_parse_github_remote_url() -> None:
+    from software_factory.ui.repos import parse_github_remote_url
+
+    assert parse_github_remote_url("https://github.com/zmad5306/SoftwareFactory.git") == (
+        "zmad5306/SoftwareFactory"
+    )
+    assert parse_github_remote_url("https://github.com/acme/api-v2/") == "acme/api-v2"
+    assert parse_github_remote_url("git@github.com:zmad5306/VeilAITest.git") == (
+        "zmad5306/VeilAITest"
+    )
+    assert parse_github_remote_url("ssh://git@github.com/org-1/my.repo.git") == "org-1/my.repo"
+    assert parse_github_remote_url("https://gitlab.com/acme/other.git") is None
+    assert parse_github_remote_url("not-a-url") is None
+
+
+def test_scan_local_repos_discovers_depth_1_and_2(tmp_path: Any) -> None:
+    import subprocess
+
+    from software_factory.ui.repos import scan_local_repos
+
+    root = tmp_path / "repos"
+    root.mkdir()
+
+    # Depth 1 repo with .factory.yml and AGENTS.md
+    r1 = root / "alpha"
+    r1.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=r1, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "git@github.com:acme/alpha.git"],
+        cwd=r1,
+        check=True,
+        capture_output=True,
+    )
+    (r1 / ".factory.yml").write_text("version: 1\n", encoding="utf-8")
+    (r1 / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+
+    # Depth 2 repo (org/repo layout)
+    r2 = root / "org" / "beta"
+    r2.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "develop"], cwd=r2, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/org/beta.git"],
+        cwd=r2,
+        check=True,
+        capture_output=True,
+    )
+
+    # Non-GitHub repo should be ignored
+    r3 = root / "gitlab-only"
+    r3.mkdir()
+    subprocess.run(["git", "init"], cwd=r3, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://gitlab.com/org/gamma.git"],
+        cwd=r3,
+        check=True,
+        capture_output=True,
+    )
+
+    found = scan_local_repos(root)
+    by_name = {item["full_name"]: item for item in found}
+    assert set(by_name.keys()) == {"acme/alpha", "org/beta"}
+    assert by_name["acme/alpha"]["has_factory_yml"] is True
+    assert by_name["acme/alpha"]["has_agents_md"] is True
+    assert by_name["acme/alpha"]["default_branch"] == "main"
+    assert by_name["org/beta"]["has_factory_yml"] is False
+    assert by_name["org/beta"]["default_branch"] == "develop"
+
+
+def test_audit_store_migrates_legacy_db_and_filters_by_repo(tmp_path: Any) -> None:
+    import sqlite3
+
+    from software_factory.audit import AuditStore
+    from software_factory.models import RunSummary
+
+    db_path = tmp_path / "audit.db"
+    # Create a legacy runs table WITHOUT target_repo column
+    conn = sqlite3.connect(db_path)
+    conn.execute(
+        """
+        CREATE TABLE runs (
+            run_id TEXT PRIMARY KEY,
+            issue_number INTEGER NOT NULL,
+            issue_title TEXT NOT NULL,
+            branch_name TEXT NOT NULL,
+            is_rework INTEGER NOT NULL,
+            started_at TEXT NOT NULL,
+            finished_at TEXT,
+            final_status TEXT,
+            pr_number INTEGER,
+            pr_url TEXT,
+            rework_cycles INTEGER NOT NULL DEFAULT 0,
+            prompt_tokens INTEGER NOT NULL DEFAULT 0,
+            cached_tokens INTEGER NOT NULL DEFAULT 0,
+            completion_tokens INTEGER NOT NULL DEFAULT 0,
+            estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+            reason TEXT NOT NULL DEFAULT '',
+            diff_text TEXT NOT NULL DEFAULT ''
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = AuditStore(db_path, tmp_path / "artifacts")
+    store.start_run(
+        run_id="r-a",
+        issue_number=1,
+        issue_title="Repo A issue",
+        branch_name="factory/issue-1",
+        is_rework=False,
+        target_repo="acme/repo-a",
+    )
+    store.finish_run(
+        RunSummary(
+            run_id="r-a",
+            target_repo="acme/repo-a",
+            issue_number=1,
+            issue_title="Repo A issue",
+            branch_name="factory/issue-1",
+            is_rework=False,
+            final_status="status:ready-for-uat",
+        )
+    )
+    store.start_run(
+        run_id="r-b",
+        issue_number=2,
+        issue_title="Repo B issue",
+        branch_name="factory/issue-2",
+        is_rework=False,
+        target_repo="acme/repo-b",
+    )
+    store.finish_run(
+        RunSummary(
+            run_id="r-b",
+            target_repo="acme/repo-b",
+            issue_number=2,
+            issue_title="Repo B issue",
+            branch_name="factory/issue-2",
+            is_rework=False,
+            final_status="status:blocked",
+        )
+    )
+
+    assert [r.run_id for r in store.list_runs(target_repo="acme/repo-a")] == ["r-a"]
+    assert [r.run_id for r in store.list_runs(target_repo="acme/repo-b")] == ["r-b"]
+    assert {r.run_id for r in store.list_runs()} == {"r-a", "r-b"}
+
+
+def test_repos_api_switching_persistence_and_run_scope(
+    tmp_path: Any,
+    factory_config: FactoryConfig,
+) -> None:
+    import subprocess
+
+    from software_factory.models import RunSummary
+    from software_factory.ui.runtime import FactoryRuntimeManager
+
+    # Create a real local repos root with one checkout
+    repos_root = tmp_path / "my-repos"
+    checkout = repos_root / "service-x"
+    checkout.mkdir(parents=True)
+    subprocess.run(["git", "init", "-b", "main"], cwd=checkout, check=True, capture_output=True)
+    subprocess.run(
+        ["git", "remote", "add", "origin", "https://github.com/acme/service-x.git"],
+        cwd=checkout,
+        check=True,
+        capture_output=True,
+    )
+
+    cfg = factory_config.model_copy(deep=True)
+    cfg.target_repo = "acme/initial-repo"
+    cfg.default_branch = "main"
+    cfg.state_dir = tmp_path / "state"
+
+    gh = InMemoryGitHubControlPlane(repo="acme/initial-repo")
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, demo_mode=False)
+    try:
+        # Seed audit runs for two repos
+        runtime.audit.start_run(
+            run_id="run-init",
+            issue_number=1,
+            issue_title="Init run",
+            branch_name="factory/issue-1",
+            is_rework=False,
+            target_repo="acme/initial-repo",
+        )
+        runtime.audit.finish_run(
+            RunSummary(
+                run_id="run-init",
+                target_repo="acme/initial-repo",
+                issue_number=1,
+                issue_title="Init run",
+                branch_name="factory/issue-1",
+                is_rework=False,
+                final_status="status:ready-for-uat",
+            )
+        )
+        runtime.audit.start_run(
+            run_id="run-svc",
+            issue_number=7,
+            issue_title="Service X run",
+            branch_name="factory/issue-7",
+            is_rework=False,
+            target_repo="acme/service-x",
+        )
+        runtime.audit.finish_run(
+            RunSummary(
+                run_id="run-svc",
+                target_repo="acme/service-x",
+                issue_number=7,
+                issue_title="Service X run",
+                branch_name="factory/issue-7",
+                is_rework=False,
+                final_status="status:ready-for-uat",
+            )
+        )
+
+        client = TestClient(create_app(runtime))
+
+        # 1. Invalid repos_dir returns 400
+        bad_dir = client.post(
+            "/api/repos/settings", json={"repos_dir": str(tmp_path / "does-not-exist")}
+        )
+        assert bad_dir.status_code == 400
+
+        # 2. Valid repos_dir discovers acme/service-x
+        ok_dir = client.post("/api/repos/settings", json={"repos_dir": str(repos_root)})
+        assert ok_dir.status_code == 200
+        names = {r["full_name"] for r in ok_dir.json()["repos"]}
+        assert {"acme/initial-repo", "acme/service-x"}.issubset(names)
+
+        # 3. Run history defaults to active repo, scope=all returns both
+        assert [r["run_id"] for r in client.get("/api/runs?scope=repo").json()["runs"]] == [
+            "run-init"
+        ]
+        assert len(client.get("/api/runs?scope=all").json()["runs"]) == 2
+
+        # 4. Switch to discovered local repo -> updates active repo and run scope
+        sel = client.post("/api/repos/select", json={"full_name": "acme/service-x"})
+        assert sel.status_code == 200
+        assert sel.json()["active_repo"] == "acme/service-x"
+        assert [r["run_id"] for r in client.get("/api/runs?scope=repo").json()["runs"]] == [
+            "run-svc"
+        ]
+
+        # 5. Add a custom repo without activating, then delete it
+        added = client.post(
+            "/api/repos/custom",
+            json={"full_name": "acme/custom-one", "default_branch": "main", "activate": False},
+        )
+        assert added.status_code == 200
+        assert any(r["full_name"] == "acme/custom-one" for r in added.json()["repos"])
+
+        deleted = client.delete("/api/repos/custom/acme/custom-one")
+        assert deleted.status_code == 200
+        assert not any(r["full_name"] == "acme/custom-one" for r in deleted.json()["repos"])
+
+        # 6. Switching while worker is busy returns 409
+        runtime._worker_running = True
+        try:
+            busy_resp = client.post(
+                "/api/repos/select", json={"full_name": "acme/initial-repo"}
+            )
+            assert busy_resp.status_code == 409
+        finally:
+            runtime._worker_running = False
+    finally:
+        runtime.close()
+
+    # 7. Verify ui_settings.json persists active_repo and repos_dir across restarts
+    cfg2 = factory_config.model_copy(deep=True)
+    cfg2.target_repo = "acme/initial-repo"
+    cfg2.default_branch = "main"
+    cfg2.state_dir = tmp_path / "state"
+    runtime2 = FactoryRuntimeManager(config=cfg2, github=None, demo_mode=False)
+    try:
+        assert runtime2.config.target_repo == "acme/service-x"
+        assert runtime2.config.repo_clone_url is None
+        assert runtime2._repos_dir == repos_root.resolve()
+    finally:
+        runtime2.close()
+

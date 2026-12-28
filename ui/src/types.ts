@@ -212,6 +212,7 @@ export interface LogEntry {
 
 export interface RunSummary {
   run_id: string
+  target_repo?: string
   issue_number: number
   issue_title: string
   is_rework: boolean
@@ -239,6 +240,7 @@ export interface RuntimeState {
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
+  repos_dir?: string | null
   demo_mode: boolean
   active_profile: string
   available_profiles: string[]
@@ -251,6 +253,35 @@ export interface OverviewPayload {
   }
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
   runtime: RuntimeState
+}
+
+export interface RepoEntry {
+  full_name: string
+  default_branch: string
+  source: 'local' | 'config' | 'github' | 'custom' | string
+  local_path: string | null
+  has_factory_yml: boolean
+  has_agents_md: boolean
+  active: boolean
+  removable: boolean
+}
+
+export interface ReposPayload {
+  repos_dir: string | null
+  repos_dir_exists: boolean
+  active_repo: string
+  default_branch: string
+  repos: RepoEntry[]
+}
+
+export interface GitHubRepoEntry {
+  full_name: string
+  default_branch: string
+  private: boolean
+  description: string
+  updated_at: string
+  html_url: string
+  source: string
 }
 
 export interface RoleEventSummary {

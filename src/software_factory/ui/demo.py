@@ -327,6 +327,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
         issue_title="Add rate limiter middleware for public auth endpoints",
         is_rework=False,
         branch_name=pr_10.head_branch if pr_10 else "factory/issue-10-rate-limiter",
+        target_repo=github.repo,
     )
     audit.record_role_event(
         run_id=run1_id,
@@ -518,6 +519,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     audit.finish_run(
         RunSummary(
             run_id=run1_id,
+            target_repo=github.repo,
             issue_number=10,
             issue_title="Add rate limiter middleware for public auth endpoints",
             is_rework=False,
@@ -546,6 +548,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
         issue_title="Migrate legacy HMAC webhook verifier to dual-key window",
         is_rework=False,
         branch_name="factory/issue-9-migrate-legacy-hmac-webhook",
+        target_repo=github.repo,
     )
     audit.record_role_event(
         run_id=run2_id,
@@ -584,6 +587,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     audit.finish_run(
         RunSummary(
             run_id=run2_id,
+            target_repo=github.repo,
             issue_number=9,
             issue_title="Migrate legacy HMAC webhook verifier to dual-key window",
             is_rework=False,
@@ -610,6 +614,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
         issue_title="Add multi-currency FX settlement ledger exporter",
         is_rework=False,
         branch_name="factory/issue-8-add-multi-currency-fx-settlement",
+        target_repo=github.repo,
     )
     audit.record_role_event(
         run_id=run3_id,
@@ -641,6 +646,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     audit.finish_run(
         RunSummary(
             run_id=run3_id,
+            target_repo=github.repo,
             issue_number=8,
             issue_title="Add multi-currency FX settlement ledger exporter",
             is_rework=False,
@@ -724,6 +730,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             issue_title=issue.title,
             is_rework=is_rework,
             branch_name=branch_name,
+            target_repo=github.repo,
         )
         github.set_status_label(issue.number, StatusLabel.IN_PROGRESS)
         emit(
@@ -1202,6 +1209,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
 
         summary = RunSummary(
             run_id=run_id,
+            target_repo=github.repo,
             issue_number=issue.number,
             issue_title=issue.title,
             is_rework=is_rework,

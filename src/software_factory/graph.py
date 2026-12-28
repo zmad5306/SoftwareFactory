@@ -1107,12 +1107,14 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
         branch_name=ctx.handle.branch_name,
+        target_repo=ctx.config.target_repo,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
     _emit_event(
         ctx,
         "run_started",
         run_id=run_id,
+        target_repo=ctx.config.target_repo,
         issue_number=ctx.issue.number,
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
@@ -1152,6 +1154,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
     )
     summary = RunSummary(
         run_id=run_id,
+        target_repo=ctx.config.target_repo,
         issue_number=ctx.issue.number,
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,

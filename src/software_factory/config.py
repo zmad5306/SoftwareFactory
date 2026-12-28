@@ -141,6 +141,7 @@ class FactoryConfig(BaseModel):
     target_repo: str
     default_branch: str = "main"
     state_dir: Path = Path(".factory-state")
+    repos_dir: Path | None = None
     poll_interval_seconds: int = 45
     active_profile: str = "local"
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
@@ -174,6 +175,10 @@ class FactoryConfig(BaseModel):
     @property
     def workspaces_dir(self) -> Path:
         return self.state_dir / "workspaces"
+
+    @property
+    def ui_settings_path(self) -> Path:
+        return self.state_dir / "ui_settings.json"
 
     @classmethod
     def from_yaml(cls, path: Path) -> FactoryConfig:

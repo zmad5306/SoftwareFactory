@@ -10,6 +10,7 @@ import time
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from software_factory.audit import AuditStore
@@ -18,6 +19,12 @@ from software_factory.github_client import GitHubControlPlane, RestGitHubClient
 from software_factory.models import RunSummary
 from software_factory.orchestrator import FactoryOrchestrator
 from software_factory.ui.board import build_board_payload, build_issue_detail_payload
+from software_factory.ui.repos import (
+    UISettingsStore,
+    fetch_github_user_repos,
+    scan_local_repos,
+    validate_repo_full_name,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +76,28 @@ class FactoryRuntimeManager:
         self._demo_merge_fn = demo_merge_fn
         self._orchestrator_factory = orchestrator_factory
 
+        self._initial_target_repo = config.target_repo
+        self._initial_default_branch = config.default_branch
+        self._initial_clone_url = config.repo_clone_url
+        self._settings_store = UISettingsStore(config.ui_settings_path)
+        self._repos_dir: Path | None = config.repos_dir
+        self._custom_repos: list[dict[str, Any]] = []
+
+        if not demo_mode:
+            saved = self._settings_store.load()
+            if saved.get("repos_dir"):
+                self._repos_dir = Path(str(saved["repos_dir"]))
+                self.config.repos_dir = self._repos_dir
+            if saved.get("custom_repos"):
+                self._custom_repos = list(saved["custom_repos"])
+            if saved.get("active_repo") and github is None:
+                restored_repo = str(saved["active_repo"])
+                self.config.target_repo = restored_repo
+                if saved.get("active_default_branch"):
+                    self.config.default_branch = str(saved["active_default_branch"])
+                if restored_repo.lower() != self._initial_target_repo.lower():
+                    self.config.repo_clone_url = None
+
         self.audit = audit or AuditStore(
             db_path=config.audit_db_path,
             artifacts_dir=config.audit_artifacts_dir,
@@ -110,8 +139,8 @@ class FactoryRuntimeManager:
         if pkg_logger.level == logging.NOTSET or pkg_logger.level > logging.INFO:
             pkg_logger.setLevel(logging.INFO)
 
-        # Hydrate last_run from AuditStore if available.
-        recent = self.audit.list_runs(limit=1)
+        # Hydrate last_run from AuditStore for active repo if available.
+        recent = self.audit.list_runs(limit=1, target_repo=self.config.target_repo)
         if recent:
             self._last_run = recent[0].model_dump()
 
@@ -589,6 +618,7 @@ class FactoryRuntimeManager:
         return {
             "target_repo": self.config.target_repo,
             "default_branch": self.config.default_branch,
+            "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
             "demo_mode": self.demo_mode,
             "active_profile": self.config.active_profile,
             "available_profiles": sorted(self.config.profiles.keys()),
@@ -622,7 +652,12 @@ class FactoryRuntimeManager:
 
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
-        payload = build_board_payload(issues=issues, open_prs=open_prs, audit=self.audit)
+        payload = build_board_payload(
+            issues=issues,
+            open_prs=open_prs,
+            audit=self.audit,
+            target_repo=self.config.target_repo,
+        )
         payload["fetched_at"] = datetime.now(UTC).isoformat()
 
         with self._lock:
@@ -643,7 +678,280 @@ class FactoryRuntimeManager:
             all_issues=all_issues,
             open_prs=open_prs,
             audit=self.audit,
+            target_repo=self.config.target_repo,
         )
+
+    # ------------------------------------------------------------------
+    # Multi-repository discovery, settings, and switching
+    # ------------------------------------------------------------------
+
+    def _save_ui_settings_unlocked(self) -> None:
+        if self.demo_mode:
+            return
+        self._settings_store.save(
+            {
+                "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
+                "active_repo": self.config.target_repo,
+                "active_default_branch": self.config.default_branch,
+                "custom_repos": list(self._custom_repos),
+            }
+        )
+
+    def list_repos(self) -> dict[str, Any]:
+        with self._lock:
+            repos_dir = self._repos_dir
+            active_repo = self.config.target_repo
+            active_branch = self.config.default_branch
+            initial_repo = self._initial_target_repo
+            initial_branch = self._initial_default_branch
+            custom_repos = list(self._custom_repos)
+
+        merged: dict[str, dict[str, Any]] = {}
+
+        # 1. Local checkouts discovered under repos_dir
+        if repos_dir is not None and not self.demo_mode:
+            for item in scan_local_repos(repos_dir):
+                key = item["full_name"].lower()
+                merged[key] = item
+
+        # 2. Initial repo from factory.yml
+        if initial_repo:
+            key = initial_repo.lower()
+            if key not in merged:
+                merged[key] = {
+                    "full_name": initial_repo,
+                    "default_branch": initial_branch,
+                    "source": "config",
+                    "local_path": None,
+                    "has_factory_yml": False,
+                    "has_agents_md": False,
+                }
+
+        # 3. Saved custom/GitHub repos
+        for entry in custom_repos:
+            full_name = str(entry.get("full_name") or "").strip()
+            if not full_name:
+                continue
+            key = full_name.lower()
+            if key not in merged:
+                merged[key] = {
+                    "full_name": full_name,
+                    "default_branch": str(entry.get("default_branch") or "main"),
+                    "source": str(entry.get("source") or "custom"),
+                    "local_path": None,
+                    "has_factory_yml": False,
+                    "has_agents_md": False,
+                }
+
+        # Ensure currently active repo is always present in list
+        if active_repo and active_repo.lower() not in merged:
+            merged[active_repo.lower()] = {
+                "full_name": active_repo,
+                "default_branch": active_branch,
+                "source": "config",
+                "local_path": None,
+                "has_factory_yml": False,
+                "has_agents_md": False,
+            }
+
+        repo_list = []
+        for item in sorted(merged.values(), key=lambda r: r["full_name"].lower()):
+            is_active = item["full_name"].lower() == active_repo.lower()
+            is_custom = any(
+                str(c.get("full_name", "")).lower() == item["full_name"].lower()
+                for c in custom_repos
+            )
+            repo_list.append(
+                {
+                    **item,
+                    "active": is_active,
+                    "removable": is_custom and not is_active,
+                }
+            )
+
+        return {
+            "repos_dir": str(repos_dir) if repos_dir is not None else None,
+            "repos_dir_exists": bool(repos_dir is not None and repos_dir.expanduser().is_dir()),
+            "active_repo": active_repo,
+            "default_branch": active_branch,
+            "repos": repo_list,
+        }
+
+    def list_github_repos(self) -> list[dict[str, Any]]:
+        if self.demo_mode:
+            return [
+                {
+                    "full_name": "acme/payment-gateway",
+                    "default_branch": "main",
+                    "private": False,
+                    "description": "Demo sandbox repository",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                    "html_url": "https://github.com/acme/payment-gateway",
+                    "source": "github",
+                }
+            ]
+        return fetch_github_user_repos()
+
+    def update_repos_dir(self, repos_dir: str | None) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Repository directory settings are disabled in --demo mode.")
+        cleaned = (repos_dir or "").strip()
+        resolved: Path | None = None
+        if cleaned:
+            candidate = Path(cleaned).expanduser().resolve()
+            if not candidate.is_dir():
+                raise ValueError(f"Directory does not exist: {candidate}")
+            resolved = candidate
+        with self._lock:
+            self._repos_dir = resolved
+            self.config.repos_dir = resolved
+            self._save_ui_settings_unlocked()
+        result = self.list_repos()
+        self.push_log(
+            level="info",
+            logger_name="software_factory.ui",
+            message=(
+                f"Configured repos_dir={resolved} ({len(result['repos'])} repo(s) available)."
+                if resolved
+                else "Cleared repos_dir setting."
+            ),
+        )
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def add_custom_repo(
+        self,
+        full_name: str,
+        default_branch: str = "main",
+        activate: bool = True,
+        source: str = "custom",
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Adding repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+        branch = (default_branch or "main").strip() or "main"
+        with self._lock:
+            exists = any(
+                str(c.get("full_name", "")).lower() == canonical.lower()
+                for c in self._custom_repos
+            )
+            if not exists:
+                self._custom_repos.append(
+                    {
+                        "full_name": canonical,
+                        "default_branch": branch,
+                        "source": source,
+                    }
+                )
+            self._save_ui_settings_unlocked()
+        if activate:
+            return self.switch_repo(canonical, default_branch=branch)
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def remove_custom_repo(self, full_name: str) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Removing repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+        with self._lock:
+            if canonical.lower() == self.config.target_repo.lower():
+                raise RuntimeError("Cannot remove the currently active repository.")
+            self._custom_repos = [
+                c
+                for c in self._custom_repos
+                if str(c.get("full_name", "")).lower() != canonical.lower()
+            ]
+            self._save_ui_settings_unlocked()
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def switch_repo(
+        self,
+        full_name: str,
+        default_branch: str | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Switching repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+
+        # Look up known default branch from discovered/saved repos if caller omitted it.
+        known = {r["full_name"].lower(): r for r in self.list_repos()["repos"]}
+        known_entry = known.get(canonical.lower())
+        resolved_branch = (
+            (default_branch or "").strip()
+            or (str(known_entry.get("default_branch") or "main") if known_entry else "main")
+        )
+
+        daemon_was_running = False
+        with self._lock:
+            if self._worker_running:
+                raise RuntimeError(
+                    "Cannot switch repositories while a pipeline run is actively executing."
+                )
+            daemon_was_running = bool(self._daemon_state["running"])
+
+        if daemon_was_running:
+            self.stop_daemon()
+
+        with self._lock:
+            old_client = self._github_instance
+            if isinstance(old_client, RestGitHubClient):
+                with contextlib.suppress(Exception):
+                    old_client.close()
+            self._github_instance = None
+            self.config.target_repo = canonical
+            self.config.default_branch = resolved_branch
+            # Also clear single-repo clone URL override when switching to a different repo.
+            if canonical.lower() != self._initial_target_repo.lower():
+                self.config.repo_clone_url = None
+            else:
+                self.config.repo_clone_url = self._initial_clone_url
+            self._invalidate_board_cache_unlocked()
+            self._last_error = None
+            recent = self.audit.list_runs(limit=1, target_repo=canonical)
+            self._last_run = recent[0].model_dump() if recent else None
+            self._save_ui_settings_unlocked()
+
+        self.push_log(
+            level="info",
+            logger_name="software_factory.ui",
+            message=(
+                f"Switched active repository to {canonical} (branch={resolved_branch})"
+                + (" — daemon paused." if daemon_was_running else ".")
+            ),
+        )
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repo_switched",
+                "target_repo": canonical,
+                "default_branch": resolved_branch,
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        return result
 
     # ------------------------------------------------------------------
     # Execution controls

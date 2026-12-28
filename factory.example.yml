@@ -7,6 +7,10 @@ default_branch: "main"
 # Local state directory for git worktrees, LangGraph SQLite checkpoints, and audit logs.
 state_dir: ".factory-state"
 
+# Optional root directory scanned by `factory ui` to discover local git repositories
+# (can also be configured and persisted directly from the Web UI).
+# repos_dir: "~/repos"
+
 # Polling interval for `factory daemon` (seconds).
 poll_interval_seconds: 45
 

@@ -12,6 +12,7 @@ import { BoardView } from './components/BoardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
 import { IssueDrawer } from './components/IssueDrawer'
 import { LiveMonitorView } from './components/LiveMonitorView'
+import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
 import { TopBar } from './components/TopBar'
 import type {
@@ -19,6 +20,7 @@ import type {
   DaemonState,
   LogEntry,
   OverviewPayload,
+  ReposPayload,
   RunSummary,
   RuntimeState,
   StreamEvent,
@@ -29,6 +31,9 @@ type ActiveView = 'board' | 'dag' | 'monitor' | 'history'
 export function App() {
   const [view, setView] = useState<ActiveView>('board')
   const [overview, setOverview] = useState<OverviewPayload | null>(null)
+  const [reposData, setReposData] = useState<ReposPayload | null>(null)
+  const [repoModalOpen, setRepoModalOpen] = useState<boolean>(false)
+  const [runScope, setRunScope] = useState<'repo' | 'all'>('repo')
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
   const [runs, setRuns] = useState<RunSummary[]>([])
@@ -49,43 +54,52 @@ export function App() {
     window.localStorage.setItem('sf-theme', theme)
   }, [theme])
 
-  const loadBoardAndRuns = useCallback(async (forceRefresh = false) => {
-    setRefreshing(true)
+  const loadBoardAndRuns = useCallback(
+    async (forceRefresh = false, scopeOverride?: 'repo' | 'all') => {
+      const scope = scopeOverride ?? runScope
+      setRefreshing(true)
+      try {
+        const [boardRes, runsRes] = await Promise.all([
+          api.getBoard(forceRefresh),
+          api.listRuns(60, scope),
+        ])
+        setBoard(boardRes)
+        setRuns(runsRes.runs)
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Failed to refresh board',
+        })
+      } finally {
+        setRefreshing(false)
+      }
+    },
+    [runScope],
+  )
+
+  const reloadOverviewAndRepos = useCallback(async () => {
     try {
-      const [boardRes, runsRes] = await Promise.all([
-        api.getBoard(forceRefresh),
-        api.listRuns(60),
-      ])
-      setBoard(boardRes)
-      setRuns(runsRes.runs)
+      const [ov, repos] = await Promise.all([api.getOverview(), api.listRepos()])
+      setOverview(ov)
+      setRuntime(ov.runtime)
+      setSelectedProfile(ov.active_profile)
+      setReposData(repos)
     } catch (err) {
       setBanner({
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to refresh board',
+        message: err instanceof Error ? err.message : 'Failed to load workspace overview',
       })
-    } finally {
-      setRefreshing(false)
     }
   }, [])
 
   // Initial load
   useEffect(() => {
-    let active = true
-    api
-      .getOverview()
-      .then((ov) => {
-        if (!active) return
-        setOverview(ov)
-        setRuntime(ov.runtime)
-        setSelectedProfile(ov.active_profile)
-      })
-      .catch((err: Error) => {
-        if (active) setBanner({ kind: 'error', message: err.message })
-      })
+    void reloadOverviewAndRepos()
+  }, [reloadOverviewAndRepos])
+
+  // Load board & runs initially and whenever runScope changes
+  useEffect(() => {
     void loadBoardAndRuns(false)
-    return () => {
-      active = false
-    }
   }, [loadBoardAndRuns])
 
   // Real-time SSE subscription
@@ -96,6 +110,44 @@ export function App() {
 
         if (type === 'snapshot' && ev.runtime) {
           setRuntime(ev.runtime as RuntimeState)
+          return
+        }
+
+        if (type === 'repos_updated' && ev.repos) {
+          const updated = ev.repos as ReposPayload
+          setReposData(updated)
+          setOverview((prev) =>
+            prev ? { ...prev, repos_dir: updated.repos_dir } : prev,
+          )
+          return
+        }
+
+        if (type === 'repo_switched') {
+          const updated = ev.repos as ReposPayload | undefined
+          if (updated) {
+            setReposData(updated)
+            setOverview((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    target_repo: updated.active_repo,
+                    default_branch: updated.default_branch,
+                    repos_dir: updated.repos_dir,
+                  }
+                : prev,
+            )
+          } else {
+            void reloadOverviewAndRepos()
+          }
+          setSelectedIssue(null)
+          setInspectRunId(null)
+          if (typeof ev.target_repo === 'string') {
+            setBanner({
+              kind: 'info',
+              message: `Switched active repository to ${ev.target_repo}`,
+            })
+          }
+          void loadBoardAndRuns(true)
           return
         }
 
@@ -181,7 +233,7 @@ export function App() {
       setConnected,
     )
     return unsubscribe
-  }, [loadBoardAndRuns, selectedProfile])
+  }, [loadBoardAndRuns, reloadOverviewAndRepos])
 
   const handleRunNext = async () => {
     setBusyAction(true)
@@ -287,6 +339,29 @@ export function App() {
     setView('history')
   }
 
+  const handleReposChanged = (updated: ReposPayload, switched: boolean) => {
+    setReposData(updated)
+    setOverview((prev) =>
+      prev
+        ? {
+            ...prev,
+            target_repo: updated.active_repo,
+            default_branch: updated.default_branch,
+            repos_dir: updated.repos_dir,
+          }
+        : prev,
+    )
+    if (switched) {
+      setSelectedIssue(null)
+      setInspectRunId(null)
+      setBanner({
+        kind: 'info',
+        message: `Switched active repository to ${updated.active_repo}`,
+      })
+      void loadBoardAndRuns(true)
+    }
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -295,6 +370,10 @@ export function App() {
         connected={connected}
         selectedProfile={selectedProfile}
         onProfileChange={setSelectedProfile}
+        onOpenRepoModal={() => {
+          void api.listRepos().then(setReposData).catch(() => {})
+          setRepoModalOpen(true)
+        }}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
         onRefresh={() => void loadBoardAndRuns(true)}
@@ -438,6 +517,9 @@ export function App() {
               <RunHistoryView
                 runs={runs}
                 initialRunId={inspectRunId}
+                runScope={runScope}
+                activeRepo={overview.target_repo}
+                onRunScopeChange={setRunScope}
                 onSelectIssue={setSelectedIssue}
               />
             )}
@@ -455,6 +537,16 @@ export function App() {
           onRunIssue={handleRunIssue}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}
+        />
+      )}
+
+      {repoModalOpen && overview && (
+        <RepoManagerModal
+          reposData={reposData}
+          demoMode={overview.demo_mode}
+          workerBusy={runtime?.worker_state === 'running'}
+          onClose={() => setRepoModalOpen(false)}
+          onReposChanged={handleReposChanged}
         />
       )}
     </div>

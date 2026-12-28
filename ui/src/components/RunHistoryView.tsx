@@ -24,6 +24,9 @@ import type { RoleEventArtifact, RunDetailPayload, RunSummary } from '../types'
 interface RunHistoryViewProps {
   runs: RunSummary[]
   initialRunId: string | null
+  runScope: 'repo' | 'all'
+  activeRepo: string
+  onRunScopeChange: (scope: 'repo' | 'all') => void
   onSelectIssue: (issueNumber: number) => void
 }
 
@@ -32,6 +35,9 @@ type InspectorTab = 'timeline' | 'qa' | 'reviews' | 'diff'
 export function RunHistoryView({
   runs,
   initialRunId,
+  runScope,
+  activeRepo,
+  onRunScopeChange,
   onSelectIssue,
 }: RunHistoryViewProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
@@ -47,9 +53,13 @@ export function RunHistoryView({
   const [copiedDiff, setCopiedDiff] = useState(false)
 
   useEffect(() => {
-    if (initialRunId) {
+    if (initialRunId && runs.some((r) => r.run_id === initialRunId)) {
       setSelectedRunId(initialRunId)
-    } else if (!selectedRunId && runs.length > 0) {
+    } else if (runs.length === 0) {
+      setSelectedRunId(null)
+      setDetail(null)
+      setDiffText(null)
+    } else if (!selectedRunId || !runs.some((r) => r.run_id === selectedRunId)) {
       setSelectedRunId(runs[0].run_id)
     }
   }, [initialRunId, runs, selectedRunId])
@@ -133,8 +143,27 @@ export function RunHistoryView({
         </div>
 
         <div className="toolbar-group">
+          <button
+            id="btn-scope-repo"
+            type="button"
+            className={`toggle-chip ${runScope === 'repo' ? 'active' : ''}`}
+            onClick={() => onRunScopeChange('repo')}
+            title={`Show runs for ${activeRepo}`}
+          >
+            This Repo
+          </button>
+          <button
+            id="btn-scope-all"
+            type="button"
+            className={`toggle-chip ${runScope === 'all' ? 'active' : ''}`}
+            onClick={() => onRunScopeChange('all')}
+            title="Show runs across all repositories"
+          >
+            All Repos
+          </button>
+          <span className="scope-divider" aria-hidden="true" />
           {[
-            { key: 'ALL', label: 'All Runs' },
+            { key: 'ALL', label: 'All Statuses' },
             { key: 'status:ready-for-uat', label: 'Ready for UAT' },
             { key: 'status:blocked', label: 'Blocked' },
             { key: 'status:needs-human', label: 'Needs Human' },
@@ -155,13 +184,17 @@ export function RunHistoryView({
         {/* Left: Runs List */}
         <div className="panel">
           <div className="panel-header">
-            <h2 className="panel-title">Recorded Runs</h2>
+            <h2 className="panel-title">
+              Recorded Runs {runScope === 'all' ? '(All Repos)' : ''}
+            </h2>
             <span className="tab-count">{filteredRuns.length}</span>
           </div>
           <div className="run-list">
             {filteredRuns.length === 0 ? (
               <div className="col-empty" style={{ margin: 16 }}>
-                No factory runs recorded yet.
+                {runScope === 'repo'
+                  ? `No factory runs recorded yet for ${activeRepo}.`
+                  : 'No factory runs recorded yet.'}
               </div>
             ) : (
               filteredRuns.map((r) => {
@@ -178,10 +211,13 @@ export function RunHistoryView({
                     onClick={() => setSelectedRunId(r.run_id)}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                         <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
                           #{r.issue_number}
                         </span>
+                        {runScope === 'all' && r.target_repo && (
+                          <span className="badge badge-slate mono">{r.target_repo}</span>
+                        )}
                         {r.is_rework && <span className="badge badge-amber">Rework</span>}
                         {r.has_diff && (
                           <FileDiff size={13} color="var(--text-muted)" aria-label="Has diff" />
@@ -245,7 +281,10 @@ export function RunHistoryView({
             <>
               <div className="panel-header" style={{ flexWrap: 'wrap' }}>
                 <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
+                    {detail.run.target_repo && (
+                      <span className="badge badge-slate mono">{detail.run.target_repo}</span>
+                    )}
                     <button
                       type="button"
                       className="link-btn mono"
