@@ -103,3 +103,47 @@ def test_target_repo_auto_detects_python_node_rust_go(tmp_path: Path) -> None:
     go_cfg = TargetRepoConfig.load_or_detect(go_dir)
     assert go_cfg.stack == "go"
     assert go_cfg.commands.test == "go test ./..."
+
+
+def test_legacy_role_keys_and_merge_section_aliases(tmp_path: Path) -> None:
+    legacy_yaml = tmp_path / "factory.yml"
+    legacy_yaml.write_text(
+        "target_repo: 'owner/repo'\n"
+        "profiles:\n"
+        "  local:\n"
+        "    roles:\n"
+        "      product_owner:\n"
+        "        max_tool_steps: 7\n"
+        "      developer:\n"
+        "        max_tool_steps: 30\n"
+        "      qa_tester:\n"
+        "        max_tool_steps: 9\n"
+        "      internal_uat:\n"
+        "        max_tool_steps: 6\n"
+        "external_uat:\n"
+        "  enabled: true\n"
+        "  model: 'gemini-4-neon'\n"
+        "  on_provider_error: 'leave_ready_for_uat'\n",
+        encoding="utf-8",
+    )
+    cfg = FactoryConfig.from_yaml(legacy_yaml)
+    assert cfg.role_config(RoleName.SPEC).max_tool_steps == 7
+    assert cfg.role_config(RoleName.BUILD).max_tool_steps == 30
+    assert cfg.role_config(RoleName.TEST).max_tool_steps == 9
+    assert cfg.role_config(RoleName.ACCEPT).max_tool_steps == 6
+    assert cfg.merge.enabled is True
+    assert cfg.merge.model == "gemini-4-neon"
+
+    (tmp_path / ".factory.yml").write_text(
+        "stack: rust\n"
+        "merge:\n"
+        "  enabled: true\n"
+        "  skill: 'factory-merge'\n"
+        "  effort: 'high'\n",
+        encoding="utf-8",
+    )
+    target = TargetRepoConfig.load_or_detect(tmp_path)
+    assert target.merge.enabled is True
+    assert target.merge.configured_skill == "factory-merge"
+    assert target.uat.effort == "high"
+

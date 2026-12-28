@@ -23,10 +23,10 @@ _DEPENDS_LINE_RE = re.compile(
     r"(?im)^[\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*(.+)$"
 )
 _UAT_LINE_RE = re.compile(
-    r"(?im)^[\t >*-]*(?:uat|review)[ _-]?(provider|agent|model|effort|skill)\s*:\s*(.+)$"
+    r"(?im)^[\t >*-]*(?:merge|uat|review)[ _-]?(provider|agent|model|effort|skill)\s*:\s*(.+)$"
 )
 _UAT_LABEL_RE = re.compile(
-    r"^(?:uat|review)[-:](provider|agent|model|effort|skill)\s*:\s*(.+)$",
+    r"^(?:merge|uat|review)[-:](provider|agent|model|effort|skill)\s*:\s*(.+)$",
     re.IGNORECASE,
 )
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
@@ -100,7 +100,7 @@ def _extract_acceptance_criteria(body: str) -> list[str]:
 
 
 def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATConfig:
-    """Extract per-issue UAT overrides from markdown lines, meta block, and labels.
+    """Extract per-issue Merge gate overrides from markdown lines, meta block, and labels.
 
     Precedence (highest wins): GitHub labels > structured meta block > plain markdown lines.
     """
@@ -109,7 +109,7 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
     effort: str | None = None
     skill: str | None = None
 
-    # 1. Lowest precedence: plain markdown lines (`UAT Model: neon`, `UAT Effort: xhigh`, ...)
+    # 1. Lowest precedence: plain markdown lines (`Merge Model: neon`, `UAT Effort: high`, ...)
     for match in _UAT_LINE_RE.finditer(issue.body):
         field = match.group(1).lower()
         val = _clean_optional_str(match.group(2))
@@ -125,31 +125,38 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
             skill = val
 
     # 2. Structured metadata block (`<!-- factory-meta ... -->` or YAML frontmatter)
-    nested = meta.get("uat") or meta.get("uat_agent") or meta.get("review")
+    nested = meta.get("merge") or meta.get("merge_gate") or meta.get("uat") or meta.get("uat_agent") or meta.get("review")
     if isinstance(nested, dict):
         provider = _clean_optional_str(nested.get("provider") or nested.get("agent")) or provider
         model = _clean_optional_str(nested.get("model")) or model
         effort = _clean_optional_str(nested.get("effort")) or effort
         skill = _clean_optional_str(nested.get("skill") or nested.get("skill_path")) or skill
 
-    for key in ("uat_provider", "uat_agent", "review_provider", "review_agent"):
+    for key in (
+        "merge_provider",
+        "merge_agent",
+        "uat_provider",
+        "uat_agent",
+        "review_provider",
+        "review_agent",
+    ):
         val = _clean_optional_str(meta.get(key))
         if val:
             provider = val
-    for key in ("uat_model", "review_model"):
+    for key in ("merge_model", "uat_model", "review_model"):
         val = _clean_optional_str(meta.get(key))
         if val:
             model = val
-    for key in ("uat_effort", "review_effort"):
+    for key in ("merge_effort", "uat_effort", "review_effort"):
         val = _clean_optional_str(meta.get(key))
         if val:
             effort = val
-    for key in ("uat_skill", "uat_skill_path", "review_skill"):
+    for key in ("merge_skill", "merge_skill_path", "uat_skill", "uat_skill_path", "review_skill"):
         val = _clean_optional_str(meta.get(key))
         if val:
             skill = val
 
-    # 3. Highest precedence: explicit GitHub labels (`uat-model:neon`, `uat-effort:xhigh`, ...)
+    # 3. Highest precedence: explicit GitHub labels (`merge-model:neon`, `uat-effort:high`, ...)
     for label in issue.labels:
         m = _UAT_LABEL_RE.match(label.strip())
         if not m:
@@ -179,6 +186,14 @@ _CONSUMED_META_KEYS = {
     "priority",
     "depends_on",
     "blocked_by",
+    "merge",
+    "merge_gate",
+    "merge_provider",
+    "merge_agent",
+    "merge_model",
+    "merge_effort",
+    "merge_skill",
+    "merge_skill_path",
     "uat",
     "uat_agent",
     "review",

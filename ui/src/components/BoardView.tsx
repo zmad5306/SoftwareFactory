@@ -88,7 +88,7 @@ export function BoardView({
     const blockedOrHuman = filteredIssues
       .filter((i) => i.bucket === 'needs_human' || i.bucket === 'blocked')
       .sort((a, b) => (a.bucket === 'needs_human' ? -1 : 1) - (b.bucket === 'needs_human' ? -1 : 1))
-    const readyForUat = filteredIssues.filter((i) => i.bucket === 'ready_for_uat')
+    const readyForMerge = filteredIssues.filter((i) => i.bucket === 'ready_for_merge')
     const done = filteredIssues.filter((i) => i.bucket === 'done')
     return {
       untracked,
@@ -97,7 +97,7 @@ export function BoardView({
       waitingDeps,
       inProgress,
       blockedOrHuman,
-      readyForUat,
+      readyForMerge,
       done,
     }
   }, [filteredIssues])
@@ -204,20 +204,20 @@ export function BoardView({
           </span>
 
           <div style={{ display: 'flex', gap: 6 }}>
-            {demoMode && issue.bucket === 'ready_for_uat' && (
+            {demoMode && issue.bucket === 'ready_for_merge' && (
               <button
                 id={`btn-merge-pr-${issue.number}`}
                 type="button"
                 className="btn btn-sm btn-emerald"
                 onClick={() => onDemoMergePr(issue.number)}
-                title="Simulate out-of-band PR merge to close issue and unblock dependents"
+                title="Simulate Merge gate approval to close issue and unblock dependents"
               >
                 <GitMerge size={12} />
                 <span>Simulate Merge</span>
               </button>
             )}
 
-            {canRun && issue.bucket !== 'ready_for_uat' && (
+            {canRun && issue.bucket !== 'ready_for_merge' && (
               <button
                 id={`btn-run-issue-${issue.number}`}
                 type="button"
@@ -226,10 +226,10 @@ export function BoardView({
                 onClick={() => onRunIssue(issue.number, isRework)}
                 title={
                   isRework
-                    ? 'Start rework run re-entering at Architect'
+                    ? 'Start rework run re-entering at Plan'
                     : isWaiting
                       ? 'Force run this issue now'
-                      : 'Start 6-role pipeline for this issue'
+                      : 'Start 8-phase pipeline for this issue'
                 }
               >
                 <Play size={11} />
@@ -288,9 +288,9 @@ export function BoardView({
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Ready for UAT</div>
-          <div className="kpi-value" style={{ color: board.counts.ready_for_uat > 0 ? 'var(--tone-teal-fg)' : undefined }}>
-            {board.counts.ready_for_uat}
+          <div className="kpi-label">Ready for Merge</div>
+          <div className="kpi-value" style={{ color: board.counts.ready_for_merge > 0 ? 'var(--tone-teal-fg)' : undefined }}>
+            {board.counts.ready_for_merge}
             <span className="kpi-sub">open PRs</span>
           </div>
         </div>
@@ -493,19 +493,19 @@ export function BoardView({
           )}
         </div>
 
-        {/* Column 5: Ready for UAT */}
+        {/* Column 5: Ready for Merge */}
         <div className="board-col">
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot teal" />
-              <h2 className="col-title">Ready for UAT</h2>
+              <h2 className="col-title">Ready for Merge</h2>
             </div>
-            <span className="col-count">{byBucket.readyForUat.length}</span>
+            <span className="col-count">{byBucket.readyForMerge.length}</span>
           </div>
-          {byBucket.readyForUat.length === 0 ? (
-            <div className="col-empty">No PRs awaiting out-of-band UAT.</div>
+          {byBucket.readyForMerge.length === 0 ? (
+            <div className="col-empty">No PRs awaiting final Merge gate.</div>
           ) : (
-            byBucket.readyForUat.map(renderCard)
+            byBucket.readyForMerge.map(renderCard)
           )}
         </div>
 

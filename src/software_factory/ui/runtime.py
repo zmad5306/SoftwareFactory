@@ -381,10 +381,10 @@ class FactoryRuntimeManager:
                 self._active_run["stage_started_at"] = ts
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
-                if stage == "developer":
+                if stage in {"build", "developer"}:
                     self._active_run["dev_commands"] = []
                     self._active_run["qa_commands"] = []
-                elif stage in {"qa_gate", "qa_tester"}:
+                elif stage in {"test", "qa_gate", "qa_tester"}:
                     self._active_run["qa_commands"] = []
                 if "rework_cycles" in event:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
@@ -561,7 +561,7 @@ class FactoryRuntimeManager:
                 self._append_activity_unlocked(
                     {
                         "kind": "check",
-                        "role": "developer",
+                        "role": "build",
                         "label": f"Local `{name}` ({cmd})",
                         "detail": f"exit {exit_code}",
                         "status": "ok" if passed else "error",
@@ -584,14 +584,14 @@ class FactoryRuntimeManager:
                     )
                 else:
                     self._active_run["current_action"] = (
-                        f"Local check #{attempt} failed — Developer fixing in-place..."
+                        f"Local check #{attempt} failed — Build fixing in-place..."
                     )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._append_activity_unlocked(
                     {
                         "kind": "check",
-                        "role": "developer",
+                        "role": "build",
                         "label": (
                             f"Local check #{attempt} stalled ({same_streak}/{max_streak})"
                             if stagnant and max_streak > 0
@@ -611,7 +611,7 @@ class FactoryRuntimeManager:
                 self._active_run["current_phase"] = "qa_command"
                 self._active_run["current_step"] = idx
                 self._active_run["max_steps"] = total
-                self._active_run["current_action"] = f"QA check {idx}/{total}: {name} (`{cmd}`)"
+                self._active_run["current_action"] = f"Test check {idx}/{total}: {name} (`{cmd}`)"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._active_run["qa_commands"].append(
@@ -653,8 +653,8 @@ class FactoryRuntimeManager:
                 self._append_activity_unlocked(
                     {
                         "kind": "qa",
-                        "role": "qa_tester",
-                        "label": f"QA `{name}` ({cmd})",
+                        "role": "test",
+                        "label": f"Test `{name}` ({cmd})",
                         "detail": f"exit {exit_code}",
                         "status": "ok" if passed else "error",
                         "elapsed_seconds": duration,
@@ -675,8 +675,8 @@ class FactoryRuntimeManager:
                 self._append_activity_unlocked(
                     {
                         "kind": "routing",
-                        "role": "specialist_reviewers",
-                        "label": "Routed specialists: " + ", ".join(reviewers),
+                        "role": "review",
+                        "label": "Routed reviewers: " + ", ".join(reviewers),
                         "detail": (
                             f"Protected paths: {', '.join(protected)}"
                             if protected
@@ -692,21 +692,21 @@ class FactoryRuntimeManager:
                 model = str(event.get("model") or "")
                 effort = str(event.get("effort") or "")
                 skill = str(event.get("skill") or "")
-                self._active_run["current_stage"] = "external_uat"
+                self._active_run["current_stage"] = "merge"
                 self._active_run["current_phase"] = "uat_cli_running"
                 self._active_run["active_model"] = f"{provider}/{model} ({effort})"
                 skill_part = f" via /{skill}" if skill else ""
                 self._active_run["current_action"] = (
-                    f"Running external UAT ({provider}/{model}, effort={effort}{skill_part})..."
+                    f"Running Merge gate ({provider}/{model}, effort={effort}{skill_part})..."
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._append_activity_unlocked(
                     {
                         "kind": "qa",
-                        "role": "external_uat",
-                        "label": f"External UAT: {provider}/{model} ({effort})",
-                        "detail": f"Skill: {skill}" if skill else "Default UAT contract",
+                        "role": "merge",
+                        "label": f"Merge Gate: {provider}/{model} ({effort})",
+                        "detail": f"Skill: {skill}" if skill else "Default Merge contract",
                         "status": "running",
                         "timestamp": ts,
                     }

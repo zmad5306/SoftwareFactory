@@ -88,6 +88,10 @@ def _inspect_git_checkout(repo_path: Path) -> dict[str, Any] | None:
         "has_uat_skill": any(
             (repo_path / rel).is_file()
             for rel in (
+                ".agents/skills/factory-merge/SKILL.md",
+                ".agents/skills/merge-review/SKILL.md",
+                ".agents/skills/merge/SKILL.md",
+                ".factory/skills/merge/SKILL.md",
                 ".agents/skills/factory-uat/SKILL.md",
                 ".agents/skills/uat-review/SKILL.md",
                 ".agents/skills/uat/SKILL.md",

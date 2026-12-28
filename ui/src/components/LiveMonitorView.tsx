@@ -156,8 +156,8 @@ export function LiveMonitorView({
         <div>
           <h1 className="page-title">Live Pipeline Monitor</h1>
           <p className="page-subtitle">
-            Real-time forward progress across every role turn, tool call, QA command, and budget
-            guardrail.
+            Real-time forward progress across Spec, Plan, Build, Test, Review, Accept, Publish, and
+            Merge phases.
           </p>
         </div>
       </div>
@@ -358,8 +358,10 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live Developer Local Verification Pills */}
-                  {devCommands.length > 0 && activeRun.current_stage === 'developer' && (
+                  {/* Live Build Local Verification Pills */}
+                  {devCommands.length > 0 &&
+                    (activeRun.current_stage === 'build' ||
+                      activeRun.current_stage === 'developer') && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
                         Local checks:
@@ -392,11 +394,11 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live Deterministic QA Command Pills */}
+                  {/* Live Deterministic Test Command Pills */}
                   {qaCommands.length > 0 && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        QA checks:
+                        Test checks:
                       </span>
                       {qaCommands.map((cmd, idx) => (
                         <span
@@ -430,7 +432,7 @@ export function LiveMonitorView({
                   {routing && routing.reviewers.length > 0 && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Specialists:
+                        Reviewers:
                       </span>
                       {routing.reviewers.map((r) => {
                         const completed = activeRun.stages.find((s) => s.role === r)
@@ -571,14 +573,15 @@ export function LiveMonitorView({
                         {rw.is_dev_retry ? (
                           <>
                             <strong>
-                              Dev Fresh-Context Retry #{rw.dev_retry_cycles || idx + 1}
+                              Build Fresh-Context Retry #{rw.dev_retry_cycles || idx + 1}
                             </strong>{' '}
-                            (does not count as QA rework): {rw.feedback}
+                            (does not count as rework): {rw.feedback}
                           </>
                         ) : (
                           <>
                             <strong>Rework Cycle {rw.rework_cycles}</strong> from{' '}
-                            <span className="mono">{rw.rejecting_gate}</span>: {rw.feedback}
+                            <span className="mono">{formatRoleName(rw.rejecting_gate)}</span>:{' '}
+                            {rw.feedback}
                           </>
                         )}
                       </span>
@@ -791,7 +794,7 @@ export function LiveMonitorView({
                       checked={forceRework}
                       onChange={(e) => setForceRework(e.target.checked)}
                     />
-                    <span>Force rework (enter at Architect)</span>
+                    <span>Force rework (enter at Plan)</span>
                   </label>
                 </div>
 

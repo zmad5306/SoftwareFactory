@@ -348,7 +348,7 @@ class FactoryOrchestrator:
                 "stage_started",
                 run_id=run_id,
                 issue_number=issue.number,
-                stage="external_uat",
+                stage="merge",
                 rework_cycles=0,
                 usage=TokenUsage().model_dump(),
             )
@@ -356,13 +356,13 @@ class FactoryOrchestrator:
                 issue.number,
                 render_status_comment(
                     run_id=run_id,
-                    stage="external_uat",
+                    stage="merge",
                     status=StatusLabel.IN_PROGRESS,
                     branch_name=pr.head_branch,
                     rework_cycles=0,
                     max_rework_cycles=self.config.guardrails.max_rework_cycles,
                     pr_url=pr.html_url,
-                    detail="Running external UAT acceptance review...",
+                    detail="Running automated Merge gate acceptance review...",
                 ),
             )
 
@@ -394,15 +394,15 @@ class FactoryOrchestrator:
                 else (
                     f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
                     if outcome.settings is not None
-                    else "external_uat"
+                    else "merge"
                 )
             )
             self._emit(
                 "stage_completed",
                 run_id=run_id,
                 issue_number=issue.number,
-                role=RoleName.EXTERNAL_UAT.value,
-                stage=RoleName.EXTERNAL_UAT.value,
+                role=RoleName.MERGE.value,
+                stage=RoleName.MERGE.value,
                 model=model_label,
                 iteration=1,
                 decision=outcome.decision,
@@ -415,7 +415,7 @@ class FactoryOrchestrator:
                 issue.number,
                 render_status_comment(
                     run_id=run_id,
-                    stage="external_uat",
+                    stage="merge",
                     status=outcome.final_status,
                     branch_name=pr.head_branch,
                     rework_cycles=0,
@@ -450,7 +450,7 @@ class FactoryOrchestrator:
                     self.workspace.cleanup_workspace(handle)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
-                        "Failed to clean up UAT worktree %s: %s", handle.worktree_path, exc
+                        "Failed to clean up Merge worktree %s: %s", handle.worktree_path, exc
                     )
 
     def run_next_uat(
@@ -462,11 +462,11 @@ class FactoryOrchestrator:
         skill: str | None = None,
         auto_merge: bool | None = None,
     ) -> RunSummary | None:
-        """Find the first `status:ready-for-uat` issue with an open PR and run external UAT."""
+        """Find the first `status:ready-for-merge` issue with an open PR and run the Merge gate."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
         snapshot = build_queue_snapshot(issues, open_prs=open_prs)
-        for issue_num in snapshot.ready_for_uat:
+        for issue_num in snapshot.ready_for_merge:
             if self.github.find_open_pr_for_issue(issue_num) is not None:
                 return self.run_uat(
                     issue_num,
@@ -479,7 +479,7 @@ class FactoryOrchestrator:
         return None
 
     def run_next(self) -> RunSummary | None:
-        """Select the highest-priority eligible work item (rework > external UAT > ready)."""
+        """Select the highest-priority eligible work item (rework > Merge gate > ready)."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
         snapshot = build_queue_snapshot(issues, open_prs=open_prs)
@@ -488,7 +488,7 @@ class FactoryOrchestrator:
             return self._execute_work_item(snapshot.changes_requested[0])
 
         if self.config.external_uat.enabled and self.config.external_uat.run_in_daemon:
-            for issue_num in snapshot.ready_for_uat:
+            for issue_num in snapshot.ready_for_merge:
                 if self.github.find_open_pr_for_issue(issue_num) is not None:
                     return self.run_uat(issue_num)
 
@@ -523,10 +523,10 @@ class FactoryOrchestrator:
                     completed.append(summary)
                     if on_summary is not None:
                         on_summary(summary)
-                    # Avoid tight-looping if a standalone UAT run errored or left the issue in ready-for-uat.
+                    # Avoid tight-looping if a standalone Merge run errored or left the issue in ready-for-merge.
                     if not (
                         summary.run_id.startswith("uat-")
-                        and summary.final_status == StatusLabel.READY_FOR_UAT
+                        and summary.final_status == StatusLabel.READY_FOR_MERGE
                     ):
                         continue
             except KeyboardInterrupt:

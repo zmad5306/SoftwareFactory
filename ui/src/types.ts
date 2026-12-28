@@ -3,7 +3,7 @@ export type IssueBucket =
   | 'ready_eligible'
   | 'waiting_on_dependencies'
   | 'in_progress'
-  | 'ready_for_uat'
+  | 'ready_for_merge'
   | 'blocked'
   | 'needs_human'
   | 'done'

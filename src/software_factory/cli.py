@@ -86,26 +86,34 @@ def cmd_run(
         int | None, typer.Option("--issue", "-i", help="Run a specific GitHub issue number")
     ] = None,
     rework: Annotated[
-        bool, typer.Option("--rework", help="Force rework mode (re-enter at Architect)")
+        bool, typer.Option("--rework", help="Force rework mode (re-enter at Plan)")
     ] = False,
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Override active model profile")
     ] = None,
     skip_external_uat: Annotated[
         bool,
-        typer.Option("--skip-external-uat", help="Skip inline external UAT even if enabled"),
+        typer.Option(
+            "--skip-merge",
+            "--skip-external-uat",
+            help="Skip inline Merge gate even if enabled",
+        ),
     ] = False,
     uat_provider: Annotated[
-        str | None, typer.Option("--uat-provider", help="Override external UAT provider")
+        str | None,
+        typer.Option("--merge-provider", "--uat-provider", help="Override Merge gate provider"),
     ] = None,
     uat_model: Annotated[
-        str | None, typer.Option("--uat-model", help="Override external UAT model")
+        str | None,
+        typer.Option("--merge-model", "--uat-model", help="Override Merge gate model"),
     ] = None,
     uat_effort: Annotated[
-        str | None, typer.Option("--uat-effort", help="Override external UAT effort level")
+        str | None,
+        typer.Option("--merge-effort", "--uat-effort", help="Override Merge gate effort level"),
     ] = None,
     uat_skill: Annotated[
-        str | None, typer.Option("--uat-skill", help="Override external UAT skill name or path")
+        str | None,
+        typer.Option("--merge-skill", "--uat-skill", help="Override Merge gate skill name or path"),
     ] = None,
     keep_worktree: Annotated[
         bool, typer.Option("--keep-worktree", help="Preserve git worktree after run")
@@ -135,53 +143,23 @@ def cmd_run(
     _print_run_summary(summary)
 
 
-@app.command("uat")
-def cmd_uat(
-    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
-        "factory.yml"
-    ),
-    issue: Annotated[
-        int | None,
-        typer.Option(
-            "--issue",
-            "-i",
-            help="Run external UAT on a specific issue's PR (defaults to first ready-for-uat issue)",
-        ),
-    ] = None,
-    provider: Annotated[
-        str | None,
-        typer.Option("--provider", help="External UAT provider (e.g. antigravity, command, mock)"),
-    ] = None,
-    model: Annotated[
-        str | None,
-        typer.Option("--model", "-m", help="UAT model override (e.g. neon, gemini-4-neon, carbon)"),
-    ] = None,
-    effort: Annotated[
-        str | None,
-        typer.Option("--effort", "-e", help="UAT effort override (low, medium, high, xhigh, max)"),
-    ] = None,
-    skill: Annotated[
-        str | None,
-        typer.Option("--skill", "-s", help="UAT skill name or relative SKILL.md path"),
-    ] = None,
-    no_merge: Annotated[
-        bool,
-        typer.Option("--no-merge", help="Evaluate and post PR comment without auto-merging"),
-    ] = False,
-    list_providers: Annotated[
-        bool,
-        typer.Option("--list-providers", help="List registered external UAT providers and exit"),
-    ] = False,
-    keep_worktree: Annotated[
-        bool, typer.Option("--keep-worktree", help="Preserve git worktree after UAT run")
-    ] = False,
-    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+def _run_merge_gate_command(
+    *,
+    config: Path,
+    issue: int | None,
+    provider: str | None,
+    model: str | None,
+    effort: str | None,
+    skill: str | None,
+    no_merge: bool,
+    list_providers: bool,
+    keep_worktree: bool,
+    verbose: bool,
 ) -> None:
-    """Run automated external UAT acceptance review on an open Pull Request."""
     from software_factory.uat.executor import default_uat_registry
 
     if list_providers:
-        table = Table(title="Registered External UAT Providers")
+        table = Table(title="Registered Merge Gate Providers")
         table.add_column("Provider", style="cyan")
         table.add_column("Default Model")
         table.add_column("Default Effort")
@@ -217,9 +195,96 @@ def cmd_uat(
             auto_merge=auto_merge_override,
         )
         if summary is None:
-            console.print("[yellow]No status:ready-for-uat issues with open PRs found.[/yellow]")
+            console.print("[yellow]No status:ready-for-merge issues with open PRs found.[/yellow]")
             return
     _print_run_summary(summary)
+
+
+@app.command("merge")
+def cmd_merge(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None,
+        typer.Option(
+            "--issue",
+            "-i",
+            help="Run the Merge gate on a specific issue's PR (defaults to first ready-for-merge issue)",
+        ),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Merge gate provider (e.g. antigravity, command, mock)"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Merge gate model override (e.g. neon, gemini-4-neon, carbon)"),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="Merge gate effort override (low, medium, high, xhigh, max)"),
+    ] = None,
+    skill: Annotated[
+        str | None,
+        typer.Option("--skill", "-s", help="Merge gate skill name or relative SKILL.md path"),
+    ] = None,
+    no_merge: Annotated[
+        bool,
+        typer.Option("--no-merge", help="Evaluate and post PR comment without auto-merging"),
+    ] = False,
+    list_providers: Annotated[
+        bool,
+        typer.Option("--list-providers", help="List registered Merge gate providers and exit"),
+    ] = False,
+    keep_worktree: Annotated[
+        bool, typer.Option("--keep-worktree", help="Preserve git worktree after Merge gate run")
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run the automated Merge gate acceptance review on an open Pull Request."""
+    _run_merge_gate_command(
+        config=config,
+        issue=issue,
+        provider=provider,
+        model=model,
+        effort=effort,
+        skill=skill,
+        no_merge=no_merge,
+        list_providers=list_providers,
+        keep_worktree=keep_worktree,
+        verbose=verbose,
+    )
+
+
+@app.command("uat", hidden=True)
+def cmd_uat(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[int | None, typer.Option("--issue", "-i")] = None,
+    provider: Annotated[str | None, typer.Option("--provider")] = None,
+    model: Annotated[str | None, typer.Option("--model", "-m")] = None,
+    effort: Annotated[str | None, typer.Option("--effort", "-e")] = None,
+    skill: Annotated[str | None, typer.Option("--skill", "-s")] = None,
+    no_merge: Annotated[bool, typer.Option("--no-merge")] = False,
+    list_providers: Annotated[bool, typer.Option("--list-providers")] = False,
+    keep_worktree: Annotated[bool, typer.Option("--keep-worktree")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v")] = False,
+) -> None:
+    """Legacy alias for `factory merge`."""
+    _run_merge_gate_command(
+        config=config,
+        issue=issue,
+        provider=provider,
+        model=model,
+        effort=effort,
+        skill=skill,
+        no_merge=no_merge,
+        list_providers=list_providers,
+        keep_worktree=keep_worktree,
+        verbose=verbose,
+    )
 
 
 @app.command("daemon")
@@ -246,7 +311,7 @@ def cmd_daemon(
     console.print(
         f"[green]Starting SoftwareFactory daemon[/green] for [bold]{cfg.target_repo}[/bold] "
         f"(profile={cfg.active_profile}, poll={cfg.poll_interval_seconds}s, "
-        f"external_uat={'on' if cfg.external_uat.enabled else 'off'})"
+        f"merge_gate={'on' if cfg.external_uat.enabled else 'off'})"
     )
     orchestrator = FactoryOrchestrator(cfg)
     orchestrator.run_daemon(max_polls=max_polls, on_summary=_print_run_summary)
@@ -292,9 +357,9 @@ def cmd_status(
         ", ".join(f"#{n}" for n in snap.in_progress) or "-",
     )
     table.add_row(
-        "status:ready-for-uat",
-        str(len(snap.ready_for_uat)),
-        ", ".join(f"#{n}" for n in snap.ready_for_uat) or "-",
+        "status:ready-for-merge",
+        str(len(snap.ready_for_merge)),
+        ", ".join(f"#{n}" for n in snap.ready_for_merge) or "-",
     )
     table.add_row(
         "status:blocked", str(len(snap.blocked)), ", ".join(f"#{n}" for n in snap.blocked) or "-"

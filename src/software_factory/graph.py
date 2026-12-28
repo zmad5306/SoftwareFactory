@@ -58,6 +58,11 @@ from software_factory.workspace.base import (
 logger = logging.getLogger(__name__)
 
 _GATE_STAGE_RANK: dict[str, int] = {
+    "build_verification": 1,
+    "test": 2,
+    "review": 3,
+    "accept": 4,
+    # Legacy gate names for resumed checkpoints
     "developer_verification": 1,
     "qa_tester": 2,
     "specialist_reviewers": 3,
@@ -183,7 +188,7 @@ def render_status_comment(
         STATUS_COMMENT_MARKER,
         "### SoftwareFactory Status",
         f"- **State:** `{status.value}`",
-        f"- **Stage:** `{stage}`",
+        f"- **Phase:** `{stage}`",
         f"- **Run ID:** `{run_id}`",
         f"- **Branch:** `{branch_name}`",
         f"- **Rework Cycles:** `{rework_display}`",
@@ -209,7 +214,7 @@ def render_pr_description(
     rework_cycles: int,
     conflicts_auto_resolved: bool,
 ) -> str:
-    """Build the structured PR description for out-of-band UAT."""
+    """Build the structured PR description for the Merge gate."""
     lines = [f"Closes #{issue.number}"]
 
     protected_hits = review_bundle.routing.protected_paths_hit if review_bundle else []
@@ -220,7 +225,7 @@ def render_pr_description(
                 "",
                 "> [!WARNING]",
                 f"> **Protected Path Modified:** This PR modifies sensitive path(s): {joined}. "
-                "Security review was automatically enforced; please inspect carefully during out-of-band UAT.",
+                "Security review was automatically enforced; please inspect carefully before merge.",
             ]
         )
 
@@ -230,7 +235,7 @@ def render_pr_description(
             "## Summary",
             developer.summary if (developer and developer.summary) else issue.title,
             "",
-            "## Architect Plan",
+            "## Plan",
             architect.plan_summary if (architect and architect.plan_summary) else "_(rework pass)_",
         ]
     )
@@ -243,7 +248,7 @@ def render_pr_description(
             "> **Merge Conflicts:** Synced `main` and resolved merge conflicts autonomously."
         )
 
-    lines.extend(["", "## Pre-Review QA Verification Gate"])
+    lines.extend(["", "## Test Verification"])
     if qa:
         lines.append(f"- **Decision:** `{qa.decision}`")
         if qa.summary:
@@ -254,9 +259,9 @@ def render_pr_description(
                 f"- `{ev.name}` (`{ev.command}`): **{badge}** (exit {ev.exit_code}, {ev.duration_seconds}s)"
             )
     else:
-        lines.append("- _(no QA evidence recorded)_")
+        lines.append("- _(no Test evidence recorded)_")
 
-    lines.extend(["", "## Specialist Reviews (Fresh Context)"])
+    lines.extend(["", "## Review (Fresh Context)"])
     if review_bundle and review_bundle.reviews:
         for role_key, rev in review_bundle.reviews.items():
             reason = review_bundle.routing.reasons.get(role_key, "")
@@ -268,9 +273,9 @@ def render_pr_description(
                 loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
                 lines.append(f"  - [{finding.severity}] `{loc}`: {finding.message}")
     else:
-        lines.append("- _(no specialist reviews recorded)_")
+        lines.append("- _(no review findings recorded)_")
 
-    lines.extend(["", "## Internal UAT Checklist"])
+    lines.extend(["", "## Accept Checklist"])
     if uat:
         lines.append(f"- **Decision:** `{uat.decision}` (rework cycles: `{rework_cycles}`)")
         if uat.summary:
@@ -280,7 +285,7 @@ def render_pr_description(
             ev_text = f" — {item.evidence}" if item.evidence else ""
             lines.append(f"- [{box}] {item.criterion}{ev_text}")
     else:
-        lines.append("- _(no UAT checklist recorded)_")
+        lines.append("- _(no acceptance checklist recorded)_")
 
     return "\n".join(line for line in lines if line is not None)
 
@@ -371,13 +376,13 @@ def _record_role_step(
 def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph: StateGraph = StateGraph(FactoryGraphState)
 
-    def node_product_owner(state: FactoryGraphState) -> FactoryGraphState:
+    def node_spec(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
-        logger.info("=== Stage %d: Product Owner (issue #%d) ===", step, ctx.issue.number)
+        logger.info("=== Phase %d: Spec (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="product_owner",
+            stage="spec",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
         )
@@ -395,8 +400,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
-                role=RoleName.PRODUCT_OWNER,
-                model=ctx.config.role_config(RoleName.PRODUCT_OWNER).model,
+                role=RoleName.SPEC,
+                model=ctx.config.role_config(RoleName.SPEC).model,
                 iteration=step,
                 decision=output.decision,
                 usage=usage,
@@ -406,39 +411,39 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.summary or output.blocked_reason,
             )
             logger.info(
-                "=== Product Owner done: decision=%s (tokens=%d) ===",
+                "=== Spec done: decision=%s (tokens=%d) ===",
                 output.decision,
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "product_owner",
+                "current_stage": "spec",
                 "po_output": output.model_dump(),
             }
             if output.decision == "blocked":
-                updates["blocked_reason"] = output.blocked_reason or "Blocked by Product Owner"
+                updates["blocked_reason"] = output.blocked_reason or "Blocked in Spec phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
             return updates
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
-                "current_stage": "product_owner",
+                "current_stage": "spec",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "product_owner",
-                "escalation_reason": f"Product Owner failed: {exc}",
+                "current_stage": "spec",
+                "escalation_reason": f"Spec phase failed: {exc}",
             }
 
-    def node_architect(state: FactoryGraphState) -> FactoryGraphState:
+    def node_plan(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
-        logger.info("=== Stage %d: Architect (issue #%d) ===", step, ctx.issue.number)
+        logger.info("=== Phase %d: Plan (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="architect",
+            stage="plan",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
         )
@@ -468,8 +473,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
-                role=RoleName.ARCHITECT,
-                model=ctx.config.role_config(RoleName.ARCHITECT).model,
+                role=RoleName.PLAN,
+                model=ctx.config.role_config(RoleName.PLAN).model,
                 iteration=step,
                 decision=output.decision,
                 usage=usage,
@@ -479,39 +484,39 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.plan_summary or output.blocked_reason,
             )
             logger.info(
-                "=== Architect done: decision=%s files=%d (tokens=%d) ===",
+                "=== Plan done: decision=%s files=%d (tokens=%d) ===",
                 output.decision,
                 len(output.files_to_modify),
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "architect",
+                "current_stage": "plan",
                 "architect_output": output.model_dump(),
             }
             if output.decision == "blocked":
-                updates["blocked_reason"] = output.blocked_reason or "Blocked by Architect"
+                updates["blocked_reason"] = output.blocked_reason or "Blocked in Plan phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
             return updates
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
-                "current_stage": "architect",
+                "current_stage": "plan",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "architect",
-                "escalation_reason": f"Architect failed: {exc}",
+                "current_stage": "plan",
+                "escalation_reason": f"Plan phase failed: {exc}",
             }
 
-    def node_developer(state: FactoryGraphState) -> FactoryGraphState:
+    def node_build(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         rework_cycles = state.get("rework_cycles", 0)
         dev_retry_cycles = state.get("dev_retry_cycles", 0)
         logger.info(
-            "=== Stage %d: Developer (issue #%d, rework=%d, dev_retry=%d) ===",
+            "=== Phase %d: Build (issue #%d, rework=%d, retry=%d) ===",
             step,
             ctx.issue.number,
             rework_cycles,
@@ -520,7 +525,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="developer",
+            stage="build",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=rework_cycles,
         )
@@ -555,7 +560,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions=ctx.repo_instructions,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
-            # Re-detect target stack if repo started empty/generic and Developer scaffolded build files.
+            # Re-detect target stack if repo started empty/generic and Build scaffolded build files.
             if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
                 refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
                 if refreshed.stack != "generic":
@@ -569,8 +574,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
-                role=RoleName.DEVELOPER,
-                model=ctx.config.role_config(RoleName.DEVELOPER).model,
+                role=RoleName.BUILD,
+                model=ctx.config.role_config(RoleName.BUILD).model,
                 iteration=step,
                 decision=dev_decision,
                 usage=usage,
@@ -581,28 +586,28 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     output.summary
                     if output.local_checks_passed
                     else (
-                        "Developer local verification checks failed; retrying in fresh context."
+                        "Build local verification checks failed; retrying in fresh context."
                     )
                 ),
             )
             logger.info(
-                "=== Developer done: files_changed=%d local_checks_passed=%s (tokens=%d) ===",
+                "=== Build done: files_changed=%d local_checks_passed=%s (tokens=%d) ===",
                 len(output.files_changed),
                 output.local_checks_passed,
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "developer",
+                "current_stage": "build",
                 "developer_output": output.model_dump(),
             }
             if not output.local_checks_passed:
-                updates["last_rejecting_gate"] = "developer_verification"
+                updates["last_rejecting_gate"] = "build_verification"
                 updates["rework_feedback"] = format_verification_failures(
-                    header="Developer Local Verification Failed",
+                    header="Build Local Verification Failed",
                     summary=(
-                        "Developer exhausted its turn without passing local verification checks; "
-                        "retrying in a fresh context before QA."
+                        "Build exhausted its turn without passing local verification checks; "
+                        "retrying in a fresh context before Test."
                     ),
                     failures=output.failures,
                     evidence=output.command_evidence,
@@ -611,19 +616,19 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
-                "current_stage": "developer",
+                "current_stage": "build",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "developer",
-                "escalation_reason": f"Developer failed: {exc}",
+                "current_stage": "build",
+                "escalation_reason": f"Build phase failed: {exc}",
             }
 
-    def node_qa_tester(state: FactoryGraphState) -> FactoryGraphState:
+    def node_test(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
-        # Re-detect target stack if repo started empty/generic and Developer scaffolded build files.
+        # Re-detect target stack if repo started empty/generic and Build scaffolded build files.
         if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
             refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
             if refreshed.stack != "generic":
@@ -634,7 +639,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 )
                 ctx.target_config = refreshed
         logger.info(
-            "=== Stage %d: QA Tester (issue #%d, stack=%s) ===",
+            "=== Phase %d: Test (issue #%d, stack=%s) ===",
             step,
             ctx.issue.number,
             ctx.target_config.stack,
@@ -642,7 +647,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="qa_gate",
+            stage="test",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
         )
@@ -666,9 +671,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
-                role=RoleName.QA_TESTER,
+                role=RoleName.TEST,
                 model=(
-                    ctx.config.role_config(RoleName.QA_TESTER).model
+                    ctx.config.role_config(RoleName.TEST).model
                     if transcript
                     else "deterministic-gate"
                 ),
@@ -681,20 +686,20 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.summary,
             )
             logger.info(
-                "=== QA Tester done: decision=%s commands=%d (tokens=%d) ===",
+                "=== Test done: decision=%s commands=%d (tokens=%d) ===",
                 output.decision,
                 len(output.command_evidence),
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "qa_tester",
+                "current_stage": "test",
                 "qa_output": output.model_dump(),
             }
             if output.decision == "fail":
-                updates["last_rejecting_gate"] = "qa_tester"
+                updates["last_rejecting_gate"] = "test"
                 updates["rework_feedback"] = format_verification_failures(
-                    header="QA Verification Gate Failed",
+                    header="Test Verification Gate Failed",
                     summary=output.summary,
                     failures=output.failures,
                     evidence=output.command_evidence,
@@ -703,17 +708,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
-                "current_stage": "qa_tester",
+                "current_stage": "test",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "qa_tester",
-                "escalation_reason": f"QA Tester failed: {exc}",
+                "current_stage": "test",
+                "escalation_reason": f"Test phase failed: {exc}",
             }
 
-    def node_specialist_reviewers(state: FactoryGraphState) -> FactoryGraphState:
+    def node_review(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0)
         rework_cycles = state.get("rework_cycles", 0)
         po_out = (
@@ -747,7 +752,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             for reviewer_role in routing.reviewers:
                 step += 1
                 logger.info(
-                    "=== Stage %d: Specialist Reviewer %s (issue #%d) ===",
+                    "=== Phase %d: Review (%s, issue #%d) ===",
                     step,
                     reviewer_role.value,
                     ctx.issue.number,
@@ -812,40 +817,40 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 routing=routing,
                 reviews=reviews,
                 summary=(
-                    "All specialist reviewers approved."
+                    "All review checks approved."
                     if overall_decision == "approve"
-                    else f"{len(rejection_blocks)} specialist reviewer(s) requested changes."
+                    else f"{len(rejection_blocks)} reviewer(s) requested changes."
                 ),
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "specialist_reviewers",
+                "current_stage": "review",
                 "review_bundle": bundle.model_dump(),
             }
             if overall_decision == "reject":
-                updates["last_rejecting_gate"] = "specialist_reviewers"
+                updates["last_rejecting_gate"] = "review"
                 updates["rework_feedback"] = "\n\n".join(rejection_blocks)
             return updates
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
-                "current_stage": "specialist_reviewers",
+                "current_stage": "review",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "specialist_reviewers",
-                "escalation_reason": f"Specialist Reviewers failed: {exc}",
+                "current_stage": "review",
+                "escalation_reason": f"Review phase failed: {exc}",
             }
 
-    def node_internal_uat(state: FactoryGraphState) -> FactoryGraphState:
+    def node_accept(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
-        logger.info("=== Stage %d: Internal UAT (issue #%d) ===", step, ctx.issue.number)
+        logger.info("=== Phase %d: Accept (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="internal_uat",
+            stage="accept",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
         )
@@ -873,8 +878,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
-                role=RoleName.INTERNAL_UAT,
-                model=ctx.config.role_config(RoleName.INTERNAL_UAT).model,
+                role=RoleName.ACCEPT,
+                model=ctx.config.role_config(RoleName.ACCEPT).model,
                 iteration=step,
                 decision=output.decision,
                 usage=usage,
@@ -884,14 +889,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.summary,
             )
             logger.info(
-                "=== Internal UAT done: decision=%s criteria=%d (tokens=%d) ===",
+                "=== Accept done: decision=%s criteria=%d (tokens=%d) ===",
                 output.decision,
                 len(output.criteria_results),
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
-                "current_stage": "internal_uat",
+                "current_stage": "accept",
                 "uat_output": output.model_dump(),
             }
             if output.decision == "reject":
@@ -900,28 +905,28 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     for c in output.criteria_results
                     if not c.passed
                 ]
-                updates["last_rejecting_gate"] = "internal_uat"
+                updates["last_rejecting_gate"] = "accept"
                 updates["rework_feedback"] = (
-                    f"[Internal UAT Rejected]\n{output.summary}\n{output.feedback}\n"
+                    f"[Accept Rejected]\n{output.summary}\n{output.feedback}\n"
                     + "\n".join(failed_criteria)
                 )
             return updates
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
-                "current_stage": "internal_uat",
+                "current_stage": "accept",
                 "escalation_reason": str(exc),
             }
         except Exception as exc:  # noqa: BLE001
             return {
                 "step_counter": step,
-                "current_stage": "internal_uat",
-                "escalation_reason": f"Internal UAT failed: {exc}",
+                "current_stage": "accept",
+                "escalation_reason": f"Accept phase failed: {exc}",
             }
 
     def node_rework_router(state: FactoryGraphState) -> FactoryGraphState:
         gate = state.get("last_rejecting_gate", "unknown")
-        is_dev_retry = gate == "developer_verification"
+        is_dev_retry = gate in {"build_verification", "developer_verification"}
         next_cycles = state.get("rework_cycles", 0) + (0 if is_dev_retry else 1)
         next_dev_retries = state.get("dev_retry_cycles", 0) + (1 if is_dev_retry else 0)
         feedback = state.get("rework_feedback", "")
@@ -987,7 +992,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         if max_stagnant > 0 and next_stagnant >= max_stagnant:
             updates["escalation_reason"] = (
                 f"Pipeline stalled: {next_stagnant} consecutive cycle(s) without forward "
-                f"progress at `{gate}` (rework cycles: {next_cycles}, dev retries: {next_dev_retries}).\n\n"
+                f"progress at `{gate}` (rework cycles: {next_cycles}, build retries: {next_dev_retries}).\n\n"
                 f"Last feedback:\n{feedback}"
             )
         elif not is_dev_retry and max_cycles > 0 and next_cycles > max_cycles:
@@ -998,12 +1003,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             )
         return updates
 
-    def node_publish_pr(state: FactoryGraphState) -> FactoryGraphState:
+    def node_publish(state: FactoryGraphState) -> FactoryGraphState:
         rework_cycles = state.get("rework_cycles", 0)
         unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
         if unresolved:
             return {
-                "current_stage": "publish_pr",
+                "current_stage": "publish",
                 "escalation_reason": (
                     f"Refusing to publish PR: unresolved merge conflict markers remain in "
                     f"{', '.join(unresolved)}"
@@ -1065,25 +1070,25 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 title=pr_title,
                 body=pr_body,
             )
-            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_UAT)
+            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_MERGE)
             _update_issue_status(
                 ctx,
                 run_id=state["run_id"],
-                stage="ready_for_uat",
-                status=StatusLabel.READY_FOR_UAT,
+                stage="publish",
+                status=StatusLabel.READY_FOR_MERGE,
                 rework_cycles=rework_cycles,
                 pr_url=pr.html_url,
-                detail="Pre-review QA gate, specialist reviews, and Internal UAT all passed. Ready for out-of-band UAT.",
+                detail="Test, Review, and Accept phases all passed. PR published and ready for Merge.",
             )
             return {
-                "current_stage": "publish_pr",
-                "final_status": StatusLabel.READY_FOR_UAT.value,
+                "current_stage": "publish",
+                "final_status": StatusLabel.READY_FOR_MERGE.value,
                 "pr_number": pr.number,
                 "pr_url": pr.html_url,
             }
         except Exception as exc:  # noqa: BLE001
             return {
-                "current_stage": "publish_pr",
+                "current_stage": "publish",
                 "escalation_reason": f"Failed to publish PR: {exc}",
             }
 
@@ -1162,14 +1167,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "needs_human",
         }
 
-    def _inline_external_uat_enabled() -> bool:
+    def _inline_merge_gate_enabled() -> bool:
         if ctx.skip_external_uat or not ctx.config.external_uat.run_inline:
             return False
         if ctx.target_config.uat.enabled is not None:
             return ctx.target_config.uat.enabled
         return ctx.config.external_uat.enabled
 
-    def node_external_uat(state: FactoryGraphState) -> FactoryGraphState:
+    def node_merge(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         rework_cycles = state.get("rework_cycles", 0)
         pr_number = state.get("pr_number")
@@ -1178,14 +1183,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="external_uat",
+            stage="merge",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=rework_cycles,
             pr_url=pr_url,
-            detail="Running automated external UAT acceptance review...",
+            detail="Running automated Merge gate acceptance review...",
         )
 
-        # Refresh issue & PR so prior UAT rejection counts and PR body/comments are up to date.
+        # Refresh issue & PR so prior rejection counts and PR body/comments are up to date.
         fresh_issue = ctx.github.get_issue(ctx.issue.number)
         pr = ctx.github.find_open_pr_for_issue(ctx.issue.number)
         if pr is None and pr_number is not None:
@@ -1198,12 +1203,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 state="open",
             )
         if pr is None:
-            reason = "External UAT skipped: could not locate open Pull Request."
-            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_UAT)
+            reason = "Merge gate skipped: could not locate open Pull Request."
+            ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_MERGE)
             return {
                 "step_counter": step,
-                "current_stage": "external_uat",
-                "final_status": StatusLabel.READY_FOR_UAT.value,
+                "current_stage": "merge",
+                "final_status": StatusLabel.READY_FOR_MERGE.value,
                 "external_uat_reason": reason,
             }
 
@@ -1238,7 +1243,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 else (
                     f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
                     if outcome.settings is not None
-                    else "external_uat"
+                    else "merge"
                 )
             )
             _emit_event(
@@ -1246,8 +1251,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "stage_completed",
                 run_id=state["run_id"],
                 issue_number=ctx.issue.number,
-                role=RoleName.EXTERNAL_UAT.value,
-                stage=RoleName.EXTERNAL_UAT.value,
+                role=RoleName.MERGE.value,
+                stage=RoleName.MERGE.value,
                 model=model_label,
                 iteration=step,
                 decision=outcome.decision,
@@ -1260,7 +1265,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage="external_uat",
+            stage="merge",
             status=outcome.final_status,
             rework_cycles=rework_cycles,
             pr_url=pr_url,
@@ -1268,113 +1273,113 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         )
         return {
             "step_counter": step,
-            "current_stage": "external_uat",
+            "current_stage": "merge",
             "final_status": outcome.final_status.value,
             "external_uat_reason": outcome.reason,
         }
 
-    # Register nodes
-    graph.add_node("product_owner", node_product_owner)
-    graph.add_node("architect", node_architect)
-    graph.add_node("developer", node_developer)
-    graph.add_node("qa_tester", node_qa_tester)
-    graph.add_node("specialist_reviewers", node_specialist_reviewers)
-    graph.add_node("internal_uat", node_internal_uat)
+    # Register nodes (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
+    graph.add_node("spec", node_spec)
+    graph.add_node("plan", node_plan)
+    graph.add_node("build", node_build)
+    graph.add_node("test", node_test)
+    graph.add_node("review", node_review)
+    graph.add_node("accept", node_accept)
     graph.add_node("rework_router", node_rework_router)
-    graph.add_node("publish_pr", node_publish_pr)
-    graph.add_node("external_uat", node_external_uat)
+    graph.add_node("publish", node_publish)
+    graph.add_node("merge", node_merge)
     graph.add_node("mark_blocked", node_mark_blocked)
     graph.add_node("mark_needs_human", node_mark_needs_human)
 
     # Conditional edges
     def route_entry(state: FactoryGraphState) -> str:
-        return "architect" if state.get("is_rework") else "product_owner"
+        return "plan" if state.get("is_rework") else "spec"
 
-    def route_after_po(state: FactoryGraphState) -> str:
+    def route_after_spec(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("po_output") or {}).get("decision") == "blocked":
             return "mark_blocked"
-        return "architect"
+        return "plan"
 
-    def route_after_architect(state: FactoryGraphState) -> str:
+    def route_after_plan(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("architect_output") or {}).get("decision") == "blocked":
             return "mark_blocked"
-        return "developer"
+        return "build"
 
-    def route_after_developer(state: FactoryGraphState) -> str:
+    def route_after_build(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         dev_out = state.get("developer_output") or {}
         if not dev_out.get("local_checks_passed", False):
             return "rework_router"
-        return "qa_tester"
+        return "test"
 
-    def route_after_qa(state: FactoryGraphState) -> str:
+    def route_after_test(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("qa_output") or {}).get("decision") == "pass":
-            return "specialist_reviewers"
+            return "review"
         return "rework_router"
 
-    def route_after_reviewers(state: FactoryGraphState) -> str:
+    def route_after_review(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("review_bundle") or {}).get("decision") == "approve":
-            return "internal_uat"
+            return "accept"
         return "rework_router"
 
-    def route_after_uat(state: FactoryGraphState) -> str:
+    def route_after_accept(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("uat_output") or {}).get("decision") == "accept":
-            return "publish_pr"
+            return "publish"
         return "rework_router"
 
     def route_after_rework(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
-        return "developer"
+        return "build"
 
     def route_after_publish(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
-        if _inline_external_uat_enabled():
-            return "external_uat"
+        if _inline_merge_gate_enabled():
+            return "merge"
         return END
 
-    graph.add_conditional_edges(START, route_entry, ["product_owner", "architect"])
+    graph.add_conditional_edges(START, route_entry, ["spec", "plan"])
     graph.add_conditional_edges(
-        "product_owner", route_after_po, ["architect", "mark_blocked", "mark_needs_human"]
+        "spec", route_after_spec, ["plan", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "architect", route_after_architect, ["developer", "mark_blocked", "mark_needs_human"]
+        "plan", route_after_plan, ["build", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "developer", route_after_developer, ["qa_tester", "rework_router", "mark_needs_human"]
+        "build", route_after_build, ["test", "rework_router", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "qa_tester",
-        route_after_qa,
-        ["specialist_reviewers", "rework_router", "mark_needs_human"],
+        "test",
+        route_after_test,
+        ["review", "rework_router", "mark_needs_human"],
     )
     graph.add_conditional_edges(
-        "specialist_reviewers",
-        route_after_reviewers,
-        ["internal_uat", "rework_router", "mark_needs_human"],
+        "review",
+        route_after_review,
+        ["accept", "rework_router", "mark_needs_human"],
     )
     graph.add_conditional_edges(
-        "internal_uat", route_after_uat, ["publish_pr", "rework_router", "mark_needs_human"]
+        "accept", route_after_accept, ["publish", "rework_router", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "rework_router", route_after_rework, ["developer", "mark_needs_human"]
+        "rework_router", route_after_rework, ["build", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "publish_pr", route_after_publish, ["external_uat", "mark_needs_human", END]
+        "publish", route_after_publish, ["merge", "mark_needs_human", END]
     )
-    graph.add_edge("external_uat", END)
+    graph.add_edge("merge", END)
     graph.add_edge("mark_blocked", END)
     graph.add_edge("mark_needs_human", END)
 
@@ -1439,12 +1444,14 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
             config={"configurable": {"thread_id": run_id}, "recursion_limit": 200},
         )
 
-    final_status = StatusLabel(final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value)
+    final_status = StatusLabel.from_value(
+        final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value
+    )
     reason = (
         final_state.get("blocked_reason")
         or final_state.get("escalation_reason")
         or final_state.get("external_uat_reason")
-        or ("Ready for out-of-band UAT" if final_status == StatusLabel.READY_FOR_UAT else "")
+        or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
     )
     summary = RunSummary(
         run_id=run_id,

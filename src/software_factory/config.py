@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from software_factory.models import RoleName
 
@@ -17,7 +17,7 @@ DEFAULT_UAT_EFFORT = "high"
 
 
 class RoleModelConfig(BaseModel):
-    """Per-role LiteLLM model settings for a local AI server (or any OpenAI-compatible host)."""
+    """Per-phase LiteLLM model settings for a local AI server (or any OpenAI-compatible host)."""
 
     model: str = "openai/local-model"
     api_base: str | None = "http://localhost:11434/v1"
@@ -27,7 +27,7 @@ class RoleModelConfig(BaseModel):
     max_tool_steps: int = 12
     request_timeout_seconds: int = 300
     reasoning_effort: str | None = None
-    # Optional reasoning_effort override used by Developer on fresh-context retries / rework
+    # Optional reasoning_effort override used by Build phase on fresh-context retries / rework
     # cycles. Leave unset (None) to keep `reasoning_effort` unchanged across retries.
     retry_reasoning_effort: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
@@ -39,10 +39,22 @@ class ModelProfile(BaseModel):
     default: RoleModelConfig = Field(default_factory=RoleModelConfig)
     roles: dict[RoleName, dict[str, Any]] = Field(default_factory=dict)
 
-    def resolve_role(self, role: RoleName) -> RoleModelConfig:
-        """Merge profile defaults with any per-role overrides."""
+    @field_validator("roles", mode="before")
+    @classmethod
+    def _normalize_role_keys(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        normalized: dict[RoleName, dict[str, Any]] = {}
+        for raw_key, cfg in value.items():
+            key = RoleName.normalize(raw_key)
+            normalized[key] = cfg
+        return normalized
+
+    def resolve_role(self, role: RoleName | str) -> RoleModelConfig:
+        """Merge profile defaults with any per-phase overrides."""
+        canonical = RoleName.normalize(role)
         base_data = self.default.model_dump()
-        override = self.roles.get(role, {})
+        override = self.roles.get(canonical, {})
         merged_extra = dict(base_data.get("extra_body") or {})
         if isinstance(override.get("extra_body"), dict):
             merged_extra.update(override["extra_body"])
@@ -61,8 +73,7 @@ class GuardrailsConfig(BaseModel):
     max_rework_cycles: int = 0
     # Wall-clock cap per issue run in seconds (default 45 minutes; 0 = unlimited).
     max_wall_time_seconds: int = 2700
-    # Uncached token cap across all roles + rework cycles (0 = unlimited).
-    # A full 6-role pass + 1 rework cycle on a multi-file repo typically uses ~350k-600k uncached tokens.
+    # Uncached token cap across all phases + rework cycles (0 = unlimited).
     max_tokens_per_issue: int = 1_000_000
     max_cost_usd_per_issue: float = 2.50
     command_timeout_seconds: int = 120
@@ -84,7 +95,7 @@ def _default_uat_providers() -> dict[str, dict[str, Any]]:
 
 
 class ExternalUATConfig(BaseModel):
-    """Configuration for automated external UAT / acceptance via a CLI agent."""
+    """Configuration for the automated Merge gate (external acceptance review via a CLI agent)."""
 
     enabled: bool = False
     provider: str = DEFAULT_UAT_PROVIDER
@@ -99,8 +110,20 @@ class ExternalUATConfig(BaseModel):
     require_skill: bool = False
     timeout_seconds: int = 900
     max_uat_rounds: int = 3
-    on_provider_error: Literal["leave_ready_for_uat", "needs_human"] = "leave_ready_for_uat"
+    on_provider_error: Literal[
+        "leave_ready_for_merge", "leave_ready_for_uat", "needs_human"
+    ] = "leave_ready_for_merge"
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "max_merge_rounds" in data and "max_uat_rounds" not in data:
+            data["max_uat_rounds"] = data.pop("max_merge_rounds")
+        return data
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
@@ -122,22 +145,22 @@ def _default_profiles() -> dict[str, ModelProfile]:
                 max_tool_steps=12,
             ),
             roles={
-                RoleName.PRODUCT_OWNER: {"max_tool_steps": 10},
-                RoleName.ARCHITECT: {"max_tokens": 6144, "max_tool_steps": 12},
-                RoleName.DEVELOPER: {
+                RoleName.SPEC: {"max_tool_steps": 10},
+                RoleName.PLAN: {"max_tokens": 6144, "max_tool_steps": 12},
+                RoleName.BUILD: {
                     "temperature": 0.0,
                     "max_tokens": 8192,
                     "max_tool_steps": 25,
                 },
-                RoleName.CODE_REVIEWER: {"max_tool_steps": 10},
-                RoleName.SECURITY_REVIEWER: {"max_tool_steps": 10},
-                RoleName.UX_UI_REVIEWER: {"max_tool_steps": 10},
-                RoleName.QA_TESTER: {
+                RoleName.CODE_REVIEW: {"max_tool_steps": 10},
+                RoleName.SECURITY_REVIEW: {"max_tool_steps": 10},
+                RoleName.UX_UI_REVIEW: {"max_tool_steps": 10},
+                RoleName.TEST: {
                     "temperature": 0.0,
                     "max_tokens": 6144,
                     "max_tool_steps": 15,
                 },
-                RoleName.INTERNAL_UAT: {"max_tool_steps": 10},
+                RoleName.ACCEPT: {"max_tool_steps": 10},
             },
         ),
         "local-split": ModelProfile(
@@ -150,40 +173,40 @@ def _default_profiles() -> dict[str, ModelProfile]:
                 max_tool_steps=12,
             ),
             roles={
-                RoleName.PRODUCT_OWNER: {
+                RoleName.SPEC: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
-                RoleName.ARCHITECT: {
+                RoleName.PLAN: {
                     "model": "openai/local-reasoner",
                     "max_tokens": 6144,
                     "max_tool_steps": 12,
                 },
-                RoleName.DEVELOPER: {
+                RoleName.BUILD: {
                     "model": "openai/local-coder",
                     "temperature": 0.0,
                     "max_tokens": 8192,
                     "max_tool_steps": 25,
                 },
-                RoleName.CODE_REVIEWER: {
+                RoleName.CODE_REVIEW: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
-                RoleName.SECURITY_REVIEWER: {
+                RoleName.SECURITY_REVIEW: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
-                RoleName.UX_UI_REVIEWER: {
+                RoleName.UX_UI_REVIEW: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
-                RoleName.QA_TESTER: {
+                RoleName.TEST: {
                     "model": "openai/local-coder",
                     "temperature": 0.0,
                     "max_tokens": 6144,
                     "max_tool_steps": 15,
                 },
-                RoleName.INTERNAL_UAT: {
+                RoleName.ACCEPT: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
@@ -225,6 +248,21 @@ class FactoryConfig(BaseModel):
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_merge_section(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "merge" in data and "external_uat" not in data:
+            data["external_uat"] = data.pop("merge")
+        return data
+
+    @property
+    def merge(self) -> ExternalUATConfig:
+        """Canonical alias for the Merge phase configuration."""
+        return self.external_uat
 
     def get_active_profile(self) -> ModelProfile:
         if self.active_profile not in self.profiles:
@@ -338,6 +376,21 @@ class TargetRepoConfig(BaseModel):
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     source: str = "auto-detected"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _accept_merge_section(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if "merge" in data and "uat" not in data:
+            data["uat"] = data.pop("merge")
+        return data
+
+    @property
+    def merge(self) -> TargetRepoUATConfig:
+        """Canonical alias for the Merge gate configuration in `.factory.yml`."""
+        return self.uat
 
     @classmethod
     def load_or_detect(

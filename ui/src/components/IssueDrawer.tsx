@@ -241,10 +241,10 @@ export function IssueDrawer({
                 </div>
               )}
 
-              {/* External UAT Agent Settings */}
+              {/* Merge Gate Agent Settings */}
               {(detail.uat_overrides || detail.existing_pr) && (
                 <div>
-                  <h3 className="drawer-section-title">External UAT Agent</h3>
+                  <h3 className="drawer-section-title">Merge Gate Agent</h3>
                   <div
                     style={{
                       border: '1px solid var(--border-subtle)',
@@ -402,7 +402,7 @@ export function IssueDrawer({
                     checked={forceRework}
                     onChange={(e) => setForceRework(e.target.checked)}
                   />
-                  <span style={{ fontSize: 12.5 }}>Force rework (enter at Architect)</span>
+                  <span style={{ fontSize: 12.5 }}>Force rework (enter at Plan)</span>
                 </label>
               )}
               {detail.html_url && (
@@ -425,7 +425,7 @@ export function IssueDrawer({
                   type="button"
                   className="btn btn-emerald"
                   disabled={workerBusy}
-                  title={`Run external UAT (${
+                  title={`Run Merge gate (${
                     detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
                   } / ${
                     detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'
@@ -438,10 +438,13 @@ export function IssueDrawer({
                   }}
                 >
                   <ShieldCheck size={14} />
-                  <span>Run External UAT</span>
+                  <span>Run Merge Gate</span>
                 </button>
               )}
-              {demoMode && detail.status_label === 'status:ready-for-uat' && detail.state === 'open' && (
+              {demoMode &&
+                (detail.status_label === 'status:ready-for-merge' ||
+                  detail.status_label === 'status:ready-for-uat') &&
+                detail.state === 'open' && (
                 <button
                   type="button"
                   className="btn"

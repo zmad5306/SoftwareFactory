@@ -44,32 +44,32 @@ profiles:
       max_tokens: 4096
       max_tool_steps: 12
     roles:
-      product_owner:
+      spec:
         max_tool_steps: 10
-      architect:
+      plan:
         max_tokens: 6144
         max_tool_steps: 12
-      developer:
+      build:
         temperature: 0.0
         max_tokens: 8192
         max_tool_steps: 25
-        # Optional: override reasoning_effort on Developer retries / rework cycles
+        # Optional: override reasoning_effort on Build retries / rework cycles
         # (omit to keep `reasoning_effort` unchanged and avoid thinking-token spikes).
         # retry_reasoning_effort: "medium"
-      code_reviewer:
-        max_tool_steps: 10
-      security_reviewer:
-        max_tool_steps: 10
-      ux_ui_reviewer:
-        max_tool_steps: 10
-      qa_tester:
+      test:
         temperature: 0.0
         max_tokens: 6144
         max_tool_steps: 15
-      internal_uat:
+      code_review:
+        max_tool_steps: 10
+      security_review:
+        max_tool_steps: 10
+      ux_ui_review:
+        max_tool_steps: 10
+      accept:
         max_tool_steps: 10
 
-  # Optional: split reasoning and coding models across roles on your local AI server.
+  # Optional: split reasoning and coding models across phases on your local AI server.
   local-split:
     default:
       model: "openai/local-coder"
@@ -78,33 +78,33 @@ profiles:
       temperature: 0.1
       max_tokens: 4096
     roles:
-      product_owner:
+      spec:
         model: "openai/local-reasoner"
         max_tool_steps: 10
-      architect:
+      plan:
         model: "openai/local-reasoner"
         max_tokens: 6144
         max_tool_steps: 12
-      developer:
+      build:
         model: "openai/local-coder"
         temperature: 0.0
         max_tokens: 8192
         max_tool_steps: 25
-      code_reviewer:
-        model: "openai/local-reasoner"
-        max_tool_steps: 10
-      security_reviewer:
-        model: "openai/local-reasoner"
-        max_tool_steps: 10
-      ux_ui_reviewer:
-        model: "openai/local-reasoner"
-        max_tool_steps: 10
-      qa_tester:
+      test:
         model: "openai/local-coder"
         temperature: 0.0
         max_tokens: 6144
         max_tool_steps: 15
-      internal_uat:
+      code_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      security_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      ux_ui_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      accept:
         model: "openai/local-reasoner"
         max_tool_steps: 10
 
@@ -113,31 +113,32 @@ guardrails:
   max_consecutive_same_local_failures: 2
   max_rework_cycles: 0 # 0 = unbounded (bounded by stagnation, wall-time & budget)
   max_wall_time_seconds: 2700 # 45 minutes per issue (0 = unlimited)
-  max_tokens_per_issue: 1000000 # Uncached tokens across all roles + rework (0 = unlimited)
+  max_tokens_per_issue: 1000000 # Uncached tokens across all phases + rework (0 = unlimited)
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
 
-# Automated external UAT / acceptance review via an installed CLI agent.
+# Automated Merge gate (final acceptance review & merge via an installed CLI agent).
 # Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.
-# Target repos define their UAT skill via convention (`.agents/skills/factory-uat/SKILL.md`)
-# or via `.factory.yml` (`uat.skill`). Issues can override provider/model/effort/skill in
-# `<!-- factory-meta ... -->` or via `uat-model:*` / `uat-effort:*` labels.
-external_uat:
+# Target repos define their Merge skill via convention (`.agents/skills/factory-merge/SKILL.md`
+# or legacy `.agents/skills/factory-uat/SKILL.md`) or via `.factory.yml` (`merge.skill`).
+# Issues can override provider/model/effort/skill in `<!-- factory-meta ... -->` or via
+# `merge-model:*` / `merge-effort:*` labels (legacy `external_uat:` / `uat-*` keys remain supported).
+merge:
   enabled: false
   provider: "antigravity"
   model: "gemini-4-neon"
   effort: "high"
-  # skill: "factory-uat"       # Optional override (defaults to repo convention or .factory.yml)
-  run_inline: true             # Run automatically right after opening/updating a PR
-  run_in_daemon: true          # Also pick up waiting `status:ready-for-uat` issues in daemon mode
+  # skill: "factory-merge"     # Optional override (defaults to repo convention or .factory.yml)
+  run_inline: true             # Run automatically right after Publish opens/updates a PR
+  run_in_daemon: true          # Also pick up waiting `status:ready-for-merge` issues in daemon mode
   auto_merge: true             # Automatically merge PR on `approve` (false = comment-only dry-run)
   merge_method: "squash"       # squash | merge | rebase
   delete_branch_on_merge: true
-  require_skill: false         # Set true to require a repo UAT skill before running external UAT
+  require_skill: false         # Set true to require a repo Merge skill before running Merge gate
   timeout_seconds: 900
-  max_uat_rounds: 3            # Escalate to status:needs-human after N automated UAT rejections
-  on_provider_error: "leave_ready_for_uat"  # leave_ready_for_uat | needs_human
+  max_merge_rounds: 3          # Escalate to status:needs-human after N automated Merge rejections
+  on_provider_error: "leave_ready_for_merge"  # leave_ready_for_merge | needs_human
   providers:
     antigravity:
       binary: "agy"

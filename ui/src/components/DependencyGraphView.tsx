@@ -724,7 +724,7 @@ export function DependencyGraphView({
                   Inspect Full Issue &amp; AC
                 </button>
 
-                {demoMode && selectedIssue.bucket === 'ready_for_uat' && (
+                {demoMode && selectedIssue.bucket === 'ready_for_merge' && (
                   <button
                     type="button"
                     className="btn btn-emerald"
@@ -737,7 +737,7 @@ export function DependencyGraphView({
 
                 {selectedIssue.state === 'open' &&
                   selectedIssue.bucket !== 'in_progress' &&
-                  selectedIssue.bucket !== 'ready_for_uat' && (
+                  selectedIssue.bucket !== 'ready_for_merge' && (
                     <button
                       type="button"
                       className="btn btn-primary"

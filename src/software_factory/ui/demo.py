@@ -226,7 +226,7 @@ def _seed_demo_issues(github: InMemoryGitHubControlPlane) -> None:
             f"{STATUS_COMMENT_MARKER}\n"
             "### SoftwareFactory Status\n"
             "- **State:** `status:blocked`\n"
-            "- **Stage:** `architect`\n"
+            "- **Phase:** `plan`\n"
             "- **Run ID:** `issue-8-demo-blocked`\n\n"
             "**Blocked Reason:** Target repository does not yet contain `src/billing/ledger.py` or a `LedgerAccount` model required for double-entry postings.\n"
             "**Missing Prerequisites:**\n"
@@ -253,18 +253,18 @@ def _seed_demo_issues(github: InMemoryGitHubControlPlane) -> None:
             f"{STATUS_COMMENT_MARKER}\n"
             "### SoftwareFactory Status\n"
             "- **State:** `status:needs-human`\n"
-            "- **Stage:** `rework_router`\n"
+            "- **Phase:** `rework_router`\n"
             "- **Run ID:** `issue-9-demo-human`\n"
             "- **Rework Cycles:** `3/3`\n\n"
-            "**Escalation Diagnostic:** Exceeded maximum rework cycles (3) after rejection from `qa_tester`. Integration fixture `tests/fixtures/legacy_hmac_key.pem` is missing from repository.\n"
+            "**Escalation Diagnostic:** Exceeded maximum rework cycles (3) after rejection from `test`. Integration fixture `tests/fixtures/legacy_hmac_key.pem` is missing from repository.\n"
         ),
     )
 
-    # Ready for UAT (#10) with PR #101/102 + downstream dependent (#11)
+    # Ready for Merge (#10) with PR #101/102 + downstream dependent (#11)
     github.create_issue(
         number=10,
         title="Add rate limiter middleware for public auth endpoints",
-        labels=["status:ready-for-uat", "priority:P1"],
+        labels=["status:ready-for-merge", "priority:P1"],
         body=(
             "<!-- factory-meta\ndepends_on: [#1, #2]\n-->\n\n"
             "## Summary\nProtect `/auth/token` and `/auth/refresh` from credential stuffing with a sliding-window limiter.\n\n"
@@ -291,11 +291,11 @@ def _seed_demo_issues(github: InMemoryGitHubControlPlane) -> None:
         (
             f"{STATUS_COMMENT_MARKER}\n"
             "### SoftwareFactory Status\n"
-            "- **State:** `status:ready-for-uat`\n"
-            "- **Stage:** `ready_for_uat`\n"
+            "- **State:** `status:ready-for-merge`\n"
+            "- **Phase:** `publish`\n"
             "- **Run ID:** `issue-10-demo-uat`\n"
             f"- **Pull Request:** {pr_10.html_url}\n\n"
-            "Pre-review QA gate, specialist reviews (Code + Security), and Internal UAT all passed."
+            "Test, Review (Code + Security), and Accept phases all passed."
         ),
     )
 
@@ -523,7 +523,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
             issue_number=10,
             issue_title="Add rate limiter middleware for public auth endpoints",
             is_rework=False,
-            final_status=StatusLabel.READY_FOR_UAT,
+            final_status=StatusLabel.READY_FOR_MERGE,
             branch_name=pr_10.head_branch if pr_10 else "factory/issue-10-rate-limiter",
             pr_number=pr_10.number if pr_10 else 102,
             pr_url=pr_10.html_url if pr_10 else "",
@@ -534,7 +534,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
                 completion_tokens=4120,
                 estimated_cost_usd=0.0164,
             ),
-            reason="Ready for out-of-band UAT",
+            reason="Ready for Merge",
             started_at=t1_start,
             finished_at=t1_end,
         )
@@ -552,7 +552,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     )
     audit.record_role_event(
         run_id=run2_id,
-        role=RoleName.PRODUCT_OWNER,
+        role=RoleName.SPEC,
         model="openai/qwen3-coder-30b",
         iteration=1,
         decision="proceed",
@@ -562,7 +562,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     )
     audit.record_role_event(
         run_id=run2_id,
-        role=RoleName.QA_TESTER,
+        role=RoleName.TEST,
         model="deterministic-gate",
         iteration=2,
         decision="fail",
@@ -600,7 +600,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
                 completion_tokens=6820,
                 estimated_cost_usd=0.0295,
             ),
-            reason="Exceeded maximum rework cycles (3) after rejection from `qa_tester`: missing test fixture `tests/fixtures/legacy_hmac_key.pem`.",
+            reason="Exceeded maximum rework cycles (3) after rejection from `test`: missing test fixture `tests/fixtures/legacy_hmac_key.pem`.",
             started_at=(now - timedelta(hours=1, minutes=10)).isoformat(),
             finished_at=(now - timedelta(hours=1, minutes=2)).isoformat(),
         )
@@ -941,11 +941,11 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 }
             )
 
-        # Stage 1: PO (skipped on rework, matching real LangGraph routing)
+        # Phase 1: Spec (skipped on rework, matching real LangGraph routing)
         if not is_rework:
             _do_stage(
-                RoleName.PRODUCT_OWNER,
-                "product_owner",
+                RoleName.SPEC,
+                "spec",
                 "proceed",
                 1480,
                 520,
@@ -964,9 +964,9 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 ],
             )
         else:
-            logger.info("Rework mode: synced origin/main cleanly and re-entering at Architect.")
+            logger.info("Rework mode: synced origin/main cleanly and re-entering at Plan.")
 
-        # Stage 2: Architect
+        # Phase 2: Plan
         touches_security = any(
             kw in issue.title.lower() for kw in ("jwt", "auth", "hmac", "signed", "webhook")
         )
@@ -979,8 +979,8 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         test_file = f"tests/test_issue_{issue.number}.py"
 
         _do_stage(
-            RoleName.ARCHITECT,
-            "architect",
+            RoleName.PLAN,
+            "plan",
             "proceed",
             2740,
             1150,
@@ -1001,10 +1001,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             ],
         )
 
-        # Stage 3: Developer (Pass 1)
+        # Phase 3: Build (Pass 1)
         _do_stage(
-            RoleName.DEVELOPER,
-            "developer",
+            RoleName.BUILD,
+            "build",
             "completed",
             5240,
             2410,
@@ -1024,20 +1024,20 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             ],
         )
 
-        # Stage 4: Pre-Review QA Gate — simulate 1 realistic deterministic lint failure + rework on issue #3 or #4!
+        # Phase 4: Test — simulate 1 realistic deterministic lint failure + rework on issue #3 or #4!
         if issue.number in {3, 4}:
             _do_stage(
-                RoleName.QA_TESTER,
-                "qa_gate",
+                RoleName.TEST,
+                "test",
                 "fail",
                 0,
                 0,
                 0,
                 0.0,
-                "Deterministic pre-review gate failed on mypy strict check (0 LLM tokens spent).",
+                "Deterministic Test gate failed on mypy strict check (0 LLM tokens spent).",
                 {
                     "decision": "fail",
-                    "summary": "Deterministic pre-review QA gate short-circuited on typecheck failure.",
+                    "summary": "Deterministic Test gate short-circuited on typecheck failure.",
                     "failures": [f"{target_file}:27: error: Missing return type annotation"],
                     "command_evidence": [
                         {"name": "lint", "command": "ruff check .", "exit_code": 0, "stdout": "All checks passed!", "stderr": "", "duration_seconds": 0.14},
@@ -1056,15 +1056,15 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                     "issue_number": issue.number,
                     "rework_cycles": rework_cycles,
                     "max_rework_cycles": config.guardrails.max_rework_cycles,
-                    "rejecting_gate": "qa_tester",
+                    "rejecting_gate": "test",
                     "feedback": f"mypy failed on {target_file}:27 (missing return type annotation).",
                 }
             )
-            logger.info("Rework cycle 1/3 triggered from qa_tester -> routing back to Developer.")
+            logger.info("Rework cycle 1/3 triggered from test -> routing back to Build.")
             _sleep(0.5)
             _do_stage(
-                RoleName.DEVELOPER,
-                "developer",
+                RoleName.BUILD,
+                "build",
                 "completed",
                 3180,
                 1940,
@@ -1072,7 +1072,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 0.0020,
                 f"Added strict return type annotation in `{target_file}` and re-verified.",
                 {
-                    "summary": "Resolved mypy annotation error flagged by Pre-Review QA Gate.",
+                    "summary": "Resolved mypy annotation error flagged by Test gate.",
                     "files_changed": [target_file],
                     "local_checks_passed": True,
                 },
@@ -1082,10 +1082,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 ],
             )
 
-        # Stage 4 (Pass): Pre-Review QA Gate passes
+        # Phase 4 (Pass): Test passes
         _do_stage(
-            RoleName.QA_TESTER,
-            "qa_gate",
+            RoleName.TEST,
+            "test",
             "pass",
             1920,
             890,
@@ -1105,10 +1105,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             [{"role": "assistant", "content": "Verified lint, typecheck, and pytest outputs against acceptance criteria."}],
         )
 
-        # Stage 5: Specialist Reviewers
+        # Phase 5: Review
         _do_stage(
-            RoleName.CODE_REVIEWER,
-            "code_reviewer",
+            RoleName.CODE_REVIEW,
+            "code_review",
             "approve",
             2580,
             1120,
@@ -1125,8 +1125,8 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
 
         if touches_security:
             _do_stage(
-                RoleName.SECURITY_REVIEWER,
-                "security_reviewer",
+                RoleName.SECURITY_REVIEW,
+                "security_review",
                 "approve",
                 2390,
                 980,
@@ -1141,11 +1141,11 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 [{"role": "assistant", "content": "Security audit complete — approved."}],
             )
 
-        # Stage 6: Internal UAT
+        # Phase 6: Accept
         criteria = meta.acceptance_criteria or [f"Implements {issue.title}"]
         _do_stage(
-            RoleName.INTERNAL_UAT,
-            "internal_uat",
+            RoleName.ACCEPT,
+            "accept",
             "accept",
             2620,
             1180,
@@ -1154,7 +1154,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             f"All {len(criteria)} acceptance criteria verified.",
             {
                 "decision": "accept",
-                "summary": "All acceptance criteria satisfied with QA and specialist review evidence.",
+                "summary": "All acceptance criteria satisfied with Test and Review evidence.",
                 "criteria_results": [
                     {"criterion": c, "passed": True, "evidence": f"Verified in `{target_file}` and `{test_file}`"}
                     for c in criteria
@@ -1164,7 +1164,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             [{"role": "assistant", "content": "Every acceptance criterion verified against diff & tests — ACCEPT."}],
         )
 
-        # Publish PR & label status:ready-for-uat
+        # Phase 7: Publish PR & label status:ready-for-merge
         diff_text = (
             f"diff --git a/{target_file} b/{target_file}\n"
             "new file mode 100644\n"
@@ -1190,20 +1190,20 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                     if touches_security
                     else ""
                 )
-                + f"## Summary\nImplemented {issue.title} and passed QA, Specialist Reviews, and Internal UAT.\n"
+                + f"## Summary\nImplemented {issue.title} and passed Test, Review, and Accept phases.\n"
             ),
         )
-        github.set_status_label(issue.number, StatusLabel.READY_FOR_UAT)
+        github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
         github.upsert_status_comment(
             issue.number,
             (
                 f"{STATUS_COMMENT_MARKER}\n"
                 "### SoftwareFactory Status\n"
-                "- **State:** `status:ready-for-uat`\n"
-                "- **Stage:** `ready_for_uat`\n"
+                "- **State:** `status:ready-for-merge`\n"
+                "- **Phase:** `publish`\n"
                 f"- **Run ID:** `{run_id}`\n"
                 f"- **Pull Request:** {pr.html_url}\n\n"
-                "Pre-review QA gate, specialist reviews, and Internal UAT all passed."
+                "Test, Review, and Accept phases all passed."
             ),
         )
 
@@ -1213,13 +1213,13 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             issue_number=issue.number,
             issue_title=issue.title,
             is_rework=is_rework,
-            final_status=StatusLabel.READY_FOR_UAT,
+            final_status=StatusLabel.READY_FOR_MERGE,
             branch_name=branch_name,
             pr_number=pr.number,
             pr_url=pr.html_url,
             rework_cycles=rework_cycles,
             usage=total_usage,
-            reason="Ready for out-of-band UAT",
+            reason="Ready for Merge",
             started_at=started_at,
             finished_at=datetime.now(UTC).isoformat(),
         )
@@ -1276,7 +1276,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         resolved_provider = provider or meta.uat.provider or config.external_uat.provider
         resolved_model = model or meta.uat.model or config.external_uat.model
         resolved_effort = effort or meta.uat.effort or config.external_uat.effort
-        resolved_skill = skill or meta.uat.skill or "factory-uat"
+        resolved_skill = skill or meta.uat.skill or "factory-merge"
         should_merge = config.external_uat.auto_merge if auto_merge is None else auto_merge
         run_id = f"uat-{issue.number}-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:4]}"
 
@@ -1306,7 +1306,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 "timestamp": datetime.now(UTC).isoformat(),
                 "run_id": run_id,
                 "issue_number": issue.number,
-                "stage": "external_uat",
+                "stage": "merge",
                 "rework_cycles": 0,
             }
         )
@@ -1328,7 +1328,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         model_label = f"{resolved_provider}/{resolved_model} ({resolved_effort})"
         verdict_data = {
             "decision": "approve",
-            "summary": f"Demo external UAT via `{resolved_skill}` verified all acceptance criteria.",
+            "summary": f"Demo Merge gate via `{resolved_skill}` verified all acceptance criteria.",
             "feedback": "",
             "criteria_results": [
                 {"criterion": ac, "passed": True, "evidence": "Verified in demo sandbox."}
@@ -1340,7 +1340,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         }
         audit.record_role_event(
             run_id=run_id,
-            role=RoleName.EXTERNAL_UAT,
+            role=RoleName.MERGE,
             model=model_label,
             iteration=1,
             decision="approve",
@@ -1356,19 +1356,19 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         )
         github.add_pr_comment(
             pr.number,
-            f"<!-- software-factory-uat -->\n### External UAT Verdict — **APPROVED**\n"
+            f"<!-- software-factory-uat -->\n### Merge Gate Verdict — **APPROVED**\n"
             f"- **Provider / Model:** `{resolved_provider}` / `{resolved_model}` (effort: `{resolved_effort}`)\n"
             f"- **Skill:** `{resolved_skill}`\n\n{verdict_data['summary']}",
-            author="software-factory-uat",
+            author="software-factory-merge",
         )
         if should_merge:
             github.merge_pr(pr.number)
             github.set_status_label(issue.number, StatusLabel.DONE)
             final_status = StatusLabel.DONE
-            reason = f"External UAT approved ({model_label}) and merged PR #{pr.number}."
+            reason = f"Merge gate approved ({model_label}) and merged PR #{pr.number}."
         else:
-            final_status = StatusLabel.READY_FOR_UAT
-            reason = f"External UAT approved PR #{pr.number} ({model_label}); auto_merge disabled."
+            final_status = StatusLabel.READY_FOR_MERGE
+            reason = f"Merge gate approved PR #{pr.number} ({model_label}); auto_merge disabled."
 
         emit(
             {
@@ -1376,8 +1376,8 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 "timestamp": datetime.now(UTC).isoformat(),
                 "run_id": run_id,
                 "issue_number": issue.number,
-                "role": RoleName.EXTERNAL_UAT.value,
-                "stage": RoleName.EXTERNAL_UAT.value,
+                "role": RoleName.MERGE.value,
+                "stage": RoleName.MERGE.value,
                 "model": model_label,
                 "iteration": 1,
                 "decision": "approve",

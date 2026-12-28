@@ -55,7 +55,7 @@ def test_demo_overview_board_and_dag_structure() -> None:
         assert board["counts"]["waiting_on_dependencies"] == 3
         assert board["counts"]["blocked"] == 1
         assert board["counts"]["needs_human"] == 1
-        assert board["counts"]["ready_for_uat"] == 1
+        assert board["counts"]["ready_for_merge"] == 1
         assert board["counts"]["done"] == 2
 
         # Verify DAG edge satisfaction flags (#1 -> #4 is satisfied, #10 -> #11 is unmet)
@@ -124,7 +124,7 @@ def test_demo_run_next_run_issue_and_merge_unblocks_dag() -> None:
         assert run_next_resp.status_code == 200
         ov = _wait_for_idle(client)
         assert ov["runtime"]["last_run"]["issue_number"] == 3
-        assert ov["runtime"]["last_run"]["final_status"] == "status:ready-for-uat"
+        assert ov["runtime"]["last_run"]["final_status"] == "status:ready-for-merge"
         assert ov["runtime"]["last_run"]["rework_cycles"] == 1
 
         # 3. Run specific issue #4 -> completes and produces diff artifact
@@ -766,7 +766,7 @@ def test_profile_select_api_and_persistence(
 
         ov0 = client.get("/api/overview").json()
         assert ov0["active_profile"] == "fast-local"
-        assert ov0["roles"]["developer"]["model"] == "openai/qwen-fast"
+        assert ov0["roles"]["build"]["model"] == "openai/qwen-fast"
 
         # Unknown profile returns 400
         assert client.post("/api/profile/select", json={"profile": "nope"}).status_code == 400
@@ -776,7 +776,7 @@ def test_profile_select_api_and_persistence(
         assert res.status_code == 200
         body = res.json()
         assert body["active_profile"] == "big-local"
-        assert body["roles"]["developer"]["model"] == "openai/qwen-big"
+        assert body["roles"]["build"]["model"] == "openai/qwen-big"
         assert body["runtime"]["daemon"]["profile"] == "big-local"
 
         # Switching while worker is busy returns 409
