@@ -7,10 +7,17 @@ import json
 from collections.abc import AsyncGenerator
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlencode
 
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, StreamingResponse
+from fastapi.responses import (
+    FileResponse,
+    HTMLResponse,
+    PlainTextResponse,
+    RedirectResponse,
+    StreamingResponse,
+)
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
@@ -63,6 +70,24 @@ class CustomRepoRequest(BaseModel):
     source: str = "custom"
 
 
+class ManifestStartRequest(BaseModel):
+    app_name: str = "SoftwareFactory"
+    org: str | None = None
+    webhook_url: str | None = None
+    webhook_auto_run: bool = False
+    callback_base_url: str | None = None
+
+
+class ConfigureGitHubAppRequest(BaseModel):
+    app_id: str
+    private_key_path: str | None = None
+    private_key_pem: str | None = None
+    installation_id: int | None = None
+    app_slug: str | None = None
+    webhook_secret: str | None = None
+    webhook_auto_run: bool | None = None
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -91,7 +116,7 @@ def create_app(
     app.state.runtime = runtime
 
     # ------------------------------------------------------------------
-    # Overview, Repositories, Board & Issues
+    # Overview, GitHub App Auth, Webhooks, Repositories, Board & Issues
     # ------------------------------------------------------------------
 
     @app.get("/api/overview")
@@ -107,6 +132,97 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
+    @app.get("/api/github/auth")
+    def api_github_auth(verify: bool = Query(default=False)) -> dict[str, Any]:
+        return runtime.get_github_auth_status(verify=verify)
+
+    @app.post("/api/github/app/verify")
+    def api_github_app_verify() -> dict[str, Any]:
+        return runtime.get_github_auth_status(verify=True)
+
+    @app.post("/api/github/app/manifest-start")
+    def api_github_app_manifest_start(
+        request: Request,
+        body: ManifestStartRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or ManifestStartRequest()
+        base_url = (req.callback_base_url or str(request.base_url)).rstrip("/")
+        try:
+            return runtime.start_github_app_manifest(
+                base_url=base_url,
+                app_name=req.app_name,
+                org=req.org,
+                webhook_url=req.webhook_url,
+                webhook_auto_run=req.webhook_auto_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.get("/api/github/app/callback")
+    def api_github_app_callback(
+        code: str = Query(default=""),
+        state: str = Query(default=""),
+    ) -> RedirectResponse:
+        if not code:
+            qs = urlencode({"github_app": "error", "message": "Missing manifest code from GitHub."})
+            return RedirectResponse(url=f"/?{qs}", status_code=303)
+        try:
+            status = runtime.complete_github_app_manifest(code=code, state=state)
+            params: dict[str, str] = {"github_app": "connected"}
+            if status.get("app_slug"):
+                params["slug"] = str(status["app_slug"])
+            if status.get("install_url"):
+                params["install_url"] = str(status["install_url"])
+            return RedirectResponse(url=f"/?{urlencode(params)}", status_code=303)
+        except Exception as exc:  # noqa: BLE001
+            qs = urlencode({"github_app": "error", "message": str(exc)})
+            return RedirectResponse(url=f"/?{qs}", status_code=303)
+
+    @app.post("/api/github/app/configure")
+    def api_github_app_configure(body: ConfigureGitHubAppRequest) -> dict[str, Any]:
+        try:
+            return runtime.configure_github_app(
+                app_id=body.app_id,
+                private_key_path=body.private_key_path,
+                private_key_pem=body.private_key_pem,
+                installation_id=body.installation_id,
+                app_slug=body.app_slug,
+                webhook_secret=body.webhook_secret,
+                webhook_auto_run=body.webhook_auto_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.delete("/api/github/app")
+    def api_github_app_disconnect() -> dict[str, Any]:
+        try:
+            return runtime.disconnect_github_app()
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/webhooks/github")
+    async def api_github_webhook(request: Request) -> dict[str, Any]:
+        raw_body = await request.body()
+        event_name = request.headers.get("X-GitHub-Event", "")
+        delivery_id = request.headers.get("X-GitHub-Delivery", "")
+        signature = request.headers.get("X-Hub-Signature-256")
+        try:
+            return runtime.handle_github_webhook(
+                event_name=event_name,
+                delivery_id=delivery_id,
+                raw_body=raw_body,
+                signature=signature,
+            )
+        except PermissionError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
     @app.get("/api/repos")
     def api_list_repos() -> dict[str, Any]:
         return runtime.list_repos()
@@ -114,7 +230,12 @@ def create_app(
     @app.get("/api/repos/github")
     def api_list_github_repos() -> dict[str, Any]:
         try:
-            return {"repos": runtime.list_github_repos()}
+            auth_status = runtime.get_github_auth_status(verify=False)
+            return {
+                "repos": runtime.list_github_repos(),
+                "auth_mode": auth_status.get("mode"),
+                "install_url": auth_status.get("install_url"),
+            }
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(
                 status_code=502, detail=f"Failed to list GitHub repositories: {exc}"

@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import base64
 import os
 import re
 import shutil
 import subprocess
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from pathlib import Path
+from urllib.parse import urlsplit
 
 from software_factory.models import CommandEvidence, MergeConflictFile, MergeConflictInfo
 from software_factory.safety import SafetyViolationError, validate_shell_command
@@ -17,7 +19,16 @@ from software_factory.workspace.base import WorkspaceHandle
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
 
 _REDACTED_ENV_KEYS = frozenset(
-    {"LOCAL_AI_API_KEY", "LLM_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
+    {
+        "LOCAL_AI_API_KEY",
+        "LLM_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "GITHUB_WEBHOOK_SECRET",
+        "OPENAI_API_KEY",
+    }
 )
 
 
@@ -85,6 +96,8 @@ class GitWorktreeRunner:
         repo_slug: str = "target",
         git_author_name: str = "SoftwareFactory",
         git_author_email: str = "software-factory@local",
+        git_token_provider: Callable[[], str | None] | None = None,
+        git_author_provider: Callable[[], tuple[str, str]] | None = None,
     ) -> None:
         self.clone_url = clone_url
         self.workspaces_dir = workspaces_dir.resolve()
@@ -94,6 +107,52 @@ class GitWorktreeRunner:
         self.worktrees_dir = self.repo_root / "worktrees"
         self.git_author_name = git_author_name
         self.git_author_email = git_author_email
+        self._git_token_provider = git_token_provider
+        self._git_author_provider = git_author_provider
+        self._resolved_author: tuple[str, str] | None = None
+
+    def _resolve_git_author(self) -> tuple[str, str]:
+        if self._resolved_author is not None:
+            return self._resolved_author
+        if self._git_author_provider is not None:
+            try:
+                name, email = self._git_author_provider()
+                if name and email:
+                    self._resolved_author = (name, email)
+                    return self._resolved_author
+            except Exception:  # noqa: BLE001
+                pass
+        return (self.git_author_name, self.git_author_email)
+
+    def _apply_git_http_auth_env(self, env: dict[str, str]) -> None:
+        """Inject transient x-access-token HTTP header via GIT_CONFIG_* env vars.
+
+        Never writes credentials to `.git/config` or command-line argv.
+        """
+        if self._git_token_provider is None:
+            return
+        parsed = urlsplit(self.clone_url)
+        if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+            return
+        token = self._git_token_provider()
+        if not token:
+            return
+
+        host = parsed.hostname or parsed.netloc
+        host_with_port = f"{host}:{parsed.port}" if parsed.port else host
+        origin_prefix = f"{parsed.scheme}://{host_with_port}/"
+        basic_b64 = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+
+        try:
+            count = int(env.get("GIT_CONFIG_COUNT", "0"))
+        except ValueError:
+            count = 0
+
+        env[f"GIT_CONFIG_KEY_{count}"] = f"http.{origin_prefix}.extraHeader"
+        env[f"GIT_CONFIG_VALUE_{count}"] = f"AUTHORIZATION: basic {basic_b64}"
+        env[f"GIT_CONFIG_KEY_{count + 1}"] = "credential.helper"
+        env[f"GIT_CONFIG_VALUE_{count + 1}"] = ""
+        env["GIT_CONFIG_COUNT"] = str(count + 2)
 
     def _run_git(
         self,
@@ -101,13 +160,20 @@ class GitWorktreeRunner:
         cwd: Path,
         check: bool = True,
         timeout: int = 120,
+        use_network_auth: bool = False,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
-        env["GIT_AUTHOR_NAME"] = self.git_author_name
-        env["GIT_AUTHOR_EMAIL"] = self.git_author_email
-        env["GIT_COMMITTER_NAME"] = self.git_author_name
-        env["GIT_COMMITTER_EMAIL"] = self.git_author_email
+        if args and args[0] in {"commit", "merge", "cherry-pick", "revert"}:
+            author_name, author_email = self._resolve_git_author()
+        else:
+            author_name, author_email = (self.git_author_name, self.git_author_email)
+        env["GIT_AUTHOR_NAME"] = author_name
+        env["GIT_AUTHOR_EMAIL"] = author_email
+        env["GIT_COMMITTER_NAME"] = author_name
+        env["GIT_COMMITTER_EMAIL"] = author_email
+        if use_network_auth:
+            self._apply_git_http_auth_env(env)
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd),
@@ -125,10 +191,15 @@ class GitWorktreeRunner:
             self._run_git(
                 ["clone", self.clone_url, str(self.base_clone_path)],
                 cwd=self.repo_root,
+                use_network_auth=True,
             )
         else:
             self._run_git(["remote", "set-url", "origin", self.clone_url], cwd=self.base_clone_path)
-            self._run_git(["fetch", "--all", "--prune"], cwd=self.base_clone_path)
+            self._run_git(
+                ["fetch", "--all", "--prune"],
+                cwd=self.base_clone_path,
+                use_network_auth=True,
+            )
 
     def _branch_exists(self, ref: str) -> bool:
         proc = self._run_git(
@@ -534,6 +605,7 @@ class GitWorktreeRunner:
         self._run_git(
             ["push", "-u", "origin", f"HEAD:refs/heads/{handle.branch_name}"],
             cwd=handle.worktree_path,
+            use_network_auth=True,
         )
 
     def cleanup_workspace(self, handle: WorkspaceHandle) -> None:

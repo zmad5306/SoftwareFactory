@@ -1,15 +1,31 @@
 # SoftwareFactory configuration example.
-# Copy to `factory.yml`, point `api_base` at your local AI server, and set GITHUB_TOKEN (or log in with `gh`).
+# Copy to `factory.yml`, point `api_base` at your local AI server, and connect a GitHub App
+# via `factory github-app setup` (or set `github:` below; GITHUB_TOKEN / `gh` remains a fallback).
 
 target_repo: "owner/target-repo"
 default_branch: "main"
 
-# Local state directory for git worktrees, LangGraph SQLite checkpoints, and audit logs.
+# Local state directory for git worktrees, LangGraph SQLite checkpoints, audit logs,
+# and GitHub App credentials created via `factory github-app setup` or the Web UI.
 state_dir: ".factory-state"
 
 # Optional root directory scanned by `factory ui` to discover local git repositories
 # (can also be configured and persisted directly from the Web UI).
 # repos_dir: "~/repos"
+
+# GitHub integration: each personal account or GitHub organization creates its own private
+# GitHub App (`factory github-app setup [--org ORG]`) for scoped access management.
+# Auto-falls back to GITHUB_TOKEN / `gh` if no App is configured.
+github:
+  # "auto" (default: prefer GitHub App if configured, else token), "app" (strict), or "token".
+  auth_mode: "auto"
+  # Optional explicit GitHub App settings (or run `factory github-app setup` / use env vars):
+  # app_id: 123456
+  # private_key_path: "./software-factory.private-key.pem"
+  # installation_id: 98765432      # optional: auto-discovered per repo when omitted
+  # app_slug: "my-software-factory"
+  # webhook_secret_env: "GITHUB_WEBHOOK_SECRET"
+  # webhook_auto_run: false        # set true to trigger idle runs on POST /api/webhooks/github
 
 # Polling interval for `factory daemon` (seconds).
 poll_interval_seconds: 45

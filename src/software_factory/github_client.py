@@ -2,14 +2,19 @@
 
 from __future__ import annotations
 
-import os
 import re
-import subprocess
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Protocol
 
 import httpx
 
+from software_factory.config import GitHubConfig
+from software_factory.github_auth import (
+    GitHubAuthProvider,
+    create_github_auth_provider,
+    resolve_github_token,
+)
 from software_factory.models import (
     GitHubIssue,
     IssueComment,
@@ -17,6 +22,15 @@ from software_factory.models import (
     PullRequestInfo,
     StatusLabel,
 )
+
+__all__ = [
+    "FACTORY_LABEL_SPECS",
+    "STATUS_COMMENT_MARKER",
+    "GitHubControlPlane",
+    "InMemoryGitHubControlPlane",
+    "RestGitHubClient",
+    "resolve_github_token",
+]
 
 STATUS_COMMENT_MARKER = "<!-- software-factory-status -->"
 
@@ -72,29 +86,6 @@ class GitHubControlPlane(Protocol):
     def ensure_factory_labels(self) -> list[str]: ...
 
 
-def resolve_github_token() -> str:
-    """Resolve GitHub token from GITHUB_TOKEN / GH_TOKEN or `gh auth token` fallback."""
-    for env_name in ("GITHUB_TOKEN", "GH_TOKEN"):
-        value = os.environ.get(env_name, "").strip()
-        if value:
-            return value
-
-    try:
-        proc = subprocess.run(
-            ["gh", "auth", "token"],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=10,
-        )
-        if proc.returncode == 0 and proc.stdout.strip():
-            return proc.stdout.strip()
-    except (FileNotFoundError, subprocess.SubprocessError):
-        pass
-
-    raise RuntimeError("No GitHub credentials found. Set GITHUB_TOKEN or authenticate with `gh`.")
-
-
 def _pr_matches_issue(pr: PullRequestInfo, issue_number: int) -> bool:
     if pr.head_branch.startswith(f"factory/issue-{issue_number}-"):
         return True
@@ -105,7 +96,7 @@ def _pr_matches_issue(pr: PullRequestInfo, issue_number: int) -> bool:
 
 
 class RestGitHubClient:
-    """GitHub REST API client using httpx (never merges PRs into main)."""
+    """GitHub REST API client using httpx (GitHub App or token auth; never merges PRs into main)."""
 
     def __init__(
         self,
@@ -113,26 +104,56 @@ class RestGitHubClient:
         token: str | None = None,
         api_base: str = "https://api.github.com",
         timeout_seconds: float = 30.0,
+        auth: GitHubAuthProvider | None = None,
+        github_config: GitHubConfig | None = None,
+        state_dir: Path | None = None,
+        http_client: httpx.Client | None = None,
     ) -> None:
         if "/" not in repo:
             raise ValueError(f"Expected 'owner/repo' format, got: {repo}")
         self.repo = repo
-        self._token = token or resolve_github_token()
-        self._client = httpx.Client(
-            base_url=api_base.rstrip("/"),
+        self._auth: GitHubAuthProvider = auth or create_github_auth_provider(
+            github_config=github_config,
+            state_dir=state_dir,
+            token=token,
+        )
+        effective_api_base = (
+            self._auth.api_base
+            if api_base == "https://api.github.com" and self._auth.api_base
+            else api_base
+        )
+        self._owns_client = http_client is None
+        self._client = http_client or httpx.Client(
+            base_url=effective_api_base.rstrip("/"),
             headers={
-                "Authorization": f"Bearer {self._token}",
                 "Accept": "application/vnd.github+json",
                 "X-GitHub-Api-Version": "2022-11-28",
             },
             timeout=timeout_seconds,
         )
 
+    @property
+    def auth_mode(self) -> str:
+        return self._auth.mode
+
     def close(self) -> None:
-        self._client.close()
+        if self._owns_client:
+            self._client.close()
 
     def _request(self, method: str, path: str, **kwargs: Any) -> Any:
-        response = self._client.request(method, path, **kwargs)
+        headers = dict(kwargs.pop("headers", None) or {})
+        headers.setdefault("Accept", "application/vnd.github+json")
+        headers.setdefault("X-GitHub-Api-Version", "2022-11-28")
+        headers["Authorization"] = f"Bearer {self._auth.get_token(repo=self.repo)}"
+
+        response = self._client.request(method, path, headers=headers, **kwargs)
+        if response.status_code == 401 and self._auth.mode == "app":
+            # Installation token may have expired or been revoked; refresh once and retry.
+            headers["Authorization"] = (
+                f"Bearer {self._auth.get_token(repo=self.repo, force_refresh=True)}"
+            )
+            response = self._client.request(method, path, headers=headers, **kwargs)
+
         response.raise_for_status()
         if response.status_code == 204 or not response.content:
             return None

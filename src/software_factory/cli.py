@@ -461,5 +461,320 @@ def cmd_ui(
         runtime.close()
 
 
+# ---------------------------------------------------------------------------
+# GitHub App CLI Subcommands (`factory github-app ...`)
+# ---------------------------------------------------------------------------
+
+github_app_cli = typer.Typer(
+    help="Create, connect, and verify a GitHub App for SoftwareFactory.",
+    no_args_is_help=True,
+)
+app.add_typer(github_app_cli, name="github-app")
+
+
+def _load_optional_config(config_path: Path) -> FactoryConfig:
+    if config_path.is_file():
+        return FactoryConfig.from_yaml(config_path)
+    return FactoryConfig(target_repo="owner/repo")
+
+
+@github_app_cli.command("setup")
+def cmd_github_app_setup(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    name: Annotated[
+        str, typer.Option("--name", help="Display name for the new private GitHub App")
+    ] = "SoftwareFactory",
+    org: Annotated[
+        str | None,
+        typer.Option(
+            "--org",
+            help="GitHub organization slug to own this private App (omit for your personal account)",
+        ),
+    ] = None,
+    port: Annotated[
+        int, typer.Option("--port", help="Temporary localhost port for the Manifest callback")
+    ] = 8425,
+    webhook_url: Annotated[
+        str | None,
+        typer.Option("--webhook-url", help="Optional public webhook URL (/api/webhooks/github)"),
+    ] = None,
+    no_open: Annotated[
+        bool, typer.Option("--no-open", help="Do not automatically open the browser")
+    ] = False,
+) -> None:
+    """Create and connect a private, single-account/org GitHub App via GitHub's Manifest flow."""
+    import html
+    import json
+    import secrets
+    import threading
+    import webbrowser
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+    from urllib.parse import parse_qs, urlparse
+
+    from software_factory.github_auth import (
+        GitHubAppCredentialsStore,
+        build_github_app_manifest,
+        exchange_manifest_code,
+        manifest_creation_url,
+    )
+
+    cfg = _load_optional_config(config)
+    state_token = secrets.token_urlsafe(24)
+    redirect_url = f"http://127.0.0.1:{port}/callback"
+    manifest = build_github_app_manifest(
+        redirect_url=redirect_url,
+        app_name=name,
+        webhook_url=webhook_url,
+    )
+    action_url = manifest_creation_url(
+        web_base=cfg.github.web_base,
+        org=org,
+        state=state_token,
+    )
+    manifest_json_escaped = html.escape(json.dumps(manifest), quote=True)
+    action_url_escaped = html.escape(action_url, quote=True)
+
+    result_box: dict[str, object] = {}
+    done_event = threading.Event()
+    store = GitHubAppCredentialsStore(cfg.state_dir)
+
+    class _ManifestHandler(BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+            return None
+
+        def _send_html(self, status_code: int, body: str) -> None:
+            encoded = body.encode("utf-8")
+            self.send_response(status_code)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+        def do_GET(self) -> None:  # noqa: N802
+            parsed = urlparse(self.path)
+            if parsed.path in {"/", ""}:
+                page = (
+                    "<!doctype html><html><body style='font-family:system-ui;padding:2rem'>"
+                    "<h2>Redirecting to GitHub to create your private SoftwareFactory App...</h2>"
+                    f"<form id='mf' method='post' action='{action_url_escaped}'>"
+                    f"<input type='hidden' name='manifest' value='{manifest_json_escaped}'/>"
+                    "<button type='submit' style='padding:10px 18px;font-size:15px'>"
+                    "Continue to GitHub</button></form>"
+                    "<script>document.getElementById('mf').submit();</script>"
+                    "</body></html>"
+                )
+                self._send_html(200, page)
+                return
+
+            if parsed.path == "/callback":
+                qs = parse_qs(parsed.query)
+                code = (qs.get("code") or [""])[0]
+                returned_state = (qs.get("state") or [""])[0]
+                if not code or returned_state != state_token:
+                    result_box["error"] = "Invalid or missing code/state from GitHub callback."
+                    self._send_html(
+                        400,
+                        "<html><body style='font-family:system-ui;padding:2rem'>"
+                        "<h2>Setup failed</h2><p>Invalid callback parameters.</p></body></html>",
+                    )
+                    done_event.set()
+                    return
+
+                try:
+                    conversion = exchange_manifest_code(code, api_base=cfg.github.api_base)
+                    saved = store.save_from_manifest_conversion(conversion)
+                    result_box["saved"] = saved
+                    slug = str(saved.get("app_slug") or "")
+                    install_url = (
+                        f"{cfg.github.web_base.rstrip('/')}/apps/{slug}/installations/new"
+                        if slug
+                        else ""
+                    )
+                    install_btn = (
+                        f"<p><a href='{html.escape(install_url, quote=True)}' "
+                        "style='display:inline-block;padding:10px 16px;background:#1d76db;"
+                        "color:#fff;text-decoration:none;border-radius:6px'>"
+                        "Install App on Your Repositories &rarr;</a></p>"
+                        if install_url
+                        else ""
+                    )
+                    self._send_html(
+                        200,
+                        "<html><body style='font-family:system-ui;padding:2rem;max-width:600px'>"
+                        "<h2>SoftwareFactory Private GitHub App Connected!</h2>"
+                        f"<p>App ID: <code>{html.escape(str(saved['app_id']))}</code><br/>"
+                        f"Slug: <code>{html.escape(slug or '-')}</code><br/>"
+                        "Visibility: <strong>Private (this account/org only)</strong></p>"
+                        f"{install_btn}"
+                        "<p>You can close this tab and return to your terminal.</p>"
+                        "</body></html>",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    result_box["error"] = str(exc)
+                    self._send_html(
+                        500,
+                        "<html><body style='font-family:system-ui;padding:2rem'>"
+                        f"<h2>Setup failed</h2><p>{html.escape(str(exc))}</p></body></html>",
+                    )
+                finally:
+                    done_event.set()
+                return
+
+            self._send_html(404, "Not found")
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), _ManifestHandler)
+    server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+    server_thread.start()
+
+    setup_url = f"http://127.0.0.1:{port}/"
+    scope_desc = f"organization '{org}'" if org else "your personal GitHub account"
+    console.print(
+        f"[green]Private GitHub App Manifest setup ready[/green] (scoped to {scope_desc}).\n"
+        f"Open [bold]{setup_url}[/bold] in your browser to create a private App owned solely by "
+        f"{scope_desc} with least-privilege permissions (contents/issues/pull_requests: write, metadata: read)."
+    )
+    if not no_open:
+        webbrowser.open(setup_url)
+
+    try:
+        while not done_event.wait(0.25):
+            pass
+    except KeyboardInterrupt:
+        console.print("\n[yellow]GitHub App setup cancelled.[/yellow]")
+        raise typer.Exit(code=130) from None
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    if "error" in result_box:
+        console.print(f"[red]GitHub App setup failed:[/red] {result_box['error']}")
+        raise typer.Exit(code=1)
+
+    saved_data = result_box.get("saved")
+    assert isinstance(saved_data, dict)
+    slug = str(saved_data.get("app_slug") or "")
+    install_url = (
+        f"{cfg.github.web_base.rstrip('/')}/apps/{slug}/installations/new" if slug else "-"
+    )
+
+    table = Table(title="Private GitHub App Connected")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("App ID", str(saved_data.get("app_id", "")))
+    table.add_row("App Slug", slug or "-")
+    if saved_data.get("app_owner"):
+        table.add_row("Owner (Account/Org)", str(saved_data["app_owner"]))
+    table.add_row("Visibility", "Private (this account/org only)")
+    table.add_row("Bot Commit Author", f"{slug}[bot]" if slug else "software-factory[bot]")
+    table.add_row("Private Key Saved", str(saved_data.get("private_key_path", "")))
+    table.add_row("Credentials File", str(store.metadata_path.resolve()))
+    table.add_row("Webhook Secret", "Saved (0600)" if saved_data.get("webhook_secret") else "Not set")
+    table.add_row("Next Step — Install App", install_url)
+    console.print(table)
+
+
+@github_app_cli.command("status")
+def cmd_github_app_status(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    verify: Annotated[
+        bool,
+        typer.Option(
+            "--verify/--no-verify",
+            help="Verify credentials live against GitHub API and check target_repo installation",
+        ),
+    ] = True,
+) -> None:
+    """Inspect active GitHub authentication mode (GitHub App vs token fallback) and verify access."""
+    from software_factory.github_auth import (
+        create_github_auth_provider,
+        resolve_webhook_auto_run,
+        resolve_webhook_secret,
+    )
+
+    cfg = _load_optional_config(config)
+    has_config_file = config.is_file()
+    target_repo = cfg.target_repo if has_config_file else None
+
+    try:
+        provider = create_github_auth_provider(cfg)
+        summary = provider.status_summary(repo=target_repo, verify=verify)
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]GitHub authentication error:[/red] {exc}")
+        raise typer.Exit(code=1) from None
+
+    webhook_ok = bool(resolve_webhook_secret(cfg.github, cfg.state_dir))
+    webhook_auto = resolve_webhook_auto_run(cfg.github, cfg.state_dir)
+
+    table = Table(title="SoftwareFactory GitHub Authentication Status")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Active Mode", str(summary.get("mode", "unknown")))
+    table.add_row("Configured auth_mode", cfg.github.auth_mode)
+    table.add_row("Source", str(summary.get("source", "-")))
+    if summary.get("mode") == "app":
+        table.add_row("App ID", str(summary.get("app_id") or "-"))
+        table.add_row("App Slug", str(summary.get("app_slug") or "-"))
+        if summary.get("app_owner"):
+            table.add_row("Owner (Account/Org)", str(summary["app_owner"]))
+        table.add_row("Git Commit Author", f"{summary.get('bot_name')} <{summary.get('bot_email')}>")
+        if summary.get("installations_count") is not None:
+            table.add_row("Installations", str(summary["installations_count"]))
+        if target_repo:
+            inst_status = (
+                f"Installed (id={summary.get('installation_id')})"
+                if summary.get("installation_ok")
+                else ("Not checked" if not verify else "Not installed / inaccessible")
+            )
+            table.add_row(f"Target Repo ({target_repo})", inst_status)
+        if summary.get("install_url"):
+            table.add_row("Install URL", str(summary["install_url"]))
+    else:
+        table.add_row("Token Available", "Yes" if summary.get("token_available") else "No")
+        if summary.get("user_login"):
+            table.add_row("Authenticated User", str(summary["user_login"]))
+        table.add_row(
+            "Recommendation",
+            "Run `factory github-app setup` to upgrade from personal token to a GitHub App.",
+        )
+    table.add_row(
+        "Webhook Receiver",
+        f"Secret configured (auto_run={'on' if webhook_auto else 'off'})"
+        if webhook_ok
+        else "Not configured (optional)",
+    )
+    if summary.get("error"):
+        table.add_row("Error", f"[red]{summary['error']}[/red]")
+    console.print(table)
+    if summary.get("error"):
+        raise typer.Exit(code=1)
+
+
+@github_app_cli.command("disconnect")
+def cmd_github_app_disconnect(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt")] = False,
+) -> None:
+    """Remove persisted GitHub App credentials from `.factory-state/`."""
+    from software_factory.github_auth import GitHubAppCredentialsStore
+
+    cfg = _load_optional_config(config)
+    store = GitHubAppCredentialsStore(cfg.state_dir)
+    if not store.exists() and not store.default_pem_path.is_file():
+        console.print("[yellow]No persisted GitHub App credentials found in state_dir.[/yellow]")
+        return
+    if not yes and not typer.confirm(
+        f"Remove stored GitHub App credentials from {cfg.state_dir}?"
+    ):
+        raise typer.Exit(code=0)
+    store.clear()
+    console.print(f"[green]Removed stored GitHub App credentials from {cfg.state_dir}.[/green]")
+
+
 if __name__ == "__main__":
     app()

@@ -1,8 +1,10 @@
 import type {
   BoardPayload,
   DaemonState,
+  GitHubAuthStatus,
   GitHubRepoEntry,
   IssueDetail,
+  ManifestStartResponse,
   OverviewPayload,
   ReposPayload,
   RoleEventArtifact,
@@ -42,8 +44,40 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ profile }),
     }),
+  getGitHubAuth: (verify = false) =>
+    requestJson<GitHubAuthStatus>(`/api/github/auth${verify ? '?verify=true' : ''}`),
+  verifyGitHubApp: () =>
+    requestJson<GitHubAuthStatus>('/api/github/app/verify', { method: 'POST' }),
+  startGitHubAppManifest: (params: {
+    app_name?: string
+    org?: string | null
+    webhook_url?: string | null
+    webhook_auto_run?: boolean
+  }) =>
+    requestJson<ManifestStartResponse>('/api/github/app/manifest-start', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  configureGitHubApp: (params: {
+    app_id: string
+    private_key_path?: string | null
+    private_key_pem?: string | null
+    installation_id?: number | null
+    app_slug?: string | null
+    webhook_secret?: string | null
+    webhook_auto_run?: boolean | null
+  }) =>
+    requestJson<GitHubAuthStatus>('/api/github/app/configure', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  disconnectGitHubApp: () =>
+    requestJson<GitHubAuthStatus>('/api/github/app', { method: 'DELETE' }),
   listRepos: () => requestJson<ReposPayload>('/api/repos'),
-  listGitHubRepos: () => requestJson<{ repos: GitHubRepoEntry[] }>('/api/repos/github'),
+  listGitHubRepos: () =>
+    requestJson<{ repos: GitHubRepoEntry[]; auth_mode?: string; install_url?: string | null }>(
+      '/api/repos/github',
+    ),
   selectRepo: (fullName: string, defaultBranch?: string) =>
     requestJson<ReposPayload>('/api/repos/select', {
       method: 'POST',

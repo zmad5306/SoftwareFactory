@@ -16,6 +16,10 @@ from software_factory.config import (
     TargetRepoConfig,
     load_repo_agent_instructions,
 )
+from software_factory.github_auth import (
+    GitHubAuthProvider,
+    create_github_auth_provider,
+)
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
 from software_factory.graph import (
     PipelineContext,
@@ -44,7 +48,8 @@ logger = logging.getLogger(__name__)
 def _default_clone_url(config: FactoryConfig) -> str:
     if config.repo_clone_url:
         return config.repo_clone_url
-    return f"https://github.com/{config.target_repo}.git"
+    web_base = config.github.web_base.rstrip("/")
+    return f"{web_base}/{config.target_repo}.git"
 
 
 class FactoryOrchestrator:
@@ -61,13 +66,33 @@ class FactoryOrchestrator:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         uat_registry: UATProviderRegistry | None = None,
         uat_provider: ExternalUATProvider | None = None,
+        auth: GitHubAuthProvider | None = None,
     ) -> None:
         self.config = config
-        self.github: GitHubControlPlane = github or RestGitHubClient(repo=config.target_repo)
+        self.auth: GitHubAuthProvider | None = auth
+        if self.auth is None and github is None:
+            self.auth = create_github_auth_provider(config)
+
+        self.github: GitHubControlPlane = github or RestGitHubClient(
+            repo=config.target_repo,
+            auth=self.auth,
+            api_base=config.github.api_base,
+        )
+
+        git_token_provider: Callable[[], str | None] | None = None
+        git_author_provider: Callable[[], tuple[str, str]] | None = None
+        if self.auth is not None and self.auth.mode == "app":
+            app_auth = self.auth
+            target_repo = config.target_repo
+            git_token_provider = lambda: app_auth.get_token(repo=target_repo)  # noqa: E731
+            git_author_provider = app_auth.get_git_author
+
         self.workspace: WorkspaceRunner = workspace or GitWorktreeRunner(
             clone_url=_default_clone_url(config),
             workspaces_dir=config.workspaces_dir,
             repo_slug=config.target_repo,
+            git_token_provider=git_token_provider,
+            git_author_provider=git_author_provider,
         )
         self.gateway: LLMGateway = gateway or LiteLLMGateway()
         self.audit = audit or AuditStore(
