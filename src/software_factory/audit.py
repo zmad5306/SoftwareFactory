@@ -171,6 +171,7 @@ class AuditStore:
                     completion_tokens = ?,
                     estimated_cost_usd = ?,
                     reason = ?,
+                    started_at = ?,
                     finished_at = ?
                 WHERE run_id = ?
                 """,
@@ -185,10 +186,34 @@ class AuditStore:
                     summary.usage.completion_tokens,
                     summary.usage.estimated_cost_usd,
                     summary.reason,
+                    summary.started_at,
                     summary.finished_at,
                     summary.run_id,
                 ),
             )
+
+    @staticmethod
+    def _row_to_run_summary(row: sqlite3.Row) -> RunSummary:
+        return RunSummary(
+            run_id=row["run_id"],
+            issue_number=row["issue_number"],
+            issue_title=row["issue_title"],
+            is_rework=bool(row["is_rework"]),
+            final_status=StatusLabel(row["final_status"]),
+            branch_name=row["branch_name"],
+            pr_number=row["pr_number"],
+            pr_url=row["pr_url"],
+            rework_cycles=row["rework_cycles"],
+            usage=TokenUsage(
+                prompt_tokens=row["prompt_tokens"],
+                cached_tokens=row["cached_tokens"],
+                completion_tokens=row["completion_tokens"],
+                estimated_cost_usd=row["estimated_cost_usd"],
+            ),
+            reason=row["reason"],
+            started_at=row["started_at"],
+            finished_at=row["finished_at"],
+        )
 
     def list_runs(self, limit: int = 20) -> list[RunSummary]:
         with self._connect() as conn:
@@ -196,32 +221,23 @@ class AuditStore:
                 "SELECT * FROM runs ORDER BY started_at DESC LIMIT ?",
                 (limit,),
             ).fetchall()
+        return [self._row_to_run_summary(row) for row in rows]
 
-        results: list[RunSummary] = []
-        for row in rows:
-            results.append(
-                RunSummary(
-                    run_id=row["run_id"],
-                    issue_number=row["issue_number"],
-                    issue_title=row["issue_title"],
-                    is_rework=bool(row["is_rework"]),
-                    final_status=StatusLabel(row["final_status"]),
-                    branch_name=row["branch_name"],
-                    pr_number=row["pr_number"],
-                    pr_url=row["pr_url"],
-                    rework_cycles=row["rework_cycles"],
-                    usage=TokenUsage(
-                        prompt_tokens=row["prompt_tokens"],
-                        cached_tokens=row["cached_tokens"],
-                        completion_tokens=row["completion_tokens"],
-                        estimated_cost_usd=row["estimated_cost_usd"],
-                    ),
-                    reason=row["reason"],
-                    started_at=row["started_at"],
-                    finished_at=row["finished_at"],
-                )
-            )
-        return results
+    def get_run(self, run_id: str) -> RunSummary | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        return self._row_to_run_summary(row) if row is not None else None
+
+    def list_runs_for_issue(self, issue_number: int, limit: int = 20) -> list[RunSummary]:
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM runs WHERE issue_number = ? ORDER BY started_at DESC LIMIT ?",
+                (issue_number, limit),
+            ).fetchall()
+        return [self._row_to_run_summary(row) for row in rows]
 
     def get_role_events(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
@@ -230,3 +246,36 @@ class AuditStore:
                 (run_id,),
             ).fetchall()
         return [dict(row) for row in rows]
+
+    def get_role_event_artifact(self, run_id: str, event_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM role_events WHERE run_id = ? AND id = ?",
+                (run_id, event_id),
+            ).fetchone()
+        if row is None:
+            return None
+        record = dict(row)
+        transcript_path = Path(record.get("transcript_path") or "")
+        artifact: dict[str, Any] = {}
+        if transcript_path.is_file():
+            try:
+                loaded = json.loads(transcript_path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    artifact = loaded
+            except (OSError, json.JSONDecodeError):
+                artifact = {}
+        return {
+            **record,
+            "structured_output": artifact.get("structured_output", {}),
+            "transcript": artifact.get("transcript", []),
+        }
+
+    def has_diff_artifact(self, run_id: str) -> bool:
+        return (self.artifacts_dir / run_id / "final.diff").is_file()
+
+    def get_diff_artifact(self, run_id: str) -> str | None:
+        diff_path = self.artifacts_dir / run_id / "final.diff"
+        if not diff_path.is_file():
+            return None
+        return diff_path.read_text(encoding="utf-8", errors="replace")

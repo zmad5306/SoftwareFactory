@@ -1,0 +1,325 @@
+"""Board, queue, and dependency DAG projection for the SoftwareFactory UI."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from software_factory.audit import AuditStore
+from software_factory.github_client import STATUS_COMMENT_MARKER, _pr_matches_issue
+from software_factory.issue_parser import parse_issue_metadata
+from software_factory.models import (
+    GitHubIssue,
+    PullRequestInfo,
+    RunSummary,
+    StatusLabel,
+)
+from software_factory.scheduler import build_queue_snapshot
+
+_BLOCKED_REASON_RE = re.compile(
+    r"\*\*(?:Blocked Reason|Escalation Diagnostic):\*\*\s*(.+?)(?:\n\*\*|\n_Updated|\Z)",
+    re.DOTALL,
+)
+
+
+def _extract_status_label(issue: GitHubIssue) -> str | None:
+    status_values = StatusLabel.all_values()
+    for lbl in issue.labels:
+        if lbl.lower() in status_values:
+            return lbl.lower()
+    return None
+
+
+def _find_matching_pr(issue_number: int, open_prs: list[PullRequestInfo]) -> PullRequestInfo | None:
+    for pr in open_prs:
+        if _pr_matches_issue(pr, issue_number):
+            return pr
+    return None
+
+
+def _extract_reason_from_comments(issue: GitHubIssue) -> str:
+    for comment in reversed(issue.comments):
+        if STATUS_COMMENT_MARKER in comment.body:
+            match = _BLOCKED_REASON_RE.search(comment.body)
+            if match:
+                return " ".join(match.group(1).strip().splitlines()).strip()[:280]
+    return ""
+
+
+def _serialize_pr(pr: PullRequestInfo | None) -> dict[str, Any] | None:
+    if pr is None:
+        return None
+    return {
+        "number": pr.number,
+        "title": pr.title,
+        "head_branch": pr.head_branch,
+        "base_branch": pr.base_branch,
+        "html_url": pr.html_url,
+        "state": pr.state,
+        "comment_count": len(pr.comments),
+    }
+
+
+def _serialize_run_brief(run: RunSummary | None) -> dict[str, Any] | None:
+    if run is None:
+        return None
+    return {
+        "run_id": run.run_id,
+        "final_status": run.final_status.value,
+        "is_rework": run.is_rework,
+        "rework_cycles": run.rework_cycles,
+        "total_tokens": run.usage.total_tokens,
+        "cached_tokens": run.usage.cached_tokens,
+        "estimated_cost_usd": run.usage.estimated_cost_usd,
+        "pr_number": run.pr_number,
+        "pr_url": run.pr_url,
+        "reason": run.reason,
+        "started_at": run.started_at,
+        "finished_at": run.finished_at,
+    }
+
+
+def build_board_payload(
+    issues: list[GitHubIssue],
+    open_prs: list[PullRequestInfo],
+    audit: AuditStore,
+) -> dict[str, Any]:
+    """Build enriched issue list, queue ordering, dependency DAG edges, and bucket metrics."""
+    non_pr_issues = [i for i in issues if not i.is_pull_request]
+    issues_by_num = {i.number: i for i in non_pr_issues}
+    snapshot = build_queue_snapshot(non_pr_issues, open_prs=open_prs)
+
+    # Scheduling position: changes-requested preempts ready_eligible.
+    queue_order: list[int] = [w.issue.number for w in snapshot.changes_requested] + [
+        w.issue.number for w in snapshot.ready_eligible
+    ]
+    queue_pos_map = {num: idx + 1 for idx, num in enumerate(queue_order)}
+    waiting_map = {num: deps for num, deps in snapshot.waiting_on_dependencies}
+
+    # Index latest audit run per issue + aggregate spend.
+    recent_runs = audit.list_runs(limit=100)
+    latest_run_by_issue: dict[int, RunSummary] = {}
+    for run in recent_runs:
+        if run.issue_number not in latest_run_by_issue:
+            latest_run_by_issue[run.issue_number] = run
+
+    # Parse metadata once and compute reverse dependency map (dependents).
+    meta_by_num = {i.number: parse_issue_metadata(i) for i in non_pr_issues}
+    dependents_map: dict[int, list[int]] = {i.number: [] for i in non_pr_issues}
+    referenced_closed: set[int] = set()
+    for issue in non_pr_issues:
+        for dep in meta_by_num[issue.number].depends_on:
+            if dep in dependents_map:
+                dependents_map[dep].append(issue.number)
+            dep_issue = issues_by_num.get(dep)
+            if dep_issue is not None and dep_issue.state == "closed":
+                referenced_closed.add(dep)
+
+    bucket_counts: dict[str, int] = {
+        "changes_requested": 0,
+        "ready_eligible": 0,
+        "waiting_on_dependencies": 0,
+        "in_progress": 0,
+        "ready_for_uat": 0,
+        "blocked": 0,
+        "needs_human": 0,
+        "done": 0,
+        "untracked": 0,
+    }
+
+    enriched_issues: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    included_numbers: set[int] = set()
+
+    for issue in sorted(non_pr_issues, key=lambda i: i.number):
+        meta = meta_by_num[issue.number]
+        status_label = _extract_status_label(issue)
+
+        # Include all open issues, plus closed issues that are factory-tracked or referenced as deps.
+        if issue.state == "closed":
+            if (
+                issue.number not in referenced_closed
+                and status_label is None
+                and issue.number not in latest_run_by_issue
+            ):
+                continue
+            bucket = "done"
+        elif issue.number in snapshot.in_progress:
+            bucket = "in_progress"
+        elif issue.number in snapshot.ready_for_uat:
+            bucket = "ready_for_uat"
+        elif issue.number in snapshot.blocked:
+            bucket = "blocked"
+        elif issue.number in snapshot.needs_human:
+            bucket = "needs_human"
+        elif any(w.issue.number == issue.number for w in snapshot.changes_requested):
+            bucket = "changes_requested"
+        elif any(w.issue.number == issue.number for w in snapshot.ready_eligible):
+            bucket = "ready_eligible"
+        elif issue.number in waiting_map:
+            bucket = "waiting_on_dependencies"
+        else:
+            bucket = "untracked"
+
+        bucket_counts[bucket] += 1
+        included_numbers.add(issue.number)
+
+        unmet: list[int] = []
+        for dep in meta.depends_on:
+            dep_issue = issues_by_num.get(dep)
+            if dep_issue is None or dep_issue.state != "closed":
+                unmet.append(dep)
+
+        latest_run = latest_run_by_issue.get(issue.number)
+        pr = _find_matching_pr(issue.number, open_prs)
+        reason = ""
+        if bucket in {"blocked", "needs_human"}:
+            reason = _extract_reason_from_comments(issue) or (
+                latest_run.reason if latest_run is not None else ""
+            )
+        elif bucket == "waiting_on_dependencies":
+            reason = "Waiting on " + ", ".join(f"#{d}" for d in unmet)
+
+        enriched_issues.append(
+            {
+                "number": issue.number,
+                "title": issue.title,
+                "state": issue.state,
+                "labels": issue.labels,
+                "status_label": status_label,
+                "bucket": bucket,
+                "priority": f"P{meta.priority.value}",
+                "priority_rank": meta.priority.value,
+                "queue_position": queue_pos_map.get(issue.number),
+                "depends_on": meta.depends_on,
+                "unmet_dependencies": unmet,
+                "dependents": sorted(dependents_map.get(issue.number, [])),
+                "acceptance_criteria_count": len(meta.acceptance_criteria),
+                "html_url": issue.html_url,
+                "existing_pr": _serialize_pr(pr),
+                "reason": reason,
+                "latest_run": _serialize_run_brief(latest_run),
+            }
+        )
+
+    for item in enriched_issues:
+        target = item["number"]
+        for dep in item["depends_on"]:
+            if dep in included_numbers:
+                dep_issue = issues_by_num.get(dep)
+                edges.append(
+                    {
+                        "from": dep,
+                        "to": target,
+                        "satisfied": dep_issue is not None and dep_issue.state == "closed",
+                    }
+                )
+
+    total_tokens = sum(r.usage.total_tokens for r in recent_runs)
+    total_cost = round(sum(r.usage.estimated_cost_usd for r in recent_runs), 4)
+
+    return {
+        "issues": enriched_issues,
+        "edges": edges,
+        "queue_order": queue_order,
+        "counts": bucket_counts,
+        "totals": {
+            "open_issues": sum(1 for i in enriched_issues if i["state"] == "open"),
+            "eligible_count": len(queue_order),
+            "blocked_or_human": bucket_counts["blocked"] + bucket_counts["needs_human"],
+            "waiting_on_deps": bucket_counts["waiting_on_dependencies"],
+            "recent_runs": len(recent_runs),
+            "total_tokens": total_tokens,
+            "total_cost_usd": total_cost,
+        },
+    }
+
+
+def build_issue_detail_payload(
+    issue: GitHubIssue,
+    all_issues: list[GitHubIssue],
+    open_prs: list[PullRequestInfo],
+    audit: AuditStore,
+) -> dict[str, Any]:
+    """Return full issue detail including body, AC, comments, dependency objects, PR, and runs."""
+    meta = parse_issue_metadata(issue)
+    issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
+    pr = _find_matching_pr(issue.number, open_prs)
+    runs = audit.list_runs_for_issue(issue.number, limit=20)
+
+    deps_detail = []
+    for dep_num in meta.depends_on:
+        dep_issue = issues_by_num.get(dep_num)
+        deps_detail.append(
+            {
+                "number": dep_num,
+                "title": dep_issue.title if dep_issue else f"Issue #{dep_num}",
+                "state": dep_issue.state if dep_issue else "unknown",
+                "status_label": _extract_status_label(dep_issue) if dep_issue else None,
+                "satisfied": dep_issue is not None and dep_issue.state == "closed",
+            }
+        )
+
+    dependents_detail = []
+    for candidate in sorted(issues_by_num.values(), key=lambda x: x.number):
+        if candidate.number == issue.number:
+            continue
+        c_meta = parse_issue_metadata(candidate)
+        if issue.number in c_meta.depends_on:
+            dependents_detail.append(
+                {
+                    "number": candidate.number,
+                    "title": candidate.title,
+                    "state": candidate.state,
+                    "status_label": _extract_status_label(candidate),
+                }
+            )
+
+    comments = [
+        {
+            "id": c.id,
+            "author": c.author,
+            "body": c.body,
+            "created_at": c.created_at,
+            "is_factory_status": STATUS_COMMENT_MARKER in c.body,
+        }
+        for c in issue.comments
+    ]
+
+    pr_payload: dict[str, Any] | None = None
+    if pr is not None:
+        pr_payload = {
+            "number": pr.number,
+            "title": pr.title,
+            "body": pr.body,
+            "head_branch": pr.head_branch,
+            "base_branch": pr.base_branch,
+            "html_url": pr.html_url,
+            "state": pr.state,
+            "comments": [
+                {
+                    "id": c.id,
+                    "author": c.author,
+                    "body": c.body,
+                    "created_at": c.created_at,
+                }
+                for c in pr.comments
+            ],
+        }
+
+    return {
+        "number": issue.number,
+        "title": issue.title,
+        "body": issue.body,
+        "state": issue.state,
+        "labels": issue.labels,
+        "status_label": _extract_status_label(issue),
+        "priority": f"P{meta.priority.value}",
+        "html_url": issue.html_url,
+        "acceptance_criteria": meta.acceptance_criteria,
+        "dependencies": deps_detail,
+        "dependents": dependents_detail,
+        "comments": comments,
+        "existing_pr": pr_payload,
+        "runs": [r.model_dump() for r in runs],
+    }

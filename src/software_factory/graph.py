@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
@@ -86,6 +87,22 @@ class PipelineContext:
     existing_pr: PullRequestInfo | None
     repo_instructions_source: str = ""
     repo_instructions: str = ""
+    on_event: Callable[[dict[str, Any]], None] | None = None
+
+
+def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
+    if ctx.on_event is None:
+        return
+    try:
+        ctx.on_event(
+            {
+                "type": event_type,
+                "timestamp": datetime.now(UTC).isoformat(),
+                **payload,
+            }
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("Ignoring pipeline event listener error for %s", event_type, exc_info=True)
 
 
 def render_status_comment(
@@ -236,6 +253,57 @@ def _update_issue_status(
         usage_summary=_usage_summary(ctx),
     )
     ctx.github.upsert_status_comment(ctx.issue.number, comment)
+    if status == StatusLabel.IN_PROGRESS:
+        _emit_event(
+            ctx,
+            "stage_started",
+            run_id=run_id,
+            issue_number=ctx.issue.number,
+            stage=stage,
+            rework_cycles=rework_cycles,
+            usage=ctx.budget.usage.model_dump(),
+        )
+
+
+def _record_role_step(
+    ctx: PipelineContext,
+    *,
+    run_id: str,
+    role: RoleName,
+    model: str,
+    iteration: int,
+    decision: str,
+    usage: Any,
+    transcript: list[dict[str, Any]],
+    structured_output: dict[str, Any],
+    rework_cycles: int = 0,
+    summary: str = "",
+) -> None:
+    ctx.audit.record_role_event(
+        run_id=run_id,
+        role=role,
+        model=model,
+        iteration=iteration,
+        decision=decision,
+        usage=usage,
+        transcript=transcript,
+        structured_output=structured_output,
+    )
+    _emit_event(
+        ctx,
+        "stage_completed",
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        role=role.value,
+        stage=role.value,
+        model=model,
+        iteration=iteration,
+        decision=decision,
+        rework_cycles=rework_cycles,
+        usage=usage.model_dump(),
+        total_usage=ctx.budget.usage.model_dump(),
+        summary=summary,
+    )
 
 
 def _build_graph(ctx: PipelineContext) -> StateGraph:
@@ -261,7 +329,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 metadata=ctx.metadata,
                 budget=ctx.budget,
             )
-            ctx.audit.record_role_event(
+            _record_role_step(
+                ctx,
                 run_id=state["run_id"],
                 role=RoleName.PRODUCT_OWNER,
                 model=ctx.config.role_config(RoleName.PRODUCT_OWNER).model,
@@ -270,6 +339,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+                rework_cycles=state.get("rework_cycles", 0),
+                summary=output.summary or output.blocked_reason,
             )
             logger.info(
                 "=== Product Owner done: decision=%s (tokens=%d) ===",
@@ -330,7 +401,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
             )
-            ctx.audit.record_role_event(
+            _record_role_step(
+                ctx,
                 run_id=state["run_id"],
                 role=RoleName.ARCHITECT,
                 model=ctx.config.role_config(RoleName.ARCHITECT).model,
@@ -339,6 +411,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+                rework_cycles=state.get("rework_cycles", 0),
+                summary=output.plan_summary or output.blocked_reason,
             )
             logger.info(
                 "=== Architect done: decision=%s files=%d (tokens=%d) ===",
@@ -407,7 +481,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
             )
-            ctx.audit.record_role_event(
+            _record_role_step(
+                ctx,
                 run_id=state["run_id"],
                 role=RoleName.DEVELOPER,
                 model=ctx.config.role_config(RoleName.DEVELOPER).model,
@@ -416,6 +491,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+                rework_cycles=rework_cycles,
+                summary=output.summary,
             )
             logger.info(
                 "=== Developer done: files_changed=%d local_checks_passed=%s (tokens=%d) ===",
@@ -482,7 +559,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 po_output=po_out,
                 budget=ctx.budget,
             )
-            ctx.audit.record_role_event(
+            _record_role_step(
+                ctx,
                 run_id=state["run_id"],
                 role=RoleName.QA_TESTER,
                 model=(
@@ -495,6 +573,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+                rework_cycles=state.get("rework_cycles", 0),
+                summary=output.summary,
             )
             logger.info(
                 "=== QA Tester done: decision=%s commands=%d (tokens=%d) ===",
@@ -583,7 +663,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     protected_paths_hit=routing.protected_paths_hit,
                     trigger_reason=routing.reasons.get(reviewer_role.value, ""),
                 )
-                ctx.audit.record_role_event(
+                _record_role_step(
+                    ctx,
                     run_id=state["run_id"],
                     role=reviewer_role,
                     model=ctx.config.role_config(reviewer_role).model,
@@ -592,6 +673,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     usage=usage,
                     transcript=transcript,
                     structured_output=output.model_dump(),
+                    rework_cycles=rework_cycles,
+                    summary=output.summary,
                 )
                 reviews[reviewer_role.value] = output
                 logger.info(
@@ -676,7 +759,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 existing_pr=ctx.existing_pr,
                 budget=ctx.budget,
             )
-            ctx.audit.record_role_event(
+            _record_role_step(
+                ctx,
                 run_id=state["run_id"],
                 role=RoleName.INTERNAL_UAT,
                 model=ctx.config.role_config(RoleName.INTERNAL_UAT).model,
@@ -685,6 +769,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+                rework_cycles=state.get("rework_cycles", 0),
+                summary=output.summary,
             )
             logger.info(
                 "=== Internal UAT done: decision=%s criteria=%d (tokens=%d) ===",
@@ -729,6 +815,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "rework_cycles": next_cycles,
             "current_stage": "rework_router",
         }
+        _emit_event(
+            ctx,
+            "rework_triggered",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            rework_cycles=next_cycles,
+            max_rework_cycles=max_cycles,
+            rejecting_gate=state.get("last_rejecting_gate", "unknown"),
+            feedback=(state.get("rework_feedback") or "")[:400],
+        )
         if next_cycles > max_cycles:
             updates["escalation_reason"] = (
                 f"Exceeded maximum rework cycles ({max_cycles}) after rejection from "
@@ -974,6 +1070,18 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         branch_name=ctx.handle.branch_name,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
+    _emit_event(
+        ctx,
+        "run_started",
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        issue_title=ctx.issue.title,
+        is_rework=ctx.handle.is_rework,
+        branch_name=ctx.handle.branch_name,
+        max_rework_cycles=ctx.config.guardrails.max_rework_cycles,
+        max_tokens=ctx.config.guardrails.max_tokens_per_issue,
+        max_cost_usd=ctx.config.guardrails.max_cost_usd_per_issue,
+    )
 
     initial_state: FactoryGraphState = {
         "run_id": run_id,
@@ -1019,4 +1127,5 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         finished_at=datetime.now(UTC).isoformat(),
     )
     ctx.audit.finish_run(summary)
+    _emit_event(ctx, "run_finished", run_id=run_id, summary=summary.model_dump())
     return summary

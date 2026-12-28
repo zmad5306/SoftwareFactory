@@ -20,6 +20,10 @@ factory.yml
 *.sqlite
 *.sqlite3
 
+# Frontend build caches
+ui/node_modules/
+ui/.vite/
+
 # OS / Editor
 .DS_Store
 .vscode/
