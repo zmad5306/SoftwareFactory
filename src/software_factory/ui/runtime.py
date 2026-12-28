@@ -16,7 +16,7 @@ from typing import Any
 from software_factory.audit import AuditStore
 from software_factory.config import FactoryConfig
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
-from software_factory.models import RunSummary
+from software_factory.models import RoleName, RunSummary
 from software_factory.orchestrator import FactoryOrchestrator
 from software_factory.ui.board import build_board_payload, build_issue_detail_payload
 from software_factory.ui.repos import (
@@ -97,6 +97,9 @@ class FactoryRuntimeManager:
                     self.config.default_branch = str(saved["active_default_branch"])
                 if restored_repo.lower() != self._initial_target_repo.lower():
                     self.config.repo_clone_url = None
+            saved_profile = saved.get("active_profile")
+            if isinstance(saved_profile, str) and saved_profile in self.config.profiles:
+                self.config.active_profile = saved_profile
 
         self.audit = audit or AuditStore(
             db_path=config.audit_db_path,
@@ -688,30 +691,28 @@ class FactoryRuntimeManager:
             self._invalidate_board_cache_unlocked()
 
     def get_overview(self) -> dict[str, Any]:
-        active_profile = self.config.get_active_profile()
-        roles_summary = {
-            role.value: {
-                "model": active_profile.resolve_role(role).model,
-                "max_tool_steps": active_profile.resolve_role(role).max_tool_steps,
-                "max_tokens": active_profile.resolve_role(role).max_tokens,
+        with self._lock:
+            active_profile = self.config.get_active_profile()
+            roles_summary = {
+                role.value: {
+                    "model": active_profile.resolve_role(role).model,
+                    "max_tool_steps": active_profile.resolve_role(role).max_tool_steps,
+                    "max_tokens": active_profile.resolve_role(role).max_tokens,
+                }
+                for role in RoleName
             }
-            for role in (
-                # Preserve pipeline execution order
-                *sorted(active_profile.roles.keys(), key=lambda r: r.value),
-            )
-        }
-        return {
-            "target_repo": self.config.target_repo,
-            "default_branch": self.config.default_branch,
-            "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
-            "demo_mode": self.demo_mode,
-            "active_profile": self.config.active_profile,
-            "available_profiles": sorted(self.config.profiles.keys()),
-            "poll_interval_seconds": self.config.poll_interval_seconds,
-            "guardrails": self.config.guardrails.model_dump(),
-            "roles": roles_summary,
-            "runtime": self.get_runtime_state(),
-        }
+            return {
+                "target_repo": self.config.target_repo,
+                "default_branch": self.config.default_branch,
+                "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
+                "demo_mode": self.demo_mode,
+                "active_profile": self.config.active_profile,
+                "available_profiles": sorted(self.config.profiles.keys()),
+                "poll_interval_seconds": self.config.poll_interval_seconds,
+                "guardrails": self.config.guardrails.model_dump(),
+                "roles": roles_summary,
+                "runtime": self.get_runtime_state(),
+            }
 
     def get_runtime_state(self) -> dict[str, Any]:
         with self._lock:
@@ -778,9 +779,53 @@ class FactoryRuntimeManager:
                 "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
                 "active_repo": self.config.target_repo,
                 "active_default_branch": self.config.default_branch,
+                "active_profile": self.config.active_profile,
                 "custom_repos": list(self._custom_repos),
             }
         )
+
+    def switch_profile(self, profile: str) -> dict[str, Any]:
+        cleaned = profile.strip()
+        if cleaned not in self.config.profiles:
+            raise ValueError(
+                f"Unknown profile '{cleaned}'. Available: {', '.join(sorted(self.config.profiles))}"
+            )
+        daemon_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            if self._worker_running:
+                raise RuntimeError(
+                    "Cannot switch model profile while a pipeline run is actively executing."
+                )
+            self.config.active_profile = cleaned
+            self._daemon_state["profile"] = cleaned
+            if self._daemon_state["running"]:
+                daemon_snapshot = dict(self._daemon_state)
+            self._save_ui_settings_unlocked()
+
+        overview = self.get_overview()
+        self.push_log(
+            level="info",
+            logger_name="software_factory.ui",
+            message=f"Switched active model profile to '{cleaned}'.",
+        )
+        now_iso = datetime.now(UTC).isoformat()
+        if daemon_snapshot is not None:
+            self.broadcast(
+                {
+                    "type": "daemon_state",
+                    "daemon": daemon_snapshot,
+                    "timestamp": now_iso,
+                }
+            )
+        self.broadcast(
+            {
+                "type": "profile_switched",
+                "active_profile": cleaned,
+                "overview": overview,
+                "timestamp": now_iso,
+            }
+        )
+        return overview
 
     def list_repos(self) -> dict[str, Any]:
         with self._lock:
@@ -1219,6 +1264,9 @@ class FactoryRuntimeManager:
                 with self._lock:
                     self._daemon_state["polls"] += 1
                     self._daemon_state["next_poll_at"] = None
+                    poll_profile = str(
+                        self._daemon_state.get("profile") or self.config.active_profile
+                    )
                     busy = self._worker_running
                     if not busy:
                         self._worker_running = True
@@ -1236,7 +1284,7 @@ class FactoryRuntimeManager:
                         summary = self._execute_sync(
                             issue_number=None,
                             force_rework=False,
-                            profile=cfg.active_profile,
+                            profile=poll_profile,
                         )
                         if summary is not None:
                             ran_issue = True

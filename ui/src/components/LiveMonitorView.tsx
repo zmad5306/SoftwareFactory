@@ -620,11 +620,63 @@ export function LiveMonitorView({
           <div className="panel">
             <div className="panel-header">
               <h2 className="panel-title">Start Work</h2>
-              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                {selectedProfile}
-              </span>
+              <span className="badge badge-slate mono">{selectedProfile}</span>
             </div>
             <div className="panel-body">
+              {overview.roles && Object.keys(overview.roles).length > 0 && (() => {
+                const uniqueModels = Array.from(
+                  new Set(Object.values(overview.roles).map((r) => r.model).filter(Boolean)),
+                )
+                return (
+                  <div
+                    className="mono"
+                    style={{
+                      fontSize: 11.5,
+                      color: 'var(--text-secondary)',
+                      background: 'var(--bg-subtle)',
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: '7px 9px',
+                      marginBottom: 12,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 3,
+                    }}
+                  >
+                    {uniqueModels.length === 1 ? (
+                      <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                        <span style={{ color: 'var(--text-muted)' }}>Model: </span>
+                        {uniqueModels[0]}
+                      </div>
+                    ) : (
+                      Object.entries(overview.roles).map(([roleKey, roleCfg]) => (
+                        <div
+                          key={roleKey}
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            gap: 8,
+                          }}
+                        >
+                          <span style={{ color: 'var(--text-muted)' }}>{formatRoleName(roleKey)}</span>
+                          <span
+                            style={{
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                              maxWidth: 180,
+                            }}
+                            title={roleCfg.model}
+                          >
+                            {roleCfg.model}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )
+              })()}
+
               <button
                 id="monitor-btn-run-next"
                 type="button"

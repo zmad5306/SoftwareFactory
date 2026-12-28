@@ -177,6 +177,7 @@ class UISettingsStore:
                 "repos_dir": None,
                 "active_repo": None,
                 "active_default_branch": None,
+                "active_profile": None,
                 "custom_repos": [],
             }
         try:
@@ -188,12 +189,14 @@ class UISettingsStore:
                 "repos_dir": None,
                 "active_repo": None,
                 "active_default_branch": None,
+                "active_profile": None,
                 "custom_repos": [],
             }
         return {
             "repos_dir": data.get("repos_dir"),
             "active_repo": data.get("active_repo"),
             "active_default_branch": data.get("active_default_branch"),
+            "active_profile": data.get("active_profile"),
             "custom_repos": list(data.get("custom_repos") or []),
         }
 

@@ -746,3 +746,62 @@ def test_runtime_tracks_developer_local_verification_and_clears_stale_qa_pills()
         runtime.close()
 
 
+def test_profile_select_api_and_persistence(
+    tmp_path: Any,
+    factory_config: FactoryConfig,
+) -> None:
+    from software_factory.config import ModelProfile, RoleModelConfig
+    from software_factory.ui.runtime import FactoryRuntimeManager
+
+    cfg = factory_config.model_copy(deep=True)
+    cfg.state_dir = tmp_path / "state"
+    cfg.profiles["fast-local"] = ModelProfile(default=RoleModelConfig(model="openai/qwen-fast"))
+    cfg.profiles["big-local"] = ModelProfile(default=RoleModelConfig(model="openai/qwen-big"))
+    cfg.active_profile = "fast-local"
+
+    gh = InMemoryGitHubControlPlane(repo=cfg.target_repo)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, demo_mode=False)
+    try:
+        client = TestClient(create_app(runtime))
+
+        ov0 = client.get("/api/overview").json()
+        assert ov0["active_profile"] == "fast-local"
+        assert ov0["roles"]["developer"]["model"] == "openai/qwen-fast"
+
+        # Unknown profile returns 400
+        assert client.post("/api/profile/select", json={"profile": "nope"}).status_code == 400
+
+        # Valid switch updates overview roles & daemon state
+        res = client.post("/api/profile/select", json={"profile": "big-local"})
+        assert res.status_code == 200
+        body = res.json()
+        assert body["active_profile"] == "big-local"
+        assert body["roles"]["developer"]["model"] == "openai/qwen-big"
+        assert body["runtime"]["daemon"]["profile"] == "big-local"
+
+        # Switching while worker is busy returns 409
+        runtime._worker_running = True
+        try:
+            assert (
+                client.post("/api/profile/select", json={"profile": "fast-local"}).status_code
+                == 409
+            )
+        finally:
+            runtime._worker_running = False
+    finally:
+        runtime.close()
+
+    # Persisted active_profile is restored across restarts via ui_settings.json
+    cfg2 = factory_config.model_copy(deep=True)
+    cfg2.state_dir = tmp_path / "state"
+    cfg2.profiles["fast-local"] = ModelProfile(default=RoleModelConfig(model="openai/qwen-fast"))
+    cfg2.profiles["big-local"] = ModelProfile(default=RoleModelConfig(model="openai/qwen-big"))
+    cfg2.active_profile = "fast-local"
+    runtime2 = FactoryRuntimeManager(config=cfg2, github=gh, demo_mode=False)
+    try:
+        assert runtime2.config.active_profile == "big-local"
+    finally:
+        runtime2.close()
+
+
+

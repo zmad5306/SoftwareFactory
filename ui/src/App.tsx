@@ -183,6 +183,22 @@ export function App() {
           return
         }
 
+        if (type === 'profile_switched') {
+          const updatedOverview = ev.overview as OverviewPayload | undefined
+          if (updatedOverview) {
+            setOverview(updatedOverview)
+            setSelectedProfile(updatedOverview.active_profile)
+            if (updatedOverview.runtime?.daemon) {
+              setRuntime((prev) =>
+                prev ? { ...prev, daemon: updatedOverview.runtime.daemon } : prev,
+              )
+            }
+          } else if (typeof ev.active_profile === 'string') {
+            setSelectedProfile(ev.active_profile)
+          }
+          return
+        }
+
         if (type === 'repos_updated' && ev.repos) {
           const updated = ev.repos as ReposPayload
           setReposData(updated)
@@ -432,6 +448,38 @@ export function App() {
     }
   }
 
+  const handleProfileChange = async (profile: string) => {
+    const previous = selectedProfile
+    setSelectedProfile(profile)
+    setBusyAction(true)
+    setBanner(null)
+    try {
+      const updated = await api.selectProfile(profile)
+      setOverview(updated)
+      setSelectedProfile(updated.active_profile)
+      if (updated.runtime?.daemon) {
+        setRuntime((prev) =>
+          prev ? { ...prev, daemon: updated.runtime.daemon } : prev,
+        )
+      }
+      const primaryModel = updated.roles?.developer?.model
+      setBanner({
+        kind: 'info',
+        message: `Switched active profile to ${updated.active_profile}${
+          primaryModel ? ` (${primaryModel})` : ''
+        }`,
+      })
+    } catch (err) {
+      setSelectedProfile(previous)
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : `Failed to switch profile to ${profile}`,
+      })
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -439,7 +487,7 @@ export function App() {
         runtime={runtime}
         connected={connected}
         selectedProfile={selectedProfile}
-        onProfileChange={setSelectedProfile}
+        onProfileChange={handleProfileChange}
         onOpenRepoModal={() => {
           void api.listRepos().then(setReposData).catch(() => {})
           setRepoModalOpen(true)
