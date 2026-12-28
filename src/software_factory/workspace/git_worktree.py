@@ -207,7 +207,8 @@ class GitWorktreeRunner:
         cmd_env = {
             k: v
             for k, v in os.environ.items()
-            if k not in {"DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
+            if k
+            not in {"LOCAL_AI_API_KEY", "LLM_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
         }
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:
@@ -269,6 +270,20 @@ class GitWorktreeRunner:
                 chunks.append(f"--- /dev/null\n+++ b/{rel_path}\n{content}")
 
         return "\n\n".join(chunks)
+
+    def get_changed_files(self, handle: WorkspaceHandle) -> list[str]:
+        """Return sorted list of files added or modified vs base branch and working tree."""
+        changed: set[str] = set()
+        for git_args in (
+            ["diff", "--name-only", f"origin/{handle.base_branch}...HEAD"],
+            ["diff", "--name-only", "HEAD"],
+            ["ls-files", "--others", "--exclude-standard"],
+        ):
+            proc = self._run_git(git_args, cwd=handle.worktree_path, check=False)
+            for line in proc.stdout.splitlines():
+                if line.strip():
+                    changed.add(line.strip())
+        return sorted(changed)
 
     def get_status(self, handle: WorkspaceHandle) -> str:
         proc = self._run_git(["status", "--short"], cwd=handle.worktree_path, check=False)

@@ -6,28 +6,35 @@ from pathlib import Path
 
 import pytest
 
-from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.config import (
+    FactoryConfig,
+    TargetRepoConfig,
+    load_repo_agent_instructions,
+)
 from software_factory.models import RoleName
 
 
-def test_example_config_loads_deepseek_and_mac_mini_profiles() -> None:
+def test_example_config_loads_local_and_split_profiles() -> None:
     example_path = Path(__file__).resolve().parents[1] / "factory.example.yml"
     cfg = FactoryConfig.from_yaml(example_path)
 
-    assert cfg.active_profile == "deepseek"
-    assert cfg.role_config(RoleName.PRODUCT_OWNER).model == "deepseek/deepseek-reasoner"
-    assert cfg.role_config(RoleName.ARCHITECT).model == "deepseek/deepseek-reasoner"
-    assert cfg.role_config(RoleName.CODE_REVIEWER).model == "deepseek/deepseek-reasoner"
-    assert cfg.role_config(RoleName.INTERNAL_UAT).model == "deepseek/deepseek-reasoner"
-    assert cfg.role_config(RoleName.DEVELOPER).model == "deepseek/deepseek-chat"
-    assert cfg.role_config(RoleName.QA_TESTER).model == "deepseek/deepseek-chat"
-
-    cfg.active_profile = "local-mac-mini"
+    assert cfg.active_profile == "local"
     dev_cfg = cfg.role_config(RoleName.DEVELOPER)
     arch_cfg = cfg.role_config(RoleName.ARCHITECT)
-    assert dev_cfg.model == "openai/qwen2.5-coder:32b"
-    assert dev_cfg.api_base == "http://mac-mini.local:11434/v1"
+    assert dev_cfg.model == "openai/local-model"
+    assert dev_cfg.api_base == "http://localhost:11434/v1"
     assert arch_cfg.model == dev_cfg.model
+    assert dev_cfg.max_tool_steps == 25
+
+    cfg.active_profile = "local-split"
+    assert cfg.role_config(RoleName.PRODUCT_OWNER).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.ARCHITECT).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.CODE_REVIEWER).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.SECURITY_REVIEWER).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.UX_UI_REVIEWER).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.INTERNAL_UAT).model == "openai/local-reasoner"
+    assert cfg.role_config(RoleName.DEVELOPER).model == "openai/local-coder"
+    assert cfg.role_config(RoleName.QA_TESTER).model == "openai/local-coder"
 
 
 def test_invalid_profile_raises() -> None:
@@ -36,12 +43,15 @@ def test_invalid_profile_raises() -> None:
         cfg.get_active_profile()
 
 
-def test_target_repo_config_loads_factory_yml(tmp_path: Path) -> None:
+def test_target_repo_config_loads_factory_yml_and_protected_paths(tmp_path: Path) -> None:
     (tmp_path / ".factory.yml").write_text(
         "stack: python\n"
         "commands:\n"
         "  lint: 'ruff check .'\n"
         "  test: 'pytest -q'\n"
+        "protected_paths:\n"
+        "  - 'scripts/deploy.sh'\n"
+        "  - '**/billing/**'\n"
         "timeouts:\n"
         "  command_seconds: 45\n",
         encoding="utf-8",
@@ -50,10 +60,21 @@ def test_target_repo_config_loads_factory_yml(tmp_path: Path) -> None:
     assert target.stack == "python"
     assert target.source == ".factory.yml"
     assert target.timeouts.command_seconds == 45
+    assert target.protected_paths == ["scripts/deploy.sh", "**/billing/**"]
     assert target.commands.ordered_verification_steps() == [
         ("lint", "ruff check ."),
         ("test", "pytest -q"),
     ]
+
+
+def test_load_repo_agent_instructions_prefers_agents_md_then_claude_md(tmp_path: Path) -> None:
+    assert load_repo_agent_instructions(tmp_path) == ("", "")
+
+    (tmp_path / "CLAUDE.md").write_text("Use strict typing.", encoding="utf-8")
+    assert load_repo_agent_instructions(tmp_path) == ("CLAUDE.md", "Use strict typing.")
+
+    (tmp_path / "AGENTS.md").write_text("Prefer pytest fixtures.", encoding="utf-8")
+    assert load_repo_agent_instructions(tmp_path) == ("AGENTS.md", "Prefer pytest fixtures.")
 
 
 def test_target_repo_auto_detects_python_node_rust_go(tmp_path: Path) -> None:

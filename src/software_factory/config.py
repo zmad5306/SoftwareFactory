@@ -13,18 +13,18 @@ from software_factory.models import RoleName
 
 
 class RoleModelConfig(BaseModel):
-    """Per-role LiteLLM model settings (OpenAI-compatible across DeepSeek and local hosts)."""
+    """Per-role LiteLLM model settings for a local AI server (or any OpenAI-compatible host)."""
 
-    model: str = "deepseek/deepseek-chat"
-    api_base: str | None = None
-    api_key_env: str | None = None
+    model: str = "openai/local-model"
+    api_base: str | None = "http://localhost:11434/v1"
+    api_key_env: str | None = "LOCAL_AI_API_KEY"
     temperature: float | None = 0.1
     max_tokens: int = 4096
     max_tool_steps: int = 12
 
 
 class ModelProfile(BaseModel):
-    """A named model profile (e.g., `deepseek` or `local-mac-mini`)."""
+    """A named model profile (e.g., `local` or `local-split`)."""
 
     default: RoleModelConfig = Field(default_factory=RoleModelConfig)
     roles: dict[RoleName, dict[str, Any]] = Field(default_factory=dict)
@@ -48,64 +48,81 @@ class GuardrailsConfig(BaseModel):
 
 def _default_profiles() -> dict[str, ModelProfile]:
     return {
-        "deepseek": ModelProfile(
+        "local": ModelProfile(
             default=RoleModelConfig(
-                model="deepseek/deepseek-chat",
+                model="openai/local-model",
+                api_base="http://localhost:11434/v1",
+                api_key_env="LOCAL_AI_API_KEY",
+                temperature=0.1,
+                max_tokens=4096,
+                max_tool_steps=12,
+            ),
+            roles={
+                RoleName.PRODUCT_OWNER: {"max_tool_steps": 10},
+                RoleName.ARCHITECT: {"max_tokens": 6144, "max_tool_steps": 12},
+                RoleName.DEVELOPER: {
+                    "temperature": 0.0,
+                    "max_tokens": 8192,
+                    "max_tool_steps": 25,
+                },
+                RoleName.CODE_REVIEWER: {"max_tool_steps": 10},
+                RoleName.SECURITY_REVIEWER: {"max_tool_steps": 10},
+                RoleName.UX_UI_REVIEWER: {"max_tool_steps": 10},
+                RoleName.QA_TESTER: {
+                    "temperature": 0.0,
+                    "max_tokens": 6144,
+                    "max_tool_steps": 15,
+                },
+                RoleName.INTERNAL_UAT: {"max_tool_steps": 10},
+            },
+        ),
+        "local-split": ModelProfile(
+            default=RoleModelConfig(
+                model="openai/local-coder",
+                api_base="http://localhost:11434/v1",
+                api_key_env="LOCAL_AI_API_KEY",
                 temperature=0.1,
                 max_tokens=4096,
                 max_tool_steps=12,
             ),
             roles={
                 RoleName.PRODUCT_OWNER: {
-                    "model": "deepseek/deepseek-reasoner",
-                    "temperature": None,
-                    "max_tokens": 4096,
+                    "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
                 RoleName.ARCHITECT: {
-                    "model": "deepseek/deepseek-reasoner",
-                    "temperature": None,
+                    "model": "openai/local-reasoner",
                     "max_tokens": 6144,
                     "max_tool_steps": 12,
                 },
                 RoleName.DEVELOPER: {
-                    "model": "deepseek/deepseek-chat",
+                    "model": "openai/local-coder",
                     "temperature": 0.0,
                     "max_tokens": 8192,
                     "max_tool_steps": 25,
                 },
                 RoleName.CODE_REVIEWER: {
-                    "model": "deepseek/deepseek-reasoner",
-                    "temperature": None,
-                    "max_tokens": 4096,
+                    "model": "openai/local-reasoner",
+                    "max_tool_steps": 10,
+                },
+                RoleName.SECURITY_REVIEWER: {
+                    "model": "openai/local-reasoner",
+                    "max_tool_steps": 10,
+                },
+                RoleName.UX_UI_REVIEWER: {
+                    "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
                 RoleName.QA_TESTER: {
-                    "model": "deepseek/deepseek-chat",
+                    "model": "openai/local-coder",
                     "temperature": 0.0,
                     "max_tokens": 6144,
                     "max_tool_steps": 15,
                 },
                 RoleName.INTERNAL_UAT: {
-                    "model": "deepseek/deepseek-reasoner",
-                    "temperature": None,
-                    "max_tokens": 4096,
+                    "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
-            },
-        ),
-        "local-mac-mini": ModelProfile(
-            default=RoleModelConfig(
-                model="openai/qwen2.5-coder:32b",
-                api_base="http://mac-mini.local:11434/v1",
-                api_key_env="LOCAL_LLM_API_KEY",
-                temperature=0.1,
-                max_tokens=4096,
-                max_tool_steps=12,
-            ),
-            roles={
-                RoleName.DEVELOPER: {"max_tool_steps": 25},
-                RoleName.QA_TESTER: {"max_tool_steps": 15},
             },
         ),
     }
@@ -118,7 +135,7 @@ class FactoryConfig(BaseModel):
     default_branch: str = "main"
     state_dir: Path = Path(".factory-state")
     poll_interval_seconds: int = 45
-    active_profile: str = "deepseek"
+    active_profile: str = "local"
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     target_repo_config_override: Path | None = None
@@ -179,6 +196,20 @@ class TargetRepoCommands(BaseModel):
         return [(name, cmd.strip()) for name, cmd in steps if cmd and cmd.strip()]
 
 
+def _default_protected_paths() -> list[str]:
+    return [
+        ".github/workflows/**",
+        "**/auth/**",
+        "**/security/**",
+        "**/migrations/**",
+        "**/billing/**",
+        "**/payments/**",
+        "**/deploy/**",
+        "Dockerfile*",
+        "docker-compose*.yml",
+    ]
+
+
 class TargetRepoTimeouts(BaseModel):
     command_seconds: int = 120
 
@@ -189,6 +220,7 @@ class TargetRepoConfig(BaseModel):
     stack: str = "generic"
     commands: TargetRepoCommands = Field(default_factory=TargetRepoCommands)
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
+    protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     source: str = "auto-detected"
 
     @classmethod
@@ -275,3 +307,16 @@ class TargetRepoConfig(BaseModel):
             )
 
         return cls(stack="generic", commands=TargetRepoCommands(), source="auto-detected:generic")
+
+
+def load_repo_agent_instructions(repo_path: Path, max_chars: int = 6000) -> tuple[str, str]:
+    """Load target repository AGENTS.md (or CLAUDE.md fallback) if present."""
+    for filename in ("AGENTS.md", "CLAUDE.md"):
+        candidate = repo_path / filename
+        if candidate.is_file():
+            content = candidate.read_text(encoding="utf-8", errors="replace").strip()
+            if content:
+                if len(content) > max_chars:
+                    content = content[:max_chars] + "\n... [truncated]"
+                return filename, content
+    return "", ""

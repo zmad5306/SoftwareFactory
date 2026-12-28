@@ -1,6 +1,6 @@
-# Neon Prompt Template — Upstream Planner & GitHub Issue Generator
+# Upstream Prompt Template — Planner & GitHub Issue Generator
 
-Use this prompt with your frontier cloud model (e.g., Neon) to decompose a feature or project into architecture documentation and factory-ready GitHub Issues for `SoftwareFactory`.
+Use this prompt with your chosen frontier cloud model to decompose a feature or project into architecture documentation and factory-ready GitHub Issues for `SoftwareFactory`.
 
 ---
 

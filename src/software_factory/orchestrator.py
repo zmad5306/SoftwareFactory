@@ -9,7 +9,11 @@ from collections.abc import Callable
 from datetime import UTC, datetime
 
 from software_factory.audit import AuditStore
-from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.config import (
+    FactoryConfig,
+    TargetRepoConfig,
+    load_repo_agent_instructions,
+)
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
 from software_factory.graph import PipelineContext, execute_issue_pipeline
 from software_factory.issue_parser import branch_name_for_issue, parse_issue_metadata
@@ -90,6 +94,9 @@ class FactoryOrchestrator:
                 handle.worktree_path,
                 override_path=self.config.target_repo_config_override,
             )
+            instructions_source, instructions_text = load_repo_agent_instructions(
+                handle.worktree_path
+            )
             budget = CostBudgetTracker(self.config.guardrails)
             ctx = PipelineContext(
                 config=self.config,
@@ -103,6 +110,8 @@ class FactoryOrchestrator:
                 issue=issue,
                 metadata=metadata,
                 existing_pr=existing_pr,
+                repo_instructions_source=instructions_source,
+                repo_instructions=instructions_text,
             )
             return execute_issue_pipeline(ctx, run_id=run_id)
         finally:

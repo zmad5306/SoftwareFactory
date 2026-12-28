@@ -3,14 +3,14 @@
 
 Runs without external API keys or GitHub network calls by using:
 - A real disposable bare git origin repo + real `GitWorktreeRunner` + real `pytest` execution
-- `InMemoryGitHubControlPlane` simulating Issues, Labels, PRs, and out-of-band Neon feedback
+- `InMemoryGitHubControlPlane` simulating Issues, Labels, PRs, and out-of-band review feedback
 - A deterministic scripted agent backend exercising all 6 LangGraph roles + SQLite checkpoints
 
 Scenarios verified in one run:
 1. Priority ordering (`priority:P1` picked before `priority:P2`) & dependency blocking (`#3` waits on `#1`).
 2. Out-of-order detection (Architect blocks `#2` for missing prerequisite -> factory moves on).
 3. Happy-path 6-role run for `#1` (with real `pytest` verification) -> PR #100 (`status:ready-for-uat`).
-4. Conflicting commit lands on `main`, Neon comments + sets `status:changes-requested` on `#1`.
+4. Conflicting commit lands on `main`, out-of-band reviewer comments + sets `status:changes-requested` on `#1`.
 5. Preemption + autonomous merge conflict resolution + rework re-entering at Architect -> PR #100 updated.
 """
 
@@ -295,7 +295,7 @@ def run_sandbox() -> None:
             r2 is not None and r2.issue_number == 1 and r2.final_status == StatusLabel.READY_FOR_UAT
         )
 
-        # Conflicting change lands on main; Neon requests changes on PR #100.
+        # Conflicting change lands on main; upstream reviewer requests changes on PR #100.
         (seed / "calculator.py").write_text(
             "def add(a: int, b: int) -> int:\n    return a + b\n\n\ndef subtract(a: int, b: int) -> int:\n    return a - b\n",
             encoding="utf-8",
@@ -309,7 +309,7 @@ def run_sandbox() -> None:
         _git(["push", "origin", "main"], cwd=seed)
 
         github.add_pr_comment(
-            100, "Add docstring to multiply and test negative numbers.", author="neon"
+            100, "Add docstring to multiply and test negative numbers.", author="upstream-reviewer"
         )
         github.set_status_label(1, StatusLabel.CHANGES_REQUESTED)
 
