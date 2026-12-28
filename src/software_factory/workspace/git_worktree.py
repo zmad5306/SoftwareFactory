@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from software_factory.models import CommandEvidence, MergeConflictFile, MergeConflictInfo
@@ -14,6 +15,64 @@ from software_factory.safety import SafetyViolationError, validate_shell_command
 from software_factory.workspace.base import WorkspaceHandle
 
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
+
+_REDACTED_ENV_KEYS = frozenset(
+    {"LOCAL_AI_API_KEY", "LLM_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
+)
+
+
+def _standard_toolchain_dirs(home: Path | None = None) -> list[Path]:
+    """Return common user and system toolchain bin directories (Rust, Go, Python, Node, Homebrew)."""
+    user_home = home or Path.home()
+    candidates: list[Path] = [
+        user_home / ".cargo" / "bin",
+        user_home / "go" / "bin",
+        Path("/usr/local/go/bin"),
+        user_home / ".local" / "bin",
+        user_home / ".bun" / "bin",
+        user_home / ".deno" / "bin",
+        user_home / ".volta" / "bin",
+        user_home / ".pyenv" / "shims",
+        user_home / ".asdf" / "shims",
+        user_home / ".mise" / "shims",
+        Path("/opt/homebrew/bin"),
+        Path("/opt/homebrew/sbin"),
+        Path("/usr/local/bin"),
+    ]
+    nvm_node_dir = user_home / ".nvm" / "versions" / "node"
+    if nvm_node_dir.is_dir():
+        nvm_bins = sorted(
+            (p / "bin" for p in nvm_node_dir.iterdir() if (p / "bin").is_dir()),
+            key=lambda p: p.parent.name,
+            reverse=True,
+        )
+        if nvm_bins:
+            candidates.append(nvm_bins[0])
+    return candidates
+
+
+def build_command_env(
+    base_env: Mapping[str, str] | None = None,
+    *,
+    home: Path | None = None,
+) -> dict[str, str]:
+    """Build a sanitized command environment with standard user toolchain directories on PATH."""
+    source_env = os.environ if base_env is None else base_env
+    cmd_env = {k: v for k, v in source_env.items() if k not in _REDACTED_ENV_KEYS}
+    cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
+
+    raw_path = cmd_env.get("PATH", "")
+    existing_entries = [entry for entry in raw_path.split(os.pathsep) if entry]
+    seen_entries = set(existing_entries)
+    for candidate in _standard_toolchain_dirs(home=home):
+        candidate_str = str(candidate)
+        if candidate_str not in seen_entries and candidate.is_dir():
+            existing_entries.append(candidate_str)
+            seen_entries.add(candidate_str)
+
+    if existing_entries:
+        cmd_env["PATH"] = os.pathsep.join(existing_entries)
+    return cmd_env
 
 
 class GitWorktreeRunner:
@@ -204,13 +263,7 @@ class GitWorktreeRunner:
     ) -> CommandEvidence:
         validate_shell_command(command, handle.worktree_path)
         started = time.monotonic()
-        cmd_env = {
-            k: v
-            for k, v in os.environ.items()
-            if k
-            not in {"LOCAL_AI_API_KEY", "LLM_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
-        }
-        cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
+        cmd_env = build_command_env()
         try:
             bash_path = shutil.which("bash")
             if bash_path:

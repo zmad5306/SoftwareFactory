@@ -6,15 +6,19 @@ from pathlib import Path
 
 import pytest
 
-from software_factory.config import GuardrailsConfig
-from software_factory.models import TokenUsage
+from software_factory.config import GuardrailsConfig, TargetRepoCommands
+from software_factory.models import CommandEvidence, TokenUsage
 from software_factory.safety import (
     BudgetExceededError,
     CostBudgetTracker,
     SafetyViolationError,
+    check_toolchain_preflight,
+    extract_leading_executables,
+    is_missing_command_evidence,
     resolve_safe_path,
     validate_shell_command,
 )
+from software_factory.workspace.git_worktree import build_command_env
 
 
 def test_resolve_safe_path_allows_internal_and_blocks_escape(tmp_path: Path) -> None:
@@ -83,3 +87,65 @@ def test_cost_budget_tracker_does_not_penalize_kv_cached_tokens() -> None:
     # Pushing net uncached + completion tokens over 1000 trips the cap cleanly.
     with pytest.raises(BudgetExceededError, match="Token cap"):
         tracker.record(TokenUsage(prompt_tokens=5600, cached_tokens=5000, completion_tokens=100))
+
+
+def test_extract_leading_executables_and_toolchain_preflight() -> None:
+    assert extract_leading_executables(
+        "cargo fmt --all -- --check && cargo clippy --all-targets"
+    ) == ["cargo"]
+    assert extract_leading_executables(
+        "RUST_BACKTRACE=1 cargo test && ./scripts/local.sh || true"
+    ) == ["cargo"]
+    assert extract_leading_executables('echo "hello && fake_bin"') == []
+    assert extract_leading_executables("cd crates/core && env pytest -q") == ["pytest"]
+
+    missing = check_toolchain_preflight(
+        TargetRepoCommands(
+            lint="nonexistent_tool_alpha check",
+            test="python3 -V",
+        )
+    )
+    assert len(missing) == 1
+    assert "nonexistent_tool_alpha" in missing[0]
+
+    # When install is configured, preflight checks only the installer binary.
+    missing_with_install = check_toolchain_preflight(
+        TargetRepoCommands(
+            install="python3 -V",
+            test="nonexistent_post_install_tool",
+        )
+    )
+    assert missing_with_install == []
+
+    assert is_missing_command_evidence(
+        CommandEvidence(name="test", command="cargo test", exit_code=127)
+    )
+    assert not is_missing_command_evidence(
+        CommandEvidence(name="test", command="cargo test", exit_code=1)
+    )
+
+
+def test_build_command_env_enriches_toolchain_path_and_redacts_secrets(tmp_path: Path) -> None:
+    fake_home = tmp_path / "home"
+    cargo_bin = fake_home / ".cargo" / "bin"
+    go_bin = fake_home / "go" / "bin"
+    cargo_bin.mkdir(parents=True)
+    go_bin.mkdir(parents=True)
+
+    env = build_command_env(
+        base_env={
+            "PATH": "/custom/bin:/usr/bin",
+            "GITHUB_TOKEN": "ghp_secret",
+            "LOCAL_AI_API_KEY": "sk-secret",
+            "HOME": str(fake_home),
+        },
+        home=fake_home,
+    )
+    assert "GITHUB_TOKEN" not in env
+    assert "LOCAL_AI_API_KEY" not in env
+    path_parts = env["PATH"].split(":")
+    # Existing PATH entries keep top precedence while standard toolchain dirs are appended.
+    assert path_parts[0] == "/custom/bin"
+    assert str(cargo_bin) in path_parts
+    assert str(go_bin) in path_parts
+

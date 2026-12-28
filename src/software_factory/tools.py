@@ -209,6 +209,7 @@ class WorkspaceToolbox:
         self.handle = handle
         self.allowed_tools = set(allowed_tools)
         self.command_timeout_seconds = command_timeout_seconds
+        self.mutation_count = 0
 
     def schemas(self) -> list[dict[str, Any]]:
         return [TOOL_SCHEMAS[name] for name in sorted(self.allowed_tools) if name in TOOL_SCHEMAS]
@@ -230,7 +231,12 @@ class WorkspaceToolbox:
 
         try:
             handler = getattr(self, f"_tool_{tool_name}")
-            return str(handler(**args))
+            result = str(handler(**args))
+            if tool_name in {"edit_file", "write_file", "run_command"} and not result.startswith(
+                ("ERROR:", "SAFETY_ERROR:")
+            ):
+                self.mutation_count += 1
+            return result
         except SafetyViolationError as exc:
             return f"SAFETY_ERROR: {exc}"
         except TypeError as exc:

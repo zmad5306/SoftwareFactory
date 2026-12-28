@@ -30,9 +30,97 @@ from software_factory.models import (
     TokenUsage,
 )
 from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
-from software_factory.safety import CostBudgetTracker
+from software_factory.safety import (
+    CostBudgetTracker,
+    EnvironmentToolchainError,
+    check_toolchain_preflight,
+    is_missing_command_evidence,
+)
 from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+from software_factory.workspace.git_worktree import build_command_env
+
+
+def format_verification_failures(
+    header: str,
+    summary: str,
+    failures: list[str],
+    evidence: list[CommandEvidence],
+) -> str:
+    """Format deterministic verification failure details concisely for rework or in-loop repair."""
+    fail_lines = [f"- {msg}" for msg in failures]
+    cmd_details = [
+        f"Command `{ev.name}` failed (exit {ev.exit_code}):\n{ev.stdout[-800:]}\n{ev.stderr[-800:]}"
+        for ev in evidence
+        if not ev.passed
+    ]
+    return (
+        f"[{header}]\n{summary}\n"
+        + "\n".join(fail_lines)
+        + ("\n\n" + "\n\n".join(cmd_details) if cmd_details else "")
+    )
+
+
+def _run_deterministic_checks(
+    *,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    timeout: int,
+    role: RoleName,
+    event_prefix: str,
+    on_event: ProgressCallback | None = None,
+) -> tuple[list[CommandEvidence], list[str], list[str], bool]:
+    """Run configured/auto-detected verification commands and check unresolved conflicts."""
+    deterministic_steps: list[tuple[str, str]] = []
+    if target_config.commands.install.strip():
+        deterministic_steps.append(("install", target_config.commands.install.strip()))
+    deterministic_steps.extend(target_config.commands.ordered_verification_steps())
+
+    evidence: list[CommandEvidence] = []
+    total_cmds = len(deterministic_steps)
+    for idx, (step_name, cmd) in enumerate(deterministic_steps, start=1):
+        _emit_progress(
+            on_event,
+            f"{event_prefix}_started",
+            role=role.value,
+            name=step_name,
+            command=cmd,
+            index=idx,
+            total=total_cmds,
+        )
+        ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        evidence.append(ev)
+        _emit_progress(
+            on_event,
+            f"{event_prefix}_completed",
+            role=role.value,
+            name=ev.name,
+            command=ev.command,
+            index=idx,
+            total=total_cmds,
+            exit_code=ev.exit_code,
+            passed=ev.passed,
+            duration_seconds=ev.duration_seconds,
+        )
+        if is_missing_command_evidence(ev):
+            detail = (ev.stderr or ev.stdout).strip()[:400]
+            raise EnvironmentToolchainError(
+                f"Environment toolchain error during `{step_name}` (`{cmd}`): "
+                f"command exited with code {ev.exit_code} ({detail or 'command not found'}). "
+                "Install the required toolchain or add its directory to PATH on the SoftwareFactory host."
+            )
+
+    unresolved = workspace.find_unresolved_conflicts(handle)
+    failed_cmds = [ev for ev in evidence if not ev.passed]
+    failures = [
+        f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
+        for ev in failed_cmds
+    ]
+    if unresolved:
+        failures.append(f"Unresolved merge conflicts remain in: {', '.join(unresolved)}")
+
+    return evidence, failures, unresolved, (not failures)
 
 
 def _format_external_feedback(
@@ -195,14 +283,28 @@ def run_developer(
     on_event: ProgressCallback | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
+    timeout = min(
+        config.guardrails.command_timeout_seconds,
+        target_config.timeouts.command_seconds,
+    )
+
+    # Preflight-check required toolchain binaries before spending Developer LLM tokens.
+    missing_tools = check_toolchain_preflight(
+        target_config.commands,
+        env_path=build_command_env().get("PATH"),
+    )
+    if missing_tools:
+        raise EnvironmentToolchainError(
+            "Environment toolchain preflight failed — required executable(s) not found on PATH: "
+            + "; ".join(missing_tools)
+            + ". Install the missing toolchain or add it to PATH on the SoftwareFactory host."
+        )
+
     toolbox = WorkspaceToolbox(
         workspace=workspace,
         handle=handle,
         allowed_tools=WRITE_EXEC_TOOLS,
-        command_timeout_seconds=min(
-            config.guardrails.command_timeout_seconds,
-            target_config.timeouts.command_seconds,
-        ),
+        command_timeout_seconds=timeout,
     )
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     user_prompt = (
@@ -214,14 +316,83 @@ def run_developer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
-        f"## Prior Gate Feedback (QA / Specialist Reviewers / UAT)\n{rework_feedback or '(first attempt)'}\n\n"
-        "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands, "
-        "and output your Developer JSON."
+        f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
+        f"{rework_feedback or '(first attempt)'}\n\n"
+        "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands "
+        "until all checks pass locally, and output your Developer JSON."
     )
     dev_model_cfg = config.role_config(role)
     if rework_cycle >= 1 and dev_model_cfg.reasoning_effort == "low":
         dev_model_cfg = dev_model_cfg.model_copy(update={"reasoning_effort": "high"})
-    return run_structured_role_loop(
+
+    active_target_config = target_config
+    latest_evidence: list[CommandEvidence] = []
+    latest_failures: list[str] = []
+    last_verified_mutation: int | None = None
+    last_verified_passed = False
+    gate_rejections = 0
+    max_gate_rejections = 3
+
+    def _run_local_verification() -> tuple[bool, str]:
+        nonlocal active_target_config, latest_evidence, latest_failures
+        nonlocal last_verified_mutation, last_verified_passed
+
+        if (
+            active_target_config.stack == "generic"
+            and config.target_repo_config_override is None
+        ):
+            refreshed = TargetRepoConfig.load_or_detect(handle.worktree_path)
+            if refreshed.stack != "generic":
+                active_target_config = refreshed
+
+        evidence, failures, _unresolved, passed = _run_deterministic_checks(
+            workspace=workspace,
+            handle=handle,
+            target_config=active_target_config,
+            timeout=timeout,
+            role=role,
+            event_prefix="dev_command",
+            on_event=on_event,
+        )
+        latest_evidence = evidence
+        latest_failures = failures
+        last_verified_mutation = toolbox.mutation_count
+        last_verified_passed = passed
+        if passed:
+            return True, ""
+        failure_msg = format_verification_failures(
+            header="Developer Local Verification Failed",
+            summary=(
+                "Your local verification checks failed. Fix every failure below using your "
+                "tools and verify they pass before finishing — do not hand broken code to QA."
+            ),
+            failures=failures,
+            evidence=evidence,
+        )
+        return False, failure_msg
+
+    def _completion_gate() -> str | None:
+        nonlocal gate_rejections
+        # If no edits/commands ran since the previous check, don't spin re-running identical failures.
+        if last_verified_mutation is not None and last_verified_mutation == toolbox.mutation_count:
+            return None
+        if gate_rejections >= max_gate_rejections:
+            return None
+        passed, failure_msg = _run_local_verification()
+        if passed:
+            return None
+        gate_rejections += 1
+        _emit_progress(
+            on_event,
+            "dev_verification_failed",
+            role=role.value,
+            attempt=gate_rejections,
+            max_attempts=max_gate_rejections,
+            failures=list(latest_failures),
+        )
+        return failure_msg
+
+    output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
         role=role,
         model_config=dev_model_cfg,
@@ -231,7 +402,17 @@ def run_developer(
         schema_cls=DeveloperOutput,
         toolbox=toolbox,
         on_event=on_event,
+        completion_gate=_completion_gate,
     )
+
+    # Always verify the final workspace state deterministically so local_checks_passed is ground truth.
+    if last_verified_mutation is None or last_verified_mutation != toolbox.mutation_count:
+        _run_local_verification()
+
+    output.local_checks_passed = last_verified_passed
+    output.command_evidence = latest_evidence
+    output.failures = latest_failures
+    return output, transcript, usage
 
 
 def run_qa_tester(
@@ -253,49 +434,18 @@ def run_qa_tester(
     )
 
     # 1. Deterministically run configured / auto-detected verification commands BEFORE any LLM call.
-    deterministic_steps: list[tuple[str, str]] = []
-    if target_config.commands.install.strip():
-        deterministic_steps.append(("install", target_config.commands.install.strip()))
-    deterministic_steps.extend(target_config.commands.ordered_verification_steps())
-
-    deterministic_evidence: list[CommandEvidence] = []
-    total_cmds = len(deterministic_steps)
-    for idx, (step_name, cmd) in enumerate(deterministic_steps, start=1):
-        _emit_progress(
-            on_event,
-            "qa_command_started",
-            role=role.value,
-            name=step_name,
-            command=cmd,
-            index=idx,
-            total=total_cmds,
-        )
-        ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
-        deterministic_evidence.append(ev)
-        _emit_progress(
-            on_event,
-            "qa_command_completed",
-            role=role.value,
-            name=ev.name,
-            command=ev.command,
-            index=idx,
-            total=total_cmds,
-            exit_code=ev.exit_code,
-            passed=ev.passed,
-            duration_seconds=ev.duration_seconds,
-        )
-
-    unresolved = workspace.find_unresolved_conflicts(handle)
-    failed_cmds = [ev for ev in deterministic_evidence if not ev.passed]
+    deterministic_evidence, failures, _unresolved, passed = _run_deterministic_checks(
+        workspace=workspace,
+        handle=handle,
+        target_config=target_config,
+        timeout=timeout,
+        role=role,
+        event_prefix="qa_command",
+        on_event=on_event,
+    )
 
     # Short-circuit: never spend LLM reviewer or QA-agent turns on a failing build/test/conflict state!
-    if failed_cmds or unresolved:
-        failures = [
-            f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
-            for ev in failed_cmds
-        ]
-        if unresolved:
-            failures.append(f"Unresolved merge conflicts remain in: {', '.join(unresolved)}")
+    if not passed:
         output = QATestOutput(
             decision="fail",
             summary="Deterministic pre-review verification gate failed; returning to Developer.",

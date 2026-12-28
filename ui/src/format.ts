@@ -178,6 +178,7 @@ export function formatRoleName(role: string): string {
     product_owner: 'Product Owner',
     architect: 'Architect',
     developer: 'Developer',
+    developer_verification: 'Developer Local Checks',
     qa_tester: 'QA Gate / Tester',
     qa_gate: 'QA Gate',
     code_reviewer: 'Code Reviewer',

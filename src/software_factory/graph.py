@@ -31,6 +31,7 @@ from software_factory.models import (
     StatusLabel,
 )
 from software_factory.roles.runner import (
+    format_verification_failures,
     run_architect,
     run_developer,
     run_internal_uat,
@@ -39,7 +40,11 @@ from software_factory.roles.runner import (
     run_specialist_reviewer,
 )
 from software_factory.routing import plan_specialist_reviews
-from software_factory.safety import BudgetExceededError, CostBudgetTracker
+from software_factory.safety import (
+    BudgetExceededError,
+    CostBudgetTracker,
+    EnvironmentToolchainError,
+)
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 
 logger = logging.getLogger(__name__)
@@ -507,18 +512,35 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions=ctx.repo_instructions,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
+            # Re-detect target stack if repo started empty/generic and Developer scaffolded build files.
+            if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
+                refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
+                if refreshed.stack != "generic":
+                    logger.info(
+                        "Detected stack after implementation: %s (%s)",
+                        refreshed.stack,
+                        refreshed.source,
+                    )
+                    ctx.target_config = refreshed
+            dev_decision = "completed" if output.local_checks_passed else "fail"
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
                 role=RoleName.DEVELOPER,
                 model=ctx.config.role_config(RoleName.DEVELOPER).model,
                 iteration=step,
-                decision="completed",
+                decision=dev_decision,
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
                 rework_cycles=rework_cycles,
-                summary=output.summary,
+                summary=(
+                    output.summary
+                    if output.local_checks_passed
+                    else (
+                        "Developer local verification checks failed; retrying in fresh context."
+                    )
+                ),
             )
             logger.info(
                 "=== Developer done: files_changed=%d local_checks_passed=%s (tokens=%d) ===",
@@ -526,12 +548,24 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 output.local_checks_passed,
                 usage.total_tokens,
             )
-            return {
+            updates: FactoryGraphState = {
                 "step_counter": step,
                 "current_stage": "developer",
                 "developer_output": output.model_dump(),
             }
-        except BudgetExceededError as exc:
+            if not output.local_checks_passed:
+                updates["last_rejecting_gate"] = "developer_verification"
+                updates["rework_feedback"] = format_verification_failures(
+                    header="Developer Local Verification Failed",
+                    summary=(
+                        "Developer exhausted its turn without passing local verification checks; "
+                        "retrying in a fresh context before QA."
+                    ),
+                    failures=output.failures,
+                    evidence=output.command_evidence,
+                )
+            return updates
+        except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
                 "current_stage": "developer",
@@ -615,20 +649,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "qa_output": output.model_dump(),
             }
             if output.decision == "fail":
-                fail_lines = [f"- {msg}" for msg in output.failures]
-                cmd_details = [
-                    f"Command `{ev.name}` failed (exit {ev.exit_code}):\n{ev.stdout[-800:]}\n{ev.stderr[-800:]}"
-                    for ev in output.command_evidence
-                    if not ev.passed
-                ]
                 updates["last_rejecting_gate"] = "qa_tester"
-                updates["rework_feedback"] = (
-                    f"[QA Verification Gate Failed]\n{output.summary}\n"
-                    + "\n".join(fail_lines)
-                    + ("\n\n" + "\n\n".join(cmd_details) if cmd_details else "")
+                updates["rework_feedback"] = format_verification_failures(
+                    header="QA Verification Gate Failed",
+                    summary=output.summary,
+                    failures=output.failures,
+                    evidence=output.command_evidence,
                 )
             return updates
-        except BudgetExceededError as exc:
+        except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
                 "current_stage": "qa_tester",
@@ -1031,6 +1060,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_developer(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
+        dev_out = state.get("developer_output") or {}
+        if not dev_out.get("local_checks_passed", False):
+            return "rework_router"
         return "qa_tester"
 
     def route_after_qa(state: FactoryGraphState) -> str:
@@ -1072,7 +1104,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "architect", route_after_architect, ["developer", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "developer", route_after_developer, ["qa_tester", "mark_needs_human"]
+        "developer", route_after_developer, ["qa_tester", "rework_router", "mark_needs_human"]
     )
     graph.add_conditional_edges(
         "qa_tester",

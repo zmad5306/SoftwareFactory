@@ -724,3 +724,256 @@ def test_protected_paths_specialists_and_agents_md_ingestion(
     assert "`code_reviewer`" in pr.body
     assert "`security_reviewer`" in pr.body
     assert "`ux_ui_reviewer`" in pr.body
+
+
+def test_developer_self_verification_fixes_failure_in_place_without_rework_cycle(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply fixed inside developer loop",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    dev_turns = 0
+    saw_local_verification_feedback = False
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_turns, saw_local_verification_feedback
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            dev_turns += 1
+            if idx == 0:
+                # Write buggy code and a test that catches it.
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="dev_bug_1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a + b\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id="dev_bug_2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                ),
+                            },
+                        ),
+                    ]
+                )
+            if idx == 1:
+                # Developer prematurely tries to finish without running tests!
+                return json_response(
+                    {
+                        "summary": "Implemented multiply",
+                        "files_changed": ["calculator.py", "test_calculator.py"],
+                        "local_checks_passed": True,
+                    }
+                )
+            if idx == 2:
+                # Must receive [Developer Local Verification Failed] in-context and fix it!
+                saw_local_verification_feedback = any(
+                    "[Developer Local Verification Failed]" in str(m.get("content", ""))
+                    for m in messages
+                )
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="dev_fix_1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Fixed multiply after local verification caught bug.",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        return _ok_uat()
+
+    captured: list[dict[str, Any]] = []
+    gw = ScriptedGateway(handler)
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=gw, on_event=captured.append
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    # Fixed inside Developer's own loop -> ZERO formal rework cycles!
+    assert summary.rework_cycles == 0
+    assert saw_local_verification_feedback is True
+    assert dev_turns == 4
+    # QA only ran once and received already-passing code.
+    assert sum(1 for r, _ in gw.calls if r == RoleName.QA_TESTER) == 1
+    assert any(e["type"] == "dev_command_completed" for e in captured)
+    assert any(e["type"] == "dev_verification_failed" for e in captured)
+
+
+def test_developer_local_verification_failure_reworks_without_entering_qa(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Developer fails local check on attempt 0",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    dev_sessions = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_sessions
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            # New Developer session starts when there are only system + user messages.
+            if len(messages) == 2:
+                dev_sessions += 1
+                buggy = dev_sessions == 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"w_{dev_sessions}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    f"    return {'a + b' if buggy else 'a * b'}\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id=f"t_{dev_sessions}",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_multiply() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                ),
+                            },
+                        ),
+                    ]
+                )
+            # In session 1, stubbornly return JSON without editing to trigger Option A rework.
+            return json_response(
+                {
+                    "summary": "Done",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        return _ok_uat()
+
+    captured: list[dict[str, Any]] = []
+    gw = ScriptedGateway(handler)
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=gw, on_event=captured.append
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    assert summary.rework_cycles == 1
+    assert dev_sessions == 2
+
+    # Option A: rework triggered by developer_verification, NEVER entering QA on broken code!
+    rework_events = [e for e in captured if e["type"] == "rework_triggered"]
+    assert len(rework_events) == 1
+    assert rework_events[0]["rejecting_gate"] == "developer_verification"
+    qa_started_events = [
+        e for e in captured if e["type"] == "stage_started" and e.get("stage") == "qa_gate"
+    ]
+    assert len(qa_started_events) == 1
+
+
+def test_missing_toolchain_escalates_immediately_without_rework_cycles(
+    factory_config: FactoryConfig,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    _, seed = disposable_repo
+    push_main_commit(
+        seed,
+        {
+            ".factory.yml": (
+                "stack: rust\n"
+                "commands:\n"
+                '  lint: "nonexistent_cargo_bin_xyz fmt --all -- --check"\n'
+                '  test: "nonexistent_cargo_bin_xyz test"\n'
+            ),
+        },
+        message="chore: require missing toolchain binary",
+    )
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Task on host missing cargo",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        raise AssertionError(
+            f"Should escalate before calling {role} when required toolchain is missing"
+        )
+
+    gw = ScriptedGateway(handler)
+    orchestrator = FactoryOrchestrator(factory_config, github=github, gateway=gw)
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert summary.rework_cycles == 0
+    assert "nonexistent_cargo_bin_xyz" in summary.reason
+    assert github.get_issue(1).has_label(StatusLabel.NEEDS_HUMAN.value)
+    assert not any(r == RoleName.DEVELOPER for r, _ in gw.calls)
+    assert not any(r == RoleName.QA_TESTER for r, _ in gw.calls)
+

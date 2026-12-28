@@ -247,6 +247,7 @@ class FactoryRuntimeManager:
             "stage_started_at": ts,
             "action_started_at": ts,
             "last_activity_at": ts,
+            "dev_commands": [],
             "qa_commands": [],
             "review_routing": None,
             "activities": [],
@@ -312,7 +313,10 @@ class FactoryRuntimeManager:
                 self._active_run["stage_started_at"] = ts
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
-                if stage in {"qa_gate", "qa_tester"}:
+                if stage == "developer":
+                    self._active_run["dev_commands"] = []
+                    self._active_run["qa_commands"] = []
+                elif stage in {"qa_gate", "qa_tester"}:
                     self._active_run["qa_commands"] = []
                 if "rework_cycles" in event:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
@@ -434,6 +438,86 @@ class FactoryRuntimeManager:
                         "role": str(event.get("role") or ""),
                         "label": f"JSON parse repair {attempt}/{max_attempts}",
                         "detail": str(event.get("error") or ""),
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "dev_command_started" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total") or 1)
+                if idx == 1:
+                    self._active_run["dev_commands"] = []
+                self._active_run["current_phase"] = "dev_command"
+                self._active_run["current_action"] = f"Local check {idx}/{total}: {name} (`{cmd}`)"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._active_run["dev_commands"].append(
+                    {
+                        "name": name,
+                        "command": cmd,
+                        "status": "running",
+                        "exit_code": None,
+                        "duration_seconds": None,
+                    }
+                )
+
+            elif ev_type == "dev_command_completed" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                passed = bool(event.get("passed", False))
+                exit_code = int(event.get("exit_code") or 0)
+                duration = float(event.get("duration_seconds") or 0.0)
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                updated = False
+                for dcmd in reversed(self._active_run["dev_commands"]):
+                    if dcmd["name"] == name and dcmd["status"] == "running":
+                        dcmd["status"] = "passed" if passed else "failed"
+                        dcmd["exit_code"] = exit_code
+                        dcmd["duration_seconds"] = duration
+                        updated = True
+                        break
+                if not updated:
+                    self._active_run["dev_commands"].append(
+                        {
+                            "name": name,
+                            "command": cmd,
+                            "status": "passed" if passed else "failed",
+                            "exit_code": exit_code,
+                            "duration_seconds": duration,
+                        }
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "check",
+                        "role": "developer",
+                        "label": f"Local `{name}` ({cmd})",
+                        "detail": f"exit {exit_code}",
+                        "status": "ok" if passed else "error",
+                        "elapsed_seconds": duration,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "dev_verification_failed" and self._active_run is not None:
+                attempt = int(event.get("attempt") or 1)
+                max_attempts = int(event.get("max_attempts") or 3)
+                failures = list(event.get("failures") or [])
+                self._active_run["current_phase"] = "dev_fixing"
+                self._active_run["current_action"] = (
+                    f"Local checks failed ({attempt}/{max_attempts}) — Developer fixing in-place..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "check",
+                        "role": "developer",
+                        "label": f"Local verification failed ({attempt}/{max_attempts})",
+                        "detail": "; ".join(str(f) for f in failures[:2]),
                         "status": "warn",
                         "timestamp": ts,
                     }
@@ -579,6 +663,7 @@ class FactoryRuntimeManager:
             if self._active_run is not None:
                 active_snapshot = {
                     **self._active_run,
+                    "dev_commands": list(self._active_run["dev_commands"]),
                     "qa_commands": list(self._active_run["qa_commands"]),
                     "activities": list(self._active_run["activities"]),
                     "stages": list(self._active_run["stages"]),

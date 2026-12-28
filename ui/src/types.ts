@@ -147,7 +147,7 @@ export interface ReviewRoutingLive {
 }
 
 export interface LiveActivityItem {
-  kind: 'prep' | 'llm' | 'tool' | 'qa' | 'routing' | 'repair' | 'stage' | 'rework'
+  kind: 'prep' | 'llm' | 'tool' | 'check' | 'qa' | 'routing' | 'repair' | 'stage' | 'rework'
   role: string
   label: string
   detail?: string
@@ -179,6 +179,7 @@ export interface ActiveRunState {
   stage_started_at?: string
   action_started_at?: string
   last_activity_at?: string
+  dev_commands?: QaCommandProgress[]
   qa_commands?: QaCommandProgress[]
   review_routing?: ReviewRoutingLive | null
   activities?: LiveActivityItem[]

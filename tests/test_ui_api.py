@@ -663,3 +663,86 @@ def test_repos_api_switching_persistence_and_run_scope(
     finally:
         runtime2.close()
 
+
+def test_runtime_tracks_developer_local_verification_and_clears_stale_qa_pills() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "r-dev-verify-1",
+                "issue_number": 10,
+                "issue_title": "Test developer checks",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {"type": "stage_started", "run_id": "r-dev-verify-1", "stage": "developer"}
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "dev_command_started",
+                "run_id": "r-dev-verify-1",
+                "name": "test",
+                "command": "pytest -q",
+                "index": 1,
+                "total": 1,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "dev_command_completed",
+                "run_id": "r-dev-verify-1",
+                "name": "test",
+                "command": "pytest -q",
+                "index": 1,
+                "total": 1,
+                "exit_code": 1,
+                "passed": False,
+                "duration_seconds": 0.4,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "dev_verification_failed",
+                "run_id": "r-dev-verify-1",
+                "attempt": 1,
+                "max_attempts": 3,
+                "failures": ["Command `test` (`pytest -q`) exited with code 1"],
+            }
+        )
+
+        active = runtime.get_runtime_state()["active_run"]
+        assert active is not None
+        assert active["current_phase"] == "dev_fixing"
+        assert len(active["dev_commands"]) == 1
+        assert active["dev_commands"][0]["status"] == "failed"
+
+        # Simulate a stale QA pill and verify starting developer clears both pill lists.
+        runtime.handle_pipeline_event(
+            {
+                "type": "qa_command_completed",
+                "run_id": "r-dev-verify-1",
+                "name": "lint",
+                "command": "cargo clippy",
+                "exit_code": 1,
+                "passed": False,
+                "duration_seconds": 0.1,
+            }
+        )
+        assert len(runtime.get_runtime_state()["active_run"]["qa_commands"]) == 1
+
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_started",
+                "run_id": "r-dev-verify-1",
+                "stage": "developer",
+                "rework_cycles": 1,
+            }
+        )
+        active2 = runtime.get_runtime_state()["active_run"]
+        assert active2["dev_commands"] == []
+        assert active2["qa_commands"] == []
+    finally:
+        runtime.close()
+
+

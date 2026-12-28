@@ -197,6 +197,21 @@ class ArchitectOutput(BaseModel):
     missing_prerequisites: list[str] = Field(default_factory=list)
 
 
+class CommandEvidence(BaseModel):
+    """Captured output of a deterministic verification command."""
+
+    name: str
+    command: str
+    exit_code: int
+    stdout: str = ""
+    stderr: str = ""
+    duration_seconds: float = 0.0
+
+    @property
+    def passed(self) -> bool:
+        return self.exit_code == 0
+
+
 class DeveloperOutput(BaseModel):
     """Structured handoff produced by the Developer role."""
 
@@ -204,6 +219,8 @@ class DeveloperOutput(BaseModel):
     files_changed: list[str] = Field(default_factory=list)
     conflicts_resolved: bool = False
     local_checks_passed: bool = False
+    command_evidence: list[CommandEvidence] = Field(default_factory=list)
+    failures: list[str] = Field(default_factory=list)
     notes: str = ""
 
 
@@ -241,21 +258,6 @@ class SpecialistReviewBundle(BaseModel):
     routing: ReviewRoutingPlan = Field(default_factory=ReviewRoutingPlan)
     reviews: dict[str, CodeReviewOutput] = Field(default_factory=dict)
     summary: str = ""
-
-
-class CommandEvidence(BaseModel):
-    """Captured output of a deterministic verification command."""
-
-    name: str
-    command: str
-    exit_code: int
-    stdout: str = ""
-    stderr: str = ""
-    duration_seconds: float = 0.0
-
-    @property
-    def passed(self) -> bool:
-        return self.exit_code == 0
 
 
 class QATestOutput(BaseModel):
