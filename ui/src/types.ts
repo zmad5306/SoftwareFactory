@@ -180,6 +180,7 @@ export interface ActiveRunState {
   max_steps?: number
   active_model?: string
   rework_cycles: number
+  dev_retry_cycles?: number
   stagnant_cycles?: number
   max_rework_cycles: number
   max_stagnant_cycles?: number
@@ -198,6 +199,8 @@ export interface ActiveRunState {
   stages: ActiveStageRecord[]
   rework_events: {
     rework_cycles: number
+    dev_retry_cycles?: number
+    is_dev_retry?: boolean
     stagnant_cycles?: number
     made_progress?: boolean
     rejecting_gate: string

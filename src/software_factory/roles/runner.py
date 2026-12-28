@@ -266,6 +266,38 @@ def run_architect(
     )
 
 
+def _format_existing_worktree_block(
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    previous_developer_output: DeveloperOutput | None,
+) -> str:
+    """Summarize already-present worktree changes so fresh-context retries fix in-place."""
+    lines = [
+        "## Existing Worktree State (DO NOT Start Over)",
+        "Your previous implementation is ALREADY on disk in this worktree. "
+        "Do NOT start over or rewrite working files from scratch — inspect only the files "
+        "relevant to the feedback below and make targeted fixes.",
+    ]
+    if previous_developer_output is not None:
+        if previous_developer_output.summary:
+            lines.append(f"- **Previous Developer Summary:** {previous_developer_output.summary}")
+        if previous_developer_output.notes:
+            lines.append(f"- **Previous Notes:** {previous_developer_output.notes[:600]}")
+
+    changed_files = workspace.get_changed_files(handle)
+    if changed_files:
+        preview = ", ".join(f"`{p}`" for p in changed_files[:40])
+        if len(changed_files) > 40:
+            preview += f" (+{len(changed_files) - 40} more)"
+        lines.append(f"- **Files Already Modified/Created in Worktree:** {preview}")
+    else:
+        status_text = workspace.get_status(handle)
+        if status_text:
+            lines.append(f"- **Git Status:**\n```\n{status_text[:1500]}\n```")
+
+    return "\n".join(lines) + "\n\n"
+
+
 def run_developer(
     gateway: LLMGateway,
     config: FactoryConfig,
@@ -282,6 +314,8 @@ def run_developer(
     repo_instructions_source: str = "",
     repo_instructions: str = "",
     on_event: ProgressCallback | None = None,
+    dev_retry_cycle: int = 0,
+    previous_developer_output: DeveloperOutput | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     timeout = min(
@@ -308,22 +342,41 @@ def run_developer(
         command_timeout_seconds=timeout,
     )
     ac_list = po_output.acceptance_criteria if po_output is not None else []
+    is_continuation = (
+        rework_cycle > 0
+        or dev_retry_cycle > 0
+        or bool(rework_feedback.strip())
+        or previous_developer_output is not None
+    )
+    existing_worktree_block = (
+        _format_existing_worktree_block(workspace, handle, previous_developer_output)
+        if is_continuation
+        else ""
+    )
+    closing_instruction = (
+        "Inspect the existing worktree changes, make targeted fixes to address every item in "
+        "the feedback above without rewriting already-working code from scratch, run verification "
+        "commands until all checks pass locally, and output your Developer JSON."
+        if is_continuation
+        else "Implement the changes, resolve any merge conflicts completely, write tests, run "
+        "verification commands until all checks pass locally, and output your Developer JSON."
+    )
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
-        f"Rework Cycle: {rework_cycle}\n"
+        f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + existing_worktree_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
         f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
         f"{rework_feedback or '(first attempt)'}\n\n"
-        "Implement the changes, resolve any merge conflicts completely, write tests, run verification commands "
-        "until all checks pass locally, and output your Developer JSON."
+        + closing_instruction
     )
     dev_model_cfg = config.role_config(role)
-    if rework_cycle >= 1 and dev_model_cfg.reasoning_effort == "low":
+    if (rework_cycle >= 1 or dev_retry_cycle >= 1) and dev_model_cfg.reasoning_effort == "low":
         dev_model_cfg = dev_model_cfg.model_copy(update={"reasoning_effort": "high"})
 
     active_target_config = target_config

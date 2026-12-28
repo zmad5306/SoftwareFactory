@@ -323,7 +323,8 @@ def test_qa_deterministic_failure_short_circuits_before_reviewers_then_passes(
 
     assert summary is not None
     assert summary.final_status == StatusLabel.READY_FOR_UAT
-    assert summary.rework_cycles == 1
+    # Developer caught and retried its own local failure before QA -> 0 formal QA rework cycles!
+    assert summary.rework_cycles == 0
     assert dev_attempts == 2
     # Code Reviewer must only run ONCE (after the build/test gate passed on attempt 2)!
     assert reviewer_calls == 1
@@ -919,13 +920,17 @@ def test_developer_local_verification_failure_reworks_without_entering_qa(
 
     assert summary is not None
     assert summary.final_status == StatusLabel.READY_FOR_UAT
-    assert summary.rework_cycles == 1
+    assert summary.rework_cycles == 0
     assert dev_sessions == 2
 
-    # Option A: rework triggered by developer_verification, NEVER entering QA on broken code!
+    # Option A: fresh-context retry triggered by developer_verification, NEVER entering QA
+    # and NEVER burning formal rework_cycles!
     rework_events = [e for e in captured if e["type"] == "rework_triggered"]
     assert len(rework_events) == 1
     assert rework_events[0]["rejecting_gate"] == "developer_verification"
+    assert rework_events[0]["is_dev_retry"] is True
+    assert rework_events[0]["dev_retry_cycles"] == 1
+    assert rework_events[0]["rework_cycles"] == 0
     qa_started_events = [
         e for e in captured if e["type"] == "stage_started" and e.get("stage") == "qa_gate"
     ]
@@ -1213,5 +1218,120 @@ def test_pipeline_allows_more_than_three_rework_cycles_when_progressing_and_stal
     assert "Pipeline stalled" in stuck_summary.reason
     # Cycle 1 reaches code_reviewer (stage advancement); cycles 2 & 3 are stagnant (max_stagnant=2).
     assert stuck_summary.rework_cycles == 3
+
+
+def test_developer_fresh_context_retries_skip_rework_cap_and_receive_worktree_state(
+    factory_config: FactoryConfig,
+) -> None:
+    # Even with a tight explicit max_rework_cycles=1, Developer's own pre-QA fresh-context retries
+    # must NOT consume formal QA/Reviewer rework_cycles, and each retry must see existing worktree
+    # files + prior Developer summary instead of starting over.
+    factory_config.guardrails.max_rework_cycles = 1
+    factory_config.guardrails.max_stagnant_cycles = 3
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Fresh-context dev retries preserve worktree context",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    impl_versions = [
+        "return 1",  # session 1 -> fails test_m1
+        "return 12 if a == 3 else 1",  # session 2 -> fails test_m2 (progress!)
+        "return 12 if a == 3 else (0 if a == 0 else 1)",  # session 3 -> fails test_m3 (progress!)
+        "return a * b",  # session 4 -> passes all!
+    ]
+    dev_sessions = 0
+    retry_prompts: list[str] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_sessions
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_sessions += 1
+                if dev_sessions > 1:
+                    retry_prompts.append(str(messages[1]["content"]))
+                body = impl_versions[dev_sessions - 1]
+                calls = [
+                    ToolCallRequest(
+                        id=f"fc_w_{dev_sessions}",
+                        name="write_file",
+                        arguments={
+                            "path": "calculator.py",
+                            "content": (
+                                "def add(a: int, b: int) -> int:\n"
+                                "    return a + b\n\n\n"
+                                "def multiply(a: int, b: int) -> int:\n"
+                                f"    {body}\n"
+                            ),
+                        },
+                    )
+                ]
+                if dev_sessions == 1:
+                    calls.append(
+                        ToolCallRequest(
+                            id="fc_test",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_m1() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n\n\n"
+                                    "def test_m2() -> None:\n"
+                                    "    assert multiply(0, 9) == 0\n\n\n"
+                                    "def test_m3() -> None:\n"
+                                    "    assert multiply(-2, 5) == -10\n"
+                                ),
+                            },
+                        )
+                    )
+                return LLMResponse(tool_calls=calls)
+            # Refuse to edit in-place on sessions 1-3 so each session triggers a fresh-context retry.
+            return json_response(
+                {
+                    "summary": f"Attempt {dev_sessions} summary on calculator.py",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        return _ok_uat()
+
+    captured: list[dict[str, Any]] = []
+    orch = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler), on_event=captured.append
+    )
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    # 3 fresh-context Developer retries occurred, yet formal rework_cycles stayed 0 (did not trip cap=1)!
+    assert dev_sessions == 4
+    assert summary.rework_cycles == 0
+
+    rework_events = [e for e in captured if e["type"] == "rework_triggered"]
+    assert len(rework_events) == 3
+    assert all(e["is_dev_retry"] is True for e in rework_events)
+    assert [e["dev_retry_cycles"] for e in rework_events] == [1, 2, 3]
+    assert all(e["rework_cycles"] == 0 for e in rework_events)
+
+    # Every fresh-context retry must receive the existing worktree state + prior Developer summary.
+    assert len(retry_prompts) == 3
+    for idx, prompt in enumerate(retry_prompts, start=1):
+        assert "## Existing Worktree State (DO NOT Start Over)" in prompt
+        assert f"Attempt {idx} summary on calculator.py" in prompt
+        assert "`calculator.py`" in prompt
+        assert "`test_calculator.py`" in prompt
+
 
 
