@@ -15,7 +15,6 @@ import { LiveMonitorView } from './components/LiveMonitorView'
 import { RunHistoryView } from './components/RunHistoryView'
 import { TopBar } from './components/TopBar'
 import type {
-  ActiveStageRecord,
   BoardPayload,
   DaemonState,
   LogEntry,
@@ -134,113 +133,17 @@ export function App() {
           return
         }
 
-        if (type === 'run_started') {
+        if (ev.active_run && typeof ev.active_run === 'object') {
           setRuntime((prev) =>
             prev
               ? {
                   ...prev,
                   worker_state: 'running',
                   last_error: null,
-                  active_run: {
-                    run_id: String(ev.run_id || ''),
-                    issue_number: Number(ev.issue_number || 0),
-                    issue_title: String(ev.issue_title || ''),
-                    branch_name: String(ev.branch_name || ''),
-                    is_rework: Boolean(ev.is_rework),
-                    profile: String(ev.profile || selectedProfile),
-                    current_stage: 'init',
-                    rework_cycles: 0,
-                    max_rework_cycles: Number(ev.max_rework_cycles || 3),
-                    max_tokens: Number(ev.max_tokens || 250000),
-                    max_cost_usd: Number(ev.max_cost_usd || 2.5),
-                    usage: {
-                      prompt_tokens: 0,
-                      cached_tokens: 0,
-                      completion_tokens: 0,
-                      estimated_cost_usd: 0,
-                    },
-                    started_at: String(ev.timestamp || new Date().toISOString()),
-                    stages: [],
-                    rework_events: [],
-                  },
+                  active_run: ev.active_run as RuntimeState['active_run'],
                 }
               : prev,
           )
-          return
-        }
-
-        if (type === 'stage_started') {
-          setRuntime((prev) => {
-            if (!prev || !prev.active_run) return prev
-            return {
-              ...prev,
-              active_run: {
-                ...prev.active_run,
-                current_stage: String(ev.stage || prev.active_run.current_stage),
-                rework_cycles:
-                  typeof ev.rework_cycles === 'number'
-                    ? ev.rework_cycles
-                    : prev.active_run.rework_cycles,
-                usage: (ev.usage as typeof prev.active_run.usage) || prev.active_run.usage,
-              },
-            }
-          })
-          return
-        }
-
-        if (type === 'stage_completed') {
-          setRuntime((prev) => {
-            if (!prev || !prev.active_run) return prev
-            const rec: ActiveStageRecord = {
-              role: String(ev.role || ''),
-              stage: String(ev.stage || ''),
-              model: String(ev.model || ''),
-              iteration: Number(ev.iteration || 0),
-              decision: String(ev.decision || ''),
-              rework_cycles: Number(ev.rework_cycles || 0),
-              usage: (ev.usage as ActiveStageRecord['usage']) || {
-                prompt_tokens: 0,
-                cached_tokens: 0,
-                completion_tokens: 0,
-                estimated_cost_usd: 0,
-              },
-              summary: String(ev.summary || ''),
-              timestamp: String(ev.timestamp || ''),
-            }
-            return {
-              ...prev,
-              active_run: {
-                ...prev.active_run,
-                stages: [...prev.active_run.stages, rec],
-                usage:
-                  (ev.total_usage as typeof prev.active_run.usage) ||
-                  prev.active_run.usage,
-              },
-            }
-          })
-          return
-        }
-
-        if (type === 'rework_triggered') {
-          setRuntime((prev) => {
-            if (!prev || !prev.active_run) return prev
-            return {
-              ...prev,
-              active_run: {
-                ...prev.active_run,
-                rework_cycles: Number(ev.rework_cycles || prev.active_run.rework_cycles),
-                rework_events: [
-                  ...prev.active_run.rework_events,
-                  {
-                    rework_cycles: Number(ev.rework_cycles || 0),
-                    rejecting_gate: String(ev.rejecting_gate || ''),
-                    feedback: String(ev.feedback || ''),
-                    timestamp: String(ev.timestamp || ''),
-                  },
-                ],
-              },
-            }
-          })
           return
         }
 

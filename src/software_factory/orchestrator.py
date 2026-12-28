@@ -86,6 +86,25 @@ class FactoryOrchestrator:
             f"{uuid.uuid4().hex[:6]}"
         )
 
+        if self.on_event is not None:
+            self.on_event(
+                {
+                    "type": "workspace_prep",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "run_id": run_id,
+                    "issue_number": issue.number,
+                    "issue_title": issue.title,
+                    "branch_name": branch_name,
+                    "is_rework": is_rework,
+                    "profile": self.config.active_profile,
+                    "max_rework_cycles": self.config.guardrails.max_rework_cycles,
+                    "max_tokens": self.config.guardrails.max_tokens_per_issue,
+                    "max_cost_usd": self.config.guardrails.max_cost_usd_per_issue,
+                    "phase": "preparing_worktree",
+                    "message": f"Preparing isolated git worktree ({branch_name})...",
+                }
+            )
+
         handle = self.workspace.prepare_issue_workspace(
             issue_number=issue.number,
             branch_name=branch_name,
@@ -101,6 +120,28 @@ class FactoryOrchestrator:
             instructions_source, instructions_text = load_repo_agent_instructions(
                 handle.worktree_path
             )
+            if self.on_event is not None:
+                self.on_event(
+                    {
+                        "type": "workspace_prep",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "run_id": run_id,
+                        "issue_number": issue.number,
+                        "issue_title": issue.title,
+                        "branch_name": branch_name,
+                        "is_rework": is_rework,
+                        "phase": "workspace_ready",
+                        "message": (
+                            f"Worktree ready (stack={target_config.stack}"
+                            + (
+                                f", instructions={instructions_source}"
+                                if instructions_source
+                                else ""
+                            )
+                            + ")"
+                        ),
+                    }
+                )
             budget = CostBudgetTracker(self.config.guardrails)
             ctx = PipelineContext(
                 config=self.config,

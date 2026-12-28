@@ -105,6 +105,29 @@ def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
         logger.debug("Ignoring pipeline event listener error for %s", event_type, exc_info=True)
 
 
+def _role_event_forwarder(
+    ctx: PipelineContext,
+    run_id: str,
+) -> Callable[[dict[str, Any]], None] | None:
+    if ctx.on_event is None:
+        return None
+    callback = ctx.on_event
+
+    def _forward(ev: dict[str, Any]) -> None:
+        try:
+            callback(
+                {
+                    "run_id": run_id,
+                    "issue_number": ctx.issue.number,
+                    **ev,
+                }
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("Ignoring forwarded role event error", exc_info=True)
+
+    return _forward
+
+
 def render_status_comment(
     run_id: str,
     stage: str,
@@ -328,6 +351,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 issue=ctx.issue,
                 metadata=ctx.metadata,
                 budget=ctx.budget,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
             _record_role_step(
                 ctx,
@@ -400,6 +424,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 budget=ctx.budget,
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
             _record_role_step(
                 ctx,
@@ -480,6 +505,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 budget=ctx.budget,
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
             _record_role_step(
                 ctx,
@@ -558,6 +584,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 issue=ctx.issue,
                 po_output=po_out,
                 budget=ctx.budget,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
             _record_role_step(
                 ctx,
@@ -630,6 +657,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             protected_paths=ctx.target_config.protected_paths,
             architect_risk_surfaces=list(arch_out.risk_surfaces),
         )
+        _emit_event(
+            ctx,
+            "review_routing",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            reviewers=[r.value for r in routing.reviewers],
+            touched_files=routing.touched_files,
+            protected_paths_hit=routing.protected_paths_hit,
+            reasons=routing.reasons,
+        )
 
         reviews: dict[str, CodeReviewOutput] = {}
         rejection_blocks: list[str] = []
@@ -662,6 +699,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     budget=ctx.budget,
                     protected_paths_hit=routing.protected_paths_hit,
                     trigger_reason=routing.reasons.get(reviewer_role.value, ""),
+                    on_event=_role_event_forwarder(ctx, state["run_id"]),
                 )
                 _record_role_step(
                     ctx,
@@ -758,6 +796,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 qa_output=qa_out,
                 existing_pr=ctx.existing_pr,
                 budget=ctx.budget,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
             _record_role_step(
                 ctx,

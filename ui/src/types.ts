@@ -132,6 +132,31 @@ export interface ActiveStageRecord {
   timestamp: string
 }
 
+export interface QaCommandProgress {
+  name: string
+  command: string
+  status: 'running' | 'passed' | 'failed'
+  exit_code: number | null
+  duration_seconds: number | null
+}
+
+export interface ReviewRoutingLive {
+  reviewers: string[]
+  protected_paths_hit: string[]
+  reasons: Record<string, string>
+}
+
+export interface LiveActivityItem {
+  kind: 'prep' | 'llm' | 'tool' | 'qa' | 'routing' | 'repair' | 'stage' | 'rework'
+  role: string
+  label: string
+  detail?: string
+  status: 'running' | 'ok' | 'warn' | 'error'
+  elapsed_seconds?: number
+  tokens?: number
+  timestamp: string
+}
+
 export interface ActiveRunState {
   run_id: string
   issue_number: number
@@ -140,12 +165,23 @@ export interface ActiveRunState {
   is_rework: boolean
   profile: string
   current_stage: string
+  current_phase?: string
+  current_action?: string
+  current_step?: number
+  max_steps?: number
+  active_model?: string
   rework_cycles: number
   max_rework_cycles: number
   max_tokens: number
   max_cost_usd: number
   usage: TokenUsage
   started_at: string
+  stage_started_at?: string
+  action_started_at?: string
+  last_activity_at?: string
+  qa_commands?: QaCommandProgress[]
+  review_routing?: ReviewRoutingLive | null
+  activities?: LiveActivityItem[]
   stages: ActiveStageRecord[]
   rework_events: {
     rework_cycles: number

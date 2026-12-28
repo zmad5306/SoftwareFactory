@@ -1,4 +1,5 @@
 import { ArrowRight, Check, Loader2, RotateCcw } from 'lucide-react'
+import { useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
   formatTokens,
@@ -12,11 +13,30 @@ interface ActiveRunStripProps {
   onOpenMonitor: () => void
 }
 
+function secondsSince(iso?: string, nowMs = Date.now()): number {
+  if (!iso) return 0
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return 0
+  return Math.max(0, Math.floor((nowMs - ts) / 1000))
+}
+
 export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps) {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+
+  useEffect(() => {
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [])
+
   const currentKey = normalizeStageKey(activeRun.current_stage)
   const completedKeys = new Set(activeRun.stages.map((s) => normalizeStageKey(s.stage || s.role)))
   const totalTokens =
     (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
+  const actionSecs = secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
+  const stepLabel =
+    activeRun.current_step && activeRun.max_steps
+      ? `Step ${activeRun.current_step}/${activeRun.max_steps}`
+      : null
 
   return (
     <div className="active-strip" role="status" aria-live="polite">
@@ -24,7 +44,23 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
         <Loader2 size={16} className="spin" />
         <span className="badge badge-cobalt mono">#{activeRun.issue_number}</span>
         <span className="active-strip-title">{activeRun.issue_title}</span>
-        {activeRun.is_rework && <span className="badge badge-amber">Rework</span>}
+        {stepLabel && <span className="badge badge-slate mono">{stepLabel}</span>}
+        {activeRun.current_action && (
+          <span
+            className="mono"
+            style={{
+              fontSize: 12,
+              color: 'var(--text-secondary)',
+              maxWidth: 340,
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+            title={activeRun.current_action}
+          >
+            {activeRun.current_action} ({actionSecs}s)
+          </span>
+        )}
         {activeRun.rework_cycles > 0 && (
           <span className="badge badge-amber mono">
             <RotateCcw size={11} />

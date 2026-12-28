@@ -1,16 +1,21 @@
 import {
+  Activity,
+  AlertTriangle,
   CheckCircle2,
+  Cpu,
   Loader2,
   Play,
   Radio,
   RotateCcw,
+  ShieldAlert,
   Square,
   Terminal,
+  Wrench,
+  XCircle,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
-  formatDuration,
   formatRoleName,
   formatStatusLabel,
   formatTimeShort,
@@ -33,6 +38,20 @@ interface LiveMonitorViewProps {
   onInspectRun: (runId: string) => void
 }
 
+function secondsSince(iso: string | undefined, nowMs: number): number {
+  if (!iso) return 0
+  const ts = Date.parse(iso)
+  if (Number.isNaN(ts)) return 0
+  return Math.max(0, Math.floor((nowMs - ts) / 1000))
+}
+
+function formatSecs(secs: number): string {
+  if (secs < 60) return `${secs}s`
+  const mins = Math.floor(secs / 60)
+  const rem = secs % 60
+  return `${mins}m ${rem}s`
+}
+
 export function LiveMonitorView({
   overview,
   board,
@@ -51,16 +70,24 @@ export function LiveMonitorView({
   const [forceRework, setForceRework] = useState(false)
   const [pollInterval, setPollInterval] = useState<number>(overview.poll_interval_seconds)
   const [autoScroll, setAutoScroll] = useState(true)
+  const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
+
+  const activeRun = runtime.active_run
+  const isBusy = runtime.worker_state === 'running'
+
+  // Live 1-second ticker while a run is active so timers & heartbeat update continuously.
+  useEffect(() => {
+    if (!activeRun && !isBusy) return
+    const id = window.setInterval(() => setNowMs(Date.now()), 1000)
+    return () => window.clearInterval(id)
+  }, [activeRun, isBusy])
 
   useEffect(() => {
     if (autoScroll && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight
     }
   }, [runtime.recent_logs.length, autoScroll])
-
-  const activeRun = runtime.active_run
-  const isBusy = runtime.worker_state === 'running'
 
   const activeTokens = activeRun
     ? (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
@@ -88,30 +115,57 @@ export function LiveMonitorView({
     }
   }
 
+  // Heartbeat & forward-progress timers
+  const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, nowMs) : 0
+  const stageSecs = activeRun
+    ? secondsSince(activeRun.stage_started_at || activeRun.started_at, nowMs)
+    : 0
+  const actionSecs = activeRun
+    ? secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
+    : 0
+  const idleSecs = activeRun
+    ? secondsSince(activeRun.last_activity_at || activeRun.started_at, nowMs)
+    : 0
+
+  const heartbeatTone = idleSecs >= 180 ? 'crimson' : idleSecs >= 75 ? 'amber' : 'emerald'
+  const heartbeatLabel =
+    idleSecs >= 180
+      ? `No response for ${formatSecs(idleSecs)}`
+      : idleSecs >= 75
+        ? `Long step · ${formatSecs(idleSecs)}`
+        : `Active · ${formatSecs(idleSecs)} ago`
+
+  const stepNum = activeRun?.current_step ?? 0
+  const maxSteps = activeRun?.max_steps ?? 0
+  const stepPct = maxSteps > 0 ? Math.min(100, Math.round((stepNum / maxSteps) * 100)) : 0
+  const recentActivities = [...(activeRun?.activities || [])].reverse()
+  const qaCommands = activeRun?.qa_commands || []
+  const routing = activeRun?.review_routing || null
+
   return (
     <section aria-label="Live Pipeline Monitor">
       <div className="page-header">
         <div>
           <h1 className="page-title">Live Pipeline Monitor</h1>
           <p className="page-subtitle">
-            Watch the 6-role LangGraph execution, Pre-Review QA short-circuits, conditional
-            specialists, and budget guardrails in real time.
+            Real-time forward progress across every role turn, tool call, QA command, and budget
+            guardrail.
           </p>
         </div>
       </div>
 
       <div className="monitor-grid">
-        {/* Left: Pipeline Stepper, Budget Gauges, Stage Feed, Live Logs */}
+        {/* Left: Pipeline Stepper, Active Sub-Progress Hero, Budget Gauges, Activity Feed, Logs */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="panel">
             <div className="panel-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                 {isBusy ? (
                   <Loader2 size={16} className="spin" color="var(--tone-cobalt-fg)" />
                 ) : (
                   <CheckCircle2 size={16} color="var(--tone-emerald-fg)" />
                 )}
-                <h2 className="panel-title">
+                <h2 className="panel-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
                   {activeRun
                     ? `Running Issue #${activeRun.issue_number}: ${activeRun.issue_title}`
                     : runtime.last_run
@@ -121,10 +175,18 @@ export function LiveMonitorView({
               </div>
 
               {activeRun ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
+                  <span
+                    className={`badge badge-${heartbeatTone} mono`}
+                    id="live-heartbeat-badge"
+                    title="Time since last model turn, tool call, or stage event"
+                  >
+                    <Activity size={11} />
+                    {heartbeatLabel}
+                  </span>
                   <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {formatDuration(activeRun.started_at)}
+                    Total {formatSecs(totalRunSecs)}
                   </span>
                 </div>
               ) : runtime.last_run ? (
@@ -170,7 +232,9 @@ export function LiveMonitorView({
                       <span className="stage-node-name">{stage.short}</span>
                       <span className="stage-node-status">
                         {isCurrent
-                          ? 'running...'
+                          ? maxSteps > 0
+                            ? `step ${stepNum}/${maxSteps}`
+                            : formatSecs(stageSecs)
                           : isSkipped
                             ? 'skipped'
                             : lastDecision
@@ -184,7 +248,128 @@ export function LiveMonitorView({
                 })}
               </div>
 
-              {/* Guardrails & Budget Gauges */}
+              {/* Active Role Forward-Progress Card */}
+              {activeRun && (
+                <div className="progress-hero" id="active-progress-card">
+                  <div className="progress-hero-top">
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                      {activeRun.current_phase === 'tool_running' ? (
+                        <Wrench size={15} color="var(--tone-cobalt-fg)" />
+                      ) : activeRun.current_phase === 'qa_command' ? (
+                        <Terminal size={15} color="var(--tone-teal-fg)" />
+                      ) : activeRun.current_phase === 'json_repair' ? (
+                        <AlertTriangle size={15} color="var(--tone-amber-fg)" />
+                      ) : (
+                        <Cpu size={15} color="var(--tone-cobalt-fg)" />
+                      )}
+                      <strong style={{ fontSize: 13.5 }}>
+                        {formatRoleName(activeRun.current_stage)}
+                      </strong>
+                      {activeRun.active_model && (
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                          {activeRun.active_model}
+                        </span>
+                      )}
+                    </div>
+
+                    <div
+                      className="mono"
+                      style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 10 }}
+                    >
+                      {maxSteps > 0 && (
+                        <span>
+                          Step {stepNum}/{maxSteps}
+                        </span>
+                      )}
+                      <span>Action: {formatSecs(actionSecs)}</span>
+                      <span>Stage: {formatSecs(stageSecs)}</span>
+                    </div>
+                  </div>
+
+                  <div className="progress-hero-action mono">
+                    <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
+                    <span>{activeRun.current_action || 'Executing pipeline stage...'}</span>
+                  </div>
+
+                  {maxSteps > 0 && (
+                    <div className="meter-track" style={{ marginTop: 8 }}>
+                      <div
+                        className="meter-fill"
+                        style={{ width: `${Math.max(4, stepPct)}%` }}
+                      />
+                    </div>
+                  )}
+
+                  {/* Live Deterministic QA Command Pills */}
+                  {qaCommands.length > 0 && (
+                    <div className="qa-pill-row">
+                      {qaCommands.map((cmd, idx) => (
+                        <span
+                          key={`${cmd.name}-${idx}`}
+                          className={`badge badge-${
+                            cmd.status === 'passed'
+                              ? 'emerald'
+                              : cmd.status === 'failed'
+                                ? 'crimson'
+                                : 'cobalt'
+                          } mono`}
+                          title={cmd.command}
+                        >
+                          {cmd.status === 'running' ? (
+                            <Loader2 size={11} className="spin" />
+                          ) : cmd.status === 'passed' ? (
+                            <CheckCircle2 size={11} />
+                          ) : (
+                            <XCircle size={11} />
+                          )}
+                          <span>{cmd.name}</span>
+                          {cmd.duration_seconds !== null && (
+                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                          )}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+
+                  {/* Live Conditional Specialist Routing Pills */}
+                  {routing && routing.reviewers.length > 0 && (
+                    <div className="qa-pill-row">
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                        Specialists:
+                      </span>
+                      {routing.reviewers.map((r) => {
+                        const completed = activeRun.stages.find((s) => s.role === r)
+                        const isActive = activeRun.current_stage === r
+                        return (
+                          <span
+                            key={r}
+                            className={`badge badge-${
+                              completed
+                                ? statusTone(completed.decision)
+                                : isActive
+                                  ? 'cobalt'
+                                  : 'slate'
+                            }`}
+                            title={routing.reasons[r] || ''}
+                          >
+                            {isActive && <Loader2 size={11} className="spin" />}
+                            {formatRoleName(r)}
+                            {completed ? ` · ${completed.decision}` : ''}
+                          </span>
+                        )
+                      })}
+                      {routing.protected_paths_hit.length > 0 && (
+                        <span className="badge badge-amber">
+                          <ShieldAlert size={11} />
+                          Protected path
+                        </span>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Guardrails & Budget Gauges (updates live after every model turn) */}
               <div className="budget-grid">
                 <div className="meter-box">
                   <div className="meter-head">
@@ -261,54 +446,59 @@ export function LiveMonitorView({
                 </div>
               )}
 
-              {/* Active Stage Event Feed */}
-              {activeRun && activeRun.stages.length > 0 && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  <div className="drawer-section-title">Completed Stages This Run</div>
-                  {activeRun.stages.map((st, idx) => (
-                    <div
-                      key={idx}
-                      style={{
-                        display: 'flex',
-                        alignItems: 'center',
-                        justifyContent: 'space-between',
-                        gap: 10,
-                        padding: '8px 10px',
-                        borderRadius: 'var(--radius-sm)',
-                        border: '1px solid var(--border-subtle)',
-                        background: 'var(--bg-subtle)',
-                      }}
-                    >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0 }}>
-                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                          #{st.iteration}
-                        </span>
-                        <strong style={{ fontSize: 13 }}>{formatRoleName(st.role)}</strong>
-                        <span className={`badge badge-${statusTone(st.decision)}`}>
-                          {st.decision}
-                        </span>
-                        {st.summary && (
-                          <span
-                            style={{
-                              fontSize: 12.5,
-                              color: 'var(--text-secondary)',
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                            }}
-                          >
-                            {st.summary}
+              {/* Live Step & Tool Activity Feed (newest first) */}
+              {recentActivities.length > 0 && (
+                <div>
+                  <div className="drawer-section-title">
+                    Live Forward-Progress Trail ({recentActivities.length})
+                  </div>
+                  <div className="activity-feed" id="live-activity-feed">
+                    {recentActivities.map((item, idx) => (
+                      <div key={idx} className="activity-row">
+                        <div className="activity-left">
+                          <span className="mono activity-time">
+                            {formatTimeShort(item.timestamp)}
                           </span>
-                        )}
+                          <span
+                            className={`badge badge-${
+                              item.status === 'error'
+                                ? 'crimson'
+                                : item.status === 'warn'
+                                  ? 'amber'
+                                  : item.kind === 'tool'
+                                    ? 'slate'
+                                    : item.kind === 'qa'
+                                      ? 'teal'
+                                      : 'emerald'
+                            }`}
+                          >
+                            {item.kind === 'llm'
+                              ? 'model'
+                              : item.kind === 'tool'
+                                ? 'tool'
+                                : item.kind}
+                          </span>
+                          <span className="activity-role">{formatRoleName(item.role)}</span>
+                          <span className="mono activity-label" title={item.label}>
+                            {item.label}
+                          </span>
+                          {item.detail && (
+                            <span className="activity-detail" title={item.detail}>
+                              {item.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mono activity-right">
+                          {typeof item.tokens === 'number' && item.tokens > 0 && (
+                            <span>+{formatTokens(item.tokens)} tok</span>
+                          )}
+                          {typeof item.elapsed_seconds === 'number' && (
+                            <span>{item.elapsed_seconds.toFixed(1)}s</span>
+                          )}
+                        </div>
                       </div>
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', flexShrink: 0 }}>
-                        {formatTokens(
-                          (st.usage?.prompt_tokens ?? 0) + (st.usage?.completion_tokens ?? 0),
-                        )}{' '}
-                        tok
-                      </span>
-                    </div>
-                  ))}
+                    ))}
+                  </div>
                 </div>
               )}
             </div>

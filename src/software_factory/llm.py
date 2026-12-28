@@ -7,7 +7,9 @@ import logging
 import os
 import re
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from typing import Any, Protocol
 
 from pydantic import BaseModel
@@ -18,6 +20,27 @@ from software_factory.safety import CostBudgetTracker
 from software_factory.tools import WorkspaceToolbox
 
 logger = logging.getLogger(__name__)
+
+ProgressCallback = Callable[[dict[str, Any]], None]
+
+
+def _emit_progress(
+    on_event: ProgressCallback | None,
+    event_type: str,
+    **payload: Any,
+) -> None:
+    if on_event is None:
+        return
+    try:
+        on_event(
+            {
+                "type": event_type,
+                "timestamp": datetime.now(UTC).isoformat(),
+                **payload,
+            }
+        )
+    except Exception:  # noqa: BLE001
+        logger.debug("Ignoring progress callback error for %s", event_type, exc_info=True)
 
 
 @dataclass
@@ -203,6 +226,7 @@ def run_bounded_tool_loop(
     user_prompt: str,
     budget: CostBudgetTracker,
     toolbox: WorkspaceToolbox | None = None,
+    on_event: ProgressCallback | None = None,
 ) -> tuple[str, list[dict[str, Any]], TokenUsage]:
     """Execute a fresh-context role conversation with bounded tool steps and budget checks."""
     messages: list[dict[str, Any]] = [
@@ -229,6 +253,15 @@ def run_bounded_tool_loop(
                 }
             )
         active_tools = tool_schemas if (toolbox is not None and not is_final_turn) else None
+        _emit_progress(
+            on_event,
+            "step_started",
+            role=role.value,
+            step=step + 1,
+            max_steps=max_steps,
+            model=model_config.model,
+            is_final_turn=is_final_turn,
+        )
         t0 = time.monotonic()
         response = gateway.complete(
             role=role,
@@ -240,6 +273,19 @@ def run_bounded_tool_loop(
         role_usage = role_usage.add(response.usage)
         budget.record(response.usage)
         last_content = response.content
+        _emit_progress(
+            on_event,
+            "step_completed",
+            role=role.value,
+            step=step + 1,
+            max_steps=max_steps,
+            model=model_config.model,
+            elapsed_seconds=round(elapsed, 2),
+            usage=response.usage.model_dump(),
+            total_usage=budget.usage.model_dump(),
+            tool_call_count=len(response.tool_calls),
+            is_final_turn=is_final_turn,
+        )
 
         if response.tool_calls and toolbox is not None and not is_final_turn:
             logger.info(
@@ -284,6 +330,18 @@ def run_bounded_tool_loop(
             messages.append(assistant_msg)
             for idx, tc in enumerate(response.tool_calls):
                 args_preview = _format_tool_args_preview(tc.name, tc.arguments)
+                _emit_progress(
+                    on_event,
+                    "tool_started",
+                    role=role.value,
+                    step=step + 1,
+                    max_steps=max_steps,
+                    tool=tc.name,
+                    args_preview=args_preview,
+                    index=idx + 1,
+                    total_in_step=len(response.tool_calls),
+                )
+                tool_t0 = time.monotonic()
                 if hard_block_duplicate:
                     logger.warning(
                         "[%s] blocking repeated duplicate tool call: %s", role.value, tc.name
@@ -307,7 +365,22 @@ def run_bounded_tool_loop(
                             "inspect whether a test script or side effect is reverting your files "
                             "(e.g., `git checkout -- .`), and try a different approach."
                         )
+                tool_elapsed = time.monotonic() - tool_t0
                 first_line = tool_result.splitlines()[0][:120] if tool_result else ""
+                _emit_progress(
+                    on_event,
+                    "tool_completed",
+                    role=role.value,
+                    step=step + 1,
+                    max_steps=max_steps,
+                    tool=tc.name,
+                    args_preview=args_preview,
+                    elapsed_seconds=round(tool_elapsed, 2),
+                    ok=not tool_result.startswith("ERROR"),
+                    loop_warning=loop_detected,
+                    blocked_loop=hard_block_duplicate,
+                    output_preview=first_line,
+                )
                 logger.info("  -> tool %s(%s) => %s", tc.name, args_preview, first_line)
                 messages.append(
                     {
@@ -343,6 +416,7 @@ def run_structured_role_loop[TModel: BaseModel](
     schema_cls: type[TModel],
     toolbox: WorkspaceToolbox | None = None,
     max_parse_retries: int = 1,
+    on_event: ProgressCallback | None = None,
 ) -> tuple[TModel, list[dict[str, Any]], TokenUsage]:
     """Run a bounded tool loop and parse its structured output with a bounded JSON-repair retry."""
     raw, messages, role_usage = run_bounded_tool_loop(
@@ -353,6 +427,7 @@ def run_structured_role_loop[TModel: BaseModel](
         user_prompt=user_prompt,
         budget=budget,
         toolbox=toolbox,
+        on_event=on_event,
     )
 
     last_error: Exception | None = None
@@ -370,6 +445,15 @@ def run_structured_role_loop[TModel: BaseModel](
                 attempt + 1,
                 max_parse_retries,
             )
+            _emit_progress(
+                on_event,
+                "json_repair_started",
+                role=role.value,
+                attempt=attempt + 1,
+                max_attempts=max_parse_retries,
+                model=model_config.model,
+                error=str(exc)[:180],
+            )
             messages.append(
                 {
                     "role": "user",
@@ -381,14 +465,30 @@ def run_structured_role_loop[TModel: BaseModel](
                     ),
                 }
             )
+            t0 = time.monotonic()
             response = gateway.complete(
                 role=role,
                 model_config=model_config,
                 messages=messages,
                 tools=None,
             )
+            elapsed = time.monotonic() - t0
             role_usage = role_usage.add(response.usage)
             budget.record(response.usage)
+            _emit_progress(
+                on_event,
+                "step_completed",
+                role=role.value,
+                step=model_config.max_tool_steps,
+                max_steps=model_config.max_tool_steps,
+                model=model_config.model,
+                elapsed_seconds=round(elapsed, 2),
+                usage=response.usage.model_dump(),
+                total_usage=budget.usage.model_dump(),
+                tool_call_count=0,
+                is_final_turn=True,
+                is_json_repair=True,
+            )
             raw = response.content
             messages.append({"role": "assistant", "content": raw})
 

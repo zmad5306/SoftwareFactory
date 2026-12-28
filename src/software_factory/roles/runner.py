@@ -7,7 +7,12 @@ from typing import Any
 
 from software_factory.config import FactoryConfig, TargetRepoConfig
 from software_factory.github_client import STATUS_COMMENT_MARKER
-from software_factory.llm import LLMGateway, run_structured_role_loop
+from software_factory.llm import (
+    LLMGateway,
+    ProgressCallback,
+    _emit_progress,
+    run_structured_role_loop,
+)
 from software_factory.models import (
     ArchitectOutput,
     CodeReviewOutput,
@@ -75,6 +80,7 @@ def run_product_owner(
     issue: GitHubIssue,
     metadata: ParsedIssueMetadata,
     budget: CostBudgetTracker,
+    on_event: ProgressCallback | None = None,
 ) -> tuple[ProductOwnerOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.PRODUCT_OWNER
     toolbox = WorkspaceToolbox(
@@ -102,6 +108,7 @@ def run_product_owner(
         budget=budget,
         schema_cls=ProductOwnerOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
     if not output.acceptance_criteria and metadata.acceptance_criteria:
         output.acceptance_criteria = list(metadata.acceptance_criteria)
@@ -123,6 +130,7 @@ def run_architect(
     budget: CostBudgetTracker,
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    on_event: ProgressCallback | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.ARCHITECT
     toolbox = WorkspaceToolbox(
@@ -165,6 +173,7 @@ def run_architect(
         budget=budget,
         schema_cls=ArchitectOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
 
 
@@ -183,6 +192,7 @@ def run_developer(
     budget: CostBudgetTracker,
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    on_event: ProgressCallback | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     toolbox = WorkspaceToolbox(
@@ -220,6 +230,7 @@ def run_developer(
         budget=budget,
         schema_cls=DeveloperOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
 
 
@@ -232,6 +243,7 @@ def run_qa_tester(
     issue: GitHubIssue,
     po_output: ProductOwnerOutput | None,
     budget: CostBudgetTracker,
+    on_event: ProgressCallback | None = None,
 ) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
     """Pre-review verification gate: runs deterministic checks first and short-circuits on failure."""
     role = RoleName.QA_TESTER
@@ -241,19 +253,36 @@ def run_qa_tester(
     )
 
     # 1. Deterministically run configured / auto-detected verification commands BEFORE any LLM call.
-    deterministic_evidence: list[CommandEvidence] = []
+    deterministic_steps: list[tuple[str, str]] = []
     if target_config.commands.install.strip():
-        deterministic_evidence.append(
-            workspace.run_command(
-                handle,
-                command=target_config.commands.install.strip(),
-                name="install",
-                timeout_seconds=timeout,
-            )
+        deterministic_steps.append(("install", target_config.commands.install.strip()))
+    deterministic_steps.extend(target_config.commands.ordered_verification_steps())
+
+    deterministic_evidence: list[CommandEvidence] = []
+    total_cmds = len(deterministic_steps)
+    for idx, (step_name, cmd) in enumerate(deterministic_steps, start=1):
+        _emit_progress(
+            on_event,
+            "qa_command_started",
+            role=role.value,
+            name=step_name,
+            command=cmd,
+            index=idx,
+            total=total_cmds,
         )
-    for step_name, cmd in target_config.commands.ordered_verification_steps():
-        deterministic_evidence.append(
-            workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        deterministic_evidence.append(ev)
+        _emit_progress(
+            on_event,
+            "qa_command_completed",
+            role=role.value,
+            name=ev.name,
+            command=ev.command,
+            index=idx,
+            total=total_cmds,
+            exit_code=ev.exit_code,
+            passed=ev.passed,
+            duration_seconds=ev.duration_seconds,
         )
 
     unresolved = workspace.find_unresolved_conflicts(handle)
@@ -309,6 +338,7 @@ def run_qa_tester(
         budget=budget,
         schema_cls=QATestOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
     output.command_evidence = deterministic_evidence
     return output, transcript, usage
@@ -326,6 +356,7 @@ def run_specialist_reviewer(
     budget: CostBudgetTracker,
     protected_paths_hit: list[str] | None = None,
     trigger_reason: str = "",
+    on_event: ProgressCallback | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a fresh-context specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer)."""
     toolbox = WorkspaceToolbox(
@@ -358,6 +389,7 @@ def run_specialist_reviewer(
         budget=budget,
         schema_cls=CodeReviewOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
     if unresolved and output.decision == "approve":
         output.decision = "reject"
@@ -403,6 +435,7 @@ def run_internal_uat(
     qa_output: QATestOutput,
     existing_pr: PullRequestInfo | None,
     budget: CostBudgetTracker,
+    on_event: ProgressCallback | None = None,
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -443,6 +476,7 @@ def run_internal_uat(
         budget=budget,
         schema_cls=InternalUATOutput,
         toolbox=toolbox,
+        on_event=on_event,
     )
     if any(not item.passed for item in output.criteria_results):
         output.decision = "reject"
