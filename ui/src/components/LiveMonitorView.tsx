@@ -23,6 +23,8 @@ import {
   formatUsd,
   resolvePipelineStageStates,
   statusTone,
+  totalTokens,
+  uncachedTokens,
 } from '../format'
 import type { BoardPayload, OverviewPayload, RuntimeState } from '../types'
 
@@ -89,11 +91,10 @@ export function LiveMonitorView({
     }
   }, [runtime.recent_logs.length, autoScroll])
 
-  const activeTokens = activeRun
-    ? (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
-    : runtime.last_run
-      ? runtime.last_run.usage.prompt_tokens + runtime.last_run.usage.completion_tokens
-      : 0
+  const activeUsage = activeRun ? activeRun.usage : runtime.last_run?.usage
+  const activeTokens = uncachedTokens(activeUsage)
+  const activeTotalTokens = totalTokens(activeUsage)
+  const activeCachedTokens = activeUsage?.cached_tokens ?? 0
   const maxTokens = activeRun?.max_tokens ?? overview.guardrails.max_tokens_per_issue
   const tokenPct = Math.min(100, Math.round((activeTokens / Math.max(1, maxTokens)) * 100))
 
@@ -465,7 +466,14 @@ export function LiveMonitorView({
 
               {/* Guardrails & Budget Gauges (updates live after every model turn) */}
               <div className="budget-grid">
-                <div className="meter-box">
+                <div
+                  className="meter-box"
+                  title={
+                    activeCachedTokens > 0
+                      ? `Uncached: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)} · Total: ${formatTokens(activeTotalTokens)} (${formatTokens(activeCachedTokens)} cached)`
+                      : `Uncached tokens: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)}`
+                  }
+                >
                   <div className="meter-head">
                     <span>Token Budget</span>
                     <span className="mono">
@@ -480,6 +488,12 @@ export function LiveMonitorView({
                       style={{ width: `${tokenPct}%` }}
                     />
                   </div>
+                  {activeCachedTokens > 0 && (
+                    <div className="meter-sub mono">
+                      ({formatTokens(activeTotalTokens)} total · {formatTokens(activeCachedTokens)}{' '}
+                      cached)
+                    </div>
+                  )}
                 </div>
 
                 <div className="meter-box">
