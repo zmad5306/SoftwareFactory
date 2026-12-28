@@ -1,4 +1,4 @@
-import type { IssueBucket } from './types'
+import type { ActiveRunState, IssueBucket, RunSummary } from './types'
 
 export const BUCKET_META: Record<
   IssueBucket,
@@ -82,6 +82,95 @@ export function normalizeStageKey(stage: string): string {
   }
   if (stage === 'ready_for_uat' || stage === 'publish_pr') return 'publish_pr'
   return stage
+}
+
+export type StageVisualStatus = 'active' | 'done' | 'failed' | 'stale' | 'skipped' | 'pending'
+
+export interface ResolvedStageState {
+  status: StageVisualStatus
+  lastDecision: string | null
+}
+
+const REJECTING_DECISIONS = new Set(['fail', 'reject', 'blocked', 'error'])
+
+export function resolvePipelineStageStates(
+  activeRun: ActiveRunState | null | undefined,
+  lastRun?: RunSummary | null,
+): Record<string, ResolvedStageState> {
+  const result: Record<string, ResolvedStageState> = {}
+
+  if (!activeRun) {
+    const completedAll = lastRun?.final_status === 'status:ready-for-uat'
+    for (const stage of PIPELINE_STAGES) {
+      result[stage.key] = {
+        status: completedAll ? 'done' : 'pending',
+        lastDecision: null,
+      }
+    }
+    return result
+  }
+
+  const currentStageKey = normalizeStageKey(activeRun.current_stage)
+  const currentIdx = PIPELINE_STAGES.findIndex((s) => s.key === currentStageKey)
+
+  // Group stage completions by normalized stage key and track decisions from the
+  // most recent rework cycle that reached each stage. If multiple specialists run
+  // in the same cycle, any rejecting decision takes precedence over an approve.
+  const latestCycleByStage = new Map<string, number>()
+  const decisionByStage = new Map<string, string>()
+
+  for (const s of activeRun.stages) {
+    const key = normalizeStageKey(s.stage || s.role)
+    const cycle = s.rework_cycles ?? 0
+    const decision = (s.decision || '').toLowerCase()
+    const prevCycle = latestCycleByStage.get(key)
+
+    if (prevCycle === undefined || cycle > prevCycle) {
+      latestCycleByStage.set(key, cycle)
+      decisionByStage.set(key, decision)
+    } else if (cycle === prevCycle) {
+      const prevDecision = decisionByStage.get(key) || ''
+      if (REJECTING_DECISIONS.has(decision) || !REJECTING_DECISIONS.has(prevDecision)) {
+        decisionByStage.set(key, decision)
+      }
+    }
+  }
+
+  for (let idx = 0; idx < PIPELINE_STAGES.length; idx++) {
+    const stage = PIPELINE_STAGES[idx]
+    const lastDecision = decisionByStage.get(stage.key) ?? null
+
+    if (currentStageKey === stage.key) {
+      result[stage.key] = { status: 'active', lastDecision }
+      continue
+    }
+
+    if (stage.key === 'product_owner' && activeRun.is_rework && !lastDecision) {
+      result[stage.key] = { status: 'skipped', lastDecision: null }
+      continue
+    }
+
+    if (lastDecision && REJECTING_DECISIONS.has(lastDecision)) {
+      result[stage.key] = { status: 'failed', lastDecision }
+      continue
+    }
+
+    if (lastDecision) {
+      // If execution looped back to an earlier stage (e.g. Developer reworking
+      // after a downstream rejection), downstream stages that passed in a prior
+      // cycle are stale until re-verified — never show a green checkmark.
+      if (currentIdx >= 0 && idx > currentIdx) {
+        result[stage.key] = { status: 'stale', lastDecision }
+      } else {
+        result[stage.key] = { status: 'done', lastDecision }
+      }
+      continue
+    }
+
+    result[stage.key] = { status: 'pending', lastDecision: null }
+  }
+
+  return result
 }
 
 export function formatRoleName(role: string): string {

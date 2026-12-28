@@ -21,7 +21,7 @@ import {
   formatTimeShort,
   formatTokens,
   formatUsd,
-  normalizeStageKey,
+  resolvePipelineStageStates,
   statusTone,
 } from '../format'
 import type { BoardPayload, OverviewPayload, RuntimeState } from '../types'
@@ -107,13 +107,7 @@ export function LiveMonitorView({
   const maxRework = activeRun?.max_rework_cycles ?? overview.guardrails.max_rework_cycles
   const reworkPct = Math.min(100, Math.round((activeRework / Math.max(1, maxRework)) * 100))
 
-  const currentStageKey = activeRun ? normalizeStageKey(activeRun.current_stage) : ''
-  const completedStages = new Map<string, string>()
-  if (activeRun) {
-    for (const s of activeRun.stages) {
-      completedStages.set(normalizeStageKey(s.stage || s.role), s.decision)
-    }
-  }
+  const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run)
 
   // Heartbeat & forward-progress timers
   const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, nowMs) : 0
@@ -209,39 +203,36 @@ export function LiveMonitorView({
               {/* 7-Step Visual Stage Stepper */}
               <div className="stage-stepper">
                 {PIPELINE_STAGES.map((stage, idx) => {
-                  const isCurrent = Boolean(activeRun && currentStageKey === stage.key)
-                  const lastDecision = completedStages.get(stage.key)
-                  const isRejected =
-                    !isCurrent && (lastDecision === 'fail' || lastDecision === 'reject')
-                  const isDone = Boolean(
-                    !isCurrent &&
-                      ((lastDecision && !isRejected) ||
-                        (!activeRun && runtime.last_run?.final_status === 'status:ready-for-uat')),
-                  )
-                  const isSkipped =
-                    stage.key === 'product_owner' && Boolean(activeRun?.is_rework)
+                  const resolved = stageStates[stage.key]
+                  const status = resolved?.status ?? 'pending'
+                  const lastDecision = resolved?.lastDecision
+                  const nodeClass =
+                    status === 'active'
+                      ? 'active'
+                      : status === 'failed'
+                        ? 'rejected'
+                        : status === 'done'
+                          ? 'done'
+                          : ''
 
                   return (
-                    <div
-                      key={stage.key}
-                      className={`stage-node ${
-                        isCurrent ? 'active' : isRejected ? 'rejected' : isDone ? 'done' : ''
-                      }`}
-                    >
+                    <div key={stage.key} className={`stage-node ${nodeClass}`}>
                       <span className="stage-node-index">0{idx + 1}</span>
                       <span className="stage-node-name">{stage.short}</span>
                       <span className="stage-node-status">
-                        {isCurrent
+                        {status === 'active'
                           ? maxSteps > 0
                             ? `step ${stepNum}/${maxSteps}`
                             : formatSecs(stageSecs)
-                          : isSkipped
+                          : status === 'skipped'
                             ? 'skipped'
-                            : lastDecision
-                              ? lastDecision
-                              : isDone
-                                ? 'done'
-                                : 'pending'}
+                            : status === 'stale'
+                              ? 're-run'
+                              : lastDecision
+                                ? lastDecision
+                                : status === 'done'
+                                  ? 'done'
+                                  : 'pending'}
                       </span>
                     </div>
                   )

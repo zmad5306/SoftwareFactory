@@ -1,10 +1,10 @@
-import { ArrowRight, Check, Loader2, RotateCcw } from 'lucide-react'
+import { ArrowRight, Check, Loader2, RotateCcw, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
   formatTokens,
   formatUsd,
-  normalizeStageKey,
+  resolvePipelineStageStates,
 } from '../format'
 import type { ActiveRunState } from '../types'
 
@@ -28,8 +28,7 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
     return () => window.clearInterval(id)
   }, [])
 
-  const currentKey = normalizeStageKey(activeRun.current_stage)
-  const completedKeys = new Set(activeRun.stages.map((s) => normalizeStageKey(s.stage || s.role)))
+  const stageStates = resolvePipelineStageStates(activeRun)
   const totalTokens =
     (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
   const actionSecs = secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
@@ -71,14 +70,26 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
 
       <div className="active-strip-stages">
         {PIPELINE_STAGES.map((stage) => {
-          const isCurrent = currentKey === stage.key
-          const isDone = completedKeys.has(stage.key) && !isCurrent
+          const resolved = stageStates[stage.key]
+          const status = resolved?.status ?? 'pending'
+          const cls =
+            status === 'active'
+              ? 'active'
+              : status === 'failed'
+                ? 'failed'
+                : status === 'done'
+                  ? 'done'
+                  : ''
+          const title =
+            status === 'failed'
+              ? `${stage.label}: ${resolved.lastDecision ?? 'failed'} (rework triggered)`
+              : status === 'stale'
+                ? `${stage.label}: awaiting re-verification after rework`
+                : stage.label
           return (
-            <span
-              key={stage.key}
-              className={`mini-stage ${isCurrent ? 'active' : isDone ? 'done' : ''}`}
-            >
-              {isDone && <Check size={11} />}
+            <span key={stage.key} className={`mini-stage ${cls}`} title={title}>
+              {status === 'done' && <Check size={11} />}
+              {status === 'failed' && <X size={11} />}
               {stage.short}
             </span>
           )
