@@ -236,7 +236,146 @@ def test_real_orchestrator_emits_pipeline_events(factory_config: FactoryConfig) 
     summary = orch.run_next()
     assert summary is not None
     event_types = [e["type"] for e in captured]
-    assert event_types[0] == "run_started"
+    assert event_types[0] == "workspace_prep"
+    assert "run_started" in event_types
     assert "stage_started" in event_types
+    assert "step_started" in event_types
+    assert "step_completed" in event_types
+    assert "tool_started" in event_types
+    assert "tool_completed" in event_types
+    assert "qa_command_started" in event_types
+    assert "qa_command_completed" in event_types
+    assert "review_routing" in event_types
     assert "stage_completed" in event_types
     assert event_types[-1] == "run_finished"
+
+
+def test_runtime_tracks_live_step_progress() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        runtime.handle_pipeline_event(
+            {
+                "type": "workspace_prep",
+                "run_id": "r-live-1",
+                "issue_number": 10,
+                "issue_title": "Test live progress",
+                "branch_name": "factory/issue-10-test",
+                "phase": "preparing_worktree",
+                "message": "Preparing worktree...",
+            }
+        )
+        state = runtime.get_runtime_state()
+        assert state["active_run"] is not None
+        assert state["active_run"]["current_stage"] == "workspace_prep"
+
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_started",
+                "run_id": "r-live-1",
+                "stage": "developer",
+                "rework_cycles": 0,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "step_started",
+                "run_id": "r-live-1",
+                "role": "developer",
+                "step": 3,
+                "max_steps": 25,
+                "model": "openai/local-qwen4",
+                "is_final_turn": False,
+            }
+        )
+        state2 = runtime.get_runtime_state()
+        active = state2["active_run"]
+        assert active is not None
+        assert active["current_step"] == 3
+        assert active["max_steps"] == 25
+        assert active["current_phase"] == "llm_thinking"
+        assert "step 3/25" in active["current_action"]
+
+        runtime.handle_pipeline_event(
+            {
+                "type": "step_completed",
+                "run_id": "r-live-1",
+                "role": "developer",
+                "step": 3,
+                "max_steps": 25,
+                "elapsed_seconds": 4.2,
+                "tool_call_count": 1,
+                "usage": {
+                    "prompt_tokens": 1200,
+                    "cached_tokens": 400,
+                    "completion_tokens": 300,
+                    "estimated_cost_usd": 0.001,
+                },
+                "total_usage": {
+                    "prompt_tokens": 5200,
+                    "cached_tokens": 1800,
+                    "completion_tokens": 900,
+                    "estimated_cost_usd": 0.004,
+                },
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "tool_started",
+                "run_id": "r-live-1",
+                "role": "developer",
+                "step": 3,
+                "max_steps": 25,
+                "tool": "write_file",
+                "args_preview": "src/secret.rs",
+                "index": 1,
+                "total_in_step": 1,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "tool_completed",
+                "run_id": "r-live-1",
+                "role": "developer",
+                "step": 3,
+                "max_steps": 25,
+                "tool": "write_file",
+                "args_preview": "src/secret.rs",
+                "elapsed_seconds": 0.12,
+                "ok": True,
+                "output_preview": "Wrote 42 lines",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "qa_command_started",
+                "run_id": "r-live-1",
+                "role": "qa_tester",
+                "name": "test",
+                "command": "cargo test",
+                "index": 1,
+                "total": 1,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "qa_command_completed",
+                "run_id": "r-live-1",
+                "role": "qa_tester",
+                "name": "test",
+                "command": "cargo test",
+                "index": 1,
+                "total": 1,
+                "exit_code": 0,
+                "passed": True,
+                "duration_seconds": 1.8,
+            }
+        )
+
+        active_final = runtime.get_runtime_state()["active_run"]
+        assert active_final is not None
+        assert active_final["usage"]["prompt_tokens"] == 5200
+        assert len(active_final["qa_commands"]) == 1
+        assert active_final["qa_commands"][0]["status"] == "passed"
+        assert len(active_final["activities"]) >= 4
+    finally:
+        runtime.close()

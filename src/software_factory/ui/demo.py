@@ -728,8 +728,26 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         github.set_status_label(issue.number, StatusLabel.IN_PROGRESS)
         emit(
             {
-                "type": "run_started",
+                "type": "workspace_prep",
                 "timestamp": started_at,
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "issue_title": issue.title,
+                "is_rework": is_rework,
+                "branch_name": branch_name,
+                "profile": profile_name,
+                "max_rework_cycles": config.guardrails.max_rework_cycles,
+                "max_tokens": config.guardrails.max_tokens_per_issue,
+                "max_cost_usd": config.guardrails.max_cost_usd_per_issue,
+                "phase": "preparing_worktree",
+                "message": f"Preparing isolated git worktree ({branch_name})...",
+            }
+        )
+        _sleep(0.35)
+        emit(
+            {
+                "type": "run_started",
+                "timestamp": datetime.now(UTC).isoformat(),
                 "run_id": run_id,
                 "issue_number": issue.number,
                 "issue_title": issue.title,
@@ -761,6 +779,8 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         ) -> None:
             nonlocal total_usage, step
             step += 1
+            used_model = stage_model or model_name
+            max_role_steps = config.profiles[profile_name].resolve_role(role).max_tool_steps
             logger.info("=== Stage %d: %s (issue #%d) ===", step, role.value, issue.number)
             emit(
                 {
@@ -773,15 +793,119 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                     "usage": total_usage.model_dump(),
                 }
             )
-            _sleep()
+            # Emit realistic sub-phase progress for QA commands or model/tool steps.
+            cmd_evidence = structured.get("command_evidence")
+            if role == RoleName.QA_TESTER and isinstance(cmd_evidence, list) and cmd_evidence:
+                total_cmds = len(cmd_evidence)
+                for idx, cmd_ev in enumerate(cmd_evidence, start=1):
+                    emit(
+                        {
+                            "type": "qa_command_started",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "run_id": run_id,
+                            "issue_number": issue.number,
+                            "role": role.value,
+                            "name": cmd_ev.get("name", "check"),
+                            "command": cmd_ev.get("command", ""),
+                            "index": idx,
+                            "total": total_cmds,
+                        }
+                    )
+                    _sleep(0.3)
+                    emit(
+                        {
+                            "type": "qa_command_completed",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "run_id": run_id,
+                            "issue_number": issue.number,
+                            "role": role.value,
+                            "name": cmd_ev.get("name", "check"),
+                            "command": cmd_ev.get("command", ""),
+                            "index": idx,
+                            "total": total_cmds,
+                            "exit_code": cmd_ev.get("exit_code", 0),
+                            "passed": cmd_ev.get("exit_code", 0) == 0,
+                            "duration_seconds": cmd_ev.get("duration_seconds", 0.3),
+                        }
+                    )
             u = TokenUsage(
                 prompt_tokens=prompt_t,
                 cached_tokens=cached_t,
                 completion_tokens=comp_t,
                 estimated_cost_usd=cost,
             )
-            total_usage = total_usage.add(u)
-            used_model = stage_model or model_name
+            if used_model != "deterministic-gate":
+                emit(
+                    {
+                        "type": "step_started",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "run_id": run_id,
+                        "issue_number": issue.number,
+                        "role": role.value,
+                        "step": 1,
+                        "max_steps": max_role_steps,
+                        "model": used_model,
+                        "is_final_turn": False,
+                    }
+                )
+                _sleep(0.45)
+                total_usage = total_usage.add(u)
+                emit(
+                    {
+                        "type": "step_completed",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "run_id": run_id,
+                        "issue_number": issue.number,
+                        "role": role.value,
+                        "step": 1,
+                        "max_steps": max_role_steps,
+                        "model": used_model,
+                        "elapsed_seconds": 0.45,
+                        "usage": u.model_dump(),
+                        "total_usage": total_usage.model_dump(),
+                        "tool_call_count": 1 if role in {RoleName.ARCHITECT, RoleName.DEVELOPER} else 0,
+                        "is_final_turn": False,
+                    }
+                )
+                if role in {RoleName.ARCHITECT, RoleName.DEVELOPER}:
+                    tool_name = "list_files" if role == RoleName.ARCHITECT else "write_file"
+                    args_prev = "src/" if role == RoleName.ARCHITECT else str(
+                        (structured.get("files_changed") or ["src/module.py"])[0]
+                    )
+                    emit(
+                        {
+                            "type": "tool_started",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "run_id": run_id,
+                            "issue_number": issue.number,
+                            "role": role.value,
+                            "step": 1,
+                            "max_steps": max_role_steps,
+                            "tool": tool_name,
+                            "args_preview": args_prev,
+                            "index": 1,
+                            "total_in_step": 1,
+                        }
+                    )
+                    _sleep(0.35)
+                    emit(
+                        {
+                            "type": "tool_completed",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                            "run_id": run_id,
+                            "issue_number": issue.number,
+                            "role": role.value,
+                            "step": 1,
+                            "max_steps": max_role_steps,
+                            "tool": tool_name,
+                            "args_preview": args_prev,
+                            "elapsed_seconds": 0.35,
+                            "ok": True,
+                            "output_preview": summary_txt[:90],
+                        }
+                    )
+            else:
+                total_usage = total_usage.add(u)
             audit.record_role_event(
                 run_id=run_id,
                 role=role,

@@ -184,46 +184,319 @@ class FactoryRuntimeManager:
     # Pipeline event handling
     # ------------------------------------------------------------------
 
+    def _init_active_run_unlocked(self, event: dict[str, Any], ts: str) -> dict[str, Any]:
+        return {
+            "run_id": event.get("run_id", ""),
+            "issue_number": event.get("issue_number"),
+            "issue_title": event.get("issue_title", ""),
+            "branch_name": event.get("branch_name", ""),
+            "is_rework": bool(event.get("is_rework", False)),
+            "profile": event.get("profile") or self.config.active_profile,
+            "current_stage": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
+            "current_phase": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
+            "current_action": event.get("message") or "Initializing pipeline...",
+            "current_step": 0,
+            "max_steps": 0,
+            "active_model": "",
+            "rework_cycles": 0,
+            "max_rework_cycles": event.get(
+                "max_rework_cycles", self.config.guardrails.max_rework_cycles
+            ),
+            "max_tokens": event.get(
+                "max_tokens", self.config.guardrails.max_tokens_per_issue
+            ),
+            "max_cost_usd": event.get(
+                "max_cost_usd", self.config.guardrails.max_cost_usd_per_issue
+            ),
+            "usage": {
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "estimated_cost_usd": 0.0,
+            },
+            "started_at": ts,
+            "stage_started_at": ts,
+            "action_started_at": ts,
+            "last_activity_at": ts,
+            "qa_commands": [],
+            "review_routing": None,
+            "activities": [],
+            "stages": [],
+            "rework_events": [],
+        }
+
+    def _append_activity_unlocked(self, item: dict[str, Any]) -> None:
+        if self._active_run is None:
+            return
+        activities: list[dict[str, Any]] = self._active_run["activities"]
+        activities.append(item)
+        if len(activities) > 45:
+            del activities[:-45]
+
     def handle_pipeline_event(self, event: dict[str, Any]) -> None:
         ev_type = event.get("type", "")
+        ts = str(event.get("timestamp") or datetime.now(UTC).isoformat())
+        active_snapshot: dict[str, Any] | None = None
+
         with self._lock:
-            if ev_type == "run_started":
-                self._active_run = {
-                    "run_id": event.get("run_id", ""),
-                    "issue_number": event.get("issue_number"),
-                    "issue_title": event.get("issue_title", ""),
-                    "branch_name": event.get("branch_name", ""),
-                    "is_rework": bool(event.get("is_rework", False)),
-                    "profile": event.get("profile") or self.config.active_profile,
-                    "current_stage": "init",
-                    "rework_cycles": 0,
-                    "max_rework_cycles": event.get(
-                        "max_rework_cycles", self.config.guardrails.max_rework_cycles
-                    ),
-                    "max_tokens": event.get(
-                        "max_tokens", self.config.guardrails.max_tokens_per_issue
-                    ),
-                    "max_cost_usd": event.get(
-                        "max_cost_usd", self.config.guardrails.max_cost_usd_per_issue
-                    ),
-                    "usage": {
-                        "prompt_tokens": 0,
-                        "cached_tokens": 0,
-                        "completion_tokens": 0,
-                        "estimated_cost_usd": 0.0,
-                    },
-                    "started_at": event.get("timestamp", datetime.now(UTC).isoformat()),
-                    "stages": [],
-                    "rework_events": [],
-                }
+            if ev_type == "workspace_prep":
+                if self._active_run is None or self._active_run.get("run_id") != event.get("run_id"):
+                    self._active_run = self._init_active_run_unlocked(event, ts)
+                self._active_run["current_stage"] = "workspace_prep"
+                self._active_run["current_phase"] = str(event.get("phase") or "workspace_prep")
+                self._active_run["current_action"] = str(
+                    event.get("message") or "Preparing workspace..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "prep",
+                        "role": "workspace",
+                        "label": str(event.get("phase") or "workspace_prep").replace("_", " "),
+                        "detail": str(event.get("message") or ""),
+                        "status": "ok" if event.get("phase") == "workspace_ready" else "running",
+                        "timestamp": ts,
+                    }
+                )
                 self._invalidate_board_cache_unlocked()
+
+            elif ev_type == "run_started":
+                if self._active_run is not None and self._active_run.get("run_id") == event.get("run_id"):
+                    # Preserve workspace_prep activities from the same run_id.
+                    self._active_run["current_stage"] = "init"
+                    self._active_run["current_phase"] = "starting"
+                    self._active_run["current_action"] = "Starting 6-role LangGraph pipeline..."
+                    self._active_run["action_started_at"] = ts
+                    self._active_run["last_activity_at"] = ts
+                else:
+                    self._active_run = self._init_active_run_unlocked(event, ts)
+                self._invalidate_board_cache_unlocked()
+
             elif ev_type == "stage_started" and self._active_run is not None:
-                self._active_run["current_stage"] = event.get("stage", "init")
+                stage = str(event.get("stage") or "init")
+                self._active_run["current_stage"] = stage
+                self._active_run["current_phase"] = "stage_starting"
+                self._active_run["current_action"] = f"Starting {stage.replace('_', ' ')}..."
+                self._active_run["current_step"] = 0
+                self._active_run["max_steps"] = 0
+                self._active_run["stage_started_at"] = ts
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                if stage in {"qa_gate", "qa_tester"}:
+                    self._active_run["qa_commands"] = []
                 if "rework_cycles" in event:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
                 if isinstance(event.get("usage"), dict):
                     self._active_run["usage"] = event["usage"]
+
+            elif ev_type == "step_started" and self._active_run is not None:
+                step = int(event.get("step") or 0)
+                max_steps = int(event.get("max_steps") or 0)
+                model = str(event.get("model") or "")
+                is_final = bool(event.get("is_final_turn"))
+                self._active_run["current_step"] = step
+                self._active_run["max_steps"] = max_steps
+                self._active_run["active_model"] = model
+                self._active_run["current_phase"] = "llm_thinking"
+                self._active_run["current_action"] = (
+                    f"Waiting on {model} (final JSON turn {step}/{max_steps})..."
+                    if is_final
+                    else f"Waiting on {model} (step {step}/{max_steps})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+
+            elif ev_type == "step_completed" and self._active_run is not None:
+                step = int(event.get("step") or 0)
+                max_steps = int(event.get("max_steps") or 0)
+                elapsed = float(event.get("elapsed_seconds") or 0.0)
+                tc_count = int(event.get("tool_call_count") or 0)
+                raw_step_usage = event.get("usage")
+                step_usage: dict[str, Any] = (
+                    raw_step_usage if isinstance(raw_step_usage, dict) else {}
+                )
+                step_tokens = int(step_usage.get("prompt_tokens", 0)) + int(
+                    step_usage.get("completion_tokens", 0)
+                )
+                if isinstance(event.get("total_usage"), dict):
+                    self._active_run["usage"] = event["total_usage"]
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                if tc_count > 0:
+                    self._active_run["current_phase"] = "tool_dispatch"
+                    self._active_run["current_action"] = (
+                        f"Model returned {tc_count} tool call(s) in {elapsed:.1f}s"
+                    )
+                else:
+                    self._active_run["current_phase"] = "parsing_output"
+                    self._active_run["current_action"] = (
+                        f"Parsing structured output ({elapsed:.1f}s)"
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair" if event.get("is_json_repair") else "llm",
+                        "role": str(event.get("role") or ""),
+                        "label": (
+                            "JSON repair response"
+                            if event.get("is_json_repair")
+                            else f"Model step {step}/{max_steps}"
+                        ),
+                        "detail": (
+                            f"{tc_count} tool call(s)"
+                            if tc_count > 0
+                            else "Final structured response"
+                        ),
+                        "status": "ok",
+                        "elapsed_seconds": elapsed,
+                        "tokens": step_tokens,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "tool_started" and self._active_run is not None:
+                tool_name = str(event.get("tool") or "")
+                args_preview = str(event.get("args_preview") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total_in_step") or 1)
+                self._active_run["current_phase"] = "tool_running"
+                suffix = f" ({idx}/{total})" if total > 1 else ""
+                preview = f" {args_preview}" if args_preview else ""
+                self._active_run["current_action"] = f"Running {tool_name}{preview}{suffix}"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+
+            elif ev_type == "tool_completed" and self._active_run is not None:
+                tool_name = str(event.get("tool") or "")
+                args_preview = str(event.get("args_preview") or "")
+                elapsed = float(event.get("elapsed_seconds") or 0.0)
+                ok = bool(event.get("ok", True))
+                loop_warn = bool(event.get("loop_warning")) or bool(event.get("blocked_loop"))
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "tool",
+                        "role": str(event.get("role") or ""),
+                        "label": f"{tool_name}({args_preview})" if args_preview else tool_name,
+                        "detail": (
+                            "Loop detector intervened"
+                            if event.get("blocked_loop")
+                            else str(event.get("output_preview") or "")
+                        ),
+                        "status": "warn" if loop_warn else ("ok" if ok else "error"),
+                        "elapsed_seconds": elapsed,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "json_repair_started" and self._active_run is not None:
+                attempt = int(event.get("attempt") or 1)
+                max_attempts = int(event.get("max_attempts") or 1)
+                self._active_run["current_phase"] = "json_repair"
+                self._active_run["current_action"] = (
+                    f"Repairing structured JSON output (retry {attempt}/{max_attempts})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair",
+                        "role": str(event.get("role") or ""),
+                        "label": f"JSON parse repair {attempt}/{max_attempts}",
+                        "detail": str(event.get("error") or ""),
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "qa_command_started" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total") or 1)
+                self._active_run["current_phase"] = "qa_command"
+                self._active_run["current_step"] = idx
+                self._active_run["max_steps"] = total
+                self._active_run["current_action"] = f"QA check {idx}/{total}: {name} (`{cmd}`)"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._active_run["qa_commands"].append(
+                    {
+                        "name": name,
+                        "command": cmd,
+                        "status": "running",
+                        "exit_code": None,
+                        "duration_seconds": None,
+                    }
+                )
+
+            elif ev_type == "qa_command_completed" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                passed = bool(event.get("passed", False))
+                exit_code = int(event.get("exit_code") or 0)
+                duration = float(event.get("duration_seconds") or 0.0)
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                updated = False
+                for qcmd in reversed(self._active_run["qa_commands"]):
+                    if qcmd["name"] == name and qcmd["status"] == "running":
+                        qcmd["status"] = "passed" if passed else "failed"
+                        qcmd["exit_code"] = exit_code
+                        qcmd["duration_seconds"] = duration
+                        updated = True
+                        break
+                if not updated:
+                    self._active_run["qa_commands"].append(
+                        {
+                            "name": name,
+                            "command": cmd,
+                            "status": "passed" if passed else "failed",
+                            "exit_code": exit_code,
+                            "duration_seconds": duration,
+                        }
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "qa",
+                        "role": "qa_tester",
+                        "label": f"QA `{name}` ({cmd})",
+                        "detail": f"exit {exit_code}",
+                        "status": "ok" if passed else "error",
+                        "elapsed_seconds": duration,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "review_routing" and self._active_run is not None:
+                reviewers = list(event.get("reviewers") or [])
+                protected = list(event.get("protected_paths_hit") or [])
+                reasons = dict(event.get("reasons") or {})
+                self._active_run["review_routing"] = {
+                    "reviewers": reviewers,
+                    "protected_paths_hit": protected,
+                    "reasons": reasons,
+                }
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "routing",
+                        "role": "specialist_reviewers",
+                        "label": "Routed specialists: " + ", ".join(reviewers),
+                        "detail": (
+                            f"Protected paths: {', '.join(protected)}"
+                            if protected
+                            else f"{len(event.get('touched_files') or [])} file(s) changed"
+                        ),
+                        "status": "warn" if protected else "ok",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "stage_completed" and self._active_run is not None:
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
                 self._active_run["stages"].append(
                     {
                         "role": event.get("role", ""),
@@ -234,12 +507,28 @@ class FactoryRuntimeManager:
                         "rework_cycles": event.get("rework_cycles", 0),
                         "usage": event.get("usage", {}),
                         "summary": event.get("summary", ""),
-                        "timestamp": event.get("timestamp", ""),
+                        "timestamp": ts,
                     }
                 )
                 if isinstance(event.get("total_usage"), dict):
                     self._active_run["usage"] = event["total_usage"]
+                self._append_activity_unlocked(
+                    {
+                        "kind": "stage",
+                        "role": str(event.get("role") or ""),
+                        "label": f"Stage complete: {event.get('decision', '')}",
+                        "detail": str(event.get("summary") or ""),
+                        "status": (
+                            "error"
+                            if event.get("decision") in {"fail", "reject", "blocked"}
+                            else "ok"
+                        ),
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "rework_triggered" and self._active_run is not None:
+                self._active_run["last_activity_at"] = ts
                 self._active_run["rework_cycles"] = event.get(
                     "rework_cycles", self._active_run["rework_cycles"]
                 )
@@ -248,16 +537,27 @@ class FactoryRuntimeManager:
                         "rework_cycles": event.get("rework_cycles", 0),
                         "rejecting_gate": event.get("rejecting_gate", ""),
                         "feedback": event.get("feedback", ""),
-                        "timestamp": event.get("timestamp", ""),
+                        "timestamp": ts,
                     }
                 )
+
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
                     self._last_run = event["summary"]
                 self._active_run = None
                 self._invalidate_board_cache_unlocked()
 
-        self.broadcast(event)
+            if self._active_run is not None:
+                active_snapshot = {
+                    **self._active_run,
+                    "qa_commands": list(self._active_run["qa_commands"]),
+                    "activities": list(self._active_run["activities"]),
+                    "stages": list(self._active_run["stages"]),
+                    "rework_events": list(self._active_run["rework_events"]),
+                }
+
+        outbound = {**event, "active_run": active_snapshot} if active_snapshot is not None else event
+        self.broadcast(outbound)
         if ev_type in {"run_started", "run_finished"}:
             self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
 
