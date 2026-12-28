@@ -27,6 +27,9 @@ class RoleModelConfig(BaseModel):
     max_tool_steps: int = 12
     request_timeout_seconds: int = 300
     reasoning_effort: str | None = None
+    # Optional reasoning_effort override used by Developer on fresh-context retries / rework
+    # cycles. Leave unset (None) to keep `reasoning_effort` unchanged across retries.
+    retry_reasoning_effort: str | None = None
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -58,9 +61,14 @@ class GuardrailsConfig(BaseModel):
     max_rework_cycles: int = 0
     # Wall-clock cap per issue run in seconds (default 45 minutes; 0 = unlimited).
     max_wall_time_seconds: int = 2700
-    max_tokens_per_issue: int = 250_000
+    # Uncached token cap across all roles + rework cycles (0 = unlimited).
+    # A full 6-role pass + 1 rework cycle on a multi-file repo typically uses ~350k-600k uncached tokens.
+    max_tokens_per_issue: int = 1_000_000
     max_cost_usd_per_issue: float = 2.50
     command_timeout_seconds: int = 120
+    # When escalating to status:needs-human, save the worktree diff artifact and
+    # checkpoint uncommitted edits on the local branch before removing the worktree dir.
+    preserve_wip_on_escalation: bool = True
 
 
 def _default_uat_providers() -> dict[str, dict[str, Any]]:

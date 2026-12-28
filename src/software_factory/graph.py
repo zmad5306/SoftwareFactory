@@ -1106,6 +1106,44 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_mark_needs_human(state: FactoryGraphState) -> FactoryGraphState:
         reason = state.get("escalation_reason", "Escalated to human triage.")
+        wip_notes: list[str] = []
+
+        # Always persist any worktree diff to the audit artifact store so Run History
+        # displays partial progress even when escalating before PR publication.
+        wip_diff = ""
+        try:
+            wip_diff = ctx.workspace.get_diff(ctx.handle, against_base=True)
+            if wip_diff.strip():
+                ctx.audit.save_diff_artifact(state["run_id"], wip_diff)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not capture WIP diff on escalation: %s", exc)
+
+        if ctx.config.guardrails.preserve_wip_on_escalation:
+            try:
+                unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
+                if unresolved:
+                    wip_notes.append(
+                        f"WIP diff saved to audit history; skipped WIP commit due to unresolved "
+                        f"conflict markers in {', '.join(unresolved)}."
+                    )
+                else:
+                    committed = ctx.workspace.commit_all(
+                        ctx.handle,
+                        f"wip: checkpoint before escalation (#{ctx.issue.number})",
+                    )
+                    if committed or wip_diff.strip():
+                        ctx.handle.preserve_branch = True
+                        wip_notes.append(
+                            f"WIP changes checkpointed on local branch `{ctx.handle.branch_name}` "
+                            "(preserved across worktree cleanup) and saved to the run diff artifact."
+                        )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to checkpoint WIP commit on escalation: %s", exc)
+
+        detail = f"**Escalation Diagnostic:**\n{reason}"
+        if wip_notes:
+            detail += "\n\n" + "\n".join(f"- {note}" for note in wip_notes)
+
         ctx.github.set_status_label(ctx.issue.number, StatusLabel.NEEDS_HUMAN)
         _update_issue_status(
             ctx,
@@ -1113,7 +1151,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             stage=state.get("current_stage", "needs_human"),
             status=StatusLabel.NEEDS_HUMAN,
             rework_cycles=state.get("rework_cycles", 0),
-            detail=f"**Escalation Diagnostic:**\n{reason}",
+            detail=detail,
         )
         return {
             "final_status": StatusLabel.NEEDS_HUMAN.value,

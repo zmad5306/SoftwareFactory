@@ -1492,5 +1492,167 @@ def test_runtime_host_linker_failure_fast_fails_without_developer_retries(
     assert not any(e["type"] == "rework_triggered" for e in captured)
 
 
+def test_developer_retry_reasoning_effort_only_escalates_when_configured(
+    factory_config: FactoryConfig,
+) -> None:
+    profile = factory_config.get_active_profile()
+    profile.default.reasoning_effort = "low"
+
+    class RecordingGateway(ScriptedGateway):
+        def __init__(self, handler: Any) -> None:
+            super().__init__(handler)
+            self.dev_efforts: list[str | None] = []
+
+        def complete(self, role: RoleName, model_config: Any, messages: Any, tools: Any = None) -> LLMResponse:
+            if role == RoleName.DEVELOPER:
+                self.dev_efforts.append(model_config.reasoning_effort)
+            return super().complete(role, model_config, messages, tools=tools)
+
+    def _run_with_retry_effort(retry_effort: str | None) -> list[str | None]:
+        profile.roles[RoleName.DEVELOPER] = {
+            **profile.roles.get(RoleName.DEVELOPER, {}),
+            "reasoning_effort": "low",
+        }
+        if retry_effort is None:
+            profile.roles[RoleName.DEVELOPER].pop("retry_reasoning_effort", None)
+        else:
+            profile.roles[RoleName.DEVELOPER]["retry_reasoning_effort"] = retry_effort
+
+        github = InMemoryGitHubControlPlane("sandbox/calculator")
+        github.create_issue(
+            title="Check retry reasoning effort",
+            labels=[StatusLabel.READY.value, "priority:P1"],
+        )
+        review_calls = 0
+
+        def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+            nonlocal review_calls
+            if role == RoleName.PRODUCT_OWNER:
+                return _ok_po()
+            if role == RoleName.ARCHITECT:
+                return _ok_architect()
+            if role == RoleName.DEVELOPER:
+                return json_response(
+                    {"summary": "done", "files_changed": [], "local_checks_passed": True}
+                )
+            if role == RoleName.QA_TESTER:
+                return _ok_qa()
+            if role == RoleName.CODE_REVIEWER:
+                review_calls += 1
+                if review_calls == 1:
+                    return json_response(
+                        {
+                            "decision": "reject",
+                            "summary": "Need one rework pass",
+                            "findings": [
+                                {
+                                    "severity": "major",
+                                    "file": "calculator.py",
+                                    "line": 1,
+                                    "message": "Adjust docstring",
+                                    "suggestion": "Update docstring",
+                                }
+                            ],
+                        }
+                    )
+                return _ok_review()
+            return _ok_uat()
+
+        gw = RecordingGateway(handler)
+        orch = FactoryOrchestrator(factory_config, github=github, gateway=gw)
+        summary = orch.run_next()
+        assert summary is not None
+        assert summary.final_status == StatusLabel.READY_FOR_UAT
+        return gw.dev_efforts
+
+    # Default (no retry_reasoning_effort): stays at "low" across initial + rework.
+    assert _run_with_retry_effort(None) == ["low", "low"]
+    # Explicit retry_reasoning_effort="medium": "low" on initial, "medium" on rework.
+    assert _run_with_retry_effort("medium") == ["low", "medium"]
+
+
+def test_escalation_saves_wip_diff_artifact_and_preserves_local_branch(
+    factory_config: FactoryConfig,
+) -> None:
+    # Small uncached token cap so the run finishes Developer + QA and trips
+    # BudgetExceededError during Code Reviewer before any PR is opened.
+    factory_config.guardrails.max_tokens_per_issue = 900
+    factory_config.guardrails.preserve_wip_on_escalation = True
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Preserve WIP on budget escalation",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="wip_write",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def subtract(a: int, b: int) -> int:\n"
+                                    "    return a - b\n"
+                                ),
+                            },
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                )
+            resp = json_response(
+                {
+                    "summary": "Added subtract()",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+            resp.usage = TokenUsage(prompt_tokens=100, completion_tokens=50)
+            return resp
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        # Push uncached token total over 900 inside Code Reviewer so escalation triggers cleanly.
+        resp = json_response(
+            {
+                "decision": "reject",
+                "summary": "Needs unit test for subtract()",
+                "findings": [],
+            }
+        )
+        resp.usage = TokenUsage(prompt_tokens=500, completion_tokens=100)
+        return resp
+
+    orch = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler)
+    )
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert "Token cap exceeded" in summary.reason
+
+    # 1. Diff artifact was saved in audit history even though no PR was opened.
+    assert orch.audit.has_diff_artifact(summary.run_id)
+    saved_diff = orch.audit.get_diff_artifact(summary.run_id) or ""
+    assert "def subtract" in saved_diff
+
+    # 2. Local WIP branch survived worktree cleanup with the checkpointed commit.
+    assert orch.workspace._branch_exists(f"refs/heads/{summary.branch_name}")
+    # 3. Issue status comment reports the preserved local WIP branch.
+    status_comments = [c.body for c in github.get_issue(1).comments]
+    assert any("WIP changes checkpointed on local branch" in body for body in status_comments)
+
+
+
 
 

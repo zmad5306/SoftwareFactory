@@ -191,3 +191,40 @@ def test_prune_orphaned_worktrees_reclaims_crashed_worktrees_and_respects_keep_p
     assert len(res2.removed_worktrees) == 1
     assert not runner._branch_exists("refs/heads/factory/issue-11-active")
 
+
+def test_cleanup_workspace_preserves_local_branch_when_requested(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _ = disposable_repo
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=tmp_path / "workspaces",
+        repo_slug="sandbox/calculator",
+    )
+    handle = runner.prepare_issue_workspace(
+        issue_number=12,
+        branch_name="factory/issue-12-wip",
+        base_branch="main",
+    )
+    (handle.worktree_path / "wip_feature.py").write_text("VALUE = 42\n", encoding="utf-8")
+    assert runner.commit_all(handle, "wip: checkpoint before escalation (#12)")
+    handle.preserve_branch = True
+
+    runner.cleanup_workspace(handle)
+
+    # Worktree directory is removed to reclaim disk space, while the local WIP branch survives.
+    assert not handle.worktree_path.exists()
+    assert runner._branch_exists("refs/heads/factory/issue-12-wip")
+
+    # A subsequent rework run picks up the preserved local WIP branch cleanly.
+    resumed = runner.prepare_issue_workspace(
+        issue_number=12,
+        branch_name="factory/issue-12-wip",
+        base_branch="main",
+        is_rework=True,
+    )
+    assert (resumed.worktree_path / "wip_feature.py").read_text(encoding="utf-8") == "VALUE = 42\n"
+    runner.cleanup_workspace(resumed)
+    assert not runner._branch_exists("refs/heads/factory/issue-12-wip")
+

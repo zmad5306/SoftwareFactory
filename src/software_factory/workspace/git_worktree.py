@@ -686,16 +686,27 @@ class GitWorktreeRunner:
 
         if (self.base_clone_path / ".git").exists():
             self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
-            # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs.
-            if handle.branch_name and handle.branch_name not in {
-                "main",
-                "master",
-                handle.base_branch,
-            }:
+            # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs,
+            # unless explicitly preserved (e.g. WIP checkpoint saved before escalation).
+            if (
+                not handle.preserve_branch
+                and handle.branch_name
+                and handle.branch_name
+                not in {
+                    "main",
+                    "master",
+                    handle.base_branch,
+                }
+            ):
                 self._run_git(
                     ["branch", "-D", handle.branch_name],
                     cwd=self.base_clone_path,
                     check=False,
+                )
+            elif handle.preserve_branch and handle.branch_name:
+                logger.info(
+                    "Preserved local WIP branch '%s' for recovery/rework after worktree removal",
+                    handle.branch_name,
                 )
             self._run_git(
                 ["gc", "--auto", "--quiet"],
