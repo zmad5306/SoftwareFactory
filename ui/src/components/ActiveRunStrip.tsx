@@ -63,7 +63,9 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
         {activeRun.rework_cycles > 0 && (
           <span className="badge badge-amber mono">
             <RotateCcw size={11} />
-            Cycle {activeRun.rework_cycles}/{activeRun.max_rework_cycles}
+            {activeRun.max_rework_cycles > 0
+              ? `Cycle ${activeRun.rework_cycles}/${activeRun.max_rework_cycles}`
+              : `Cycle ${activeRun.rework_cycles}`}
           </span>
         )}
       </div>

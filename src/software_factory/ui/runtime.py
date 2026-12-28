@@ -231,8 +231,15 @@ class FactoryRuntimeManager:
             "max_steps": 0,
             "active_model": "",
             "rework_cycles": 0,
+            "stagnant_cycles": 0,
             "max_rework_cycles": event.get(
                 "max_rework_cycles", self.config.guardrails.max_rework_cycles
+            ),
+            "max_stagnant_cycles": event.get(
+                "max_stagnant_cycles", self.config.guardrails.max_stagnant_cycles
+            ),
+            "max_wall_time_seconds": event.get(
+                "max_wall_time_seconds", self.config.guardrails.max_wall_time_seconds
             ),
             "max_tokens": event.get(
                 "max_tokens", self.config.guardrails.max_tokens_per_issue
@@ -507,21 +514,33 @@ class FactoryRuntimeManager:
 
             elif ev_type == "dev_verification_failed" and self._active_run is not None:
                 attempt = int(event.get("attempt") or 1)
-                max_attempts = int(event.get("max_attempts") or 3)
+                same_streak = int(event.get("same_failure_streak") or 1)
+                max_streak = int(event.get("max_same_failure_streak") or 0)
+                stagnant = bool(event.get("stagnant", False))
                 failures = list(event.get("failures") or [])
                 self._active_run["current_phase"] = "dev_fixing"
-                self._active_run["current_action"] = (
-                    f"Local checks failed ({attempt}/{max_attempts}) — Developer fixing in-place..."
-                )
+                if stagnant and max_streak > 0:
+                    self._active_run["current_action"] = (
+                        f"Same local failure repeated ({same_streak}/{max_streak}) — "
+                        "resetting to fresh context..."
+                    )
+                else:
+                    self._active_run["current_action"] = (
+                        f"Local check #{attempt} failed — Developer fixing in-place..."
+                    )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._append_activity_unlocked(
                     {
                         "kind": "check",
                         "role": "developer",
-                        "label": f"Local verification failed ({attempt}/{max_attempts})",
+                        "label": (
+                            f"Local check #{attempt} stalled ({same_streak}/{max_streak})"
+                            if stagnant and max_streak > 0
+                            else f"Local check #{attempt} failed (fixing in-place)"
+                        ),
                         "detail": "; ".join(str(f) for f in failures[:2]),
-                        "status": "warn",
+                        "status": "error" if stagnant else "warn",
                         "timestamp": ts,
                     }
                 )
@@ -648,9 +667,13 @@ class FactoryRuntimeManager:
                 self._active_run["rework_cycles"] = event.get(
                     "rework_cycles", self._active_run["rework_cycles"]
                 )
+                if "stagnant_cycles" in event:
+                    self._active_run["stagnant_cycles"] = event["stagnant_cycles"]
                 self._active_run["rework_events"].append(
                     {
                         "rework_cycles": event.get("rework_cycles", 0),
+                        "stagnant_cycles": event.get("stagnant_cycles", 0),
+                        "made_progress": event.get("made_progress", True),
                         "rejecting_gate": event.get("rejecting_gate", ""),
                         "feedback": event.get("feedback", ""),
                         "timestamp": ts,

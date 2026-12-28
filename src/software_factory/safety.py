@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 import shlex
 import shutil
+import time
+from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from software_factory.config import GuardrailsConfig, TargetRepoCommands
@@ -240,24 +243,82 @@ def validate_shell_command(command: str, worktree_root: Path) -> None:
             raise SafetyViolationError(f"Blocked `cd` escaping worktree root: {cleaned}") from exc
 
 
-class CostBudgetTracker:
-    """Tracks cumulative token and USD spend for an issue run and enforces hard caps."""
+_VOLATILE_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")
+_VOLATILE_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)\b", re.IGNORECASE)
+_VOLATILE_TIMESTAMP_RE = re.compile(
+    r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
+)
+_VOLATILE_WS_RE = re.compile(r"\s+")
 
-    def __init__(self, guardrails: GuardrailsConfig) -> None:
+
+def _normalize_diagnostic_text(text: str) -> str:
+    """Strip volatile addresses, timestamps, durations, and extra whitespace for comparison."""
+    cleaned = _VOLATILE_TIMESTAMP_RE.sub("<ts>", text)
+    cleaned = _VOLATILE_HEX_RE.sub("<hex>", cleaned)
+    cleaned = _VOLATILE_DURATION_RE.sub("<dur>", cleaned)
+    cleaned = _VOLATILE_WS_RE.sub(" ", cleaned).strip().lower()
+    return cleaned[:2000]
+
+
+def compute_failure_fingerprint(
+    gate: str,
+    failures: Sequence[str],
+    detail: str = "",
+) -> str:
+    """Compute a stable short digest for a gate failure to detect stagnation vs forward progress."""
+    parts = [gate.strip().lower()]
+    parts.extend(_normalize_diagnostic_text(f) for f in failures if f.strip())
+    if detail.strip():
+        parts.append(_normalize_diagnostic_text(detail))
+    payload = "\n".join(parts).encode("utf-8", errors="replace")
+    return hashlib.sha256(payload).hexdigest()[:16]
+
+
+def compute_diff_fingerprint(diff_text: str) -> str:
+    """Compute a stable short digest of the current worktree diff."""
+    normalized = diff_text.strip().encode("utf-8", errors="replace")
+    return hashlib.sha256(normalized).hexdigest()[:16]
+
+
+class CostBudgetTracker:
+    """Tracks cumulative token, USD spend, and wall-clock elapsed time for an issue run."""
+
+    def __init__(
+        self,
+        guardrails: GuardrailsConfig,
+        clock: Callable[[], float] = time.monotonic,
+    ) -> None:
         self.guardrails = guardrails
         self.usage = TokenUsage()
+        self._clock = clock
+        self._started_at = self._clock()
+
+    @property
+    def elapsed_seconds(self) -> float:
+        return max(0.0, self._clock() - self._started_at)
 
     def record(self, delta: TokenUsage) -> None:
         self.usage = self.usage.add(delta)
         self.check()
 
     def check(self) -> None:
-        if self.usage.uncached_tokens > self.guardrails.max_tokens_per_issue:
+        max_wall = self.guardrails.max_wall_time_seconds
+        if max_wall > 0 and self.elapsed_seconds > max_wall:
+            raise BudgetExceededError(
+                f"Wall-clock time cap exceeded: {int(self.elapsed_seconds)}s > {max_wall}s"
+            )
+        if (
+            self.guardrails.max_tokens_per_issue > 0
+            and self.usage.uncached_tokens > self.guardrails.max_tokens_per_issue
+        ):
             raise BudgetExceededError(
                 f"Token cap exceeded: {self.usage.uncached_tokens} uncached tokens "
                 f"({self.usage.total_tokens} total) > {self.guardrails.max_tokens_per_issue}"
             )
-        if self.usage.estimated_cost_usd > self.guardrails.max_cost_usd_per_issue:
+        if (
+            self.guardrails.max_cost_usd_per_issue > 0
+            and self.usage.estimated_cost_usd > self.guardrails.max_cost_usd_per_issue
+        ):
             raise BudgetExceededError(
                 f"Cost cap exceeded: ${self.usage.estimated_cost_usd:.4f} > "
                 f"${self.guardrails.max_cost_usd_per_issue:.2f}"

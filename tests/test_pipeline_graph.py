@@ -977,3 +977,241 @@ def test_missing_toolchain_escalates_immediately_without_rework_cycles(
     assert not any(r == RoleName.DEVELOPER for r, _ in gw.calls)
     assert not any(r == RoleName.QA_TESTER for r, _ in gw.calls)
 
+
+def test_developer_iterates_past_three_local_checks_when_making_progress(
+    factory_config: FactoryConfig,
+) -> None:
+    factory_config.guardrails.max_rework_cycles = 0
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Fix 4 sequential bugs inside developer loop",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    # 5 iterations (4 failing with distinct errors, 5th passing) -> exceeds old 3-try cap!
+    impl_versions = [
+        "return 1",  # fails test_m1
+        "return 12 if a == 3 else 1",  # passes test_m1, fails test_m2
+        "return 12 if a == 3 else (0 if a == 0 else 1)",  # passes m1+m2, fails test_m3
+        "return 12 if a == 3 else (0 if a == 0 else (-10 if a == -2 else 1))",  # fails test_m4
+        "return a * b",  # passes all 4!
+    ]
+    write_idx = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal write_idx
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            # Alternate: edit file on even turns, attempt to finalize on odd turns.
+            if idx % 2 == 0 and write_idx < len(impl_versions):
+                body = impl_versions[write_idx]
+                write_idx += 1
+                calls = [
+                    ToolCallRequest(
+                        id=f"w_{write_idx}",
+                        name="write_file",
+                        arguments={
+                            "path": "calculator.py",
+                            "content": (
+                                "def add(a: int, b: int) -> int:\n"
+                                "    return a + b\n\n\n"
+                                "def multiply(a: int, b: int) -> int:\n"
+                                f"    {body}\n"
+                            ),
+                        },
+                    )
+                ]
+                if write_idx == 1:
+                    calls.append(
+                        ToolCallRequest(
+                            id="w_test",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add, multiply\n\n\n"
+                                    "def test_add() -> None:\n"
+                                    "    assert add(2, 3) == 5\n\n\n"
+                                    "def test_m1() -> None:\n"
+                                    "    assert multiply(3, 4) == 12\n\n\n"
+                                    "def test_m2() -> None:\n"
+                                    "    assert multiply(0, 9) == 0\n\n\n"
+                                    "def test_m3() -> None:\n"
+                                    "    assert multiply(-2, 5) == -10\n\n\n"
+                                    "def test_m4() -> None:\n"
+                                    "    assert multiply(7, 6) == 42\n"
+                                ),
+                            },
+                        )
+                    )
+                return LLMResponse(tool_calls=calls)
+            return json_response(
+                {
+                    "summary": f"Iteration {write_idx}",
+                    "files_changed": ["calculator.py", "test_calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        return _ok_uat()
+
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler)
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    assert summary.rework_cycles == 0
+    assert write_idx == 5
+
+
+def test_pipeline_allows_more_than_three_rework_cycles_when_progressing_and_stalls_when_stuck(
+    factory_config: FactoryConfig,
+) -> None:
+    factory_config.guardrails.max_rework_cycles = 0
+    factory_config.guardrails.max_stagnant_cycles = 2
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Multi-gate progressing issue",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    qa_calls = 0
+    review_calls = 0
+    uat_calls = 0
+    dev_edits = 0
+
+    def progressing_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal qa_calls, review_calls, uat_calls, dev_edits
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_edits += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"p_edit_{dev_edits}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    f"# revision {dev_edits}\n"
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {"summary": f"Revision {dev_edits}", "files_changed": ["calculator.py"]}
+            )
+        if role == RoleName.QA_TESTER:
+            qa_calls += 1
+            if qa_calls <= 2:
+                return json_response(
+                    {
+                        "decision": "fail",
+                        "summary": f"QA uncovered edge case #{qa_calls}",
+                        "failures": [f"Edge case #{qa_calls} missing"],
+                    }
+                )
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            review_calls += 1
+            if review_calls <= 2:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": f"Code review finding #{review_calls}",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "calculator.py",
+                                "line": 1,
+                                "message": f"Refactor item #{review_calls}",
+                                "suggestion": "Clean up",
+                            }
+                        ],
+                    }
+                )
+            return _ok_review()
+        uat_calls += 1
+        if uat_calls == 1:
+            return json_response(
+                {
+                    "decision": "reject",
+                    "summary": "Missing final UAT criterion",
+                    "criteria_results": [
+                        {"criterion": "Final check", "passed": False, "evidence": "Missing"}
+                    ],
+                    "feedback": "Add final check",
+                }
+            )
+        return _ok_uat()
+
+    orch = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(progressing_handler)
+    )
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    # 2 QA + 2 Code Review + 1 UAT = 5 progressing rework cycles -> succeeded cleanly!
+    assert summary.rework_cycles == 5
+
+    # Now verify stagnation stops a genuinely stuck run (0 diff change + repeated identical rejection).
+    github.create_issue(
+        title="Truly stagnant issue",
+        labels=[StatusLabel.READY.value, "priority:P0"],
+    )
+
+    def stuck_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            return json_response({"summary": "no changes", "files_changed": []})
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        return json_response(
+            {
+                "decision": "reject",
+                "summary": "Exact same unresolved finding.",
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "file": "calculator.py",
+                        "line": 1,
+                        "message": "Still missing X",
+                        "suggestion": "Implement X",
+                    }
+                ],
+            }
+        )
+
+    orch_stuck = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(stuck_handler)
+    )
+    stuck_summary = orch_stuck.run_next()
+
+    assert stuck_summary is not None
+    assert stuck_summary.issue_number == 2
+    assert stuck_summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert "Pipeline stalled" in stuck_summary.reason
+    # Cycle 1 reaches code_reviewer (stage advancement); cycles 2 & 3 are stagnant (max_stagnant=2).
+    assert stuck_summary.rework_cycles == 3
+
+

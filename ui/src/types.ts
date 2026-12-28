@@ -171,7 +171,10 @@ export interface ActiveRunState {
   max_steps?: number
   active_model?: string
   rework_cycles: number
+  stagnant_cycles?: number
   max_rework_cycles: number
+  max_stagnant_cycles?: number
+  max_wall_time_seconds?: number
   max_tokens: number
   max_cost_usd: number
   usage: TokenUsage
@@ -186,6 +189,8 @@ export interface ActiveRunState {
   stages: ActiveStageRecord[]
   rework_events: {
     rework_cycles: number
+    stagnant_cycles?: number
+    made_progress?: boolean
     rejecting_gate: string
     feedback: string
     timestamp: string
@@ -248,6 +253,9 @@ export interface OverviewPayload {
   poll_interval_seconds: number
   guardrails: {
     max_rework_cycles: number
+    max_stagnant_cycles?: number
+    max_consecutive_same_local_failures?: number
+    max_wall_time_seconds?: number
     max_tokens_per_issue: number
     max_cost_usd_per_issue: number
     command_timeout_seconds: number

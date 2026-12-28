@@ -244,6 +244,7 @@ def run_bounded_tool_loop(
     last_content = ""
     recent_signatures: list[tuple[tuple[str, str], ...]] = []
     for step in range(max_steps):
+        budget.check()
         # On the final allowed turn, disable tools and tell the model explicitly to emit JSON.
         is_final_turn = toolbox is not None and step == max_steps - 1
         if is_final_turn and step > 0:
