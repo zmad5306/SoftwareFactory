@@ -156,11 +156,20 @@ export function LiveMonitorView({
             <div className="panel-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
                 {isBusy ? (
-                  <Loader2 size={16} className="spin" color="var(--tone-cobalt-fg)" />
+                  <Loader2
+                    size={16}
+                    className="spin"
+                    color="var(--tone-cobalt-fg)"
+                    style={{ flexShrink: 0 }}
+                  />
                 ) : (
-                  <CheckCircle2 size={16} color="var(--tone-emerald-fg)" />
+                  <CheckCircle2
+                    size={16}
+                    color="var(--tone-emerald-fg)"
+                    style={{ flexShrink: 0 }}
+                  />
                 )}
-                <h2 className="panel-title" style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                <h2 className="panel-title">
                   {activeRun
                     ? `Running Issue #${activeRun.issue_number}: ${activeRun.issue_title}`
                     : runtime.last_run
@@ -170,7 +179,15 @@ export function LiveMonitorView({
               </div>
 
               {activeRun ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexShrink: 0 }}>
+                <div
+                  style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    gap: 8,
+                    flexShrink: 0,
+                    flexWrap: 'wrap',
+                  }}
+                >
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
                   <span
                     className={`badge badge-${heartbeatTone} mono`}
@@ -185,7 +202,7 @@ export function LiveMonitorView({
                   </span>
                 </div>
               ) : runtime.last_run ? (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                   <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
                     {formatStatusLabel(runtime.last_run.final_status)}
                   </span>
@@ -244,23 +261,42 @@ export function LiveMonitorView({
               {activeRun && (
                 <div className="progress-hero" id="active-progress-card">
                   <div className="progress-hero-top">
-                    <div style={{ display: 'flex', alignItems: 'center', gap: 9, minWidth: 0 }}>
+                    <div
+                      style={{
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: 9,
+                        minWidth: 0,
+                        flexWrap: 'wrap',
+                      }}
+                    >
                       {activeRun.current_phase === 'tool_running' ? (
-                        <Wrench size={15} color="var(--tone-cobalt-fg)" />
+                        <Wrench size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
                       ) : activeRun.current_phase === 'qa_command' ||
                         activeRun.current_phase === 'dev_command' ? (
-                        <Terminal size={15} color="var(--tone-teal-fg)" />
+                        <Terminal size={15} color="var(--tone-teal-fg)" style={{ flexShrink: 0 }} />
                       ) : activeRun.current_phase === 'json_repair' ||
                         activeRun.current_phase === 'dev_fixing' ? (
-                        <AlertTriangle size={15} color="var(--tone-amber-fg)" />
+                        <AlertTriangle
+                          size={15}
+                          color="var(--tone-amber-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
                       ) : (
-                        <Cpu size={15} color="var(--tone-cobalt-fg)" />
+                        <Cpu size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
                       )}
                       <strong style={{ fontSize: 13.5 }}>
                         {formatRoleName(activeRun.current_stage)}
                       </strong>
                       {activeRun.active_model && (
-                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                        <span
+                          className="mono"
+                          style={{
+                            fontSize: 11.5,
+                            color: 'var(--text-muted)',
+                            overflowWrap: 'anywhere',
+                          }}
+                        >
                           {activeRun.active_model}
                         </span>
                       )}
@@ -268,7 +304,13 @@ export function LiveMonitorView({
 
                     <div
                       className="mono"
-                      style={{ fontSize: 12, color: 'var(--text-secondary)', display: 'flex', gap: 10 }}
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--text-secondary)',
+                        display: 'flex',
+                        gap: 10,
+                        flexWrap: 'wrap',
+                      }}
                     >
                       {maxSteps > 0 && (
                         <span>

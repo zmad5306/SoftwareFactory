@@ -1827,6 +1827,15 @@ body {
     padding: 8px 12px;
     gap: 8px;
   }
+  .active-strip-info {
+    width: 100%;
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .active-strip-title {
+    white-space: normal;
+    flex: 1 1 180px;
+  }
   .main-content {
     min-width: 0;
     max-width: 100%;
@@ -1908,11 +1917,63 @@ body {
   }
   .panel-header {
     flex-wrap: wrap;
+    align-items: flex-start;
     padding: 11px 12px;
     gap: 8px;
   }
+  .panel-header > *:first-child {
+    flex: 1 1 200px;
+    min-width: min(100%, 200px) !important;
+  }
+  .panel-header > *:not(:first-child) {
+    flex: 0 1 auto;
+    max-width: 100%;
+    flex-wrap: wrap;
+    text-align: left !important;
+  }
+  .panel-title {
+    line-height: 1.35;
+    overflow-wrap: anywhere;
+  }
   .panel-body {
     padding: 12px;
+  }
+  .progress-hero-top {
+    gap: 6px;
+  }
+  .progress-hero-top > *:first-child {
+    flex: 1 1 180px;
+    min-width: min(100%, 180px) !important;
+  }
+  .progress-hero-top > * {
+    max-width: 100%;
+    flex-wrap: wrap;
+  }
+  .activity-row {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 4px;
+  }
+  .activity-left {
+    flex-wrap: wrap;
+    overflow: visible;
+  }
+  .activity-label,
+  .activity-detail {
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+  .activity-right {
+    justify-content: flex-end;
+  }
+  .event-accordion-head {
+    flex-wrap: wrap;
+    gap: 6px;
+  }
+  .event-accordion-head > * {
+    flex-wrap: wrap;
+    min-width: 0;
+    max-width: 100%;
   }
   .dag-viewport {
     height: 54vh;
