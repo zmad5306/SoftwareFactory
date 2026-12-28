@@ -2,13 +2,18 @@
 
 from __future__ import annotations
 
+import os
+import stat
 from pathlib import Path
 
 import pytest
 from conftest import push_main_commit
 
 from software_factory.safety import SafetyViolationError
-from software_factory.workspace.git_worktree import GitWorktreeRunner
+from software_factory.workspace.git_worktree import (
+    GitWorktreeRunner,
+    prune_orphaned_worktrees,
+)
 
 
 def test_git_worktree_lifecycle_and_autonomous_conflict_capture(
@@ -107,3 +112,82 @@ def test_git_worktree_refuses_push_to_main(
     with pytest.raises(SafetyViolationError, match="protected branch"):
         runner.push_branch(handle)
     runner.cleanup_workspace(handle)
+
+
+def test_cleanup_workspace_removes_readonly_artifacts_and_deletes_local_branch(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _ = disposable_repo
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=tmp_path / "workspaces",
+        repo_slug="sandbox/calculator",
+    )
+    handle = runner.prepare_issue_workspace(
+        issue_number=10,
+        branch_name="factory/issue-10-readonly",
+        base_branch="main",
+    )
+    # Simulate a read-only build artifact (e.g. Go mod cache / Rust target file).
+    ro_dir = handle.worktree_path / "target" / "readonly_cache"
+    ro_dir.mkdir(parents=True)
+    ro_file = ro_dir / "artifact.bin"
+    ro_file.write_bytes(b"x" * 4096)
+    os.chmod(ro_file, stat.S_IRUSR)
+    os.chmod(ro_dir, stat.S_IRUSR | stat.S_IXUSR)
+
+    assert runner._branch_exists("refs/heads/factory/issue-10-readonly")
+    runner.cleanup_workspace(handle)
+
+    assert not handle.worktree_path.exists()
+    assert not runner._branch_exists("refs/heads/factory/issue-10-readonly")
+    assert runner._branch_exists("refs/heads/main")
+
+
+def test_prune_orphaned_worktrees_reclaims_crashed_worktrees_and_respects_keep_paths(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _ = disposable_repo
+    workspaces_dir = tmp_path / "workspaces"
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=workspaces_dir,
+        repo_slug="sandbox/calculator",
+    )
+    wt10 = runner.prepare_issue_workspace(
+        issue_number=10,
+        branch_name="factory/issue-10-crashed",
+        base_branch="main",
+    )
+    (wt10.worktree_path / "target.bin").write_bytes(b"a" * 8192)
+
+    wt11 = runner.prepare_issue_workspace(
+        issue_number=11,
+        branch_name="factory/issue-11-active",
+        base_branch="main",
+    )
+    uat_orphan = runner.worktrees_dir / "uat-issue-10"
+    uat_orphan.mkdir(parents=True)
+    (uat_orphan / "blob.bin").write_bytes(b"b" * 4096)
+
+    # Keep wt11 active; sweep wt10 + uat-issue-10 + stale factory/issue-10-crashed branch.
+    res = prune_orphaned_worktrees(workspaces_dir, keep_paths=[wt11.worktree_path])
+    assert not wt10.worktree_path.exists()
+    assert not uat_orphan.exists()
+    assert wt11.worktree_path.exists()
+    assert len(res.removed_worktrees) == 2
+    assert res.reclaimed_bytes >= 12288
+    assert "factory/issue-10-crashed" in res.deleted_branches
+    assert not runner._branch_exists("refs/heads/factory/issue-10-crashed")
+    # Active worktree branch & main remain intact.
+    assert runner._branch_exists("refs/heads/factory/issue-11-active")
+    assert runner._branch_exists("refs/heads/main")
+
+    # Full sweep with no exclusions cleans up wt11 as well.
+    res2 = prune_orphaned_worktrees(workspaces_dir)
+    assert not wt11.worktree_path.exists()
+    assert len(res2.removed_worktrees) == 1
+    assert not runner._branch_exists("refs/heads/factory/issue-11-active")
+

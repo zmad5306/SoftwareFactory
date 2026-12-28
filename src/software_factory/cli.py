@@ -776,5 +776,28 @@ def cmd_github_app_disconnect(
     console.print(f"[green]Removed stored GitHub App credentials from {cfg.state_dir}.[/green]")
 
 
+@app.command("cleanup")
+def cmd_cleanup(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Remove leftover issue/UAT git worktrees and stale local `factory/*` branches to reclaim disk space."""
+    from software_factory.workspace.git_worktree import prune_orphaned_worktrees
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_optional_config(config)
+    result = prune_orphaned_worktrees(cfg.workspaces_dir)
+    if not result.removed_worktrees and not result.deleted_branches:
+        console.print(f"[green]Workspace directory is already clean ({cfg.workspaces_dir}).[/green]")
+        return
+    console.print(
+        f"[green]Removed {len(result.removed_worktrees)} worktree(s) and "
+        f"{len(result.deleted_branches)} stale local branch(es), "
+        f"reclaimed {result.reclaimed_mb:.2f} MB.[/green]"
+    )
+
+
 if __name__ == "__main__":
     app()

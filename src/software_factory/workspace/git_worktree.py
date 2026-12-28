@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 import base64
+import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -16,7 +19,67 @@ from software_factory.models import CommandEvidence, MergeConflictFile, MergeCon
 from software_factory.safety import SafetyViolationError, validate_shell_command
 from software_factory.workspace.base import WorkspaceHandle
 
+logger = logging.getLogger(__name__)
+
 _CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
+
+
+@dataclass
+class WorktreeCleanupResult:
+    """Summary of reclaimed worktrees, local branches, and disk space."""
+
+    removed_worktrees: list[str] = field(default_factory=list)
+    deleted_branches: list[str] = field(default_factory=list)
+    reclaimed_bytes: int = 0
+
+    @property
+    def reclaimed_mb(self) -> float:
+        return round(self.reclaimed_bytes / (1024 * 1024), 2)
+
+
+def _dir_size_bytes(path: Path) -> int:
+    """Best-effort recursive size calculation in bytes (ignoring symlinks and vanished files)."""
+    if not path.exists():
+        return 0
+    if path.is_file() or path.is_symlink():
+        try:
+            return path.lstat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, _dirs, files in os.walk(path, followlinks=False):
+        for fname in files:
+            fpath = os.path.join(root, fname)
+            try:
+                total += os.lstat(fpath).st_size
+            except OSError:
+                continue
+    return total
+
+
+def _handle_rmtree_error(func: Callable[..., object], path: str, exc: BaseException) -> None:
+    """Make read-only build artifacts (e.g. Go mod cache / Rust target) writable and retry."""
+    if isinstance(exc, PermissionError):
+        try:
+            parent = os.path.dirname(path)
+            if parent and os.path.exists(parent):
+                os.chmod(parent, os.stat(parent).st_mode | stat.S_IWUSR | stat.S_IXUSR)
+            os.chmod(path, os.stat(path).st_mode | stat.S_IWUSR | stat.S_IRUSR)
+            func(path)
+            return
+        except OSError:
+            pass
+    raise exc
+
+
+def _force_rmtree(path: Path) -> None:
+    """Reliably remove a directory tree even when it contains read-only files."""
+    if not path.exists() and not path.is_symlink():
+        return
+    if path.is_symlink() or path.is_file():
+        path.unlink(missing_ok=True)
+        return
+    shutil.rmtree(path, onexc=_handle_rmtree_error)
 
 _REDACTED_ENV_KEYS = frozenset(
     {
@@ -262,7 +325,7 @@ class GitWorktreeRunner:
                 check=False,
             )
             if worktree_path.exists():
-                shutil.rmtree(worktree_path)
+                _force_rmtree(worktree_path)
         self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
 
         remote_branch = f"refs/remotes/origin/{branch_name}"
@@ -342,7 +405,7 @@ class GitWorktreeRunner:
                 check=False,
             )
             if worktree_path.exists():
-                shutil.rmtree(worktree_path)
+                _force_rmtree(worktree_path)
         self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
 
         remote_branch = f"refs/remotes/origin/{branch_name}"
@@ -609,12 +672,150 @@ class GitWorktreeRunner:
         )
 
     def cleanup_workspace(self, handle: WorkspaceHandle) -> None:
+        reclaimed_bytes = 0
         if handle.worktree_path.exists():
+            reclaimed_bytes = _dir_size_bytes(handle.worktree_path)
+            if (self.base_clone_path / ".git").exists():
+                self._run_git(
+                    ["worktree", "remove", "--force", str(handle.worktree_path)],
+                    cwd=self.base_clone_path,
+                    check=False,
+                )
+            if handle.worktree_path.exists():
+                _force_rmtree(handle.worktree_path)
+
+        if (self.base_clone_path / ".git").exists():
+            self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+            # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs.
+            if handle.branch_name and handle.branch_name not in {
+                "main",
+                "master",
+                handle.base_branch,
+            }:
+                self._run_git(
+                    ["branch", "-D", handle.branch_name],
+                    cwd=self.base_clone_path,
+                    check=False,
+                )
             self._run_git(
-                ["worktree", "remove", "--force", str(handle.worktree_path)],
+                ["gc", "--auto", "--quiet"],
                 cwd=self.base_clone_path,
                 check=False,
             )
-            if handle.worktree_path.exists():
-                shutil.rmtree(handle.worktree_path)
-        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+        if reclaimed_bytes > 0:
+            logger.info(
+                "Cleaned up worktree %s (reclaimed %.2f MB)",
+                handle.worktree_path,
+                reclaimed_bytes / (1024 * 1024),
+            )
+
+
+def _checked_out_branches(repo_dir: Path) -> set[str]:
+    """Return local branch names currently checked out across the base clone and active worktrees."""
+    proc = subprocess.run(
+        ["git", "worktree", "list", "--porcelain"],
+        cwd=str(repo_dir),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=30,
+    )
+    branches: set[str] = set()
+    for line in proc.stdout.splitlines():
+        if line.startswith("branch refs/heads/"):
+            branches.add(line.removeprefix("branch refs/heads/").strip())
+    return branches
+
+
+def prune_orphaned_worktrees(
+    workspaces_dir: Path,
+    keep_paths: Collection[Path] | None = None,
+) -> WorktreeCleanupResult:
+    """Remove leftover issue/UAT worktrees and stale local `factory/*` branches across all repos."""
+    result = WorktreeCleanupResult()
+    root = workspaces_dir.resolve()
+    if not root.is_dir():
+        return result
+
+    keep_resolved = {p.resolve() for p in (keep_paths or ())}
+
+    for repo_dir in sorted(root.iterdir()):
+        if not repo_dir.is_dir():
+            continue
+        base_clone = repo_dir / "repo"
+        worktrees_dir = repo_dir / "worktrees"
+        has_git = (base_clone / ".git").exists()
+
+        if worktrees_dir.is_dir():
+            for wt_entry in sorted(worktrees_dir.iterdir()):
+                if wt_entry.resolve() in keep_resolved:
+                    continue
+                size_bytes = _dir_size_bytes(wt_entry)
+                if has_git:
+                    subprocess.run(
+                        ["git", "worktree", "remove", "--force", str(wt_entry)],
+                        cwd=str(base_clone),
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=60,
+                    )
+                if wt_entry.exists() or wt_entry.is_symlink():
+                    try:
+                        _force_rmtree(wt_entry)
+                    except OSError as exc:
+                        logger.warning("Failed to remove orphaned worktree %s: %s", wt_entry, exc)
+                        continue
+                result.removed_worktrees.append(str(wt_entry))
+                result.reclaimed_bytes += size_bytes
+
+        if has_git:
+            subprocess.run(
+                ["git", "worktree", "prune"],
+                cwd=str(base_clone),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            in_use = _checked_out_branches(base_clone)
+            branch_proc = subprocess.run(
+                ["git", "for-each-ref", "--format=%(refname:short)", "refs/heads/factory/"],
+                cwd=str(base_clone),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            for branch in [b.strip() for b in branch_proc.stdout.splitlines() if b.strip()]:
+                if branch in in_use or branch in {"main", "master"}:
+                    continue
+                del_proc = subprocess.run(
+                    ["git", "branch", "-D", branch],
+                    cwd=str(base_clone),
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=30,
+                )
+                if del_proc.returncode == 0:
+                    result.deleted_branches.append(branch)
+
+            subprocess.run(
+                ["git", "gc", "--auto", "--quiet"],
+                cwd=str(base_clone),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+
+    if result.removed_worktrees or result.deleted_branches:
+        logger.info(
+            "Pruned %d orphaned worktree(s) and %d stale local branch(es) (reclaimed %.2f MB)",
+            len(result.removed_worktrees),
+            len(result.deleted_branches),
+            result.reclaimed_mb,
+        )
+    return result
