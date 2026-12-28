@@ -8,6 +8,11 @@ from typing import Protocol
 
 from software_factory.models import CommandEvidence, MergeConflictInfo
 
+# Commit subject prefix used when checkpointing uncommitted work before escalation.
+# `prune_orphaned_worktrees` skips deleting local `factory/*` branches carrying this
+# checkpoint prefix by default so service restarts/daemon GC do not discard recoverable WIP.
+WIP_CHECKPOINT_COMMIT_PREFIX = "wip: checkpoint before escalation"
+
 
 @dataclass
 class WorkspaceHandle:

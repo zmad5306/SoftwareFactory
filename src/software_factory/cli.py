@@ -781,6 +781,13 @@ def cmd_cleanup(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
         "factory.yml"
     ),
+    include_wip: Annotated[
+        bool,
+        typer.Option(
+            "--include-wip",
+            help="Also delete preserved escalation WIP checkpoint branches",
+        ),
+    ] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Remove leftover issue/UAT git worktrees and stale local `factory/*` branches to reclaim disk space."""
@@ -788,14 +795,22 @@ def cmd_cleanup(
 
     _configure_logging(verbose=verbose)
     cfg = _load_optional_config(config)
-    result = prune_orphaned_worktrees(cfg.workspaces_dir)
+    result = prune_orphaned_worktrees(cfg.workspaces_dir, keep_wip_branches=not include_wip)
+    wip_suffix = (
+        f" (preserved {len(result.preserved_wip_branches)} WIP checkpoint branch(es); "
+        "pass --include-wip to remove)"
+        if result.preserved_wip_branches
+        else ""
+    )
     if not result.removed_worktrees and not result.deleted_branches:
-        console.print(f"[green]Workspace directory is already clean ({cfg.workspaces_dir}).[/green]")
+        console.print(
+            f"[green]Workspace directory is already clean ({cfg.workspaces_dir}){wip_suffix}.[/green]"
+        )
         return
     console.print(
         f"[green]Removed {len(result.removed_worktrees)} worktree(s) and "
         f"{len(result.deleted_branches)} stale local branch(es), "
-        f"reclaimed {result.reclaimed_mb:.2f} MB.[/green]"
+        f"reclaimed {result.reclaimed_mb:.2f} MB{wip_suffix}.[/green]"
     )
 
 

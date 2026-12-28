@@ -49,7 +49,11 @@ from software_factory.safety import (
 )
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
 from software_factory.uat.executor import execute_external_uat
-from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+from software_factory.workspace.base import (
+    WIP_CHECKPOINT_COMMIT_PREFIX,
+    WorkspaceHandle,
+    WorkspaceRunner,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -1129,7 +1133,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 else:
                     committed = ctx.workspace.commit_all(
                         ctx.handle,
-                        f"wip: checkpoint before escalation (#{ctx.issue.number})",
+                        f"{WIP_CHECKPOINT_COMMIT_PREFIX} (#{ctx.issue.number})",
                     )
                     if committed or wip_diff.strip():
                         ctx.handle.preserve_branch = True
