@@ -35,6 +35,8 @@ from software_factory.models import (
     StatusLabel,
     TokenUsage,
 )
+from software_factory.rescope.base import RescopeProvider, RescopeProviderRegistry
+from software_factory.rescope.executor import execute_rescope
 from software_factory.safety import CostBudgetTracker
 from software_factory.scheduler import QueueSnapshot, build_queue_snapshot
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
@@ -69,6 +71,8 @@ class FactoryOrchestrator:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         uat_registry: UATProviderRegistry | None = None,
         uat_provider: ExternalUATProvider | None = None,
+        rescope_registry: RescopeProviderRegistry | None = None,
+        rescope_provider: RescopeProvider | None = None,
         auth: GitHubAuthProvider | None = None,
     ) -> None:
         self.config = config
@@ -106,6 +110,8 @@ class FactoryOrchestrator:
         self.on_event = on_event
         self.uat_registry = uat_registry
         self.uat_provider = uat_provider
+        self.rescope_registry = rescope_registry
+        self.rescope_provider = rescope_provider
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         if self.on_event is None:
@@ -221,6 +227,8 @@ class FactoryOrchestrator:
                 on_event=self.on_event,
                 uat_registry=self.uat_registry,
                 uat_provider=self.uat_provider,
+                rescope_registry=self.rescope_registry,
+                rescope_provider=self.rescope_provider,
                 skip_external_uat=skip_external_uat,
                 uat_provider_name=uat_provider_name,
                 uat_model=uat_model,
@@ -478,8 +486,134 @@ class FactoryOrchestrator:
                 )
         return None
 
+    def run_rescope(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_apply: bool | None = None,
+        scope_issues: list[str] | None = None,
+        suggested_splits: list[str] | None = None,
+    ) -> RunSummary:
+        """Run standalone extensible automated rescoping on a specific GitHub issue."""
+        started_at = datetime.now(UTC).isoformat()
+        issue = self.github.get_issue(issue_number)
+        metadata = parse_issue_metadata(issue)
+        branch_name = branch_name_for_issue(issue.number, issue.title)
+
+        run_id = (
+            f"rescope-{issue.number}-"
+            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+            f"{uuid.uuid4().hex[:6]}"
+        )
+        self.audit.start_run(
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=False,
+            branch_name=branch_name,
+            target_repo=self.config.target_repo,
+        )
+        handle = self.workspace.prepare_issue_workspace(
+            issue_number=issue.number,
+            branch_name=branch_name,
+            base_branch=self.config.default_branch,
+            is_rework=False,
+        )
+        try:
+            target_config = TargetRepoConfig.load_or_detect(
+                handle.worktree_path,
+                override_path=self.config.target_repo_config_override,
+            )
+            outcome = execute_rescope(
+                config=self.config,
+                target_config=target_config,
+                github=self.github,
+                worktree_path=handle.worktree_path,
+                audit=self.audit,
+                issue=issue,
+                metadata=metadata,
+                run_id=run_id,
+                iteration=1,
+                scope_issues=scope_issues,
+                suggested_splits=suggested_splits,
+                registry=self.rescope_registry,
+                provider_override=self.rescope_provider,
+                cli_provider=provider,
+                cli_model=model,
+                cli_effort=effort,
+                cli_skill=skill,
+                cli_auto_apply=auto_apply,
+                on_event=self.on_event,
+            )
+            usage = outcome.result.usage if outcome.result is not None else TokenUsage()
+            self.github.upsert_status_comment(
+                issue.number,
+                render_status_comment(
+                    run_id=run_id,
+                    stage="rescope",
+                    status=outcome.final_status,
+                    branch_name=branch_name,
+                    rework_cycles=0,
+                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                    detail=outcome.reason,
+                ),
+            )
+            summary = RunSummary(
+                run_id=run_id,
+                target_repo=self.config.target_repo,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=False,
+                final_status=outcome.final_status,
+                branch_name=branch_name,
+                rework_cycles=0,
+                usage=usage,
+                reason=outcome.reason,
+                started_at=started_at,
+                finished_at=datetime.now(UTC).isoformat(),
+            )
+            self.audit.finish_run(summary)
+            self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
+            return summary
+        finally:
+            if not self.keep_worktree:
+                try:
+                    self.workspace.cleanup_workspace(handle)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to clean up rescope worktree %s: %s", handle.worktree_path, exc
+                    )
+
+    def run_next_rescope(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_apply: bool | None = None,
+    ) -> RunSummary | None:
+        """Find the first `status:needs-rescope` open issue and run automated rescoping."""
+        issues = self.github.list_issues(state="all")
+        open_prs = self.github.list_open_prs()
+        snapshot = build_queue_snapshot(issues, open_prs=open_prs)
+        for issue_num in snapshot.needs_rescope:
+            return self.run_rescope(
+                issue_num,
+                provider=provider,
+                model=model,
+                effort=effort,
+                skill=skill,
+                auto_apply=auto_apply,
+            )
+        return None
+
     def run_next(self) -> RunSummary | None:
-        """Select the highest-priority eligible work item (rework > Merge gate > ready)."""
+        """Select the highest-priority eligible work item (rework > Merge gate > rescope > ready)."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
         snapshot = build_queue_snapshot(issues, open_prs=open_prs)
@@ -491,6 +625,10 @@ class FactoryOrchestrator:
             for issue_num in snapshot.ready_for_merge:
                 if self.github.find_open_pr_for_issue(issue_num) is not None:
                     return self.run_uat(issue_num)
+
+        if self.config.rescope.enabled and self.config.rescope.run_in_daemon:
+            for issue_num in snapshot.needs_rescope:
+                return self.run_rescope(issue_num)
 
         if snapshot.ready_eligible:
             return self._execute_work_item(snapshot.ready_eligible[0])
@@ -523,10 +661,16 @@ class FactoryOrchestrator:
                     completed.append(summary)
                     if on_summary is not None:
                         on_summary(summary)
-                    # Avoid tight-looping if a standalone Merge run errored or left the issue in ready-for-merge.
+                    # Avoid tight-looping if a standalone Merge or rescope run left the issue in the same state.
                     if not (
-                        summary.run_id.startswith("uat-")
-                        and summary.final_status == StatusLabel.READY_FOR_MERGE
+                        (
+                            summary.run_id.startswith("uat-")
+                            and summary.final_status == StatusLabel.READY_FOR_MERGE
+                        )
+                        or (
+                            summary.run_id.startswith("rescope-")
+                            and summary.final_status == StatusLabel.NEEDS_RESCOPE
+                        )
                     ):
                         continue
             except KeyboardInterrupt:

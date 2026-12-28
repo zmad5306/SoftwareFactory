@@ -104,6 +104,11 @@ factory run --config factory.yml
 factory merge --config factory.yml --issue 42
 factory merge --list-providers
 
+# Decompose an oversized issue into atomic child stories (defaults to Antigravity Neon High)
+factory rescope --config factory.yml --issue 11
+factory rescope --config factory.yml --issue 11 --dry-run
+factory rescope --list-providers
+
 # Or run continuously as a polling daemon (also picks up status:ready-for-merge when merge.enabled=true)
 factory daemon --config factory.yml
 
