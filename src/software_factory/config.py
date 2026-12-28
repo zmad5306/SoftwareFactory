@@ -66,6 +66,8 @@ def _default_profiles() -> dict[str, ModelProfile]:
                     "max_tool_steps": 25,
                 },
                 RoleName.CODE_REVIEWER: {"max_tool_steps": 10},
+                RoleName.SECURITY_REVIEWER: {"max_tool_steps": 10},
+                RoleName.UX_UI_REVIEWER: {"max_tool_steps": 10},
                 RoleName.QA_TESTER: {
                     "temperature": 0.0,
                     "max_tokens": 6144,
@@ -100,6 +102,14 @@ def _default_profiles() -> dict[str, ModelProfile]:
                     "max_tool_steps": 25,
                 },
                 RoleName.CODE_REVIEWER: {
+                    "model": "openai/local-reasoner",
+                    "max_tool_steps": 10,
+                },
+                RoleName.SECURITY_REVIEWER: {
+                    "model": "openai/local-reasoner",
+                    "max_tool_steps": 10,
+                },
+                RoleName.UX_UI_REVIEWER: {
                     "model": "openai/local-reasoner",
                     "max_tool_steps": 10,
                 },
@@ -186,6 +196,20 @@ class TargetRepoCommands(BaseModel):
         return [(name, cmd.strip()) for name, cmd in steps if cmd and cmd.strip()]
 
 
+def _default_protected_paths() -> list[str]:
+    return [
+        ".github/workflows/**",
+        "**/auth/**",
+        "**/security/**",
+        "**/migrations/**",
+        "**/billing/**",
+        "**/payments/**",
+        "**/deploy/**",
+        "Dockerfile*",
+        "docker-compose*.yml",
+    ]
+
+
 class TargetRepoTimeouts(BaseModel):
     command_seconds: int = 120
 
@@ -196,6 +220,7 @@ class TargetRepoConfig(BaseModel):
     stack: str = "generic"
     commands: TargetRepoCommands = Field(default_factory=TargetRepoCommands)
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
+    protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     source: str = "auto-detected"
 
     @classmethod
@@ -282,3 +307,16 @@ class TargetRepoConfig(BaseModel):
             )
 
         return cls(stack="generic", commands=TargetRepoCommands(), source="auto-detected:generic")
+
+
+def load_repo_agent_instructions(repo_path: Path, max_chars: int = 6000) -> tuple[str, str]:
+    """Load target repository AGENTS.md (or CLAUDE.md fallback) if present."""
+    for filename in ("AGENTS.md", "CLAUDE.md"):
+        candidate = repo_path / filename
+        if candidate.is_file():
+            content = candidate.read_text(encoding="utf-8", errors="replace").strip()
+            if content:
+                if len(content) > max_chars:
+                    content = content[:max_chars] + "\n... [truncated]"
+                return filename, content
+    return "", ""

@@ -1,4 +1,4 @@
-"""Six-role prompts and execution runners for the SoftwareFactory pipeline."""
+"""Role prompts and execution runners for the SoftwareFactory pipeline."""
 
 from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
 from software_factory.roles.runner import (
@@ -8,6 +8,7 @@ from software_factory.roles.runner import (
     run_internal_uat,
     run_product_owner,
     run_qa_tester,
+    run_specialist_reviewer,
 )
 
 __all__ = [
@@ -18,4 +19,5 @@ __all__ = [
     "run_internal_uat",
     "run_product_owner",
     "run_qa_tester",
+    "run_specialist_reviewer",
 ]

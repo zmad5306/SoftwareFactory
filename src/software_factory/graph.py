@@ -1,10 +1,10 @@
-"""LangGraph 6-role stateful cyclic workflow with SQLite checkpointing."""
+"""LangGraph stateful cyclic workflow with pre-review QA gate and conditional specialist reviewers."""
 
 from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from typing import Any, TypedDict
+from typing import Any, Literal, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
@@ -25,16 +25,18 @@ from software_factory.models import (
     QATestOutput,
     RoleName,
     RunSummary,
+    SpecialistReviewBundle,
     StatusLabel,
 )
 from software_factory.roles.runner import (
     run_architect,
-    run_code_reviewer,
     run_developer,
     run_internal_uat,
     run_product_owner,
     run_qa_tester,
+    run_specialist_reviewer,
 )
+from software_factory.routing import plan_specialist_reviews
 from software_factory.safety import BudgetExceededError, CostBudgetTracker
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 
@@ -53,8 +55,8 @@ class FactoryGraphState(TypedDict, total=False):
     po_output: dict[str, Any] | None
     architect_output: dict[str, Any] | None
     developer_output: dict[str, Any] | None
-    review_output: dict[str, Any] | None
     qa_output: dict[str, Any] | None
+    review_bundle: dict[str, Any] | None
     uat_output: dict[str, Any] | None
     blocked_reason: str
     missing_prerequisites: list[str]
@@ -79,6 +81,8 @@ class PipelineContext:
     issue: GitHubIssue
     metadata: ParsedIssueMetadata
     existing_pr: PullRequestInfo | None
+    repo_instructions_source: str = ""
+    repo_instructions: str = ""
 
 
 def render_status_comment(
@@ -117,22 +121,37 @@ def render_pr_description(
     issue: GitHubIssue,
     architect: ArchitectOutput | None,
     developer: DeveloperOutput | None,
-    review: CodeReviewOutput | None,
+    review_bundle: SpecialistReviewBundle | None,
     qa: QATestOutput | None,
     uat: InternalUATOutput | None,
     rework_cycles: int,
     conflicts_auto_resolved: bool,
 ) -> str:
     """Build the structured PR description for out-of-band UAT."""
-    lines = [
-        f"Closes #{issue.number}",
-        "",
-        "## Summary",
-        developer.summary if (developer and developer.summary) else issue.title,
-        "",
-        "## Architect Plan",
-        architect.plan_summary if (architect and architect.plan_summary) else "_(rework pass)_",
-    ]
+    lines = [f"Closes #{issue.number}"]
+
+    protected_hits = review_bundle.routing.protected_paths_hit if review_bundle else []
+    if protected_hits:
+        joined = ", ".join(f"`{p}`" for p in protected_hits)
+        lines.extend(
+            [
+                "",
+                "> [!WARNING]",
+                f"> **Protected Path Modified:** This PR modifies sensitive path(s): {joined}. "
+                "Security review was automatically enforced; please inspect carefully during out-of-band UAT.",
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            "## Summary",
+            developer.summary if (developer and developer.summary) else issue.title,
+            "",
+            "## Architect Plan",
+            architect.plan_summary if (architect and architect.plan_summary) else "_(rework pass)_",
+        ]
+    )
     if architect and architect.files_to_modify:
         lines.append("")
         lines.append("**Planned files:** " + ", ".join(f"`{f}`" for f in architect.files_to_modify))
@@ -142,20 +161,7 @@ def render_pr_description(
             "> **Merge Conflicts:** Synced `main` and resolved merge conflicts autonomously."
         )
 
-    lines.extend(
-        [
-            "",
-            "## Code Review (Fresh Context)",
-            f"- **Decision:** `{review.decision}`" if review else "- **Decision:** `n/a`",
-            f"- **Summary:** {review.summary}" if (review and review.summary) else "",
-        ]
-    )
-    if review and review.findings:
-        for finding in review.findings:
-            loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
-            lines.append(f"  - [{finding.severity}] `{loc}`: {finding.message}")
-
-    lines.extend(["", "## QA Verification Evidence"])
+    lines.extend(["", "## Pre-Review QA Verification Gate"])
     if qa:
         lines.append(f"- **Decision:** `{qa.decision}`")
         if qa.summary:
@@ -167,6 +173,20 @@ def render_pr_description(
             )
     else:
         lines.append("- _(no QA evidence recorded)_")
+
+    lines.extend(["", "## Specialist Reviews (Fresh Context)"])
+    if review_bundle and review_bundle.reviews:
+        for role_key, rev in review_bundle.reviews.items():
+            reason = review_bundle.routing.reasons.get(role_key, "")
+            reason_suffix = f" _({reason})_" if reason else ""
+            lines.append(f"### `{role_key}` — `{rev.decision}`{reason_suffix}")
+            if rev.summary:
+                lines.append(f"- **Summary:** {rev.summary}")
+            for finding in rev.findings:
+                loc = f"{finding.file}:{finding.line}" if finding.line else finding.file
+                lines.append(f"  - [{finding.severity}] `{loc}`: {finding.message}")
+    else:
+        lines.append("- _(no specialist reviews recorded)_")
 
     lines.extend(["", "## Internal UAT Checklist"])
     if uat:
@@ -294,6 +314,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 conflict_info=ctx.handle.conflict_info,
                 is_rework=state.get("is_rework", False),
                 budget=ctx.budget,
+                repo_instructions_source=ctx.repo_instructions_source,
+                repo_instructions=ctx.repo_instructions,
             )
             ctx.audit.record_role_event(
                 run_id=state["run_id"],
@@ -356,6 +378,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 rework_feedback=state.get("rework_feedback", ""),
                 rework_cycle=rework_cycles,
                 budget=ctx.budget,
+                repo_instructions_source=ctx.repo_instructions_source,
+                repo_instructions=ctx.repo_instructions,
             )
             ctx.audit.record_role_event(
                 run_id=state["run_id"],
@@ -385,74 +409,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "escalation_reason": f"Developer failed: {exc}",
             }
 
-    def node_code_reviewer(state: FactoryGraphState) -> FactoryGraphState:
-        step = state.get("step_counter", 0) + 1
-        _update_issue_status(
-            ctx,
-            stage="code_reviewer",
-            status=StatusLabel.IN_PROGRESS,
-            rework_cycles=state.get("rework_cycles", 0),
-        )
-        po_out = (
-            ProductOwnerOutput.model_validate(state["po_output"])
-            if state.get("po_output")
-            else None
-        )
-        arch_out = ArchitectOutput.model_validate(state["architect_output"])
-        try:
-            output, transcript, usage = run_code_reviewer(
-                gateway=ctx.gateway,
-                config=ctx.config,
-                workspace=ctx.workspace,
-                handle=ctx.handle,
-                issue=ctx.issue,
-                po_output=po_out,
-                architect_output=arch_out,
-                budget=ctx.budget,
-            )
-            ctx.audit.record_role_event(
-                run_id=state["run_id"],
-                role=RoleName.CODE_REVIEWER,
-                model=ctx.config.role_config(RoleName.CODE_REVIEWER).model,
-                iteration=step,
-                decision=output.decision,
-                usage=usage,
-                transcript=transcript,
-                structured_output=output.model_dump(),
-            )
-            updates: FactoryGraphState = {
-                "step_counter": step,
-                "current_stage": "code_reviewer",
-                "review_output": output.model_dump(),
-            }
-            if output.decision == "reject":
-                findings_lines = [
-                    f"- [{f.severity}] {f.file}:{f.line or ''} {f.message} ({f.suggestion})"
-                    for f in output.findings
-                ]
-                updates["last_rejecting_gate"] = "code_reviewer"
-                updates["rework_feedback"] = (
-                    f"[Code Reviewer Rejected]\n{output.summary}\n" + "\n".join(findings_lines)
-                )
-            return updates
-        except BudgetExceededError as exc:
-            return {
-                "step_counter": step,
-                "current_stage": "code_reviewer",
-                "escalation_reason": str(exc),
-            }
-        except Exception as exc:  # noqa: BLE001
-            return {
-                "step_counter": step,
-                "current_stage": "code_reviewer",
-                "escalation_reason": f"Code Reviewer failed: {exc}",
-            }
-
     def node_qa_tester(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         _update_issue_status(
             ctx,
-            stage="qa_tester",
+            stage="qa_gate",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
         )
@@ -475,7 +436,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             ctx.audit.record_role_event(
                 run_id=state["run_id"],
                 role=RoleName.QA_TESTER,
-                model=ctx.config.role_config(RoleName.QA_TESTER).model,
+                model=(
+                    ctx.config.role_config(RoleName.QA_TESTER).model
+                    if transcript
+                    else "deterministic-gate"
+                ),
                 iteration=step,
                 decision=output.decision,
                 usage=usage,
@@ -496,7 +461,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 ]
                 updates["last_rejecting_gate"] = "qa_tester"
                 updates["rework_feedback"] = (
-                    f"[QA Tester Failed]\n{output.summary}\n"
+                    f"[QA Verification Gate Failed]\n{output.summary}\n"
                     + "\n".join(fail_lines)
                     + ("\n\n" + "\n\n".join(cmd_details) if cmd_details else "")
                 )
@@ -514,6 +479,104 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "escalation_reason": f"QA Tester failed: {exc}",
             }
 
+    def node_specialist_reviewers(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0)
+        rework_cycles = state.get("rework_cycles", 0)
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        arch_out = ArchitectOutput.model_validate(state["architect_output"])
+
+        changed_files = ctx.workspace.get_changed_files(ctx.handle)
+        routing = plan_specialist_reviews(
+            changed_files=changed_files,
+            protected_paths=ctx.target_config.protected_paths,
+            architect_risk_surfaces=list(arch_out.risk_surfaces),
+        )
+
+        reviews: dict[str, CodeReviewOutput] = {}
+        rejection_blocks: list[str] = []
+
+        try:
+            for reviewer_role in routing.reviewers:
+                step += 1
+                _update_issue_status(
+                    ctx,
+                    stage=reviewer_role.value,
+                    status=StatusLabel.IN_PROGRESS,
+                    rework_cycles=rework_cycles,
+                )
+                output, transcript, usage = run_specialist_reviewer(
+                    role=reviewer_role,
+                    gateway=ctx.gateway,
+                    config=ctx.config,
+                    workspace=ctx.workspace,
+                    handle=ctx.handle,
+                    issue=ctx.issue,
+                    po_output=po_out,
+                    architect_output=arch_out,
+                    budget=ctx.budget,
+                    protected_paths_hit=routing.protected_paths_hit,
+                    trigger_reason=routing.reasons.get(reviewer_role.value, ""),
+                )
+                ctx.audit.record_role_event(
+                    run_id=state["run_id"],
+                    role=reviewer_role,
+                    model=ctx.config.role_config(reviewer_role).model,
+                    iteration=step,
+                    decision=output.decision,
+                    usage=usage,
+                    transcript=transcript,
+                    structured_output=output.model_dump(),
+                )
+                reviews[reviewer_role.value] = output
+                if output.decision == "reject":
+                    finding_lines = [
+                        f"- [{f.severity}] {f.file}:{f.line or ''} {f.message} ({f.suggestion})"
+                        for f in output.findings
+                    ]
+                    rejection_blocks.append(
+                        f"[{reviewer_role.value} Rejected]\n{output.summary}\n"
+                        + "\n".join(finding_lines)
+                    )
+
+            overall_decision: Literal["approve", "reject"] = (
+                "reject" if rejection_blocks else "approve"
+            )
+            bundle = SpecialistReviewBundle(
+                decision=overall_decision,
+                routing=routing,
+                reviews=reviews,
+                summary=(
+                    "All specialist reviewers approved."
+                    if overall_decision == "approve"
+                    else f"{len(rejection_blocks)} specialist reviewer(s) requested changes."
+                ),
+            )
+            updates: FactoryGraphState = {
+                "step_counter": step,
+                "current_stage": "specialist_reviewers",
+                "review_bundle": bundle.model_dump(),
+            }
+            if overall_decision == "reject":
+                updates["last_rejecting_gate"] = "specialist_reviewers"
+                updates["rework_feedback"] = "\n\n".join(rejection_blocks)
+            return updates
+        except BudgetExceededError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "specialist_reviewers",
+                "escalation_reason": str(exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {
+                "step_counter": step,
+                "current_stage": "specialist_reviewers",
+                "escalation_reason": f"Specialist Reviewers failed: {exc}",
+            }
+
     def node_internal_uat(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         _update_issue_status(
@@ -527,7 +590,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if state.get("po_output")
             else None
         )
-        review_out = CodeReviewOutput.model_validate(state["review_output"])
+        review_bundle = SpecialistReviewBundle.model_validate(state["review_bundle"])
         qa_out = QATestOutput.model_validate(state["qa_output"])
         try:
             output, transcript, usage = run_internal_uat(
@@ -537,7 +600,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 handle=ctx.handle,
                 issue=ctx.issue,
                 po_output=po_out,
-                review_output=review_out,
+                review_bundle=review_bundle,
                 qa_output=qa_out,
                 existing_pr=ctx.existing_pr,
                 budget=ctx.budget,
@@ -630,9 +693,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 if state.get("developer_output")
                 else None
             )
-            rev_out = (
-                CodeReviewOutput.model_validate(state["review_output"])
-                if state.get("review_output")
+            rev_bundle = (
+                SpecialistReviewBundle.model_validate(state["review_bundle"])
+                if state.get("review_bundle")
                 else None
             )
             qa_out = (
@@ -651,7 +714,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 issue=ctx.issue,
                 architect=arch_out,
                 developer=dev_out,
-                review=rev_out,
+                review_bundle=rev_bundle,
                 qa=qa_out,
                 uat=uat_out,
                 rework_cycles=rework_cycles,
@@ -671,7 +734,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 status=StatusLabel.READY_FOR_UAT,
                 rework_cycles=rework_cycles,
                 pr_url=pr.html_url,
-                detail="All internal gates (Code Review, QA, Internal UAT) passed. Ready for out-of-band UAT.",
+                detail="Pre-review QA gate, specialist reviews, and Internal UAT all passed. Ready for out-of-band UAT.",
             )
             return {
                 "current_stage": "publish_pr",
@@ -724,8 +787,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_node("product_owner", node_product_owner)
     graph.add_node("architect", node_architect)
     graph.add_node("developer", node_developer)
-    graph.add_node("code_reviewer", node_code_reviewer)
     graph.add_node("qa_tester", node_qa_tester)
+    graph.add_node("specialist_reviewers", node_specialist_reviewers)
     graph.add_node("internal_uat", node_internal_uat)
     graph.add_node("rework_router", node_rework_router)
     graph.add_node("publish_pr", node_publish_pr)
@@ -753,19 +816,19 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_developer(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
-        return "code_reviewer"
-
-    def route_after_reviewer(state: FactoryGraphState) -> str:
-        if state.get("escalation_reason"):
-            return "mark_needs_human"
-        if (state.get("review_output") or {}).get("decision") == "approve":
-            return "qa_tester"
-        return "rework_router"
+        return "qa_tester"
 
     def route_after_qa(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("qa_output") or {}).get("decision") == "pass":
+            return "specialist_reviewers"
+        return "rework_router"
+
+    def route_after_reviewers(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        if (state.get("review_bundle") or {}).get("decision") == "approve":
             return "internal_uat"
         return "rework_router"
 
@@ -794,13 +857,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "architect", route_after_architect, ["developer", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "developer", route_after_developer, ["code_reviewer", "mark_needs_human"]
+        "developer", route_after_developer, ["qa_tester", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "code_reviewer", route_after_reviewer, ["qa_tester", "rework_router", "mark_needs_human"]
+        "qa_tester",
+        route_after_qa,
+        ["specialist_reviewers", "rework_router", "mark_needs_human"],
     )
     graph.add_conditional_edges(
-        "qa_tester", route_after_qa, ["internal_uat", "rework_router", "mark_needs_human"]
+        "specialist_reviewers",
+        route_after_reviewers,
+        ["internal_uat", "rework_router", "mark_needs_human"],
     )
     graph.add_conditional_edges(
         "internal_uat", route_after_uat, ["publish_pr", "rework_router", "mark_needs_human"]
@@ -816,7 +883,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
 
 def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
-    """Compile and execute the 6-role LangGraph workflow with durable SQLite checkpoints."""
+    """Compile and execute the LangGraph workflow with durable SQLite checkpoints."""
     started_at = datetime.now(UTC).isoformat()
     ctx.config.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.audit.start_run(

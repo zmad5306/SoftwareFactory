@@ -7,9 +7,9 @@ Hand it structured GitHub Issues (planned by a frontier model or human), and Sof
 ## Key Highlights
 
 - **Two-Tier Model Architecture:** Designed for frontier planning & out-of-band review paired with a **local AI server** (any OpenAI-compatible endpoint via LiteLLM) for autonomous execution and verification.
-- **6-Role LangGraph Pipeline:** `Product Owner` → `Architect` → `Developer` → `Code Reviewer` → `QA Tester` → `Internal UAT Simulator`, each running in a fresh context window with structured handoffs and SQLite checkpoints.
-- **GitHub Control Plane:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:changes-requested`, `status:blocked`, `status:ready-for-uat`, `status:needs-human`) and PRs—never auto-merging to `main`.
-- **Autonomous Rework & Conflict Resolution:** Out-of-band feedback (`status:changes-requested`) preempts new work, merges `origin/main`, resolves merge conflicts autonomously via the agents, and re-verifies before returning to UAT.
+- **Pre-Review QA Gate + Conditional Specialist Reviewers:** Runs deterministic `.factory.yml` build/lint/test checks *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Quality Review** plus conditional **Security** and **UX/UI** reviewers based on touched files, `protected_paths`, and Architect risk flags.
+- **Repo-Aware Engineering Context:** Automatically ingests target-repo `AGENTS.md` (or `CLAUDE.md`) instructions into Architect and Developer, and flags `protected_paths` with a prominent PR warning banner for out-of-band UAT.
+- **GitHub Control Plane & Autonomous Rework:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:changes-requested`, `status:blocked`, `status:ready-for-uat`, `status:needs-human`) and PRs—never auto-merging to `main`, and resolving merge conflicts autonomously on rework.
 
 ## How It Works
 
@@ -21,19 +21,19 @@ flowchart TD
 
     subgraph FACTORY["2. SoftwareFactory Pipeline (LangGraph + LiteLLM: Local AI Server)"]
         SCHED["Deterministic DAG Scheduler (changes-requested preempts ready; skips unmet deps)"]
-        WT["Isolated Git Worktree (new branch, or rework: git merge origin/main + capture conflicts)"]
+        WT["Isolated Git Worktree + Load .factory.yml & AGENTS.md (rework merges main + captures conflicts)"]
 
         PO["1. Product Owner (validate scope & AC)"]
-        ARCH["2. Architect (inspect repo, plan edits & conflict strategy)"]
+        ARCH["2. Architect (inspect repo, flag risk surfaces, plan edits & conflicts)"]
         DEV["3. Developer (implement, resolve conflicts, write tests)"]
-        REV["4. Code Reviewer (fresh-context diff review)"]
-        QA["5. QA Tester (run .factory.yml build/lint/tests)"]
-        UAT["6. Internal UAT (verify every AC vs diff & QA evidence)"]
+        QA["4. Pre-Review QA Gate (run .factory.yml build/lint/tests; short-circuit on fail)"]
+        REV["5. Specialist Reviewers (Code always + Security on protected/auth + UX/UI on UI)"]
+        UAT["6. Internal UAT (verify every AC vs diff, reviews & QA evidence)"]
 
         RETRY{"Rework cycles <= 3 & within budget?"}
         BLK["Label status:blocked & move to next issue"]
         HUM["Label status:needs-human with diagnostic report"]
-        PR["Push branch, open/update PR & label status:ready-for-uat"]
+        PR["Push branch, open/update PR (+ protected-path warning if hit) & label status:ready-for-uat"]
 
         SCHED --> WT
         WT -->|"New status:ready"| PO
@@ -45,12 +45,12 @@ flowchart TD
         ARCH -->|"Out-of-order / missing code"| BLK
         ARCH -->|"Plan ready"| DEV
 
-        DEV --> REV
-        REV -->|"Approve"| QA
-        REV -->|"Reject"| RETRY
+        DEV --> QA
+        QA -->|"Pass"| REV
+        QA -->|"Fail (skip LLM review)"| RETRY
 
-        QA -->|"Pass"| UAT
-        QA -->|"Fail"| RETRY
+        REV -->|"All Approve"| UAT
+        REV -->|"Any Reject"| RETRY
 
         UAT -->|"Accept"| PR
         UAT -->|"Reject"| RETRY
@@ -60,7 +60,7 @@ flowchart TD
     end
 
     subgraph OOB["3. Out-of-Band UAT (Human / Frontier Model)"]
-        REVIEW["Review PR Diff, QA Logs & UAT Checklist"]
+        REVIEW["Review PR Diff, Protected-Path Alerts, Specialist Reviews & QA Logs"]
         DONE["Merge PR -> Issue Closed (unblocks dependent issues)"]
         REWORK["Comment feedback + label status:changes-requested"]
 

@@ -177,17 +177,17 @@ def test_full_six_role_happy_path_and_audit_trail(factory_config: FactoryConfig)
     pr = github.find_open_pr_for_issue(1)
     assert pr is not None
     assert "Closes #1" in pr.body
-    assert "## QA Verification Evidence" in pr.body
+    assert "## Pre-Review QA Verification Gate" in pr.body
     assert "PASS" in pr.body
+    assert "## Specialist Reviews (Fresh Context)" in pr.body
     assert "## Internal UAT Checklist" in pr.body
 
-    # Verify all 6 roles ran in order and audit artifacts were persisted.
+    # Verify QA pre-review gate ran BEFORE Code Reviewer, and only Code Reviewer ran for plain Python.
     executed_roles = [r for r, _ in gateway.calls]
     assert executed_roles[0] == RoleName.PRODUCT_OWNER
-    assert RoleName.ARCHITECT in executed_roles
-    assert RoleName.DEVELOPER in executed_roles
-    assert RoleName.CODE_REVIEWER in executed_roles
-    assert RoleName.QA_TESTER in executed_roles
+    assert executed_roles.index(RoleName.QA_TESTER) < executed_roles.index(RoleName.CODE_REVIEWER)
+    assert RoleName.SECURITY_REVIEWER not in executed_roles
+    assert RoleName.UX_UI_REVIEWER not in executed_roles
     assert executed_roles[-1] == RoleName.INTERNAL_UAT
 
     runs = orchestrator.audit.list_runs()
@@ -245,7 +245,7 @@ def test_out_of_order_detection_marks_blocked_and_moves_on(factory_config: Facto
     assert [w.issue.number for w in snap.ready_eligible] == [2]
 
 
-def test_qa_deterministic_failure_routes_back_to_developer_then_passes(
+def test_qa_deterministic_failure_short_circuits_before_reviewers_then_passes(
     factory_config: FactoryConfig,
 ) -> None:
     github = InMemoryGitHubControlPlane("sandbox/calculator")
@@ -255,15 +255,16 @@ def test_qa_deterministic_failure_routes_back_to_developer_then_passes(
     )
 
     dev_attempts = 0
+    reviewer_calls = 0
 
     def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-        nonlocal dev_attempts
+        nonlocal dev_attempts, reviewer_calls
         if role == RoleName.PRODUCT_OWNER:
             return _ok_po()
         if role == RoleName.ARCHITECT:
             return _ok_architect()
         if role == RoleName.DEVELOPER:
-            # Attempt 0 writes buggy multiply; Attempt 1 fixes it after QA deterministic failure!
+            # Attempt 0 writes buggy multiply; Attempt 1 fixes it after QA pre-review gate fails!
             is_tool_turn = not any(m.get("role") == "tool" for m in messages)
             if is_tool_turn:
                 buggy = dev_attempts == 0
@@ -310,21 +311,24 @@ def test_qa_deterministic_failure_routes_back_to_developer_then_passes(
                 }
             )
         if role == RoleName.CODE_REVIEWER:
+            reviewer_calls += 1
             return _ok_review()
         if role == RoleName.QA_TESTER:
-            # Even if LLM optimistically claims "pass", deterministic pytest failure MUST force fail!
             return _ok_qa()
         return _ok_uat()
 
-    orchestrator = FactoryOrchestrator(
-        factory_config, github=github, gateway=ScriptedGateway(handler)
-    )
+    gw = ScriptedGateway(handler)
+    orchestrator = FactoryOrchestrator(factory_config, github=github, gateway=gw)
     summary = orchestrator.run_next()
 
     assert summary is not None
     assert summary.final_status == StatusLabel.READY_FOR_UAT
     assert summary.rework_cycles == 1
     assert dev_attempts == 2
+    # Code Reviewer must only run ONCE (after the build/test gate passed on attempt 2)!
+    assert reviewer_calls == 1
+    # QA LLM itself must also only run ONCE (short-circuited on deterministic failure in attempt 1)!
+    assert sum(1 for r, _ in gw.calls if r == RoleName.QA_TESTER) == 1
 
 
 def test_max_rework_cycles_and_budget_cap_escalate_to_needs_human(
@@ -589,3 +593,134 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     assert updated_pr is not None
     assert "resolved merge conflicts autonomously" in updated_pr.body
     assert github.get_issue(1).has_label(StatusLabel.READY_FOR_UAT.value)
+
+
+def test_protected_paths_specialists_and_agents_md_ingestion(
+    factory_config: FactoryConfig,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    _, seed = disposable_repo
+    push_main_commit(
+        seed,
+        {
+            "AGENTS.md": "Always enforce constant-time token comparison in auth modules.",
+        },
+        message="docs: add AGENTS.md",
+    )
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add auth token helper and login form",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body="## Acceptance Criteria\n- [ ] Secure token validator\n- [ ] Accessible login form\n",
+    )
+
+    saw_agents_in_architect = False
+    saw_agents_in_developer = False
+    security_attempts = 0
+    ux_ui_calls = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal saw_agents_in_architect, saw_agents_in_developer, security_attempts, ux_ui_calls
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            if "constant-time token comparison" in messages[-1]["content"]:
+                saw_agents_in_architect = True
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if "constant-time token comparison" in messages[1]["content"]:
+                saw_agents_in_developer = True
+            is_tool_turn = not any(m.get("role") == "tool" for m in messages)
+            if is_tool_turn:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"sec_{idx}",
+                            name="write_file",
+                            arguments={
+                                "path": "auth/tokens.py",
+                                "content": (
+                                    "import hmac\n\n"
+                                    "def verify(a: str, b: str) -> bool:\n"
+                                    "    return hmac.compare_digest(a, b)\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id=f"ui_{idx}",
+                            name="write_file",
+                            arguments={
+                                "path": "ui/LoginForm.tsx",
+                                "content": "export const LoginForm = () => <form aria-label='login' />;\n",
+                            },
+                        ),
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Implemented auth token validator and accessible login form.",
+                    "files_changed": ["auth/tokens.py", "ui/LoginForm.tsx"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            return _ok_review()
+        if role == RoleName.SECURITY_REVIEWER:
+            security_attempts += 1
+            if security_attempts == 1:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": "Add input length guard in auth/tokens.py.",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "auth/tokens.py",
+                                "line": 3,
+                                "message": "Empty tokens should be rejected explicitly",
+                                "suggestion": "Return False when either token is empty",
+                            }
+                        ],
+                    }
+                )
+            return json_response(
+                {
+                    "decision": "approve",
+                    "summary": "Constant-time verification and input checks look solid.",
+                    "findings": [],
+                }
+            )
+        if role == RoleName.UX_UI_REVIEWER:
+            ux_ui_calls += 1
+            return json_response(
+                {
+                    "decision": "approve",
+                    "summary": "Accessible form landmark present.",
+                    "findings": [],
+                }
+            )
+        return _ok_uat()
+
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=ScriptedGateway(handler)
+    )
+    summary = orchestrator.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_UAT
+    assert summary.rework_cycles == 1
+    assert saw_agents_in_architect is True
+    assert saw_agents_in_developer is True
+    assert security_attempts == 2
+    assert ux_ui_calls >= 1
+
+    pr = github.find_open_pr_for_issue(1)
+    assert pr is not None
+    assert "Protected Path Modified" in pr.body
+    assert "`auth/tokens.py`" in pr.body
+    assert "`code_reviewer`" in pr.body
+    assert "`security_reviewer`" in pr.body
+    assert "`ux_ui_reviewer`" in pr.body
