@@ -69,6 +69,41 @@ export function App() {
   }, [view, selectedIssue, repoModalOpen])
 
   useEffect(() => {
+    const overlayOpen = repoModalOpen || selectedIssue !== null
+    if (!overlayOpen) return
+
+    const html = document.documentElement
+    const body = document.body
+    const prevHtmlOverflow = html.style.overflow
+    const prevBodyOverflow = body.style.overflow
+    const prevBodyPaddingRight = body.style.paddingRight
+    const scrollbarWidth = window.innerWidth - html.clientWidth
+
+    html.style.overflow = 'hidden'
+    body.style.overflow = 'hidden'
+    if (scrollbarWidth > 0) {
+      body.style.paddingRight = `${scrollbarWidth}px`
+    }
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (repoModalOpen) {
+        setRepoModalOpen(false)
+      } else if (selectedIssue !== null) {
+        setSelectedIssue(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+
+    return () => {
+      html.style.overflow = prevHtmlOverflow
+      body.style.overflow = prevBodyOverflow
+      body.style.paddingRight = prevBodyPaddingRight
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [repoModalOpen, selectedIssue])
+
+  useEffect(() => {
     window.__sfHandleBack = () => {
       if (repoModalOpen) {
         setRepoModalOpen(false)
@@ -145,6 +180,22 @@ export function App() {
 
         if (type === 'snapshot' && ev.runtime) {
           setRuntime(ev.runtime as RuntimeState)
+          return
+        }
+
+        if (type === 'profile_switched') {
+          const updatedOverview = ev.overview as OverviewPayload | undefined
+          if (updatedOverview) {
+            setOverview(updatedOverview)
+            setSelectedProfile(updatedOverview.active_profile)
+            if (updatedOverview.runtime?.daemon) {
+              setRuntime((prev) =>
+                prev ? { ...prev, daemon: updatedOverview.runtime.daemon } : prev,
+              )
+            }
+          } else if (typeof ev.active_profile === 'string') {
+            setSelectedProfile(ev.active_profile)
+          }
           return
         }
 
@@ -397,6 +448,38 @@ export function App() {
     }
   }
 
+  const handleProfileChange = async (profile: string) => {
+    const previous = selectedProfile
+    setSelectedProfile(profile)
+    setBusyAction(true)
+    setBanner(null)
+    try {
+      const updated = await api.selectProfile(profile)
+      setOverview(updated)
+      setSelectedProfile(updated.active_profile)
+      if (updated.runtime?.daemon) {
+        setRuntime((prev) =>
+          prev ? { ...prev, daemon: updated.runtime.daemon } : prev,
+        )
+      }
+      const primaryModel = updated.roles?.developer?.model
+      setBanner({
+        kind: 'info',
+        message: `Switched active profile to ${updated.active_profile}${
+          primaryModel ? ` (${primaryModel})` : ''
+        }`,
+      })
+    } catch (err) {
+      setSelectedProfile(previous)
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : `Failed to switch profile to ${profile}`,
+      })
+    } finally {
+      setBusyAction(false)
+    }
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -404,7 +487,7 @@ export function App() {
         runtime={runtime}
         connected={connected}
         selectedProfile={selectedProfile}
-        onProfileChange={setSelectedProfile}
+        onProfileChange={handleProfileChange}
         onOpenRepoModal={() => {
           void api.listRepos().then(setReposData).catch(() => {})
           setRepoModalOpen(true)

@@ -34,6 +34,10 @@ class DaemonStartRequest(BaseModel):
     profile: str | None = None
 
 
+class SelectProfileRequest(BaseModel):
+    profile: str
+
+
 class SelectRepoRequest(BaseModel):
     full_name: str
     default_branch: str | None = None
@@ -84,6 +88,15 @@ def create_app(
     @app.get("/api/overview")
     def api_overview() -> dict[str, Any]:
         return runtime.get_overview()
+
+    @app.post("/api/profile/select")
+    def api_select_profile(body: SelectProfileRequest) -> dict[str, Any]:
+        try:
+            return runtime.switch_profile(body.profile)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.get("/api/repos")
     def api_list_repos() -> dict[str, Any]:

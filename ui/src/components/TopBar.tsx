@@ -110,7 +110,16 @@ export function TopBar({
             aria-label="Model profile"
             value={selectedProfile}
             onChange={(e) => onProfileChange(e.target.value)}
-            disabled={isRunning}
+            disabled={isRunning || busyAction}
+            title={
+              overview.available_profiles.length <= 1
+                ? `Active model profile: ${selectedProfile} (add more entries under profiles: in factory.yml to switch)`
+                : `Active model profile: ${selectedProfile}${
+                    overview.roles?.developer?.model
+                      ? ` (${overview.roles.developer.model})`
+                      : ''
+                  }`
+            }
           >
             {overview.available_profiles.map((p) => (
               <option key={p} value={p}>

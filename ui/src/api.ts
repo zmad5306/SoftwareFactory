@@ -37,6 +37,11 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getOverview: () => requestJson<OverviewPayload>('/api/overview'),
+  selectProfile: (profile: string) =>
+    requestJson<OverviewPayload>('/api/profile/select', {
+      method: 'POST',
+      body: JSON.stringify({ profile }),
+    }),
   listRepos: () => requestJson<ReposPayload>('/api/repos'),
   listGitHubRepos: () => requestJson<{ repos: GitHubRepoEntry[] }>('/api/repos/github'),
   selectRepo: (fullName: string, defaultBranch?: string) =>
