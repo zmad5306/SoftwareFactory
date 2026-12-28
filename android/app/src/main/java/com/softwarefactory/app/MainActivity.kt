@@ -2,6 +2,7 @@ package com.softwarefactory.app
 
 import android.annotation.SuppressLint
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -95,11 +96,15 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
         )
 
         binding.webView.apply {
+            isHorizontalScrollBarEnabled = false
+            overScrollMode = View.OVER_SCROLL_NEVER
+
             settings.javaScriptEnabled = true
             settings.domStorageEnabled = true
             settings.loadsImagesAutomatically = true
             settings.useWideViewPort = true
-            settings.loadWithOverviewMode = true
+            settings.loadWithOverviewMode = false
+            settings.textZoom = 100
             settings.setSupportZoom(false)
             settings.builtInZoomControls = false
             settings.displayZoomControls = false
@@ -126,8 +131,10 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
                     binding.loadingProgress.visibility = View.GONE
                     binding.swipeRefresh.isRefreshing = false
                     if (!hasMainFrameError && !bridgeReadyForCurrentPage) {
-                        // Show subtle fallback server switcher if connected to an older dashboard build.
+                        // Show compact fallback server switcher & inject mobile compat layout +
+                        // theme sync when connected to an older/un-restarted dashboard server.
                         binding.fabServerSettings.visibility = View.VISIBLE
+                        view?.let { injectLegacyMobileCompat(it) }
                     }
                 }
 
@@ -275,10 +282,84 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
 
     private fun applySystemBarAppearance(isDark: Boolean) {
         val barColor = if (isDark) Color.parseColor("#171A20") else Color.parseColor("#FFFFFF")
+        val fabBg = if (isDark) Color.parseColor("#1C2028") else Color.parseColor("#FFFFFF")
+        val fabFg = if (isDark) Color.parseColor("#F1F3F7") else Color.parseColor("#15171C")
         binding.rootContainer.setBackgroundColor(barColor)
+        binding.fabServerSettings.backgroundTintList = ColorStateList.valueOf(fabBg)
+        binding.fabServerSettings.imageTintList = ColorStateList.valueOf(fabFg)
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.isAppearanceLightStatusBars = !isDark
         controller.isAppearanceLightNavigationBars = !isDark
+    }
+
+    private fun injectLegacyMobileCompat(webView: WebView) {
+        val script = """
+            (function() {
+              try {
+                var vp = document.querySelector('meta[name="viewport"]');
+                if (!vp) {
+                  vp = document.createElement('meta');
+                  vp.name = 'viewport';
+                  document.head.appendChild(vp);
+                }
+                vp.content = 'width=device-width, initial-scale=1.0, maximum-scale=1.0, viewport-fit=cover';
+
+                if (!document.getElementById('sf-android-compat')) {
+                  var style = document.createElement('style');
+                  style.id = 'sf-android-compat';
+                  style.textContent = [
+                    'html,body,#root,.app-shell{width:100%!important;max-width:100%!important;overflow-x:clip!important;-webkit-text-size-adjust:100%!important;}',
+                    '@media (max-width:780px){',
+                    '.topbar{position:static!important;height:auto!important;padding:10px 12px!important;flex-wrap:wrap!important;gap:8px!important;max-width:100%!important;}',
+                    '.topbar-left{width:100%!important;min-width:0!important;flex-wrap:wrap!important;justify-content:space-between!important;gap:6px!important;}',
+                    '.topbar-controls{width:100%!important;min-width:0!important;flex-shrink:1!important;flex-wrap:wrap!important;gap:6px!important;}',
+                    '.repo-switcher-btn,.repo-pill{max-width:100%!important;min-width:0!important;overflow:hidden!important;}',
+                    '.topbar-controls .select{min-width:0!important;max-width:100%!important;flex:1 1 130px!important;}',
+                    '.topbar-controls .btn{padding:6px 10px!important;font-size:12.5px!important;}',
+                    '.topbar-controls .btn-icon{padding:6px!important;}',
+                    '.subnav{position:sticky!important;top:0!important;z-index:25!important;padding:0 8px!important;max-width:100%!important;overflow-x:auto!important;scrollbar-width:none!important;}',
+                    '.subnav::-webkit-scrollbar{display:none!important;}',
+                    '.nav-tabs{flex-shrink:0!important;gap:2px!important;}',
+                    '.nav-tab{white-space:nowrap!important;flex-shrink:0!important;padding:10px!important;font-size:12.5px!important;}',
+                    '.subnav-meta{display:none!important;}',
+                    '.main-content{min-width:0!important;max-width:100%!important;padding:12px 12px 28px!important;}',
+                    '.kpi-strip{grid-template-columns:repeat(2,minmax(0,1fr))!important;gap:8px!important;}',
+                    '.kpi-card{min-width:0!important;padding:10px 11px!important;}',
+                    '.kpi-value{font-size:20px!important;flex-wrap:wrap!important;gap:4px!important;}',
+                    '.toolbar-group{width:100%!important;min-width:0!important;gap:6px!important;}',
+                    '.search-wrap,.search-wrap .input{width:100%!important;flex:1 1 100%!important;}',
+                    '.board-grid,.board-grid.with-done{width:100%!important;max-width:100%!important;grid-template-columns:none!important;grid-auto-flow:column!important;grid-auto-columns:minmax(272px,84vw)!important;scroll-snap-type:x proximity!important;overscroll-behavior-x:contain!important;}',
+                    '.board-col{scroll-snap-align:start!important;min-height:320px!important;min-width:0!important;}',
+                    '.dag-layout>*,.monitor-grid>*,.history-layout>*,.panel,.dag-canvas-card,.dag-inspector{min-width:0!important;max-width:100%!important;}',
+                    '.drawer-panel{width:100vw!important;max-width:100vw!important;border-left:none!important;}',
+                    '.modal-backdrop{padding:10px!important;}',
+                    '.modal-panel{max-width:100%!important;max-height:92vh!important;}',
+                    '.repos-dir-bar{flex-direction:column!important;align-items:stretch!important;}',
+                    '.stage-stepper{grid-template-columns:repeat(2,minmax(0,1fr))!important;}',
+                    '.budget-grid{grid-template-columns:1fr!important;}',
+                    '}'
+                  ].join('');
+                  document.head.appendChild(style);
+                }
+
+                var syncTheme = function() {
+                  var t = document.documentElement.getAttribute('data-theme') || 'light';
+                  if (window.SoftwareFactoryAndroid && window.SoftwareFactoryAndroid.onThemeChanged) {
+                    window.SoftwareFactoryAndroid.onThemeChanged(t);
+                  }
+                };
+                syncTheme();
+                if (!window.__sfThemeObserver) {
+                  window.__sfThemeObserver = new MutationObserver(syncTheme);
+                  window.__sfThemeObserver.observe(document.documentElement, {
+                    attributes: true,
+                    attributeFilter: ['data-theme']
+                  });
+                }
+              } catch (e) {}
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(script, null)
     }
 
     private fun showWelcomeState() {
