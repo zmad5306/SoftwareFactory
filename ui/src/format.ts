@@ -1,4 +1,4 @@
-import type { ActiveRunState, IssueBucket, RunSummary } from './types'
+import type { ActiveRunState, IssueBucket, RunSummary, TokenUsage } from './types'
 
 export const BUCKET_META: Record<
   IssueBucket,
@@ -122,7 +122,9 @@ export function resolvePipelineStageStates(
 
   // Group stage completions by normalized stage key and track decisions from the
   // most recent rework cycle that reached each stage. If multiple specialists run
-  // in the same cycle, any rejecting decision takes precedence over an approve.
+  // in the same cycle, any rejecting decision takes precedence over an approve;
+  // for sequential stages (e.g. developer fresh-context retries sharing a rework
+  // cycle), always use the latest decision.
   const latestCycleByStage = new Map<string, number>()
   const decisionByStage = new Map<string, string>()
 
@@ -136,8 +138,12 @@ export function resolvePipelineStageStates(
       latestCycleByStage.set(key, cycle)
       decisionByStage.set(key, decision)
     } else if (cycle === prevCycle) {
-      const prevDecision = decisionByStage.get(key) || ''
-      if (REJECTING_DECISIONS.has(decision) || !REJECTING_DECISIONS.has(prevDecision)) {
+      if (key === 'specialist_reviewers') {
+        const prevDecision = decisionByStage.get(key) || ''
+        if (REJECTING_DECISIONS.has(decision) || !REJECTING_DECISIONS.has(prevDecision)) {
+          decisionByStage.set(key, decision)
+        }
+      } else {
         decisionByStage.set(key, decision)
       }
     }
@@ -228,6 +234,19 @@ export function statusTone(status: string): string {
   if (s.includes('blocked')) return 'ochre'
   if (s.includes('needs-human') || s === 'fail' || s === 'reject' || s === 'error') return 'crimson'
   return 'slate'
+}
+
+export function uncachedTokens(usage?: Partial<TokenUsage> | null): number {
+  if (!usage) return 0
+  const prompt = usage.prompt_tokens ?? 0
+  const cached = usage.cached_tokens ?? 0
+  const completion = usage.completion_tokens ?? 0
+  return Math.max(0, prompt - cached) + completion
+}
+
+export function totalTokens(usage?: Partial<TokenUsage> | null): number {
+  if (!usage) return 0
+  return (usage.prompt_tokens ?? 0) + (usage.completion_tokens ?? 0)
 }
 
 export function formatTokens(n: number): string {
