@@ -207,7 +207,8 @@ class GitWorktreeRunner:
         cmd_env = {
             k: v
             for k, v in os.environ.items()
-            if k not in {"DEEPSEEK_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
+            if k
+            not in {"LOCAL_AI_API_KEY", "LLM_API_KEY", "GITHUB_TOKEN", "GH_TOKEN", "OPENAI_API_KEY"}
         }
         cmd_env["PYTHONDONTWRITEBYTECODE"] = "1"
         try:

@@ -1,7 +1,7 @@
 # SoftwareFactory — v1 Architecture & Specification
 
 > **Status:** Agreed v1 Design Specification
-> **Scope:** Standalone autonomous software factory driven by GitHub Issues and Pull Requests, powered by Python + LangGraph + LiteLLM (DeepSeek API on Day 1, seamless migration path to a local Mac Mini inference host).
+> **Scope:** Standalone autonomous software factory driven by GitHub Issues and Pull Requests, powered by Python + LangGraph + LiteLLM against a local AI server (OpenAI-compatible endpoint).
 
 ---
 
@@ -12,9 +12,9 @@ SoftwareFactory separates **high-level reasoning & acceptance** from **autonomou
 1. **Upstream Planner & Out-of-Band Reviewer (Frontier Cloud Model, e.g., Neon + Human):**
    - Defines requirements, system architecture (`ARCHITECTURE.md` / ADRs), and structured GitHub Issues with explicit priorities, dependencies, and Acceptance Criteria.
    - Performs out-of-band UAT on Pull Requests opened by the factory—either merging the PR to promote the issue to **Done**, or posting actionable feedback and applying `status:changes-requested` to trigger autonomous rework.
-2. **Execution Factory (Open-Weight / Low-Cost Models):**
-   - **Day 1:** DeepSeek API (`deepseek-reasoner` and `deepseek-chat`) routed via LiteLLM.
-   - **Future (Mac Mini Local Host):** Local OpenAI-compatible inference engines (**Ollama**, **MLX / `mlx-lm`**, or **`llama-server`**) serving quantized coding/reasoning models over LAN or localhost via a YAML config swap—zero pipeline rewrites.
+2. **Execution Factory (Local AI Server):**
+   - Connects to a **local AI server** exposing an OpenAI-compatible `/v1/chat/completions` endpoint (such as Ollama, vLLM, or `llama-server`) routed via LiteLLM.
+   - Supports either a single resident model across all roles or per-role model overrides via `factory.yml` with zero pipeline code changes.
 
 ---
 
@@ -24,8 +24,8 @@ SoftwareFactory separates **high-level reasoning & acceptance** from **autonomou
 |---|---|---|
 | **Language** | Python 3.12+ | First-class LangGraph and LiteLLM ecosystem. |
 | **Orchestrator** | **LangGraph** + SQLite checkpointer | Native stateful directed graphs with cycles, durable pause/resume, and deterministic control flow around LLM calls. |
-| **Model Gateway** | **LiteLLM** (OpenAI-compatible) | Uniform per-role routing across DeepSeek API today and local Ollama/MLX/vLLM or other providers later. |
-| **Trigger Mode** | **Local CLI + GitHub Polling Daemon** | Supports single-issue CLI runs (`factory run --issue 42`) and continuous polling (`factory daemon`). No inbound webhooks or public tunnels needed—moves cleanly to a home Mac Mini. |
+| **Model Gateway** | **LiteLLM** (OpenAI-compatible) | Uniform per-role routing to a local AI server (and any other OpenAI-compatible provider via YAML config). |
+| **Trigger Mode** | **Local CLI + GitHub Polling Daemon** | Supports single-issue CLI runs (`factory run --issue 42`) and continuous polling (`factory daemon`). No inbound webhooks or public tunnels needed. |
 | **Repo Topology** | **Standalone Orchestrator** | `SoftwareFactory` lives in its own repository and targets **one configured external GitHub repository at a time** (single-worker sequential queue). |
 | **Execution Workspace** | **Local Git Worktrees** behind a `WorkspaceRunner` interface | Fast, zero-overhead setup in v1; cleanly abstracted so a `DockerWorkspaceRunner` plugs in for full container isolation in v2. |
 | **GitHub Integration** | GitHub REST API (`GITHUB_TOKEN` or `gh auth token` fallback) + `git` CLI | Clean, inspectable state machine using standard Issues, Labels, PRs, and Comments. |
@@ -111,7 +111,7 @@ The scheduler runs deterministically before invoking any LLM:
 
 ## 5. The 6-Role LangGraph Pipeline
 
-Every role executes in a **fresh context window** fed structured handoff artifacts from prior stages (never one unbounded chat transcript). This prevents context rot, improves self-critique objectivity, and keeps prompt sizes lean for DeepSeek prefix caching and future local Mac Mini models.
+Every role executes in a **fresh context window** fed structured handoff artifacts from prior stages (never one unbounded chat transcript). This prevents context rot, improves self-critique objectivity, and keeps prompt sizes lean for fast local AI server inference and KV prefix caching.
 
 ```mermaid
 flowchart TD
@@ -138,18 +138,18 @@ flowchart TD
     BUDGET -->|"No"| HUM["Label status:needs-human\nwith diagnostic report"]
 ```
 
-### 5.1 Role Responsibilities & Default DeepSeek Routing
+### 5.1 Role Responsibilities & Model Routing
 
-All models are configurable per role in YAML (`factory.yml`). Default v1 configuration:
+All models are configurable per role in YAML (`factory.yml`), targeting a single resident local AI server model by default (with optional per-role reasoning vs. coding model overrides):
 
-| # | Role | Default Model | Tool Access | Inputs | Outputs / Gate |
+| # | Role | Role Focus | Tool Access | Inputs | Outputs / Gate |
 |---|---|---|---|---|---|
-| 1 | **Product Owner** | `deepseek-reasoner` | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
-| 2 | **Architect** | `deepseek-reasoner` | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + PO spec + current repo state (+ Neon review feedback & conflict state on rework) | Concrete file-level implementation & test plan, or `BLOCKED` if required codebase prerequisites do not exist yet (out-of-order detection). |
-| 3 | **Developer** | `deepseek-chat` | Read/Write/Exec in worktree (`read_file`, `edit_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Architect plan + any prior Reviewer/QA/UAT feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
-| 4 | **Code Reviewer** | `deepseek-reasoner` | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + PO spec + Architect plan + `git diff` (cold context, no Dev scratchpad) | `APPROVE` or `REJECT` with concrete, file/line-referenced findings. |
-| 5 | **QA Tester** | `deepseek-chat` | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + PO Acceptance Criteria + `git diff` + `.factory.yml` commands | Executes build, lint, unit/integration tests (and adds targeted edge-case checks if needed); emits `PASS`/`FAIL` + captured command logs. |
-| 6 | **Internal UAT Simulator** | `deepseek-reasoner` | Read-only (`git_diff`, `read_file`) | Original Issue + PO Acceptance Criteria + `git diff` + Reviewer & QA evidence | Criterion-by-criterion checklist verdict (`ACCEPT` → open/update PR & `status:ready-for-uat`, or `REJECT` → back to Developer). |
+| 1 | **Product Owner** | Requirements & scope | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
+| 2 | **Architect** | Design & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + PO spec + current repo state (+ Neon review feedback & conflict state on rework) | Concrete file-level implementation & test plan, or `BLOCKED` if required codebase prerequisites do not exist yet (out-of-order detection). |
+| 3 | **Developer** | Code, tests & conflict resolution | Read/Write/Exec in worktree (`read_file`, `edit_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Architect plan + any prior Reviewer/QA/UAT feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
+| 4 | **Code Reviewer** | Cold-context diff review | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + PO spec + Architect plan + `git diff` (cold context, no Dev scratchpad) | `APPROVE` or `REJECT` with concrete, file/line-referenced findings. |
+| 5 | **QA Tester** | Build, lint & test execution | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + PO Acceptance Criteria + `git diff` + `.factory.yml` commands | Executes build, lint, unit/integration tests (and adds targeted edge-case checks if needed); emits `PASS`/`FAIL` + captured command logs. |
+| 6 | **Internal UAT Simulator** | Acceptance criteria gate | Read-only (`git_diff`, `read_file`) | Original Issue + PO Acceptance Criteria + `git diff` + Reviewer & QA evidence | Criterion-by-criterion checklist verdict (`ACCEPT` → open/update PR & `status:ready-for-uat`, or `REJECT` → back to Developer). |
 
 ### 5.2 Rework & Re-entry Rules
 - **Internal Rejections (Reviewer, QA Tester, Internal UAT):** Route back to **Developer** with structured critique under a **shared cap of 3 rework cycles per run**. Exceeding 3 cycles (or the per-issue cost/token budget) labels the issue `status:needs-human` with a concise diagnostic report.
@@ -157,14 +157,14 @@ All models are configurable per role in YAML (`factory.yml`). Default v1 configu
 
 ---
 
-## 6. Context Hygiene & Mac Mini Readiness
+## 6. Context Hygiene & Local AI Server Optimization
 
-To maximize speed and quality on DeepSeek today (via automatic prefix caching) and ensure smooth local execution on a Mac Mini later:
+To maximize speed, quality, and reliability against a local AI server:
 
-- **Stable System Prefixes:** Role system prompts and repo overview sit statically at the top of each prompt so KV prefix caches hit across multi-turn tool loops.
-- **Small, Forgiving Tool Surface (6–8 tools):** `read_file` (line-ranged), `edit_file`, `search_code` (`rg`), `list_files`, `run_command`, `git_status`, `git_diff`. Clear structured error messages let models self-correct malformed tool arguments.
-- **Single-Model Residency Option:** While v1 splits `deepseek-reasoner` and `deepseek-chat` by role, `factory.yml` supports a single-model override profile (e.g., `profile: local-mac-mini`) so all 6 roles share one resident quantized model in Apple Silicon unified memory without weight thrashing.
-- **Sequential Single-Worker Queue:** Matches single-node Mac Mini memory bandwidth naturally and eliminates cross-PR merge storms on evolving repos.
+- **Stable System Prefixes:** Role system prompts sit statically at the top of each prompt so KV prefix caches hit across multi-turn tool loops.
+- **Small, Forgiving Tool Surface (6–9 tools):** `read_file` (line-ranged), `edit_file`, `write_file`, `search_code` (`rg`), `list_files`, `run_command`, `git_status`, `git_diff`, `git_log`. Clear structured error messages let models self-correct malformed tool arguments.
+- **Single-Model Residency by Default:** `factory.yml` defaults to a single resident model on the local AI server (`profile: local`) so all 6 roles share loaded weights without thrashing VRAM/memory, while supporting per-role model overrides (`profile: local-split`) when desired.
+- **Sequential Single-Worker Queue:** Matches single-node local AI server throughput naturally and eliminates cross-PR merge storms on evolving repos.
 
 ---
 
@@ -212,12 +212,12 @@ If `.factory.yml` is absent, SoftwareFactory auto-detects common stacks (`pyproj
 ## 9. Milestone 1 Deliverables & Roadmap
 
 ### Milestone 1 (v1 MVP)
-1. **Architecture & Configuration (`ARCHITECTURE.md`, `factory.example.yml`):** Complete spec and per-role LiteLLM/DeepSeek YAML configuration.
+1. **Architecture & Configuration (`ARCHITECTURE.md`, `factory.example.yml`):** Complete spec and per-role local AI server YAML configuration via LiteLLM.
 2. **Python Package & CLI/Daemon (`software_factory/`):**
    - GitHub client + hybrid issue metadata parser + deterministic priority/DAG scheduler.
    - `WorkspaceRunner` interface + `GitWorktreeRunner` implementation with autonomous `git merge origin/main` conflict capture.
    - 6-role LangGraph state machine with SQLite checkpointing, guardrails, and local audit logging.
-   - CLI (`factory run`, `factory daemon`, `factory status`, `factory audit`).
+   - CLI (`factory run`, `factory daemon`, `factory status`, `factory audit`, `factory init-labels`).
 3. **Neon Prompt Kit (`prompts/neon/`):**
    - Reusable system/task prompt templates so Neon outputs factory-ready GitHub Issues (`priority` labels, `depends_on`, verifiable Acceptance Criteria) and structured out-of-band UAT reviews (`changes-requested` feedback).
 4. **Verification Suite:**
@@ -226,5 +226,5 @@ If `.factory.yml` is absent, SoftwareFactory auto-detects common stacks (`pyproj
 
 ### Future (v2+)
 - `DockerWorkspaceRunner` (drop-in container isolation per target repo).
-- `local-mac-mini` model profile & optional local-to-cloud escalation routing.
+- Optional local-to-cloud escalation routing when a task exhausts local retries.
 - Optional parallel worktree workers for disjoint modules and multi-repo fleet support.

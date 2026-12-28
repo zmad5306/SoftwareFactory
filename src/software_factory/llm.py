@@ -15,12 +15,6 @@ from software_factory.models import RoleName, TokenUsage
 from software_factory.safety import CostBudgetTracker
 from software_factory.tools import WorkspaceToolbox
 
-# Approximate fallback USD/1M token pricing for DeepSeek if LiteLLM cost lookup is unavailable.
-_FALLBACK_PRICING_PER_1M: dict[str, tuple[float, float]] = {
-    "deepseek-chat": (0.27, 1.10),
-    "deepseek-reasoner": (0.55, 2.19),
-}
-
 
 @dataclass
 class ToolCallRequest:
@@ -53,12 +47,7 @@ class LLMGateway(Protocol):
     ) -> LLMResponse: ...
 
 
-def _estimate_cost_usd(
-    model: str,
-    prompt_tokens: int,
-    completion_tokens: int,
-    raw_response: Any = None,
-) -> float:
+def _estimate_cost_usd(raw_response: Any = None) -> float:
     try:
         import litellm
 
@@ -68,17 +57,11 @@ def _estimate_cost_usd(
                 return round(float(cost), 6)
     except Exception:  # noqa: BLE001
         pass
-
-    lower = model.lower()
-    for key, (in_rate, out_rate) in _FALLBACK_PRICING_PER_1M.items():
-        if key in lower:
-            cost = (prompt_tokens * in_rate + completion_tokens * out_rate) / 1_000_000.0
-            return round(cost, 6)
     return 0.0
 
 
 class LiteLLMGateway:
-    """Production LLM gateway backed by LiteLLM (DeepSeek API today, Ollama/MLX/vLLM later)."""
+    """Production LLM gateway backed by LiteLLM targeting a local AI server (OpenAI-compatible)."""
 
     def complete(
         self,
@@ -137,12 +120,7 @@ class LiteLLMGateway:
         elif hasattr(usage_obj, "prompt_cache_hit_tokens"):
             cached_tokens = int(getattr(usage_obj, "prompt_cache_hit_tokens", 0) or 0)
 
-        cost = _estimate_cost_usd(
-            model_config.model,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            raw_response=response,
-        )
+        cost = _estimate_cost_usd(raw_response=response)
         return LLMResponse(
             content=content,
             tool_calls=parsed_calls,

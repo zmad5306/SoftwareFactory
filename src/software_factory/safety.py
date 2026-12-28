@@ -44,7 +44,7 @@ _BLOCKED_COMMAND_PATTERNS: list[tuple[re.Pattern[str], str]] = [
         "dumping process environment variables is not allowed",
     ),
     (
-        re.compile(r"(DEEPSEEK_API_KEY|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY)"),
+        re.compile(r"(LOCAL_AI_API_KEY|LLM_API_KEY|GITHUB_TOKEN|GH_TOKEN|OPENAI_API_KEY)"),
         "referencing secret environment variables in shell commands is forbidden",
     ),
     (re.compile(r"curl\s+.*\|\s*(ba)?sh"), "piping remote scripts to shell is forbidden"),

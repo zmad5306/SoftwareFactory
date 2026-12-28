@@ -6,10 +6,72 @@ Hand it structured GitHub Issues (planned by a frontier model such as Neon), and
 
 ## Key Highlights
 
-- **Two-Tier Model Architecture:** Designed for frontier planning & out-of-band review paired with **DeepSeek API** execution on Day 1 (`deepseek-reasoner` + `deepseek-chat`) and a zero-code-change config migration path to a **local Mac Mini** (Ollama / MLX / `llama-server`).
+- **Two-Tier Model Architecture:** Designed for frontier planning & out-of-band review paired with a **local AI server** (any OpenAI-compatible endpoint via LiteLLM) for autonomous execution and verification.
 - **6-Role LangGraph Pipeline:** `Product Owner` → `Architect` → `Developer` → `Code Reviewer` → `QA Tester` → `Internal UAT Simulator`, each running in a fresh context window with structured handoffs and SQLite checkpoints.
 - **GitHub Control Plane:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:changes-requested`, `status:blocked`, `status:ready-for-uat`, `status:needs-human`) and PRs—never auto-merging to `main`.
 - **Autonomous Rework & Conflict Resolution:** Out-of-band feedback (`status:changes-requested`) preempts new work, merges `origin/main`, resolves merge conflicts autonomously via the agents, and re-verifies before returning to UAT.
+
+## How It Works
+
+```mermaid
+flowchart TD
+    subgraph UP["1. Upstream Planning (You / Neon)"]
+        PLAN["Requirements & Architecture"] --> ISSUES["GitHub Issues (status:ready, priority:P0..P3, depends_on)"]
+    end
+
+    subgraph FACTORY["2. SoftwareFactory Pipeline (LangGraph + LiteLLM: Local AI Server)"]
+        SCHED["Deterministic DAG Scheduler (changes-requested preempts ready; skips unmet deps)"]
+        WT["Isolated Git Worktree (new branch, or rework: git merge origin/main + capture conflicts)"]
+
+        PO["1. Product Owner (validate scope & AC)"]
+        ARCH["2. Architect (inspect repo, plan edits & conflict strategy)"]
+        DEV["3. Developer (implement, resolve conflicts, write tests)"]
+        REV["4. Code Reviewer (fresh-context diff review)"]
+        QA["5. QA Tester (run .factory.yml build/lint/tests)"]
+        UAT["6. Internal UAT (verify every AC vs diff & QA evidence)"]
+
+        RETRY{"Rework cycles <= 3 & within budget?"}
+        BLK["Label status:blocked & move to next issue"]
+        HUM["Label status:needs-human with diagnostic report"]
+        PR["Push branch, open/update PR & label status:ready-for-uat"]
+
+        SCHED --> WT
+        WT -->|"New status:ready"| PO
+        WT -->|"Rework status:changes-requested"| ARCH
+
+        PO -->|"Missing prereq"| BLK
+        PO -->|"Proceed"| ARCH
+
+        ARCH -->|"Out-of-order / missing code"| BLK
+        ARCH -->|"Plan ready"| DEV
+
+        DEV --> REV
+        REV -->|"Approve"| QA
+        REV -->|"Reject"| RETRY
+
+        QA -->|"Pass"| UAT
+        QA -->|"Fail"| RETRY
+
+        UAT -->|"Accept"| PR
+        UAT -->|"Reject"| RETRY
+
+        RETRY -->|"Yes: structured critique"| DEV
+        RETRY -->|"No"| HUM
+    end
+
+    subgraph OOB["3. Out-of-Band UAT (You / Neon)"]
+        REVIEW["Review PR Diff, QA Logs & UAT Checklist"]
+        DONE["Merge PR -> Issue Closed (unblocks dependent issues)"]
+        REWORK["Comment feedback + label status:changes-requested"]
+
+        REVIEW -->|"Approve"| DONE
+        REVIEW -->|"Request changes"| REWORK
+    end
+
+    ISSUES --> SCHED
+    PR --> REVIEW
+    REWORK --> SCHED
+```
 
 ## Quickstart
 
@@ -19,10 +81,10 @@ source .venv/bin/activate
 pip install -e ".[dev]"
 
 cp factory.example.yml factory.yml
-# Edit factory.yml with your target_repo ("owner/repo")
+# Edit factory.yml with your target_repo ("owner/repo") and local AI server URL/model
 
-export DEEPSEEK_API_KEY="sk-..."
-export GITHUB_TOKEN="ghp_..."   # or authenticate via `gh auth login`
+export GITHUB_TOKEN="ghp_..."        # or authenticate via `gh auth login`
+export LOCAL_AI_API_KEY="optional"   # only needed if your local AI server requires a bearer key
 
 # Initialize required status:* and priority:P0..P3 labels on the target repo
 factory init-labels --config factory.yml

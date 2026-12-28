@@ -1,5 +1,5 @@
 # SoftwareFactory configuration example.
-# Copy to `factory.yml` and set DEEPSEEK_API_KEY and GITHUB_TOKEN (or log in with `gh`).
+# Copy to `factory.yml`, point `api_base` at your local AI server, and set GITHUB_TOKEN (or log in with `gh`).
 
 target_repo: "owner/target-repo"
 default_branch: "main"
@@ -10,58 +10,70 @@ state_dir: ".factory-state"
 # Polling interval for `factory daemon` (seconds).
 poll_interval_seconds: 45
 
-# Active model profile: "deepseek" (Day-1 default) or "local-mac-mini" (future local host).
-active_profile: "deepseek"
+# Active model profile: "local" (single resident model) or "local-split" (per-role overrides).
+active_profile: "local"
 
 profiles:
-  deepseek:
-    # Per-role LiteLLM model identifiers.
-    # Requires DEEPSEEK_API_KEY in environment.
+  # Default: single resident model served by a local AI server (OpenAI-compatible /v1 endpoint).
+  local:
     default:
-      model: "deepseek/deepseek-chat"
+      model: "openai/local-model"
+      api_base: "http://localhost:11434/v1"
+      api_key_env: "LOCAL_AI_API_KEY"
       temperature: 0.1
       max_tokens: 4096
+      max_tool_steps: 12
     roles:
       product_owner:
-        model: "deepseek/deepseek-reasoner"
-        max_tokens: 4096
         max_tool_steps: 10
       architect:
-        model: "deepseek/deepseek-reasoner"
         max_tokens: 6144
         max_tool_steps: 12
       developer:
-        model: "deepseek/deepseek-chat"
         temperature: 0.0
         max_tokens: 8192
         max_tool_steps: 25
       code_reviewer:
-        model: "deepseek/deepseek-reasoner"
-        max_tokens: 4096
         max_tool_steps: 10
       qa_tester:
-        model: "deepseek/deepseek-chat"
         temperature: 0.0
         max_tokens: 6144
         max_tool_steps: 15
       internal_uat:
-        model: "deepseek/deepseek-reasoner"
-        max_tokens: 4096
         max_tool_steps: 10
 
-  # Example single-model resident profile for a future Mac Mini (Ollama / MLX / llama-server).
-  local-mac-mini:
+  # Optional: split reasoning and coding models across roles on your local AI server.
+  local-split:
     default:
-      model: "openai/qwen2.5-coder:32b"
-      api_base: "http://mac-mini.local:11434/v1"
-      api_key_env: "LOCAL_LLM_API_KEY"
+      model: "openai/local-coder"
+      api_base: "http://localhost:11434/v1"
+      api_key_env: "LOCAL_AI_API_KEY"
       temperature: 0.1
       max_tokens: 4096
     roles:
+      product_owner:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      architect:
+        model: "openai/local-reasoner"
+        max_tokens: 6144
+        max_tool_steps: 12
       developer:
+        model: "openai/local-coder"
+        temperature: 0.0
+        max_tokens: 8192
         max_tool_steps: 25
+      code_reviewer:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
       qa_tester:
+        model: "openai/local-coder"
+        temperature: 0.0
+        max_tokens: 6144
         max_tool_steps: 15
+      internal_uat:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
 
 guardrails:
   max_rework_cycles: 3
