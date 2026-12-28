@@ -265,6 +265,43 @@ export interface ExternalUATOverview {
   available_providers: string[]
 }
 
+export interface GitHubAuthStatus {
+  mode: 'app' | 'token' | 'demo' | 'unconfigured' | string
+  configured_mode?: 'auto' | 'app' | 'token' | string
+  app_configured: boolean
+  stored_in_state?: boolean
+  token_available: boolean
+  user_login?: string | null
+  app_id: string | null
+  client_id?: string | null
+  app_slug: string | null
+  app_name: string | null
+  app_owner?: string | null
+  app_html_url: string | null
+  install_url: string | null
+  private_key_path?: string | null
+  installation_id: number | null
+  installation_ok: boolean | null
+  installations_count?: number | null
+  permissions?: Record<string, string>
+  source: string
+  bot_name: string
+  bot_email: string
+  webhook_configured: boolean
+  webhook_auto_run: boolean
+  webhook_endpoint: string
+  target_repo: string | null
+  error: string | null
+}
+
+export interface ManifestStartResponse {
+  action_url: string
+  manifest: Record<string, unknown>
+  manifest_json: string
+  state: string
+  redirect_url: string
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -284,13 +321,14 @@ export interface OverviewPayload {
   }
   external_uat?: ExternalUATOverview
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
+  github_auth?: GitHubAuthStatus
   runtime: RuntimeState
 }
 
 export interface RepoEntry {
   full_name: string
   default_branch: string
-  source: 'local' | 'config' | 'github' | 'custom' | string
+  source: 'local' | 'config' | 'github' | 'github_app' | 'custom' | string
   local_path: string | null
   has_factory_yml: boolean
   has_agents_md: boolean
@@ -314,6 +352,7 @@ export interface GitHubRepoEntry {
   description: string
   updated_at: string
   html_url: string
+  installation_id?: number
   source: string
 }
 

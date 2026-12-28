@@ -16,6 +16,7 @@ venv/
 factory.yml
 .env
 .env.*
+*.pem
 *.db
 *.sqlite
 *.sqlite3

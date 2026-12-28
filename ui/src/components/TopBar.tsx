@@ -7,6 +7,8 @@ import {
   Radio,
   RefreshCw,
   Server,
+  ShieldAlert,
+  ShieldCheck,
   Square,
   Sun,
 } from 'lucide-react'
@@ -20,6 +22,7 @@ interface TopBarProps {
   selectedProfile: string
   onProfileChange: (profile: string) => void
   onOpenRepoModal: () => void
+  onOpenGitHubModal: () => void
   onRunNext: () => void
   onToggleDaemon: () => void
   onRefresh: () => void
@@ -36,6 +39,7 @@ export function TopBar({
   selectedProfile,
   onProfileChange,
   onOpenRepoModal,
+  onOpenGitHubModal,
   onRunNext,
   onToggleDaemon,
   onRefresh,
@@ -47,6 +51,8 @@ export function TopBar({
   const isRunning = runtime?.worker_state === 'running'
   const daemonRunning = runtime?.daemon.running ?? false
   const inAndroidApp = isAndroidApp()
+  const ghAuth = overview?.github_auth
+  const isAppAuth = ghAuth?.mode === 'app' || ghAuth?.mode === 'demo'
 
   return (
     <header className="topbar">
@@ -72,6 +78,29 @@ export function TopBar({
             <span>{overview.target_repo}</span>
             <span className="repo-branch">/{overview.default_branch}</span>
             <ChevronDown size={13} style={{ color: 'var(--text-muted)', marginLeft: 2 }} />
+          </button>
+        )}
+
+        {overview && (
+          <button
+            id="btn-github-app-status"
+            type="button"
+            className={`auth-status-btn ${
+              isAppAuth ? 'is-app' : ghAuth?.mode === 'token' ? 'is-token' : 'is-unconfigured'
+            }`}
+            onClick={onOpenGitHubModal}
+            title="Configure GitHub App authentication, installation, and webhooks"
+          >
+            {isAppAuth ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
+            <span>
+              {ghAuth?.mode === 'app'
+                ? `App: ${ghAuth.app_slug || ghAuth.app_id || 'connected'}`
+                : ghAuth?.mode === 'demo'
+                  ? 'Demo App'
+                  : ghAuth?.mode === 'token'
+                    ? 'Token Auth'
+                    : 'Connect GitHub App'}
+            </span>
           </button>
         )}
 

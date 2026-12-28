@@ -184,6 +184,24 @@ def _default_profiles() -> dict[str, ModelProfile]:
     }
 
 
+class GitHubConfig(BaseModel):
+    """GitHub authentication & integration settings (GitHub App preferred, token fallback)."""
+
+    auth_mode: Literal["auto", "app", "token"] = "auto"
+    app_id: int | str | None = None
+    client_id: str | None = None
+    app_slug: str | None = None
+    installation_id: int | None = None
+    private_key_path: Path | None = None
+    private_key_env: str = "GITHUB_APP_PRIVATE_KEY"
+    webhook_secret: str | None = None
+    webhook_secret_env: str = "GITHUB_WEBHOOK_SECRET"
+    webhook_auto_run: bool = False
+    api_base: str = "https://api.github.com"
+    web_base: str = "https://github.com"
+    bot_user_id: int | None = None
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration loaded from `factory.yml`."""
 
@@ -196,6 +214,7 @@ class FactoryConfig(BaseModel):
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
+    github: GitHubConfig = Field(default_factory=GitHubConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
 
@@ -229,6 +248,14 @@ class FactoryConfig(BaseModel):
     @property
     def ui_settings_path(self) -> Path:
         return self.state_dir / "ui_settings.json"
+
+    @property
+    def github_app_credentials_path(self) -> Path:
+        return self.state_dir / "github_app.json"
+
+    @property
+    def github_app_pem_path(self) -> Path:
+        return self.state_dir / "github-app.pem"
 
     @classmethod
     def from_yaml(cls, path: Path) -> FactoryConfig:

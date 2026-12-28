@@ -15,6 +15,7 @@ import { api, subscribeEvents } from './api'
 import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
+import { GitHubAppModal } from './components/GitHubAppModal'
 import { IssueDrawer } from './components/IssueDrawer'
 import { LiveMonitorView } from './components/LiveMonitorView'
 import { RepoManagerModal } from './components/RepoManagerModal'
@@ -23,6 +24,7 @@ import { TopBar } from './components/TopBar'
 import type {
   BoardPayload,
   DaemonState,
+  GitHubAuthStatus,
   LogEntry,
   OverviewPayload,
   ReposPayload,
@@ -33,11 +35,41 @@ import type {
 
 type ActiveView = 'board' | 'dag' | 'monitor' | 'history'
 
+function readInitialGitHubCallback(): {
+  openModal: boolean
+  banner: { kind: 'error' | 'info'; message: string } | null
+} {
+  const params = new URLSearchParams(window.location.search)
+  const ghStatus = params.get('github_app')
+  if (ghStatus === 'connected') {
+    const slug = params.get('slug')
+    return {
+      openModal: true,
+      banner: {
+        kind: 'info',
+        message: `Connected GitHub App${slug ? ` (${slug})` : ''}. Install it on your repositories to start running issues.`,
+      },
+    }
+  }
+  if (ghStatus === 'error') {
+    return {
+      openModal: true,
+      banner: {
+        kind: 'error',
+        message: params.get('message') || 'GitHub App setup failed.',
+      },
+    }
+  }
+  return { openModal: false, banner: null }
+}
+
 export function App() {
+  const [initialCallback] = useState(readInitialGitHubCallback)
   const [view, setView] = useState<ActiveView>('board')
   const [overview, setOverview] = useState<OverviewPayload | null>(null)
   const [reposData, setReposData] = useState<ReposPayload | null>(null)
   const [repoModalOpen, setRepoModalOpen] = useState<boolean>(false)
+  const [githubModalOpen, setGithubModalOpen] = useState<boolean>(initialCallback.openModal)
   const [runScope, setRunScope] = useState<'repo' | 'all'>('repo')
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
@@ -48,7 +80,9 @@ export function App() {
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(null)
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
-  const [banner, setBanner] = useState<{ kind: 'error' | 'info'; message: string } | null>(null)
+  const [banner, setBanner] = useState<{ kind: 'error' | 'info'; message: string } | null>(
+    initialCallback.banner,
+  )
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
     return saved === 'dark' ? 'dark' : 'light'
@@ -64,12 +98,22 @@ export function App() {
     notifyAndroidBridgeReady()
   }, [])
 
+  // Clean callback query params from the URL bar after GitHub App Manifest redirect
   useEffect(() => {
-    setAndroidSwipeRefreshEnabled(view !== 'dag' && selectedIssue === null && !repoModalOpen)
-  }, [view, selectedIssue, repoModalOpen])
+    const params = new URLSearchParams(window.location.search)
+    if (params.has('github_app')) {
+      window.history.replaceState({}, document.title, window.location.pathname)
+    }
+  }, [])
 
   useEffect(() => {
-    const overlayOpen = repoModalOpen || selectedIssue !== null
+    setAndroidSwipeRefreshEnabled(
+      view !== 'dag' && selectedIssue === null && !repoModalOpen && !githubModalOpen,
+    )
+  }, [view, selectedIssue, repoModalOpen, githubModalOpen])
+
+  useEffect(() => {
+    const overlayOpen = githubModalOpen || repoModalOpen || selectedIssue !== null
     if (!overlayOpen) return
 
     const html = document.documentElement
@@ -87,7 +131,9 @@ export function App() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (repoModalOpen) {
+      if (githubModalOpen) {
+        setGithubModalOpen(false)
+      } else if (repoModalOpen) {
         setRepoModalOpen(false)
       } else if (selectedIssue !== null) {
         setSelectedIssue(null)
@@ -101,10 +147,14 @@ export function App() {
       body.style.paddingRight = prevBodyPaddingRight
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [repoModalOpen, selectedIssue])
+  }, [githubModalOpen, repoModalOpen, selectedIssue])
 
   useEffect(() => {
     window.__sfHandleBack = () => {
+      if (githubModalOpen) {
+        setGithubModalOpen(false)
+        return true
+      }
       if (repoModalOpen) {
         setRepoModalOpen(false)
         return true
@@ -122,7 +172,7 @@ export function App() {
     return () => {
       delete window.__sfHandleBack
     }
-  }, [repoModalOpen, selectedIssue, view])
+  }, [githubModalOpen, repoModalOpen, selectedIssue, view])
 
   const loadBoardAndRuns = useCallback(
     async (forceRefresh = false, scopeOverride?: 'repo' | 'all') => {
@@ -196,6 +246,12 @@ export function App() {
           } else if (typeof ev.active_profile === 'string') {
             setSelectedProfile(ev.active_profile)
           }
+          return
+        }
+
+        if (type === 'github_auth_updated' && ev.github_auth) {
+          const auth = ev.github_auth as GitHubAuthStatus
+          setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev))
           return
         }
 
@@ -508,6 +564,15 @@ export function App() {
           void api.listRepos().then(setReposData).catch(() => {})
           setRepoModalOpen(true)
         }}
+        onOpenGitHubModal={() => {
+          void api
+            .getGitHubAuth(false)
+            .then((auth) =>
+              setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev)),
+            )
+            .catch(() => {})
+          setGithubModalOpen(true)
+        }}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
         onRefresh={() => void loadBoardAndRuns(true)}
@@ -689,6 +754,18 @@ export function App() {
           workerBusy={runtime?.worker_state === 'running'}
           onClose={() => setRepoModalOpen(false)}
           onReposChanged={handleReposChanged}
+        />
+      )}
+
+      {githubModalOpen && overview && (
+        <GitHubAppModal
+          authStatus={overview.github_auth ?? null}
+          demoMode={overview.demo_mode}
+          onClose={() => setGithubModalOpen(false)}
+          onAuthChanged={(updated) => {
+            setOverview((prev) => (prev ? { ...prev, github_auth: updated } : prev))
+            void loadBoardAndRuns(true)
+          }}
         />
       )}
     </div>

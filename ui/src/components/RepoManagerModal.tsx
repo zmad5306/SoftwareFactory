@@ -1,5 +1,6 @@
 import {
   Check,
+  ExternalLink,
   FolderOpen,
   GitBranch,
   Globe,
@@ -37,6 +38,8 @@ export function RepoManagerModal({
   const [manualRepo, setManualRepo] = useState('')
   const [manualBranch, setManualBranch] = useState('main')
   const [ghRepos, setGhRepos] = useState<GitHubRepoEntry[] | null>(null)
+  const [ghAuthMode, setGhAuthMode] = useState<string | null>(null)
+  const [ghInstallUrl, setGhInstallUrl] = useState<string | null>(null)
   const [loadingGh, setLoadingGh] = useState(false)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -54,7 +57,11 @@ export function RepoManagerModal({
     api
       .listGitHubRepos()
       .then((res) => {
-        if (active) setGhRepos(res.repos)
+        if (active) {
+          setGhRepos(res.repos)
+          setGhAuthMode(res.auth_mode || null)
+          setGhInstallUrl(res.install_url || null)
+        }
       })
       .catch((err: Error) => {
         if (active) setError(err.message)
@@ -409,7 +416,37 @@ export function RepoManagerModal({
                 </div>
               </form>
 
-              {/* Live GitHub Account Repos */}
+              {/* Live GitHub App / Account Repos */}
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                  flexWrap: 'wrap',
+                  marginBottom: 4,
+                }}
+              >
+                <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                  {ghAuthMode === 'app'
+                    ? 'Showing repositories from your GitHub App installations'
+                    : ghAuthMode === 'token'
+                      ? 'Showing repositories via personal token fallback'
+                      : 'GitHub repositories'}
+                </span>
+                {ghInstallUrl && (
+                  <a
+                    href={ghInstallUrl}
+                    target="_blank"
+                    rel="noreferrer"
+                    className="btn btn-sm btn-ghost"
+                  >
+                    <ExternalLink size={12} />
+                    <span>Manage App Repo Access</span>
+                  </a>
+                )}
+              </div>
+
               <div className="search-wrap" style={{ marginBottom: 10 }}>
                 <Search size={14} />
                 <input
@@ -417,7 +454,11 @@ export function RepoManagerModal({
                   type="text"
                   className="input"
                   style={{ width: '100%' }}
-                  placeholder="Search your GitHub repositories..."
+                  placeholder={
+                    ghAuthMode === 'app'
+                      ? 'Search repositories installed on your GitHub App...'
+                      : 'Search your GitHub repositories...'
+                  }
                   value={ghSearch}
                   onChange={(e) => setGhSearch(e.target.value)}
                 />

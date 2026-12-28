@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
+import secrets
 import threading
 import time
 from collections import deque
@@ -13,8 +15,21 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+import httpx
+
 from software_factory.audit import AuditStore
 from software_factory.config import FactoryConfig
+from software_factory.github_auth import (
+    GitHubAppCredentialsStore,
+    GitHubAuthProvider,
+    build_github_app_manifest,
+    create_github_auth_provider,
+    exchange_manifest_code,
+    manifest_creation_url,
+    resolve_webhook_auto_run,
+    resolve_webhook_secret,
+    verify_github_webhook_signature,
+)
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
 from software_factory.models import RoleName, RunSummary
 from software_factory.orchestrator import FactoryOrchestrator
@@ -82,6 +97,7 @@ class FactoryRuntimeManager:
         demo_mode: bool = False,
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
         board_cache_ttl_seconds: float | None = None,
+        auth: GitHubAuthProvider | None = None,
     ) -> None:
         self.config = config
         self.demo_mode = demo_mode
@@ -94,6 +110,7 @@ class FactoryRuntimeManager:
         self._initial_default_branch = config.default_branch
         self._initial_clone_url = config.repo_clone_url
         self._settings_store = UISettingsStore(config.ui_settings_path)
+        self._app_store = GitHubAppCredentialsStore(config.state_dir)
         self._repos_dir: Path | None = config.repos_dir
         self._custom_repos: list[dict[str, Any]] = []
 
@@ -119,7 +136,10 @@ class FactoryRuntimeManager:
             db_path=config.audit_db_path,
             artifacts_dir=config.audit_artifacts_dir,
         )
+        self._injected_auth = auth is not None
+        self._auth_provider: GitHubAuthProvider | None = auth
         self._github_instance: GitHubControlPlane | None = github
+        self._manifest_states: dict[str, dict[str, Any]] = {}
         self._board_cache_ttl = (
             0.0 if demo_mode else (board_cache_ttl_seconds if board_cache_ttl_seconds is not None else 5.0)
         )
@@ -133,6 +153,7 @@ class FactoryRuntimeManager:
 
         self._daemon_thread: threading.Thread | None = None
         self._daemon_stop = threading.Event()
+        self._daemon_wake = threading.Event()
         self._daemon_state: dict[str, Any] = {
             "running": False,
             "interval_seconds": config.poll_interval_seconds,
@@ -162,9 +183,22 @@ class FactoryRuntimeManager:
             self._last_run = recent[0].model_dump()
 
     @property
+    def github_auth(self) -> GitHubAuthProvider | None:
+        if self.demo_mode:
+            return None
+        with self._lock:
+            if self._auth_provider is None:
+                self._auth_provider = create_github_auth_provider(self.config)
+            return self._auth_provider
+
+    @property
     def github(self) -> GitHubControlPlane:
         if self._github_instance is None:
-            self._github_instance = RestGitHubClient(repo=self.config.target_repo)
+            self._github_instance = RestGitHubClient(
+                repo=self.config.target_repo,
+                auth=self.github_auth,
+                api_base=self.config.github.api_base,
+            )
         return self._github_instance
 
     def close(self) -> None:
@@ -790,6 +824,7 @@ class FactoryRuntimeManager:
                     "available_providers": default_uat_registry.list_providers(),
                 },
                 "roles": roles_summary,
+                "github_auth": self.get_github_auth_status(verify=False),
                 "runtime": self.get_runtime_state(),
             }
 
@@ -996,10 +1031,13 @@ class FactoryRuntimeManager:
                     "description": "Demo sandbox repository",
                     "updated_at": datetime.now(UTC).isoformat(),
                     "html_url": "https://github.com/acme/payment-gateway",
-                    "source": "github",
+                    "source": "github_app",
                 }
             ]
-        return fetch_github_user_repos()
+        return fetch_github_user_repos(
+            api_base=self.config.github.api_base,
+            auth=self.github_auth,
+        )
 
     def update_repos_dir(self, repos_dir: str | None) -> dict[str, Any]:
         if self.demo_mode:
@@ -1202,6 +1240,7 @@ class FactoryRuntimeManager:
                 github=self.github,
                 audit=self.audit,
                 on_event=_event_wrapper,
+                auth=self.github_auth,
             )
 
         if issue_number is not None:
@@ -1356,6 +1395,7 @@ class FactoryRuntimeManager:
                             github=self.github,
                             audit=self.audit,
                             on_event=_event_wrapper,
+                            auth=self.github_auth,
                         )
                     orchestrator.run_uat(
                         issue_number,
@@ -1417,6 +1457,7 @@ class FactoryRuntimeManager:
             if self._daemon_state["running"]:
                 return dict(self._daemon_state)
             self._daemon_stop.clear()
+            self._daemon_wake.clear()
             self._daemon_state = {
                 "running": True,
                 "interval_seconds": interval,
@@ -1443,6 +1484,7 @@ class FactoryRuntimeManager:
 
         def _daemon_loop() -> None:
             while not self._daemon_stop.is_set():
+                self._daemon_wake.clear()
                 ran_issue = False
                 with self._lock:
                     self._daemon_state["polls"] += 1
@@ -1529,7 +1571,8 @@ class FactoryRuntimeManager:
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
                 )
-                if self._daemon_stop.wait(interval):
+                self._daemon_wake.wait(interval)
+                if self._daemon_stop.is_set():
                     break
 
             with self._lock:
@@ -1556,6 +1599,7 @@ class FactoryRuntimeManager:
 
     def stop_daemon(self) -> dict[str, Any]:
         self._daemon_stop.set()
+        self._daemon_wake.set()
         with self._lock:
             self._daemon_state["running"] = False
             self._daemon_state["next_poll_at"] = None
@@ -1568,6 +1612,393 @@ class FactoryRuntimeManager:
             }
         )
         return snapshot
+
+    # ------------------------------------------------------------------
+    # GitHub App Authentication, Manifest Setup & Webhook Receiver
+    # ------------------------------------------------------------------
+
+    def get_github_auth_status(self, *, verify: bool = False) -> dict[str, Any]:
+        if self.demo_mode:
+            return {
+                "mode": "demo",
+                "configured_mode": self.config.github.auth_mode,
+                "app_configured": True,
+                "stored_in_state": False,
+                "token_available": True,
+                "app_id": "demo-app",
+                "app_slug": "software-factory-demo",
+                "app_name": "SoftwareFactory (Demo)",
+                "app_owner": "acme",
+                "app_html_url": None,
+                "install_url": None,
+                "installation_id": 1,
+                "installation_ok": True,
+                "installations_count": 1,
+                "permissions": {
+                    "contents": "write",
+                    "issues": "write",
+                    "pull_requests": "write",
+                    "metadata": "read",
+                },
+                "source": "demo",
+                "bot_name": "software-factory-demo[bot]",
+                "bot_email": "software-factory-demo[bot]@users.noreply.github.com",
+                "webhook_configured": False,
+                "webhook_auto_run": False,
+                "webhook_endpoint": "/api/webhooks/github",
+                "target_repo": self.config.target_repo,
+                "error": None,
+            }
+
+        webhook_configured = bool(
+            resolve_webhook_secret(self.config.github, self.config.state_dir)
+        )
+        webhook_auto_run = resolve_webhook_auto_run(self.config.github, self.config.state_dir)
+        stored_in_state = self._app_store.exists()
+
+        try:
+            auth = self.github_auth
+            assert auth is not None
+            summary = auth.status_summary(repo=self.config.target_repo, verify=verify)
+        except Exception as exc:  # noqa: BLE001
+            summary = {
+                "mode": "unconfigured",
+                "app_configured": False,
+                "token_available": False,
+                "app_id": str(self.config.github.app_id) if self.config.github.app_id else None,
+                "app_slug": self.config.github.app_slug,
+                "app_name": None,
+                "app_owner": None,
+                "app_html_url": None,
+                "install_url": None,
+                "installation_id": self.config.github.installation_id,
+                "installation_ok": False,
+                "installations_count": None,
+                "permissions": {},
+                "source": "none",
+                "bot_name": "SoftwareFactory",
+                "bot_email": "software-factory@local",
+                "target_repo": self.config.target_repo,
+                "error": str(exc),
+            }
+
+        return {
+            **summary,
+            "configured_mode": self.config.github.auth_mode,
+            "stored_in_state": stored_in_state,
+            "webhook_configured": webhook_configured,
+            "webhook_auto_run": webhook_auto_run,
+            "webhook_endpoint": "/api/webhooks/github",
+        }
+
+    def reload_github_auth(self, *, verify: bool = False) -> dict[str, Any]:
+        with self._lock:
+            old_client = self._github_instance
+            if isinstance(old_client, RestGitHubClient):
+                with contextlib.suppress(Exception):
+                    old_client.close()
+            self._github_instance = None
+            if not self._injected_auth:
+                self._auth_provider = None
+            elif self._auth_provider is not None:
+                self._auth_provider.invalidate_caches()
+            self._invalidate_board_cache_unlocked()
+
+        status = self.get_github_auth_status(verify=verify)
+        self.broadcast(
+            {
+                "type": "github_auth_updated",
+                "github_auth": status,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        return status
+
+    def start_github_app_manifest(
+        self,
+        *,
+        base_url: str,
+        app_name: str = "SoftwareFactory",
+        org: str | None = None,
+        webhook_url: str | None = None,
+        webhook_auto_run: bool = False,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App creation is disabled in --demo mode.")
+
+        state = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._lock:
+            # Prune stale manifest states (> 30 min)
+            self._manifest_states = {
+                k: v for k, v in self._manifest_states.items() if now - v["created_at"] < 1800
+            }
+            self._manifest_states[state] = {
+                "created_at": now,
+                "webhook_auto_run": bool(webhook_auto_run),
+            }
+
+        redirect_url = f"{base_url.rstrip('/')}/api/github/app/callback"
+        manifest = build_github_app_manifest(
+            redirect_url=redirect_url,
+            app_name=app_name,
+            webhook_url=webhook_url,
+        )
+        action_url = manifest_creation_url(
+            web_base=self.config.github.web_base,
+            org=org,
+            state=state,
+        )
+        return {
+            "action_url": action_url,
+            "manifest": manifest,
+            "manifest_json": json.dumps(manifest),
+            "state": state,
+            "redirect_url": redirect_url,
+        }
+
+    def complete_github_app_manifest(
+        self,
+        *,
+        code: str,
+        state: str | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App callback is disabled in --demo mode.")
+
+        webhook_auto_run = False
+        with self._lock:
+            if not state or state not in self._manifest_states:
+                raise ValueError("Invalid or expired GitHub App setup state token.")
+            meta = self._manifest_states.pop(state)
+            webhook_auto_run = bool(meta.get("webhook_auto_run", False))
+
+        conversion = exchange_manifest_code(
+            code,
+            api_base=self.config.github.api_base,
+            http_client=http_client,
+        )
+        saved = self._app_store.save_from_manifest_conversion(
+            conversion,
+            webhook_auto_run=webhook_auto_run,
+        )
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="software_factory.github_app",
+            message=(
+                f"Connected GitHub App '{saved.get('app_slug') or saved.get('app_id')}' "
+                f"(App ID {saved.get('app_id')}) via Manifest flow."
+            ),
+        )
+        return status
+
+    def configure_github_app(
+        self,
+        *,
+        app_id: str,
+        private_key_path: str | None = None,
+        private_key_pem: str | None = None,
+        installation_id: int | None = None,
+        app_slug: str | None = None,
+        webhook_secret: str | None = None,
+        webhook_auto_run: bool | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App configuration is disabled in --demo mode.")
+        cleaned_id = str(app_id).strip()
+        if not cleaned_id:
+            raise ValueError("app_id is required.")
+
+        saved = self._app_store.save(
+            app_id=cleaned_id,
+            private_key_pem=private_key_pem,
+            private_key_path=private_key_path,
+            installation_id=installation_id,
+            app_slug=(app_slug or "").strip() or None,
+            webhook_secret=(webhook_secret or "").strip() if webhook_secret is not None else None,
+            webhook_auto_run=webhook_auto_run,
+        )
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="software_factory.github_app",
+            message=f"Saved GitHub App configuration (App ID {saved['app_id']}).",
+        )
+        return status
+
+    def disconnect_github_app(self) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App disconnect is disabled in --demo mode.")
+        self._app_store.clear()
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="software_factory.github_app",
+            message="Removed saved GitHub App credentials from .factory-state.",
+        )
+        return status
+
+    def handle_github_webhook(
+        self,
+        *,
+        event_name: str,
+        delivery_id: str,
+        raw_body: bytes,
+        signature: str | None,
+    ) -> dict[str, Any]:
+        secret = resolve_webhook_secret(self.config.github, self.config.state_dir)
+        if not secret:
+            raise RuntimeError(
+                "GitHub webhook secret is not configured. Set GITHUB_WEBHOOK_SECRET, "
+                "`github.webhook_secret`, or connect a GitHub App."
+            )
+        if not verify_github_webhook_signature(raw_body, signature, secret):
+            raise PermissionError("Invalid X-Hub-Signature-256 webhook signature.")
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid webhook JSON payload: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise ValueError("Webhook payload must be a JSON object.")
+
+        event = event_name.strip().lower()
+        action = str(payload.get("action") or "")
+
+        if event == "ping":
+            zen = str(payload.get("zen") or "")
+            self.push_log(
+                level="info",
+                logger_name="software_factory.webhook",
+                message=f"Received GitHub webhook ping (delivery={delivery_id or 'unknown'}): {zen}",
+            )
+            return {"ok": True, "event": "ping", "delivery_id": delivery_id, "zen": zen}
+
+        if event in {"installation", "installation_repositories"}:
+            with self._lock:
+                if self._auth_provider is not None:
+                    self._auth_provider.invalidate_caches()
+                self._invalidate_board_cache_unlocked()
+            self.push_log(
+                level="info",
+                logger_name="software_factory.webhook",
+                message=f"GitHub App {event} ({action}) received — refreshed repository access.",
+            )
+            self.broadcast(
+                {
+                    "type": "github_auth_updated",
+                    "github_auth": self.get_github_auth_status(verify=False),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            self.broadcast(
+                {
+                    "type": "repos_updated",
+                    "repos": self.list_repos(),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "delivery_id": delivery_id,
+                "handled": True,
+            }
+
+        repo_full_name = str((payload.get("repository") or {}).get("full_name") or "")
+        if event not in {
+            "issues",
+            "issue_comment",
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+        }:
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "delivery_id": delivery_id,
+                "ignored": True,
+                "reason": "unsupported_event",
+            }
+
+        if repo_full_name and repo_full_name.lower() != self.config.target_repo.lower():
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "repository": repo_full_name,
+                "delivery_id": delivery_id,
+                "ignored": True,
+                "reason": "different_repo",
+            }
+
+        self.invalidate_board_cache()
+        self.push_log(
+            level="info",
+            logger_name="software_factory.webhook",
+            message=(
+                f"Webhook `{event}`"
+                + (f" ({action})" if action else "")
+                + f" for {repo_full_name or self.config.target_repo} — refreshed board."
+            ),
+        )
+        self.broadcast(
+            {
+                "type": "board_updated",
+                "source": "webhook",
+                "event": event,
+                "action": action,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        with self._lock:
+            daemon_running = bool(self._daemon_state["running"])
+            worker_busy = self._worker_running
+
+        daemon_woken = False
+        if daemon_running:
+            self._daemon_wake.set()
+            daemon_woken = True
+
+        auto_run_started = False
+        actionable_triggers = {
+            ("issues", "labeled"),
+            ("issues", "opened"),
+            ("issues", "reopened"),
+            ("pull_request", "closed"),
+            ("pull_request_review", "submitted"),
+            ("issue_comment", "created"),
+            ("pull_request_review_comment", "created"),
+        }
+        if (
+            not daemon_running
+            and not worker_busy
+            and resolve_webhook_auto_run(self.config.github, self.config.state_dir)
+            and (event, action) in actionable_triggers
+        ):
+            try:
+                self.start_run_next()
+                auto_run_started = True
+            except RuntimeError:
+                auto_run_started = False
+
+        return {
+            "ok": True,
+            "event": event,
+            "action": action,
+            "repository": repo_full_name or self.config.target_repo,
+            "delivery_id": delivery_id,
+            "board_refreshed": True,
+            "daemon_woken": daemon_woken,
+            "auto_run_started": auto_run_started,
+        }
 
     def demo_merge_pr(self, issue_number: int) -> dict[str, Any]:
         if not self.demo_mode or self._demo_merge_fn is None:

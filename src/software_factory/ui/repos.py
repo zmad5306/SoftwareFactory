@@ -8,9 +8,10 @@ import subprocess
 from pathlib import Path
 from typing import Any
 
-import httpx
-
-from software_factory.github_client import resolve_github_token
+from software_factory.github_auth import (
+    GitHubAuthProvider,
+    TokenAuthProvider,
+)
 
 _GITHUB_REMOTE_PATTERNS = [
     re.compile(r"^https?://(?:[^/@]+@)?github\.com/([^/\s]+)/([^/\s]+?)(?:\.git)?/?$", re.IGNORECASE),
@@ -130,48 +131,13 @@ def fetch_github_user_repos(
     token: str | None = None,
     api_base: str = "https://api.github.com",
     limit: int = 100,
+    auth: GitHubAuthProvider | None = None,
 ) -> list[dict[str, Any]]:
-    """List repositories accessible to the authenticated GitHub user via REST API."""
-    resolved_token = token or resolve_github_token()
-    with httpx.Client(
-        base_url=api_base.rstrip("/"),
-        headers={
-            "Authorization": f"Bearer {resolved_token}",
-            "Accept": "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-        },
-        timeout=20.0,
-    ) as client:
-        resp = client.get(
-            "/user/repos",
-            params={
-                "sort": "updated",
-                "direction": "desc",
-                "per_page": min(100, max(1, limit)),
-                "affiliation": "owner,collaborator,organization_member",
-            },
-        )
-        resp.raise_for_status()
-        raw = resp.json()
-
-    results: list[dict[str, Any]] = []
-    if not isinstance(raw, list):
-        return results
-    for item in raw:
-        if not isinstance(item, dict) or not item.get("full_name"):
-            continue
-        results.append(
-            {
-                "full_name": str(item["full_name"]),
-                "default_branch": str(item.get("default_branch") or "main"),
-                "private": bool(item.get("private", False)),
-                "description": str(item.get("description") or ""),
-                "updated_at": str(item.get("updated_at") or ""),
-                "html_url": str(item.get("html_url") or ""),
-                "source": "github",
-            }
-        )
-    return results
+    """List repositories accessible via the active GitHub App installations or token fallback."""
+    if auth is not None:
+        return auth.list_accessible_repos(limit=limit)
+    provider = TokenAuthProvider(token=token, api_base=api_base)
+    return provider.list_accessible_repos(limit=limit)
 
 
 class UISettingsStore:

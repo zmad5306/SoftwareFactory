@@ -83,7 +83,12 @@ pip install -e ".[dev]"
 cp factory.example.yml factory.yml
 # Edit factory.yml with your target_repo ("owner/repo") and local AI server URL/model
 
-export GITHUB_TOKEN="ghp_..."        # or authenticate via `gh auth login`
+# Recommended: create & connect a least-privilege GitHub App (one-click Manifest flow)
+factory github-app setup --config factory.yml
+# Install the App on your repository using the link printed above, then verify:
+factory github-app status --config factory.yml
+
+# (Alternative fallback: personal token via `export GITHUB_TOKEN="ghp_..."` or `gh auth login`)
 export LOCAL_AI_API_KEY="optional"   # only needed if your local AI server requires a bearer key
 
 # Initialize required status:* and priority:P0..P3 labels on the target repo
@@ -119,17 +124,29 @@ Enable `external_uat.enabled: true` in `factory.yml` (or `uat.enabled: true` in 
 - **Per-Issue Model & Effort Overrides:** Specify `uat: { provider, model, effort, skill }` inside `<!-- factory-meta ... -->` or via `uat-model:*` / `uat-effort:*` GitHub labels.
 - **Deterministic Merge / Rework Contract:** On `approve`, SoftwareFactory posts the UAT report, merges the PR, and closes the issue (unblocking dependents). On `request_changes`, SoftwareFactory posts actionable findings and transitions the issue to `status:changes-requested` for autonomous rework.
 
+## GitHub App Integration
+
+SoftwareFactory prefers authenticating via a **private, self-owned GitHub App** created inside your own personal GitHub account or organization (`public: false` — never a shared, globally owned multi-tenant app). It automatically falls back to `GITHUB_TOKEN` / `gh auth token` when no App is configured, unless `github.auth_mode: "app"` is set:
+
+- **Per-Account / Per-Org Isolation:** Each personal account or GitHub organization creates and owns its own private GitHub App (`--org my-org` for orgs, or omit for your personal account), keeping access management and repository permissions strictly scoped to that account or org.
+- **Short-Lived Installation Tokens:** Mints RS256 App JWTs and auto-refreshes 1-hour installation access tokens per target repository for both REST API calls and `git clone`/`fetch`/`push` (passed transiently via `GIT_CONFIG_*` env headers so tokens are never written to `.git/config`).
+- **Dedicated Bot Identity:** Commits, PRs, and comments are authored by `<app-slug>[bot]` (`<bot-id>+<app-slug>[bot]@users.noreply.github.com`), keeping bot activity cleanly separated from your personal GitHub account so you can review and approve SoftwareFactory PRs directly.
+- **One-Click Manifest Setup (CLI & Web UI):** Run `factory github-app setup` (add `--org <org>` for an organization) or click the GitHub Auth badge in `factory ui` to register a private App with exact least-privilege permissions (`contents: write`, `issues: write`, `pull_requests: write`, `metadata: read`) and save credentials locally into `.factory-state/` (`0600`).
+- **Environment & YAML Config:** You can also configure an existing private App via `github:` in `factory.yml` or `GITHUB_APP_ID`, `GITHUB_APP_PRIVATE_KEY` / `GITHUB_APP_PRIVATE_KEY_PATH`, and optional `GITHUB_APP_INSTALLATION_ID`.
+- **Optional Webhook Receiver (`POST /api/webhooks/github`):** Polling works out of the box with zero port forwarding. If you expose `factory ui` behind a tunnel/proxy and configure `GITHUB_WEBHOOK_SECRET`, verified (`X-Hub-Signature-256`) GitHub webhooks immediately refresh the UI board, wake the polling daemon, and (when `github.webhook_auto_run: true`) trigger idle runs.
+
 ## Web Dashboard (`factory ui`)
 
 SoftwareFactory ships with a bundled local web dashboard (FastAPI + React/Vite SPA) served directly from the Python package:
 
-- **Repository Switcher & Local Root Scanner:** Click the repository pill in the top bar to switch target repositories on the fly—either auto-discovered from a configurable local `repos_dir` (scanning 1–2 levels deep for GitHub checkouts) or added/browsed directly from your GitHub account. Selections persist in `.factory-state/ui_settings.json` without mutating `factory.yml`.
+- **GitHub App Manager:** Click the GitHub Auth badge in the top bar to create/connect a GitHub App via GitHub's Manifest flow, configure an existing App ID + `.pem` key, verify installation access, and inspect webhook settings.
+- **Repository Switcher & Local Root Scanner:** Click the repository pill in the top bar to switch target repositories on the fly—either auto-discovered from a configurable local `repos_dir` (scanning 1–2 levels deep for GitHub checkouts) or browsed from your **GitHub App installations** (or personal token fallback). Selections persist in `.factory-state/ui_settings.json` without mutating `factory.yml`.
 - **Queue & Pipeline Board:** Priority-ordered Kanban view showing `status:changes-requested` preemption, eligible `status:ready` queue order, issues waiting on dependencies, blockers/escalations, and open PRs ready for UAT.
 - **Dependency & Blocker DAG:** Interactive pan/zoom dependency graph highlighting upstream blockers, unmet `depends_on` edges, and downstream issues unblocked by each task.
 - **Live Pipeline Monitor:** Real-time Server-Sent Events (SSE) progress across all 6 roles, live intra-stage step/tool progress & heartbeat status, rework cycle tracking, live token/cost budget gauges, streaming logs, and Run Next / Run Issue / Polling Daemon controls.
 - **Run History & Artifact Inspector:** Browse SQLite audit runs (scoped to the active repo or across all repos) with expandable per-role transcripts, deterministic QA command logs, specialist review findings, Internal UAT checklists, and syntax-colored unified diffs.
 
-Try it immediately without a GitHub token or local LLM:
+Try it immediately without a GitHub App, token, or local LLM:
 
 ```bash
 factory ui --demo
