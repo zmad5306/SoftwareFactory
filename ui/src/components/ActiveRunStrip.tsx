@@ -1,0 +1,68 @@
+import { ArrowRight, Check, Loader2, RotateCcw } from 'lucide-react'
+import {
+  PIPELINE_STAGES,
+  formatTokens,
+  formatUsd,
+  normalizeStageKey,
+} from '../format'
+import type { ActiveRunState } from '../types'
+
+interface ActiveRunStripProps {
+  activeRun: ActiveRunState
+  onOpenMonitor: () => void
+}
+
+export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps) {
+  const currentKey = normalizeStageKey(activeRun.current_stage)
+  const completedKeys = new Set(activeRun.stages.map((s) => normalizeStageKey(s.stage || s.role)))
+  const totalTokens =
+    (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
+
+  return (
+    <div className="active-strip" role="status" aria-live="polite">
+      <div className="active-strip-info">
+        <Loader2 size={16} className="spin" />
+        <span className="badge badge-cobalt mono">#{activeRun.issue_number}</span>
+        <span className="active-strip-title">{activeRun.issue_title}</span>
+        {activeRun.is_rework && <span className="badge badge-amber">Rework</span>}
+        {activeRun.rework_cycles > 0 && (
+          <span className="badge badge-amber mono">
+            <RotateCcw size={11} />
+            Cycle {activeRun.rework_cycles}/{activeRun.max_rework_cycles}
+          </span>
+        )}
+      </div>
+
+      <div className="active-strip-stages">
+        {PIPELINE_STAGES.map((stage) => {
+          const isCurrent = currentKey === stage.key
+          const isDone = completedKeys.has(stage.key) && !isCurrent
+          return (
+            <span
+              key={stage.key}
+              className={`mini-stage ${isCurrent ? 'active' : isDone ? 'done' : ''}`}
+            >
+              {isDone && <Check size={11} />}
+              {stage.short}
+            </span>
+          )
+        })}
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+        <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+          {formatTokens(totalTokens)} tok · {formatUsd(activeRun.usage?.estimated_cost_usd ?? 0)}
+        </span>
+        <button
+          id="btn-open-live-monitor"
+          type="button"
+          className="btn btn-sm"
+          onClick={onOpenMonitor}
+        >
+          <span>Monitor</span>
+          <ArrowRight size={13} />
+        </button>
+      </div>
+    </div>
+  )
+}

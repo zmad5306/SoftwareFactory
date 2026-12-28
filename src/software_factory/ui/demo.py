@@ -1,0 +1,1136 @@
+"""Interactive `--demo` sandbox environment for previewing and testing `factory ui`."""
+
+from __future__ import annotations
+
+import logging
+import tempfile
+import time
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig, GuardrailsConfig
+from software_factory.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
+from software_factory.issue_parser import branch_name_for_issue, parse_issue_metadata
+from software_factory.models import (
+    RoleName,
+    RunSummary,
+    StatusLabel,
+    TokenUsage,
+)
+from software_factory.scheduler import select_next_work_item
+from software_factory.ui.runtime import FactoryRuntimeManager
+
+logger = logging.getLogger(__name__)
+
+_SAMPLE_DIFF_RATE_LIMIT = """\
+diff --git a/src/auth/rate_limit.py b/src/auth/rate_limit.py
+new file mode 100644
+index 0000000..b91d42e
+--- /dev/null
++++ b/src/auth/rate_limit.py
+@@ -0,0 +1,52 @@
++\"\"\"Sliding-window rate limiter middleware for public authentication routes.\"\"\"
++
++from __future__ import annotations
++
++import time
++from collections import defaultdict, deque
++from dataclasses import dataclass
++
++
++@dataclass(frozen=True)
++class RateLimitDecision:
++    allowed: bool
++    remaining: int
++    retry_after_seconds: int
++
++
++class SlidingWindowLimiter:
++    def __init__(self, max_requests: int = 60, window_seconds: int = 60) -> None:
++        self.max_requests = max_requests
++        self.window_seconds = window_seconds
++        self._buckets: dict[str, deque[float]] = defaultdict(deque)
++
++    def check(self, key: str, now: float | None = None) -> RateLimitDecision:
++        ts = time.monotonic() if now is None else now
++        cutoff = ts - self.window_seconds
++        bucket = self._buckets[key]
++        while bucket and bucket[0] <= cutoff:
++            bucket.popleft()
++        if len(bucket) >= self.max_requests:
++            retry_after = max(1, int(self.window_seconds - (ts - bucket[0])) + 1)
++            return RateLimitDecision(allowed=False, remaining=0, retry_after_seconds=retry_after)
++        bucket.append(ts)
++        return RateLimitDecision(
++            allowed=True,
++            remaining=self.max_requests - len(bucket),
++            retry_after_seconds=0,
++        )
+diff --git a/tests/test_rate_limit.py b/tests/test_rate_limit.py
+new file mode 100644
+index 0000000..31f0a12
+--- /dev/null
++++ b/tests/test_rate_limit.py
+@@ -0,0 +1,22 @@
++from src.auth.rate_limit import SlidingWindowLimiter
++
++
++def test_sliding_window_blocks_over_limit() -> None:
++    limiter = SlidingWindowLimiter(max_requests=2, window_seconds=60)
++    assert limiter.check("ip:1.2.3.4", now=100.0).allowed is True
++    assert limiter.check("ip:1.2.3.4", now=110.0).allowed is True
++    blocked = limiter.check("ip:1.2.3.4", now=120.0)
++    assert blocked.allowed is False
++    assert blocked.retry_after_seconds > 0
++
++
++def test_sliding_window_recovers_after_window() -> None:
++    limiter = SlidingWindowLimiter(max_requests=1, window_seconds=30)
++    assert limiter.check("ip:9.9.9.9", now=10.0).allowed is True
++    assert limiter.check("ip:9.9.9.9", now=41.0).allowed is True
+"""
+
+
+def _seed_demo_issues(github: InMemoryGitHubControlPlane) -> None:
+    github.ensure_factory_labels()
+
+    # Closed foundation issues (#1, #2)
+    github.create_issue(
+        number=1,
+        title="Bootstrap core service layout and Pydantic config schema",
+        state="closed",
+        labels=["priority:P0"],
+        body=(
+            "## Summary\nSet up FastAPI service skeleton, settings loader, and pytest harness.\n\n"
+            "## Acceptance Criteria\n"
+            "- [x] `pyproject.toml` and `src/gateway/` package layout initialized\n"
+            "- [x] `pytest -q` and `ruff check .` pass cleanly\n"
+        ),
+    )
+    github.create_issue(
+        number=2,
+        title="Implement cryptographic token signer and key rotation helper",
+        state="closed",
+        labels=["priority:P0"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#1]\n-->\n\n"
+            "## Summary\nCreate Ed25519/HS256 signing utility with key-id (`kid`) lookup.\n\n"
+            "## Acceptance Criteria\n"
+            "- [x] Sign and verify payload claims with expiration checks\n"
+            "- [x] Support dual active keys during rotation windows\n"
+        ),
+    )
+
+    # Preempting rework issue (#3) with open PR #101 + reviewer feedback
+    github.create_issue(
+        number=3,
+        title="Add JWT bearer authentication middleware for API routes",
+        labels=["status:changes-requested", "priority:P1"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#2]\n-->\n\n"
+            "## Summary\nProtect `/v1/*` routes using Bearer JWT tokens verified via `TokenSigner`.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Requests without `Authorization: Bearer <token>` return HTTP 401\n"
+            "- [ ] Explicitly reject `alg: none` tokens and unknown key IDs\n"
+            "- [ ] Include `WWW-Authenticate: Bearer` response header on 401\n"
+            "- [ ] Unit & integration tests cover valid, expired, malformed, and `alg: none` tokens\n"
+        ),
+    )
+    pr_3 = github.open_or_update_pr(
+        head_branch=branch_name_for_issue(3, "Add JWT bearer authentication middleware for API routes"),
+        base_branch="main",
+        title="[Factory #3] Add JWT bearer authentication middleware for API routes",
+        body="Closes #3\n\n> [!WARNING]\n> **Protected Path Modified:** `src/auth/middleware.py`\n\nInitial JWT bearer middleware implementation.",
+    )
+    github.add_pr_comment(
+        pr_3.number,
+        "Please explicitly reject `alg: none` headers before signature verification and return `WWW-Authenticate: Bearer` on all 401 responses.",
+        author="staff-reviewer",
+    )
+
+    # Eligible Ready issues (#4 P0, #5 P1)
+    github.create_issue(
+        number=4,
+        title="Add idempotency key store for charge creation endpoints",
+        labels=["status:ready", "priority:P0"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#1]\n-->\n\n"
+            "## Summary\nPrevent duplicate charges by caching request fingerprints and responses by `Idempotency-Key` header.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Duplicate keys with identical payload replay cached response with `Idempotency-Replayed: true`\n"
+            "- [ ] Duplicate keys with mismatched payload return HTTP 409 Conflict\n"
+            "- [ ] Keys expire cleanly after configurable TTL (default 24h)\n"
+        ),
+    )
+    github.create_issue(
+        number=5,
+        title="Implement structured webhook delivery retries with exponential backoff",
+        labels=["status:ready", "priority:P1"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#1]\n-->\n\n"
+            "## Summary\nDeliver outbound merchant webhooks with jittered exponential backoff and dead-letter logging.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Retries 5xx/timeout responses up to 5 attempts with capped backoff\n"
+            "- [ ] Marks 4xx client responses as non-retryable\n"
+            "- [ ] Persists delivery attempts with latency and HTTP status code\n"
+        ),
+    )
+
+    # Waiting on dependencies (#6 waits on #3 & #4; #7 waits on #5 & #6)
+    github.create_issue(
+        number=6,
+        title="Expose POST /v1/charges endpoint with auth and idempotency checks",
+        labels=["status:ready", "priority:P1"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#3, #4]\n-->\n\n"
+            "## Summary\nWire authenticated charge creation API guarded by the idempotency store.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Rejects unauthenticated requests via JWT middleware\n"
+            "- [ ] Enforces `Idempotency-Key` header and persists charge record\n"
+            "- [ ] Returns normalized receipt JSON with HTTP 201\n"
+        ),
+    )
+    github.create_issue(
+        number=7,
+        title="Emit signed charge.succeeded webhooks on payment capture",
+        labels=["status:ready", "priority:P2"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#5, #6]\n-->\n\n"
+            "## Summary\nTrigger HMAC-signed merchant webhook events whenever a charge settles.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Emits `charge.succeeded` event envelope with `X-Signature-256` header\n"
+            "- [ ] Enqueues delivery through retry worker without blocking capture response\n"
+        ),
+    )
+
+    # Blocked by Architect (#8)
+    github.create_issue(
+        number=8,
+        title="Add multi-currency FX settlement ledger exporter",
+        labels=["status:blocked", "priority:P2"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#1]\n-->\n\n"
+            "## Summary\nExport daily settled multi-currency batches into accounting CSV and Parquet files.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Reads double-entry postings from `LedgerAccount` repository\n"
+            "- [ ] Converts minor units accurately using ECB settlement rates\n"
+        ),
+    )
+    github.upsert_status_comment(
+        8,
+        (
+            f"{STATUS_COMMENT_MARKER}\n"
+            "### SoftwareFactory Status\n"
+            "- **State:** `status:blocked`\n"
+            "- **Stage:** `architect`\n"
+            "- **Run ID:** `issue-8-demo-blocked`\n\n"
+            "**Blocked Reason:** Target repository does not yet contain `src/billing/ledger.py` or a `LedgerAccount` model required for double-entry postings.\n"
+            "**Missing Prerequisites:**\n"
+            "- Define `LedgerAccount` and `Posting` schema in `src/billing/ledger.py`\n"
+        ),
+    )
+
+    # Escalated Needs-Human (#9)
+    github.create_issue(
+        number=9,
+        title="Migrate legacy HMAC webhook verifier to dual-key window",
+        labels=["status:needs-human", "priority:P1"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#2]\n-->\n\n"
+            "## Summary\nAllow legacy SHA-1 and new SHA-256 webhook signatures during the 14-day migration window.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Verifies both primary and secondary signing secrets in constant time\n"
+            "- [ ] Integration test verifies fixture payloads signed with legacy test cert\n"
+        ),
+    )
+    github.upsert_status_comment(
+        9,
+        (
+            f"{STATUS_COMMENT_MARKER}\n"
+            "### SoftwareFactory Status\n"
+            "- **State:** `status:needs-human`\n"
+            "- **Stage:** `rework_router`\n"
+            "- **Run ID:** `issue-9-demo-human`\n"
+            "- **Rework Cycles:** `3/3`\n\n"
+            "**Escalation Diagnostic:** Exceeded maximum rework cycles (3) after rejection from `qa_tester`. Integration fixture `tests/fixtures/legacy_hmac_key.pem` is missing from repository.\n"
+        ),
+    )
+
+    # Ready for UAT (#10) with PR #101/102 + downstream dependent (#11)
+    github.create_issue(
+        number=10,
+        title="Add rate limiter middleware for public auth endpoints",
+        labels=["status:ready-for-uat", "priority:P1"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#1, #2]\n-->\n\n"
+            "## Summary\nProtect `/auth/token` and `/auth/refresh` from credential stuffing with a sliding-window limiter.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Limits requests per client IP with configurable window and burst cap\n"
+            "- [ ] Returns HTTP 429 with `Retry-After` header when limit is exceeded\n"
+            "- [ ] Recovers automatically after window expires\n"
+            "- [ ] Unit tests cover allow, throttle, and recovery paths\n"
+        ),
+    )
+    pr_10 = github.open_or_update_pr(
+        head_branch=branch_name_for_issue(10, "Add rate limiter middleware for public auth endpoints"),
+        base_branch="main",
+        title="[Factory #10] Add rate limiter middleware for public auth endpoints",
+        body=(
+            "Closes #10\n\n"
+            "> [!WARNING]\n"
+            "> **Protected Path Modified:** `src/auth/rate_limit.py`. Security review was automatically enforced.\n\n"
+            "## Summary\nImplemented `SlidingWindowLimiter` in `src/auth/rate_limit.py` with full unit tests.\n"
+        ),
+    )
+    github.upsert_status_comment(
+        10,
+        (
+            f"{STATUS_COMMENT_MARKER}\n"
+            "### SoftwareFactory Status\n"
+            "- **State:** `status:ready-for-uat`\n"
+            "- **Stage:** `ready_for_uat`\n"
+            "- **Run ID:** `issue-10-demo-uat`\n"
+            f"- **Pull Request:** {pr_10.html_url}\n\n"
+            "Pre-review QA gate, specialist reviews (Code + Security), and Internal UAT all passed."
+        ),
+    )
+
+    github.create_issue(
+        number=11,
+        title="Expose rate-limit headers and Prometheus metrics",
+        labels=["status:ready", "priority:P2"],
+        body=(
+            "<!-- factory-meta\ndepends_on: [#10]\n-->\n\n"
+            "## Summary\nAdd `X-RateLimit-Remaining` headers and `auth_rate_limited_total` Prometheus counter.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Attaches `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on auth responses\n"
+            "- [ ] Increments counter labeled by route when HTTP 429 is emitted\n"
+        ),
+    )
+
+
+def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPlane) -> None:
+    now = datetime.now(UTC)
+    pr_10 = github.find_open_pr_for_issue(10)
+
+    # --- Run 1: Issue #10 (Ready for UAT, 1 rework cycle, full artifacts + diff) ---
+    run1_id = "issue-10-demo-uat"
+    t1_start = (now - timedelta(minutes=34)).isoformat()
+    t1_end = (now - timedelta(minutes=29)).isoformat()
+    audit.start_run(
+        run_id=run1_id,
+        issue_number=10,
+        issue_title="Add rate limiter middleware for public auth endpoints",
+        is_rework=False,
+        branch_name=pr_10.head_branch if pr_10 else "factory/issue-10-rate-limiter",
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.PRODUCT_OWNER,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=1420, cached_tokens=510, completion_tokens=310, estimated_cost_usd=0.0012),
+        transcript=[
+            {"role": "system", "content": "You are the Product Owner validating issue scope and AC."},
+            {"role": "user", "content": "Review Issue #10: Add rate limiter middleware for public auth endpoints."},
+            {"role": "assistant", "content": '{"decision": "proceed", "summary": "Scope is clear and all prerequisites (#1, #2) are closed."}'},
+        ],
+        structured_output={
+            "decision": "proceed",
+            "summary": "Scope is well-bounded with 4 verifiable acceptance criteria.",
+            "acceptance_criteria": [
+                "Limits requests per client IP with configurable window and burst cap",
+                "Returns HTTP 429 with Retry-After header when limit is exceeded",
+                "Recovers automatically after window expires",
+                "Unit tests cover allow, throttle, and recovery paths",
+            ],
+            "out_of_scope": ["Distributed Redis cluster backend (tracked separately)"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.ARCHITECT,
+        model="openai/qwen3-coder-30b",
+        iteration=2,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=2840, cached_tokens=1180, completion_tokens=540, estimated_cost_usd=0.0021),
+        transcript=[
+            {"role": "system", "content": "You are the Architect producing a concrete file-level plan."},
+            {"role": "assistant", "content": "Tool call: list_files(path='src/auth') -> ['__init__.py', 'signer.py']"},
+            {"role": "assistant", "content": '{"decision": "proceed", "risk_surfaces": ["security"], "files_to_modify": ["src/auth/rate_limit.py", "tests/test_rate_limit.py"]}'},
+        ],
+        structured_output={
+            "decision": "proceed",
+            "plan_summary": "Add in-memory SlidingWindowLimiter in src/auth/rate_limit.py using monotonic timestamps and unit tests.",
+            "files_to_modify": ["src/auth/rate_limit.py", "tests/test_rate_limit.py"],
+            "test_plan": ["ruff check .", "mypy src", "pytest -q"],
+            "risk_surfaces": ["security"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.DEVELOPER,
+        model="openai/qwen3-coder-30b",
+        iteration=3,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=5120, cached_tokens=2640, completion_tokens=1490, estimated_cost_usd=0.0041),
+        transcript=[
+            {"role": "assistant", "content": "Tool call: write_file(path='src/auth/rate_limit.py')"},
+            {"role": "assistant", "content": "Tool call: write_file(path='tests/test_rate_limit.py')"},
+            {"role": "assistant", "content": "Tool call: run_command(cmd='pytest -q') -> 2 passed in 0.14s"},
+        ],
+        structured_output={
+            "summary": "Implemented SlidingWindowLimiter and unit tests.",
+            "files_changed": ["src/auth/rate_limit.py", "tests/test_rate_limit.py"],
+            "local_checks_passed": True,
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.QA_TESTER,
+        model="deterministic-gate",
+        iteration=4,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=0, cached_tokens=0, completion_tokens=0, estimated_cost_usd=0.0),
+        transcript=[],
+        structured_output={
+            "decision": "fail",
+            "summary": "Deterministic pre-review gate failed on ruff lint (short-circuited before LLM review).",
+            "failures": ["src/auth/rate_limit.py:4:8 F401 `math` imported but unused"],
+            "command_evidence": [
+                {
+                    "name": "lint",
+                    "command": "ruff check .",
+                    "exit_code": 1,
+                    "stdout": "src/auth/rate_limit.py:4:8: F401 [*] `math` imported but unused\nFound 1 error.",
+                    "stderr": "",
+                    "duration_seconds": 0.18,
+                }
+            ],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.DEVELOPER,
+        model="openai/qwen3-coder-30b",
+        iteration=5,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=3610, cached_tokens=2100, completion_tokens=420, estimated_cost_usd=0.0022),
+        transcript=[
+            {"role": "assistant", "content": "Tool call: edit_file(path='src/auth/rate_limit.py') — removed unused math import"},
+            {"role": "assistant", "content": "Tool call: run_command(cmd='ruff check . && pytest -q') -> All checks passed"},
+        ],
+        structured_output={
+            "summary": "Removed unused import flagged by Pre-Review QA Gate and re-verified.",
+            "files_changed": ["src/auth/rate_limit.py"],
+            "local_checks_passed": True,
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.QA_TESTER,
+        model="openai/qwen3-coder-30b",
+        iteration=6,
+        decision="pass",
+        usage=TokenUsage(prompt_tokens=1980, cached_tokens=940, completion_tokens=280, estimated_cost_usd=0.0014),
+        transcript=[
+            {"role": "assistant", "content": "All deterministic verification commands passed (lint, typecheck, test)."},
+        ],
+        structured_output={
+            "decision": "pass",
+            "summary": "All verification commands passed cleanly with zero regressions.",
+            "failures": [],
+            "command_evidence": [
+                {"name": "lint", "command": "ruff check .", "exit_code": 0, "stdout": "All checks passed!", "stderr": "", "duration_seconds": 0.16},
+                {"name": "typecheck", "command": "mypy src", "exit_code": 0, "stdout": "Success: no issues found in 14 source files", "stderr": "", "duration_seconds": 1.42},
+                {"name": "test", "command": "pytest -q", "exit_code": 0, "stdout": "18 passed in 0.41s", "stderr": "", "duration_seconds": 0.48},
+            ],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.CODE_REVIEWER,
+        model="openai/qwen3-coder-30b",
+        iteration=7,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2610, cached_tokens=1100, completion_tokens=360, estimated_cost_usd=0.0018),
+        transcript=[
+            {"role": "assistant", "content": "Reviewed diff against Architect plan. Clean O(1) amortized deque eviction and monotonic clock."},
+        ],
+        structured_output={
+            "decision": "approve",
+            "summary": "Clean, readable implementation using monotonic clock and immutable RateLimitDecision.",
+            "findings": [
+                {
+                    "severity": "minor",
+                    "file": "src/auth/rate_limit.py",
+                    "line": 21,
+                    "message": "Consider adding periodic eviction for stale idle IP buckets if deployed with high cardinality.",
+                    "suggestion": "Track in follow-up observability issue #11 or add LRU bound.",
+                }
+            ],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.SECURITY_REVIEWER,
+        model="openai/qwen3-coder-30b",
+        iteration=8,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2490, cached_tokens=1050, completion_tokens=330, estimated_cost_usd=0.0017),
+        transcript=[
+            {"role": "assistant", "content": "Triggered via protected_paths (`**/auth/**`) and Architect security risk surface. Verified monotonic clock prevents NTP bypass."},
+        ],
+        structured_output={
+            "decision": "approve",
+            "summary": "Protected path `src/auth/rate_limit.py` verified: monotonic clock prevents wall-clock skew bypass and retry_after is clamped >= 1s.",
+            "findings": [],
+        },
+    )
+    audit.record_role_event(
+        run_id=run1_id,
+        role=RoleName.INTERNAL_UAT,
+        model="openai/qwen3-coder-30b",
+        iteration=9,
+        decision="accept",
+        usage=TokenUsage(prompt_tokens=2780, cached_tokens=1210, completion_tokens=390, estimated_cost_usd=0.0019),
+        transcript=[
+            {"role": "assistant", "content": "Verified all 4 acceptance criteria against diff, QA logs, and specialist reviews."},
+        ],
+        structured_output={
+            "decision": "accept",
+            "summary": "All 4 acceptance criteria satisfied with automated test proof and specialist sign-off.",
+            "criteria_results": [
+                {"criterion": "Limits requests per client IP with configurable window and burst cap", "passed": True, "evidence": "SlidingWindowLimiter.__init__(max_requests, window_seconds)"},
+                {"criterion": "Returns HTTP 429 with Retry-After header when limit is exceeded", "passed": True, "evidence": "RateLimitDecision.retry_after_seconds verified"},
+                {"criterion": "Recovers automatically after window expires", "passed": True, "evidence": "test_sliding_window_recovers_after_window passes"},
+                {"criterion": "Unit tests cover allow, throttle, and recovery paths", "passed": True, "evidence": "pytest -q: 18 passed"},
+            ],
+            "feedback": "",
+        },
+    )
+    audit.save_diff_artifact(run1_id, _SAMPLE_DIFF_RATE_LIMIT)
+    audit.finish_run(
+        RunSummary(
+            run_id=run1_id,
+            issue_number=10,
+            issue_title="Add rate limiter middleware for public auth endpoints",
+            is_rework=False,
+            final_status=StatusLabel.READY_FOR_UAT,
+            branch_name=pr_10.head_branch if pr_10 else "factory/issue-10-rate-limiter",
+            pr_number=pr_10.number if pr_10 else 102,
+            pr_url=pr_10.html_url if pr_10 else "",
+            rework_cycles=1,
+            usage=TokenUsage(
+                prompt_tokens=22850,
+                cached_tokens=10730,
+                completion_tokens=4120,
+                estimated_cost_usd=0.0164,
+            ),
+            reason="Ready for out-of-band UAT",
+            started_at=t1_start,
+            finished_at=t1_end,
+        )
+    )
+
+    # --- Run 2: Issue #9 (Needs Human after 3 rework cycles) ---
+    run2_id = "issue-9-demo-human"
+    audit.start_run(
+        run_id=run2_id,
+        issue_number=9,
+        issue_title="Migrate legacy HMAC webhook verifier to dual-key window",
+        is_rework=False,
+        branch_name="factory/issue-9-migrate-legacy-hmac-webhook",
+    )
+    audit.record_role_event(
+        run_id=run2_id,
+        role=RoleName.PRODUCT_OWNER,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=1300, cached_tokens=400, completion_tokens=240, estimated_cost_usd=0.0010),
+        transcript=[{"role": "assistant", "content": "Validated dual-key migration requirements."}],
+        structured_output={"decision": "proceed", "summary": "Acceptance criteria clear."},
+    )
+    audit.record_role_event(
+        run_id=run2_id,
+        role=RoleName.QA_TESTER,
+        model="deterministic-gate",
+        iteration=2,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=0, cached_tokens=0, completion_tokens=0, estimated_cost_usd=0.0),
+        transcript=[],
+        structured_output={
+            "decision": "fail",
+            "summary": "Integration fixture tests/fixtures/legacy_hmac_key.pem missing.",
+            "failures": ["FileNotFoundError: tests/fixtures/legacy_hmac_key.pem"],
+            "command_evidence": [
+                {
+                    "name": "test",
+                    "command": "pytest -q",
+                    "exit_code": 1,
+                    "stdout": "FAILED tests/test_hmac_migration.py::test_legacy_fixture - FileNotFoundError: tests/fixtures/legacy_hmac_key.pem",
+                    "stderr": "",
+                    "duration_seconds": 0.62,
+                }
+            ],
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run2_id,
+            issue_number=9,
+            issue_title="Migrate legacy HMAC webhook verifier to dual-key window",
+            is_rework=False,
+            final_status=StatusLabel.NEEDS_HUMAN,
+            branch_name="factory/issue-9-migrate-legacy-hmac-webhook",
+            rework_cycles=3,
+            usage=TokenUsage(
+                prompt_tokens=34200,
+                cached_tokens=14100,
+                completion_tokens=6820,
+                estimated_cost_usd=0.0295,
+            ),
+            reason="Exceeded maximum rework cycles (3) after rejection from `qa_tester`: missing test fixture `tests/fixtures/legacy_hmac_key.pem`.",
+            started_at=(now - timedelta(hours=1, minutes=10)).isoformat(),
+            finished_at=(now - timedelta(hours=1, minutes=2)).isoformat(),
+        )
+    )
+
+    # --- Run 3: Issue #8 (Blocked at Architect) ---
+    run3_id = "issue-8-demo-blocked"
+    audit.start_run(
+        run_id=run3_id,
+        issue_number=8,
+        issue_title="Add multi-currency FX settlement ledger exporter",
+        is_rework=False,
+        branch_name="factory/issue-8-add-multi-currency-fx-settlement",
+    )
+    audit.record_role_event(
+        run_id=run3_id,
+        role=RoleName.PRODUCT_OWNER,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=1180, cached_tokens=320, completion_tokens=210, estimated_cost_usd=0.0009),
+        transcript=[{"role": "assistant", "content": "Issue scope verified; handing off to Architect to verify ledger schema presence."}],
+        structured_output={"decision": "proceed", "summary": "Proceed to Architect for repo prerequisite check."},
+    )
+    audit.record_role_event(
+        run_id=run3_id,
+        role=RoleName.ARCHITECT,
+        model="openai/qwen3-coder-30b",
+        iteration=2,
+        decision="blocked",
+        usage=TokenUsage(prompt_tokens=2150, cached_tokens=880, completion_tokens=340, estimated_cost_usd=0.0016),
+        transcript=[
+            {"role": "assistant", "content": "Tool call: search_code(query='LedgerAccount') -> 0 matches"},
+            {"role": "assistant", "content": "Missing prerequisite LedgerAccount model; marking issue status:blocked."},
+        ],
+        structured_output={
+            "decision": "blocked",
+            "blocked_reason": "Target repository does not yet contain `src/billing/ledger.py` or a `LedgerAccount` model.",
+            "missing_prerequisites": ["Define LedgerAccount and Posting schema in src/billing/ledger.py"],
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run3_id,
+            issue_number=8,
+            issue_title="Add multi-currency FX settlement ledger exporter",
+            is_rework=False,
+            final_status=StatusLabel.BLOCKED,
+            branch_name="factory/issue-8-add-multi-currency-fx-settlement",
+            rework_cycles=0,
+            usage=TokenUsage(
+                prompt_tokens=3330,
+                cached_tokens=1200,
+                completion_tokens=550,
+                estimated_cost_usd=0.0025,
+            ),
+            reason="Target repository does not yet contain `src/billing/ledger.py` or a `LedgerAccount` model.",
+            started_at=(now - timedelta(hours=2, minutes=15)).isoformat(),
+            finished_at=(now - timedelta(hours=2, minutes=13)).isoformat(),
+        )
+    )
+
+
+def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManager:
+    """Create a fully interactive, self-contained demo runtime manager (no API key required)."""
+    temp_dir = Path(tempfile.mkdtemp(prefix="software-factory-demo-"))
+    config = FactoryConfig(
+        target_repo="acme/payment-gateway",
+        default_branch="main",
+        state_dir=temp_dir / ".factory-state",
+        poll_interval_seconds=12,
+        active_profile="local",
+        guardrails=GuardrailsConfig(
+            max_rework_cycles=3,
+            max_tokens_per_issue=120_000,
+            max_cost_usd_per_issue=1.50,
+            command_timeout_seconds=120,
+        ),
+    )
+    github = InMemoryGitHubControlPlane(repo=config.target_repo)
+    audit = AuditStore(db_path=config.audit_db_path, artifacts_dir=config.audit_artifacts_dir)
+    _seed_demo_issues(github)
+    _seed_demo_audit_history(audit, github)
+
+    def _sleep(mult: float = 1.0) -> None:
+        if step_delay_seconds > 0:
+            time.sleep(step_delay_seconds * mult)
+
+    def _run_simulated(
+        issue_number: int | None,
+        force_rework: bool,
+        profile_name: str,
+        emit: Callable[[dict[str, Any]], None],
+    ) -> RunSummary | None:
+        if issue_number is None:
+            work_item = select_next_work_item(
+                github.list_issues(state="all"), open_prs=github.list_open_prs()
+            )
+            if work_item is None:
+                return None
+            issue = github.get_issue(work_item.issue.number)
+            is_rework = work_item.is_rework
+        else:
+            issue = github.get_issue(issue_number)
+            is_rework = force_rework or issue.has_label(StatusLabel.CHANGES_REQUESTED.value)
+
+        meta = parse_issue_metadata(issue)
+        existing_pr = github.find_open_pr_for_issue(issue.number)
+        branch_name = (
+            existing_pr.head_branch
+            if existing_pr is not None
+            else branch_name_for_issue(issue.number, issue.title)
+        )
+        run_id = (
+            f"issue-{issue.number}-"
+            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+            f"{uuid.uuid4().hex[:6]}"
+        )
+        started_at = datetime.now(UTC).isoformat()
+        model_name = config.profiles[profile_name].default.model
+
+        audit.start_run(
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=is_rework,
+            branch_name=branch_name,
+        )
+        github.set_status_label(issue.number, StatusLabel.IN_PROGRESS)
+        emit(
+            {
+                "type": "run_started",
+                "timestamp": started_at,
+                "run_id": run_id,
+                "issue_number": issue.number,
+                "issue_title": issue.title,
+                "is_rework": is_rework,
+                "branch_name": branch_name,
+                "profile": profile_name,
+                "max_rework_cycles": config.guardrails.max_rework_cycles,
+                "max_tokens": config.guardrails.max_tokens_per_issue,
+                "max_cost_usd": config.guardrails.max_cost_usd_per_issue,
+            }
+        )
+
+        total_usage = TokenUsage()
+        step = 0
+        rework_cycles = 0
+
+        def _do_stage(
+            role: RoleName,
+            stage_key: str,
+            decision: str,
+            prompt_t: int,
+            cached_t: int,
+            comp_t: int,
+            cost: float,
+            summary_txt: str,
+            structured: dict[str, Any],
+            transcript: list[dict[str, Any]],
+            stage_model: str | None = None,
+        ) -> None:
+            nonlocal total_usage, step
+            step += 1
+            logger.info("=== Stage %d: %s (issue #%d) ===", step, role.value, issue.number)
+            emit(
+                {
+                    "type": "stage_started",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "run_id": run_id,
+                    "issue_number": issue.number,
+                    "stage": stage_key,
+                    "rework_cycles": rework_cycles,
+                    "usage": total_usage.model_dump(),
+                }
+            )
+            _sleep()
+            u = TokenUsage(
+                prompt_tokens=prompt_t,
+                cached_tokens=cached_t,
+                completion_tokens=comp_t,
+                estimated_cost_usd=cost,
+            )
+            total_usage = total_usage.add(u)
+            used_model = stage_model or model_name
+            audit.record_role_event(
+                run_id=run_id,
+                role=role,
+                model=used_model,
+                iteration=step,
+                decision=decision,
+                usage=u,
+                transcript=transcript,
+                structured_output=structured,
+            )
+            emit(
+                {
+                    "type": "stage_completed",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "run_id": run_id,
+                    "issue_number": issue.number,
+                    "role": role.value,
+                    "stage": stage_key,
+                    "model": used_model,
+                    "iteration": step,
+                    "decision": decision,
+                    "rework_cycles": rework_cycles,
+                    "usage": u.model_dump(),
+                    "total_usage": total_usage.model_dump(),
+                    "summary": summary_txt,
+                }
+            )
+
+        # Stage 1: PO (skipped on rework, matching real LangGraph routing)
+        if not is_rework:
+            _do_stage(
+                RoleName.PRODUCT_OWNER,
+                "product_owner",
+                "proceed",
+                1480,
+                520,
+                310,
+                0.0012,
+                f"Normalized {len(meta.acceptance_criteria)} acceptance criteria for #{issue.number}.",
+                {
+                    "decision": "proceed",
+                    "summary": f"Validated scope and {len(meta.acceptance_criteria)} acceptance criteria.",
+                    "acceptance_criteria": meta.acceptance_criteria or [f"Implement {issue.title}"],
+                    "out_of_scope": [],
+                },
+                [
+                    {"role": "user", "content": f"Validate Issue #{issue.number}: {issue.title}"},
+                    {"role": "assistant", "content": "Scope validated; all upstream dependencies are closed."},
+                ],
+            )
+        else:
+            logger.info("Rework mode: synced origin/main cleanly and re-entering at Architect.")
+
+        # Stage 2: Architect
+        touches_security = any(
+            kw in issue.title.lower() for kw in ("jwt", "auth", "hmac", "signed", "webhook")
+        )
+        risk_surfaces = ["security"] if touches_security else []
+        target_file = (
+            f"src/auth/issue_{issue.number}.py"
+            if touches_security
+            else f"src/gateway/issue_{issue.number}.py"
+        )
+        test_file = f"tests/test_issue_{issue.number}.py"
+
+        _do_stage(
+            RoleName.ARCHITECT,
+            "architect",
+            "proceed",
+            2740,
+            1150,
+            510,
+            0.0021,
+            f"Planned edits to {target_file} and {test_file}.",
+            {
+                "decision": "proceed",
+                "plan_summary": f"Implement {issue.title} in `{target_file}` with unit tests in `{test_file}`.",
+                "files_to_modify": [target_file, test_file],
+                "test_plan": ["ruff check .", "mypy src", "pytest -q"],
+                "risk_surfaces": risk_surfaces,
+                "conflict_resolution_strategy": "Clean merge with main; preserve existing auth helpers." if is_rework else "",
+            },
+            [
+                {"role": "assistant", "content": "Tool call: list_files(path='src')"},
+                {"role": "assistant", "content": f"Planned edits for `{target_file}` and `{test_file}`."},
+            ],
+        )
+
+        # Stage 3: Developer (Pass 1)
+        _do_stage(
+            RoleName.DEVELOPER,
+            "developer",
+            "completed",
+            5240,
+            2410,
+            1520,
+            0.0044,
+            f"Implemented `{target_file}` and added test coverage in `{test_file}`.",
+            {
+                "summary": f"Implemented {issue.title} and added unit tests.",
+                "files_changed": [target_file, test_file],
+                "conflicts_resolved": is_rework,
+                "local_checks_passed": True,
+            },
+            [
+                {"role": "assistant", "content": f"Tool call: write_file(path='{target_file}')"},
+                {"role": "assistant", "content": f"Tool call: write_file(path='{test_file}')"},
+                {"role": "assistant", "content": "Tool call: run_command(cmd='pytest -q') -> passed"},
+            ],
+        )
+
+        # Stage 4: Pre-Review QA Gate — simulate 1 realistic deterministic lint failure + rework on issue #3 or #4!
+        if issue.number in {3, 4}:
+            _do_stage(
+                RoleName.QA_TESTER,
+                "qa_gate",
+                "fail",
+                0,
+                0,
+                0,
+                0.0,
+                "Deterministic pre-review gate failed on mypy strict check (0 LLM tokens spent).",
+                {
+                    "decision": "fail",
+                    "summary": "Deterministic pre-review QA gate short-circuited on typecheck failure.",
+                    "failures": [f"{target_file}:27: error: Missing return type annotation"],
+                    "command_evidence": [
+                        {"name": "lint", "command": "ruff check .", "exit_code": 0, "stdout": "All checks passed!", "stderr": "", "duration_seconds": 0.14},
+                        {"name": "typecheck", "command": "mypy src", "exit_code": 1, "stdout": f"{target_file}:27: error: Function is missing a return type annotation [no-untyped-def]", "stderr": "", "duration_seconds": 1.18},
+                    ],
+                },
+                [],
+                stage_model="deterministic-gate",
+            )
+            rework_cycles = 1
+            emit(
+                {
+                    "type": "rework_triggered",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                    "run_id": run_id,
+                    "issue_number": issue.number,
+                    "rework_cycles": rework_cycles,
+                    "max_rework_cycles": config.guardrails.max_rework_cycles,
+                    "rejecting_gate": "qa_tester",
+                    "feedback": f"mypy failed on {target_file}:27 (missing return type annotation).",
+                }
+            )
+            logger.info("Rework cycle 1/3 triggered from qa_tester -> routing back to Developer.")
+            _sleep(0.5)
+            _do_stage(
+                RoleName.DEVELOPER,
+                "developer",
+                "completed",
+                3180,
+                1940,
+                460,
+                0.0020,
+                f"Added strict return type annotation in `{target_file}` and re-verified.",
+                {
+                    "summary": "Resolved mypy annotation error flagged by Pre-Review QA Gate.",
+                    "files_changed": [target_file],
+                    "local_checks_passed": True,
+                },
+                [
+                    {"role": "assistant", "content": f"Tool call: edit_file(path='{target_file}')"},
+                    {"role": "assistant", "content": "Tool call: run_command(cmd='mypy src && pytest -q') -> green"},
+                ],
+            )
+
+        # Stage 4 (Pass): Pre-Review QA Gate passes
+        _do_stage(
+            RoleName.QA_TESTER,
+            "qa_gate",
+            "pass",
+            1920,
+            890,
+            270,
+            0.0014,
+            "All verification commands (lint, typecheck, test) passed.",
+            {
+                "decision": "pass",
+                "summary": "Deterministic verification suite passed with zero errors.",
+                "failures": [],
+                "command_evidence": [
+                    {"name": "lint", "command": "ruff check .", "exit_code": 0, "stdout": "All checks passed!", "stderr": "", "duration_seconds": 0.15},
+                    {"name": "typecheck", "command": "mypy src", "exit_code": 0, "stdout": "Success: no issues found", "stderr": "", "duration_seconds": 1.24},
+                    {"name": "test", "command": "pytest -q", "exit_code": 0, "stdout": "22 passed in 0.44s", "stderr": "", "duration_seconds": 0.49},
+                ],
+            },
+            [{"role": "assistant", "content": "Verified lint, typecheck, and pytest outputs against acceptance criteria."}],
+        )
+
+        # Stage 5: Specialist Reviewers
+        _do_stage(
+            RoleName.CODE_REVIEWER,
+            "code_reviewer",
+            "approve",
+            2580,
+            1120,
+            340,
+            0.0018,
+            "Cold-context code quality review approved.",
+            {
+                "decision": "approve",
+                "summary": "Implementation is concise, well-typed, and adheres to repository conventions.",
+                "findings": [],
+            },
+            [{"role": "assistant", "content": f"Inspected diff for `{target_file}` and `{test_file}` — approved."}],
+        )
+
+        if touches_security:
+            _do_stage(
+                RoleName.SECURITY_REVIEWER,
+                "security_reviewer",
+                "approve",
+                2390,
+                980,
+                310,
+                0.0017,
+                "Security review approved (protected auth/webhook surface).",
+                {
+                    "decision": "approve",
+                    "summary": "Checked signature validation, header handling, and constant-time comparisons — no vulnerabilities found.",
+                    "findings": [],
+                },
+                [{"role": "assistant", "content": "Security audit complete — approved."}],
+            )
+
+        # Stage 6: Internal UAT
+        criteria = meta.acceptance_criteria or [f"Implements {issue.title}"]
+        _do_stage(
+            RoleName.INTERNAL_UAT,
+            "internal_uat",
+            "accept",
+            2620,
+            1180,
+            370,
+            0.0018,
+            f"All {len(criteria)} acceptance criteria verified.",
+            {
+                "decision": "accept",
+                "summary": "All acceptance criteria satisfied with QA and specialist review evidence.",
+                "criteria_results": [
+                    {"criterion": c, "passed": True, "evidence": f"Verified in `{target_file}` and `{test_file}`"}
+                    for c in criteria
+                ],
+                "feedback": "",
+            },
+            [{"role": "assistant", "content": "Every acceptance criterion verified against diff & tests — ACCEPT."}],
+        )
+
+        # Publish PR & label status:ready-for-uat
+        diff_text = (
+            f"diff --git a/{target_file} b/{target_file}\n"
+            "new file mode 100644\n"
+            "--- /dev/null\n"
+            f"+++ b/{target_file}\n"
+            "@@ -0,0 +1,18 @@\n"
+            f'+\"\"\"Implementation for issue #{issue.number}: {issue.title}.\"\"\"\n'
+            "+\n"
+            "+from __future__ import annotations\n"
+            "+\n"
+            "+def handle_request(payload: dict[str, str]) -> dict[str, str]:\n"
+            '+    return {"status": "ok", "issue": str(' + str(issue.number) + ")}\n"
+        )
+        audit.save_diff_artifact(run_id, diff_text)
+        pr = github.open_or_update_pr(
+            head_branch=branch_name,
+            base_branch=config.default_branch,
+            title=f"[Factory #{issue.number}] {issue.title}",
+            body=(
+                f"Closes #{issue.number}\n\n"
+                + (
+                    f"> [!WARNING]\n> **Protected Path Modified:** `{target_file}`.\n\n"
+                    if touches_security
+                    else ""
+                )
+                + f"## Summary\nImplemented {issue.title} and passed QA, Specialist Reviews, and Internal UAT.\n"
+            ),
+        )
+        github.set_status_label(issue.number, StatusLabel.READY_FOR_UAT)
+        github.upsert_status_comment(
+            issue.number,
+            (
+                f"{STATUS_COMMENT_MARKER}\n"
+                "### SoftwareFactory Status\n"
+                "- **State:** `status:ready-for-uat`\n"
+                "- **Stage:** `ready_for_uat`\n"
+                f"- **Run ID:** `{run_id}`\n"
+                f"- **Pull Request:** {pr.html_url}\n\n"
+                "Pre-review QA gate, specialist reviews, and Internal UAT all passed."
+            ),
+        )
+
+        summary = RunSummary(
+            run_id=run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=is_rework,
+            final_status=StatusLabel.READY_FOR_UAT,
+            branch_name=branch_name,
+            pr_number=pr.number,
+            pr_url=pr.html_url,
+            rework_cycles=rework_cycles,
+            usage=total_usage,
+            reason="Ready for out-of-band UAT",
+            started_at=started_at,
+            finished_at=datetime.now(UTC).isoformat(),
+        )
+        audit.finish_run(summary)
+        emit(
+            {
+                "type": "run_finished",
+                "timestamp": summary.finished_at,
+                "run_id": run_id,
+                "summary": summary.model_dump(),
+            }
+        )
+        logger.info("Run %s completed -> PR #%d (%s)", run_id, pr.number, summary.final_status.value)
+        return summary
+
+    def _demo_merge_pr(issue_number: int) -> dict[str, Any]:
+        issue = github.get_issue(issue_number)
+        pr = github.find_open_pr_for_issue(issue_number)
+        if pr is not None:
+            github._prs[pr.number].state = "merged"
+        github.close_issue(issue_number)
+        # Find issues newly unblocked
+        all_issues = github.list_issues(state="all")
+        unblocked: list[int] = []
+        for candidate in all_issues:
+            if candidate.state != "open":
+                continue
+            c_meta = parse_issue_metadata(candidate)
+            if issue_number in c_meta.depends_on:
+                unblocked.append(candidate.number)
+        return {
+            "merged": True,
+            "issue_number": issue.number,
+            "pr_number": pr.number if pr else None,
+            "affected_dependents": unblocked,
+        }
+
+    return FactoryRuntimeManager(
+        config=config,
+        github=github,
+        audit=audit,
+        custom_runner=_run_simulated,
+        demo_mode=True,
+        demo_merge_fn=_demo_merge_pr,
+        board_cache_ttl_seconds=0.0,
+    )

@@ -1,0 +1,159 @@
+import {
+  Activity,
+  GitBranch,
+  Moon,
+  Play,
+  Radio,
+  RefreshCw,
+  Square,
+  Sun,
+} from 'lucide-react'
+import type { OverviewPayload, RuntimeState } from '../types'
+
+interface TopBarProps {
+  overview: OverviewPayload | null
+  runtime: RuntimeState | null
+  connected: boolean
+  selectedProfile: string
+  onProfileChange: (profile: string) => void
+  onRunNext: () => void
+  onToggleDaemon: () => void
+  onRefresh: () => void
+  refreshing: boolean
+  busyAction: boolean
+  theme: 'light' | 'dark'
+  onToggleTheme: () => void
+}
+
+export function TopBar({
+  overview,
+  runtime,
+  connected,
+  selectedProfile,
+  onProfileChange,
+  onRunNext,
+  onToggleDaemon,
+  onRefresh,
+  refreshing,
+  busyAction,
+  theme,
+  onToggleTheme,
+}: TopBarProps) {
+  const isRunning = runtime?.worker_state === 'running'
+  const daemonRunning = runtime?.daemon.running ?? false
+
+  return (
+    <header className="topbar">
+      <div className="topbar-left">
+        <div className="brand-mark">
+          <div className="brand-icon" aria-hidden="true">
+            <Activity size={16} strokeWidth={2.4} />
+          </div>
+          <div>
+            <div className="brand-title">SoftwareFactory</div>
+          </div>
+        </div>
+
+        {overview && (
+          <div className="repo-pill" title="Target GitHub repository">
+            <GitBranch size={13} />
+            <span>{overview.target_repo}</span>
+            <span className="repo-branch">/{overview.default_branch}</span>
+          </div>
+        )}
+
+        {overview?.demo_mode && (
+          <span className="demo-tag" id="demo-mode-badge" title="Simulated sandbox mode">
+            Demo Sandbox
+          </span>
+        )}
+      </div>
+
+      <div className="topbar-controls">
+        <div
+          className="repo-pill"
+          title={connected ? 'Live SSE event stream connected' : 'Reconnecting to event stream'}
+        >
+          <span
+            className={`conn-dot ${
+              !connected ? 'offline' : isRunning ? 'running' : ''
+            }`}
+          />
+          <span>
+            {!connected
+              ? 'Offline'
+              : isRunning
+                ? `Running #${runtime?.active_run?.issue_number ?? ''}`
+                : daemonRunning
+                  ? 'Daemon Active'
+                  : 'Worker Idle'}
+          </span>
+        </div>
+
+        {overview && overview.available_profiles.length > 0 && (
+          <select
+            id="profile-selector"
+            className="select"
+            aria-label="Model profile"
+            value={selectedProfile}
+            onChange={(e) => onProfileChange(e.target.value)}
+            disabled={isRunning}
+          >
+            {overview.available_profiles.map((p) => (
+              <option key={p} value={p}>
+                profile: {p}
+              </option>
+            ))}
+          </select>
+        )}
+
+        <button
+          id="btn-run-next"
+          type="button"
+          className="btn btn-primary"
+          onClick={onRunNext}
+          disabled={isRunning || busyAction}
+          title="Run the highest-priority eligible issue (changes-requested preempts ready)"
+        >
+          <Play size={14} />
+          <span>Run Next</span>
+        </button>
+
+        <button
+          id="btn-toggle-daemon"
+          type="button"
+          className={`btn ${daemonRunning ? 'btn-danger' : ''}`}
+          onClick={onToggleDaemon}
+          disabled={busyAction}
+          title={daemonRunning ? 'Stop polling daemon' : 'Start continuous polling daemon'}
+        >
+          {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
+          <span>{daemonRunning ? 'Stop Daemon' : 'Start Daemon'}</span>
+        </button>
+
+        <button
+          id="btn-refresh-board"
+          type="button"
+          className="btn btn-icon"
+          onClick={onRefresh}
+          disabled={refreshing}
+          title="Refresh GitHub queue"
+          aria-label="Refresh GitHub queue"
+        >
+          <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
+        </button>
+
+        <button
+          id="btn-theme-toggle"
+          type="button"
+          className="btn btn-icon btn-ghost"
+          onClick={onToggleTheme}
+          title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
+          aria-label="Toggle color theme"
+        >
+          {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+        </button>
+      </div>
+    </header>
+  )
+}

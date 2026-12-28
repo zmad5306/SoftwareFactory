@@ -1,0 +1,251 @@
+export type IssueBucket =
+  | 'changes_requested'
+  | 'ready_eligible'
+  | 'waiting_on_dependencies'
+  | 'in_progress'
+  | 'ready_for_uat'
+  | 'blocked'
+  | 'needs_human'
+  | 'done'
+  | 'untracked'
+
+export interface TokenUsage {
+  prompt_tokens: number
+  cached_tokens: number
+  completion_tokens: number
+  estimated_cost_usd: number
+}
+
+export interface PullRequestBrief {
+  number: number
+  title: string
+  head_branch: string
+  base_branch: string
+  html_url: string
+  state: string
+  comment_count?: number
+}
+
+export interface RunBrief {
+  run_id: string
+  final_status: string
+  is_rework: boolean
+  rework_cycles: number
+  total_tokens: number
+  cached_tokens: number
+  estimated_cost_usd: number
+  pr_number: number | null
+  pr_url: string
+  reason: string
+  started_at: string
+  finished_at: string
+}
+
+export interface BoardIssue {
+  number: number
+  title: string
+  state: 'open' | 'closed'
+  labels: string[]
+  status_label: string | null
+  bucket: IssueBucket
+  priority: 'P0' | 'P1' | 'P2' | 'P3'
+  priority_rank: number
+  queue_position: number | null
+  depends_on: number[]
+  unmet_dependencies: number[]
+  dependents: number[]
+  acceptance_criteria_count: number
+  html_url: string
+  existing_pr: PullRequestBrief | null
+  reason: string
+  latest_run: RunBrief | null
+}
+
+export interface DagEdge {
+  from: number
+  to: number
+  satisfied: boolean
+}
+
+export interface BoardPayload {
+  issues: BoardIssue[]
+  edges: DagEdge[]
+  queue_order: number[]
+  counts: Record<IssueBucket, number>
+  totals: {
+    open_issues: number
+    eligible_count: number
+    blocked_or_human: number
+    waiting_on_deps: number
+    recent_runs: number
+    total_tokens: number
+    total_cost_usd: number
+  }
+  fetched_at?: string
+}
+
+export interface IssueComment {
+  id: number
+  author: string
+  body: string
+  created_at: string
+  is_factory_status?: boolean
+}
+
+export interface IssueDetail {
+  number: number
+  title: string
+  body: string
+  state: 'open' | 'closed'
+  labels: string[]
+  status_label: string | null
+  priority: string
+  html_url: string
+  acceptance_criteria: string[]
+  dependencies: {
+    number: number
+    title: string
+    state: string
+    status_label: string | null
+    satisfied: boolean
+  }[]
+  dependents: {
+    number: number
+    title: string
+    state: string
+    status_label: string | null
+  }[]
+  comments: IssueComment[]
+  existing_pr: (PullRequestBrief & { body: string; comments: IssueComment[] }) | null
+  runs: RunSummary[]
+}
+
+export interface ActiveStageRecord {
+  role: string
+  stage: string
+  model: string
+  iteration: number
+  decision: string
+  rework_cycles: number
+  usage: TokenUsage
+  summary: string
+  timestamp: string
+}
+
+export interface ActiveRunState {
+  run_id: string
+  issue_number: number
+  issue_title: string
+  branch_name: string
+  is_rework: boolean
+  profile: string
+  current_stage: string
+  rework_cycles: number
+  max_rework_cycles: number
+  max_tokens: number
+  max_cost_usd: number
+  usage: TokenUsage
+  started_at: string
+  stages: ActiveStageRecord[]
+  rework_events: {
+    rework_cycles: number
+    rejecting_gate: string
+    feedback: string
+    timestamp: string
+  }[]
+}
+
+export interface DaemonState {
+  running: boolean
+  interval_seconds: number
+  profile: string
+  polls: number
+  completed_runs: number
+  started_at: string | null
+  next_poll_at: string | null
+}
+
+export interface LogEntry {
+  type?: string
+  timestamp: string
+  level: string
+  logger: string
+  message: string
+  run_id: string | null
+}
+
+export interface RunSummary {
+  run_id: string
+  issue_number: number
+  issue_title: string
+  is_rework: boolean
+  final_status: string
+  branch_name: string
+  pr_number: number | null
+  pr_url: string
+  rework_cycles: number
+  usage: TokenUsage
+  reason: string
+  started_at: string
+  finished_at: string
+  has_diff?: boolean
+}
+
+export interface RuntimeState {
+  worker_state: 'idle' | 'running'
+  active_run: ActiveRunState | null
+  last_run: RunSummary | null
+  last_error: string | null
+  daemon: DaemonState
+  recent_logs: LogEntry[]
+}
+
+export interface OverviewPayload {
+  target_repo: string
+  default_branch: string
+  demo_mode: boolean
+  active_profile: string
+  available_profiles: string[]
+  poll_interval_seconds: number
+  guardrails: {
+    max_rework_cycles: number
+    max_tokens_per_issue: number
+    max_cost_usd_per_issue: number
+    command_timeout_seconds: number
+  }
+  roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
+  runtime: RuntimeState
+}
+
+export interface RoleEventSummary {
+  id: number
+  run_id: string
+  role: string
+  model: string
+  iteration: number
+  decision: string
+  prompt_tokens: number
+  cached_tokens: number
+  completion_tokens: number
+  total_tokens: number
+  estimated_cost_usd: number
+  created_at: string
+  structured_output: Record<string, unknown>
+  transcript_length: number
+}
+
+export interface RoleEventArtifact extends RoleEventSummary {
+  transcript: { role?: string; content?: string; tool_calls?: unknown }[]
+}
+
+export interface RunDetailPayload {
+  run: RunSummary
+  has_diff: boolean
+  events: RoleEventSummary[]
+}
+
+export type StreamEvent = {
+  type: string
+  timestamp?: string
+  [key: string]: unknown
+}

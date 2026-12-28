@@ -100,6 +100,31 @@ factory daemon --config factory.yml
 
 # Inspect local SQLite audit trail & token/USD cost breakdown
 factory audit --config factory.yml
+
+# Launch the local Web UI dashboard (or add --demo to explore with zero API keys)
+factory ui --config factory.yml
+factory ui --demo
+```
+
+## Web Dashboard (`factory ui`)
+
+SoftwareFactory ships with a bundled local web dashboard (FastAPI + React/Vite SPA) served directly from the Python package:
+
+- **Queue & Pipeline Board:** Priority-ordered Kanban view showing `status:changes-requested` preemption, eligible `status:ready` queue order, issues waiting on dependencies, blockers/escalations, and open PRs ready for UAT.
+- **Dependency & Blocker DAG:** Interactive pan/zoom dependency graph highlighting upstream blockers, unmet `depends_on` edges, and downstream issues unblocked by each task.
+- **Live Pipeline Monitor:** Real-time Server-Sent Events (SSE) progress across all 6 roles, rework cycle tracking, live token/cost budget gauges, streaming logs, and Run Next / Run Issue / Polling Daemon controls.
+- **Run History & Artifact Inspector:** Browse SQLite audit runs with expandable per-role transcripts, deterministic QA command logs, specialist review findings, Internal UAT checklists, and syntax-colored unified diffs.
+
+Try it immediately without a GitHub token or local LLM:
+
+```bash
+factory ui --demo
+```
+
+To iterate on the frontend source in `ui/`:
+
+```bash
+cd ui && npm install && npm run build
 ```
 
 ## Sandbox End-to-End Verification (No API Key Required)

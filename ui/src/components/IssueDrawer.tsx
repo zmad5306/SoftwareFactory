@@ -1,0 +1,411 @@
+import {
+  CheckCircle2,
+  Circle,
+  ExternalLink,
+  GitMerge,
+  GitPullRequest,
+  History,
+  Play,
+  X,
+} from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { api } from '../api'
+import {
+  formatRelativeTime,
+  formatStatusLabel,
+  formatTokens,
+  formatUsd,
+  statusTone,
+} from '../format'
+import type { IssueDetail } from '../types'
+
+interface IssueDrawerProps {
+  issueNumber: number
+  demoMode: boolean
+  workerBusy: boolean
+  onClose: () => void
+  onSelectIssue: (issueNumber: number) => void
+  onRunIssue: (issueNumber: number, forceRework: boolean) => void
+  onDemoMergePr: (issueNumber: number) => void
+  onInspectRun: (runId: string) => void
+}
+
+export function IssueDrawer({
+  issueNumber,
+  demoMode,
+  workerBusy,
+  onClose,
+  onSelectIssue,
+  onRunIssue,
+  onDemoMergePr,
+  onInspectRun,
+}: IssueDrawerProps) {
+  const [detail, setDetail] = useState<IssueDetail | null>(null)
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState<string | null>(null)
+  const [forceRework, setForceRework] = useState(false)
+
+  useEffect(() => {
+    let active = true
+    setLoading(true)
+    setError(null)
+    api
+      .getIssueDetail(issueNumber)
+      .then((data) => {
+        if (!active) return
+        setDetail(data)
+        setForceRework(data.status_label === 'status:changes-requested')
+      })
+      .catch((err: Error) => {
+        if (!active) return
+        setError(err.message)
+      })
+      .finally(() => {
+        if (active) setLoading(false)
+      })
+    return () => {
+      active = false
+    }
+  }, [issueNumber])
+
+  return (
+    <div className="drawer-backdrop" onClick={onClose} role="dialog" aria-modal="true">
+      <div className="drawer-panel" onClick={(e) => e.stopPropagation()}>
+        <div className="drawer-header">
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}>
+              <span className="mono" style={{ fontWeight: 700, color: 'var(--text-secondary)' }}>
+                #{issueNumber}
+              </span>
+              {detail && (
+                <>
+                  <span className={`priority-badge priority-${detail.priority}`}>
+                    {detail.priority}
+                  </span>
+                  <span
+                    className={`badge badge-${statusTone(
+                      detail.state === 'closed' ? 'pass' : detail.status_label || 'slate',
+                    )}`}
+                  >
+                    {detail.state === 'closed' ? 'Closed / Done' : formatStatusLabel(detail.status_label)}
+                  </span>
+                </>
+              )}
+            </div>
+            <h2
+              style={{
+                margin: 0,
+                fontFamily: 'var(--font-display)',
+                fontSize: 17,
+                lineHeight: 1.35,
+              }}
+            >
+              {detail?.title || `Loading issue #${issueNumber}...`}
+            </h2>
+          </div>
+
+          <button
+            type="button"
+            className="btn btn-icon btn-ghost"
+            onClick={onClose}
+            aria-label="Close issue drawer"
+          >
+            <X size={18} />
+          </button>
+        </div>
+
+        <div className="drawer-body">
+          {loading && <div style={{ color: 'var(--text-muted)' }}>Loading issue details...</div>}
+          {error && <div className="alert-banner error">{error}</div>}
+
+          {detail && !loading && (
+            <>
+              {/* Dependencies & Dependents */}
+              {(detail.dependencies.length > 0 || detail.dependents.length > 0) && (
+                <div>
+                  <h3 className="drawer-section-title">Dependency Graph Links</h3>
+                  {detail.dependencies.length > 0 && (
+                    <div style={{ marginBottom: 10 }}>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 5 }}>
+                        Depends on (upstream prerequisites):
+                      </div>
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
+                        {detail.dependencies.map((d) => (
+                          <button
+                            key={d.number}
+                            type="button"
+                            className="btn btn-sm"
+                            style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                            onClick={() => onSelectIssue(d.number)}
+                          >
+                            <span style={{ display: 'flex', alignItems: 'center', gap: 7, minWidth: 0 }}>
+                              {d.satisfied ? (
+                                <CheckCircle2 size={14} color="var(--tone-sage-fg)" />
+                              ) : (
+                                <Circle size={14} color="var(--tone-amber-fg)" />
+                              )}
+                              <span className="mono">#{d.number}</span>
+                              <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                                {d.title}
+                              </span>
+                            </span>
+                            <span className={`badge badge-${d.satisfied ? 'sage' : 'amber'}`}>
+                              {d.satisfied ? 'Closed' : formatStatusLabel(d.status_label)}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {detail.dependents.length > 0 && (
+                    <div>
+                      <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 5 }}>
+                        Unblocks (downstream issues):
+                      </div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                        {detail.dependents.map((dep) => (
+                          <button
+                            key={dep.number}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onSelectIssue(dep.number)}
+                          >
+                            <span className="mono">#{dep.number}</span>
+                            <span>{dep.title.slice(0, 34)}{dep.title.length > 34 ? '…' : ''}</span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {/* Open Pull Request */}
+              {detail.existing_pr && (
+                <div>
+                  <h3 className="drawer-section-title">Active Pull Request</h3>
+                  <div
+                    style={{
+                      border: '1px solid var(--border-subtle)',
+                      borderRadius: 'var(--radius-sm)',
+                      padding: 12,
+                      background: 'var(--bg-subtle)',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 8,
+                    }}
+                  >
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 7, fontWeight: 600 }}>
+                        <GitPullRequest size={15} color="var(--tone-teal-fg)" />
+                        <span className="mono">PR #{detail.existing_pr.number}</span>
+                      </div>
+                      {detail.existing_pr.html_url && (
+                        <a
+                          href={detail.existing_pr.html_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="btn btn-sm btn-ghost"
+                        >
+                          <span>GitHub</span>
+                          <ExternalLink size={12} />
+                        </a>
+                      )}
+                    </div>
+                    <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      {detail.existing_pr.head_branch} → {detail.existing_pr.base_branch}
+                    </div>
+                    {detail.existing_pr.comments.length > 0 && (
+                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                        {detail.existing_pr.comments.map((c) => (
+                          <div
+                            key={c.id}
+                            className="issue-reason"
+                            style={{ background: 'var(--bg-surface)' }}
+                          >
+                            <div style={{ fontWeight: 600, fontSize: 11.5, marginBottom: 3 }}>
+                              {c.author}
+                            </div>
+                            <div style={{ whiteSpace: 'pre-wrap' }}>{c.body}</div>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
+              {/* Acceptance Criteria */}
+              {detail.acceptance_criteria.length > 0 && (
+                <div>
+                  <h3 className="drawer-section-title">
+                    Acceptance Criteria ({detail.acceptance_criteria.length})
+                  </h3>
+                  <ul
+                    style={{
+                      margin: 0,
+                      paddingLeft: 18,
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 5,
+                      color: 'var(--text-primary)',
+                    }}
+                  >
+                    {detail.acceptance_criteria.map((ac, idx) => (
+                      <li key={idx} style={{ fontSize: 13.5 }}>
+                        {ac}
+                      </li>
+                    ))}
+                  </ul>
+                </div>
+              )}
+
+              {/* Description */}
+              {detail.body && (
+                <div>
+                  <h3 className="drawer-section-title">Issue Body</h3>
+                  <pre className="code-block" style={{ maxHeight: 210 }}>
+                    {detail.body}
+                  </pre>
+                </div>
+              )}
+
+              {/* Comments */}
+              {detail.comments.length > 0 && (
+                <div>
+                  <h3 className="drawer-section-title">
+                    Status &amp; Comments ({detail.comments.length})
+                  </h3>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {detail.comments.map((c) => (
+                      <div
+                        key={c.id}
+                        style={{
+                          border: '1px solid var(--border-subtle)',
+                          borderRadius: 'var(--radius-sm)',
+                          padding: 10,
+                          background: c.is_factory_status ? 'var(--bg-subtle)' : 'var(--bg-surface)',
+                        }}
+                      >
+                        <div
+                          style={{
+                            display: 'flex',
+                            justifyContent: 'space-between',
+                            fontSize: 11.5,
+                            color: 'var(--text-muted)',
+                            marginBottom: 5,
+                          }}
+                        >
+                          <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>
+                            {c.author || 'comment'}
+                          </span>
+                          <span>{formatRelativeTime(c.created_at)}</span>
+                        </div>
+                        <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>{c.body}</div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Past Runs */}
+              {detail.runs.length > 0 && (
+                <div>
+                  <h3 className="drawer-section-title">Audit Runs ({detail.runs.length})</h3>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {detail.runs.map((r) => (
+                      <button
+                        key={r.run_id}
+                        type="button"
+                        className="btn"
+                        style={{ justifyContent: 'space-between', width: '100%' }}
+                        onClick={() => {
+                          onClose()
+                          onInspectRun(r.run_id)
+                        }}
+                      >
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <History size={13} />
+                          <span className="mono" style={{ fontSize: 12 }}>{r.run_id}</span>
+                        </span>
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {formatTokens(r.usage.prompt_tokens + r.usage.completion_tokens)} ·{' '}
+                            {formatUsd(r.usage.estimated_cost_usd)}
+                          </span>
+                          <span className={`badge badge-${statusTone(r.final_status)}`}>
+                            {formatStatusLabel(r.final_status)}
+                          </span>
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+
+        {detail && (
+          <div className="drawer-footer">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+              {detail.state === 'open' && (
+                <label className="checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={forceRework}
+                    onChange={(e) => setForceRework(e.target.checked)}
+                  />
+                  <span style={{ fontSize: 12.5 }}>Force rework (enter at Architect)</span>
+                </label>
+              )}
+              {detail.html_url && (
+                <a
+                  href={detail.html_url}
+                  target="_blank"
+                  rel="noreferrer"
+                  className="btn btn-sm btn-ghost"
+                >
+                  <span>GitHub</span>
+                  <ExternalLink size={12} />
+                </a>
+              )}
+            </div>
+
+            <div style={{ display: 'flex', gap: 8 }}>
+              {demoMode && detail.status_label === 'status:ready-for-uat' && detail.state === 'open' && (
+                <button
+                  type="button"
+                  className="btn btn-emerald"
+                  onClick={() => {
+                    onDemoMergePr(detail.number)
+                    onClose()
+                  }}
+                >
+                  <GitMerge size={14} />
+                  <span>Simulate Merge PR</span>
+                </button>
+              )}
+              {detail.state === 'open' && (
+                <button
+                  id="drawer-btn-run-issue"
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={workerBusy}
+                  onClick={() => {
+                    onRunIssue(detail.number, forceRework)
+                    onClose()
+                  }}
+                >
+                  <Play size={14} />
+                  <span>{forceRework ? 'Run Rework' : 'Start Work'}</span>
+                </button>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+    </div>
+  )
+}

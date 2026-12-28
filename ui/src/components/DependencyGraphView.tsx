@@ -1,0 +1,657 @@
+import {
+  AlertOctagon,
+  GitMerge,
+  Maximize2,
+  Play,
+  ZoomIn,
+  ZoomOut,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BUCKET_META } from '../format'
+import type { BoardIssue, BoardPayload } from '../types'
+
+interface DependencyGraphViewProps {
+  board: BoardPayload
+  demoMode: boolean
+  workerBusy: boolean
+  onSelectIssue: (issueNumber: number) => void
+  onRunIssue: (issueNumber: number, forceRework: boolean) => void
+  onDemoMergePr: (issueNumber: number) => void
+}
+
+interface PositionedNode {
+  issue: BoardIssue
+  x: number
+  y: number
+  layer: number
+}
+
+const NODE_W = 228
+const NODE_H = 82
+const COL_GAP = 84
+const ROW_GAP = 26
+const PAD_X = 36
+const PAD_Y = 36
+
+function computeDagLayout(issues: BoardIssue[]): {
+  nodes: PositionedNode[]
+  width: number
+  height: number
+} {
+  const byNum = new Map<number, BoardIssue>()
+  issues.forEach((i) => byNum.set(i.number, i))
+
+  // Compute topological depth (longest path from root dependencies).
+  const memo = new Map<number, number>()
+  const visiting = new Set<number>()
+
+  const getDepth = (num: number): number => {
+    if (memo.has(num)) return memo.get(num)!
+    if (visiting.has(num)) return 0
+    visiting.add(num)
+    const issue = byNum.get(num)
+    if (!issue) return 0
+    const deps = issue.depends_on.filter((d) => byNum.has(d))
+    const depth = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getDepth))
+    visiting.delete(num)
+    memo.set(num, depth)
+    return depth
+  }
+
+  const layers = new Map<number, BoardIssue[]>()
+  for (const issue of issues) {
+    const d = getDepth(issue.number)
+    const arr = layers.get(d) || []
+    arr.push(issue)
+    layers.set(d, arr)
+  }
+
+  const sortedLayerKeys = Array.from(layers.keys()).sort((a, b) => a - b)
+  const nodes: PositionedNode[] = []
+  let maxRows = 1
+
+  for (const layerIdx of sortedLayerKeys) {
+    const colIssues = (layers.get(layerIdx) || []).sort(
+      (a, b) => a.priority_rank - b.priority_rank || a.number - b.number,
+    )
+    maxRows = Math.max(maxRows, colIssues.length)
+  }
+
+  const totalHeight = PAD_Y * 2 + maxRows * NODE_H + Math.max(0, maxRows - 1) * ROW_GAP
+
+  for (const layerIdx of sortedLayerKeys) {
+    const colIssues = layers.get(layerIdx) || []
+    const colHeight = colIssues.length * NODE_H + Math.max(0, colIssues.length - 1) * ROW_GAP
+    const startY = Math.max(PAD_Y, (totalHeight - colHeight) / 2)
+
+    colIssues.forEach((issue, rowIdx) => {
+      nodes.push({
+        issue,
+        layer: layerIdx,
+        x: PAD_X + layerIdx * (NODE_W + COL_GAP),
+        y: startY + rowIdx * (NODE_H + ROW_GAP),
+      })
+    })
+  }
+
+  const totalWidth =
+    PAD_X * 2 +
+    Math.max(1, sortedLayerKeys.length) * NODE_W +
+    Math.max(0, sortedLayerKeys.length - 1) * COL_GAP
+
+  return { nodes, width: totalWidth, height: Math.max(460, totalHeight) }
+}
+
+function collectChain(
+  start: number,
+  issuesByNum: Map<number, BoardIssue>,
+  direction: 'up' | 'down',
+): Set<number> {
+  const visited = new Set<number>()
+  const queue = [start]
+  while (queue.length > 0) {
+    const cur = queue.shift()!
+    const issue = issuesByNum.get(cur)
+    if (!issue) continue
+    const neighbors = direction === 'up' ? issue.depends_on : issue.dependents
+    for (const n of neighbors) {
+      if (!visited.has(n) && issuesByNum.has(n)) {
+        visited.add(n)
+        queue.push(n)
+      }
+    }
+  }
+  return visited
+}
+
+export function DependencyGraphView({
+  board,
+  demoMode,
+  workerBusy,
+  onSelectIssue,
+  onRunIssue,
+  onDemoMergePr,
+}: DependencyGraphViewProps) {
+  const [selectedNum, setSelectedNum] = useState<number | null>(() => {
+    const waiting = board.issues.find((i) => i.bucket === 'waiting_on_dependencies')
+    return waiting?.number ?? board.issues[0]?.number ?? null
+  })
+  const [onlyBlockers, setOnlyBlockers] = useState(false)
+  const [zoom, setZoom] = useState(0.75)
+  const [pan, setPan] = useState({ x: 12, y: 12 })
+  const viewportRef = useRef<HTMLDivElement | null>(null)
+  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
+    null,
+  )
+
+  const issuesByNum = useMemo(() => {
+    const map = new Map<number, BoardIssue>()
+    board.issues.forEach((i) => map.set(i.number, i))
+    return map
+  }, [board.issues])
+
+  const layout = useMemo(() => computeDagLayout(board.issues), [board.issues])
+  const nodePosMap = useMemo(() => {
+    const map = new Map<number, PositionedNode>()
+    layout.nodes.forEach((n) => map.set(n.issue.number, n))
+    return map
+  }, [layout.nodes])
+
+  const fitToViewport = useCallback(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const vw = el.clientWidth || 860
+    const vh = el.clientHeight || 560
+    const scaleX = (vw - 24) / Math.max(1, layout.width)
+    const scaleY = (vh - 24) / Math.max(1, layout.height)
+    const nextZoom = Number(Math.max(0.42, Math.min(1.0, Math.min(scaleX, scaleY))).toFixed(2))
+    const offsetX = Math.max(12, Math.round((vw - layout.width * nextZoom) / 2))
+    const offsetY = Math.max(12, Math.round((vh - layout.height * nextZoom) / 2))
+    setZoom(nextZoom)
+    setPan({ x: offsetX, y: offsetY })
+  }, [layout.width, layout.height])
+
+  useEffect(() => {
+    fitToViewport()
+  }, [fitToViewport])
+
+  const selectedIssue = selectedNum !== null ? issuesByNum.get(selectedNum) || null : null
+
+  const { upstreamSet, downstreamSet } = useMemo(() => {
+    if (selectedNum === null) {
+      return { upstreamSet: new Set<number>(), downstreamSet: new Set<number>() }
+    }
+    return {
+      upstreamSet: collectChain(selectedNum, issuesByNum, 'up'),
+      downstreamSet: collectChain(selectedNum, issuesByNum, 'down'),
+    }
+  }, [selectedNum, issuesByNum])
+
+  const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    if ((e.target as HTMLElement).closest('[data-dag-node]')) return
+    dragRef.current = {
+      startX: e.clientX,
+      startY: e.clientY,
+      origX: pan.x,
+      origY: pan.y,
+    }
+  }
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (!dragRef.current) return
+    setPan({
+      x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
+      y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
+    })
+  }
+
+  const handleMouseUp = () => {
+    dragRef.current = null
+  }
+
+  const resetView = () => {
+    fitToViewport()
+  }
+
+  const toneStroke = (tone: string): string => {
+    const map: Record<string, string> = {
+      amber: 'var(--tone-amber-fg)',
+      emerald: 'var(--tone-emerald-fg)',
+      cobalt: 'var(--tone-cobalt-fg)',
+      teal: 'var(--tone-teal-fg)',
+      ochre: 'var(--tone-ochre-fg)',
+      crimson: 'var(--tone-crimson-fg)',
+      sage: 'var(--tone-sage-fg)',
+      slate: 'var(--tone-slate-fg)',
+    }
+    return map[tone] || 'var(--border-strong)'
+  }
+
+  return (
+    <section aria-label="Dependency and Blocker DAG">
+      <div className="page-header">
+        <div>
+          <h1 className="page-title">Dependency &amp; Blocker Graph</h1>
+          <p className="page-subtitle">
+            Trace <span className="mono">depends_on</span> chains left-to-right. Click any node to
+            highlight its upstream blockers and downstream issues it unblocks.
+          </p>
+        </div>
+      </div>
+
+      <div className="dag-layout">
+        <div className="dag-canvas-card">
+          <div className="dag-toolbar">
+            <div className="dag-legend">
+              <span className="legend-item">
+                <span className="legend-line satisfied" />
+                <span>Satisfied (closed)</span>
+              </span>
+              <span className="legend-item">
+                <span className="legend-line unmet" />
+                <span>Unmet blocker</span>
+              </span>
+              <button
+                id="btn-dag-only-blockers"
+                type="button"
+                className={`toggle-chip ${onlyBlockers ? 'active' : ''}`}
+                onClick={() => setOnlyBlockers((v) => !v)}
+              >
+                <AlertOctagon size={13} />
+                <span>Highlight Unmet Blockers</span>
+              </button>
+            </div>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+              <button
+                type="button"
+                className="btn btn-sm btn-icon"
+                onClick={() => setZoom((z) => Math.max(0.35, Number((z - 0.1).toFixed(2))))}
+                title="Zoom out"
+              >
+                <ZoomOut size={14} />
+              </button>
+              <span className="mono" style={{ fontSize: 12, minWidth: 42, textAlign: 'center' }}>
+                {Math.round(zoom * 100)}%
+              </span>
+              <button
+                type="button"
+                className="btn btn-sm btn-icon"
+                onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(2))))}
+                title="Zoom in"
+              >
+                <ZoomIn size={14} />
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={resetView}
+                title="Reset pan and zoom"
+              >
+                <Maximize2 size={13} />
+                <span>Fit</span>
+              </button>
+            </div>
+          </div>
+
+          <div
+            ref={viewportRef}
+            className="dag-viewport"
+            onMouseDown={handleMouseDown}
+            onMouseMove={handleMouseMove}
+            onMouseUp={handleMouseUp}
+            onMouseLeave={handleMouseUp}
+          >
+            <svg
+              width="100%"
+              height="100%"
+              style={{ display: 'block' }}
+              role="img"
+              aria-label="Issue dependency directed acyclic graph"
+            >
+              <defs>
+                <marker
+                  id="arrow-satisfied"
+                  viewBox="0 0 10 10"
+                  refX="8.5"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--tone-sage-fg)" />
+                </marker>
+                <marker
+                  id="arrow-unmet"
+                  viewBox="0 0 10 10"
+                  refX="8.5"
+                  refY="5"
+                  markerWidth="6"
+                  markerHeight="6"
+                  orient="auto-start-reverse"
+                >
+                  <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="var(--tone-amber-fg)" />
+                </marker>
+              </defs>
+
+              <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+                {/* Edges */}
+                {board.edges.map((edge) => {
+                  const src = nodePosMap.get(edge.from)
+                  const dst = nodePosMap.get(edge.to)
+                  if (!src || !dst) return null
+
+                  const x1 = src.x + NODE_W
+                  const y1 = src.y + NODE_H / 2
+                  const x2 = dst.x
+                  const y2 = dst.y + NODE_H / 2
+                  const dx = Math.max(42, (x2 - x1) * 0.45)
+                  const pathD = `M ${x1} ${y1} C ${x1 + dx} ${y1}, ${x2 - dx} ${y2}, ${x2} ${y2}`
+
+                  const inSelectedChain =
+                    selectedNum !== null &&
+                    (edge.from === selectedNum ||
+                      edge.to === selectedNum ||
+                      (upstreamSet.has(edge.from) &&
+                        (upstreamSet.has(edge.to) || edge.to === selectedNum)) ||
+                      (downstreamSet.has(edge.to) &&
+                        (downstreamSet.has(edge.from) || edge.from === selectedNum)))
+
+                  let opacity = 0.85
+                  if (onlyBlockers && edge.satisfied) opacity = 0.14
+                  else if (selectedNum !== null && !inSelectedChain) opacity = 0.22
+
+                  return (
+                    <path
+                      key={`${edge.from}->${edge.to}`}
+                      d={pathD}
+                      fill="none"
+                      stroke={edge.satisfied ? 'var(--tone-sage-fg)' : 'var(--tone-amber-fg)'}
+                      strokeWidth={inSelectedChain ? 2.4 : 1.7}
+                      strokeDasharray={edge.satisfied ? undefined : '6 4'}
+                      opacity={opacity}
+                      markerEnd={edge.satisfied ? 'url(#arrow-satisfied)' : 'url(#arrow-unmet)'}
+                    />
+                  )
+                })}
+
+                {/* Nodes */}
+                {layout.nodes.map(({ issue, x, y }) => {
+                  const meta = BUCKET_META[issue.bucket]
+                  const isSelected = selectedNum === issue.number
+                  const isRelated =
+                    isSelected || upstreamSet.has(issue.number) || downstreamSet.has(issue.number)
+                  const isBlockerFocus =
+                    issue.bucket === 'blocked' ||
+                    issue.bucket === 'needs_human' ||
+                    issue.bucket === 'waiting_on_dependencies' ||
+                    issue.bucket === 'changes_requested'
+
+                  let opacity = 1
+                  if (onlyBlockers && !isBlockerFocus) opacity = 0.3
+                  else if (selectedNum !== null && !isRelated) opacity = 0.4
+
+                  const accent = toneStroke(meta.tone)
+
+                  return (
+                    <g
+                      key={issue.number}
+                      data-dag-node={issue.number}
+                      transform={`translate(${x}, ${y})`}
+                      style={{ cursor: 'pointer', transition: 'opacity 0.15s ease' }}
+                      opacity={opacity}
+                      onClick={() => setSelectedNum(issue.number)}
+                      onDoubleClick={() => onSelectIssue(issue.number)}
+                    >
+                      <rect
+                        width={NODE_W}
+                        height={NODE_H}
+                        rx={8}
+                        fill="var(--bg-surface)"
+                        stroke={isSelected ? 'var(--text-primary)' : 'var(--border-strong)'}
+                        strokeWidth={isSelected ? 2 : 1}
+                      />
+                      {/* Clean status left bar */}
+                      <rect x={0} y={0} width={5} height={NODE_H} rx={2} fill={accent} />
+
+                      <text
+                        x={14}
+                        y={21}
+                        fill="var(--text-secondary)"
+                        fontSize={11}
+                        fontWeight={700}
+                        fontFamily="var(--font-mono)"
+                      >
+                        #{issue.number} · {issue.priority}
+                      </text>
+
+                      <text
+                        x={NODE_W - 10}
+                        y={21}
+                        textAnchor="end"
+                        fill={accent}
+                        fontSize={10.5}
+                        fontWeight={700}
+                        fontFamily="var(--font-sans)"
+                      >
+                        {meta.shortLabel}
+                      </text>
+
+                      <foreignObject x={12} y={27} width={NODE_W - 22} height={36}>
+                        <div
+                          style={{
+                            fontSize: 12,
+                            fontWeight: 600,
+                            lineHeight: 1.28,
+                            color: 'var(--text-primary)',
+                            overflow: 'hidden',
+                            display: '-webkit-box',
+                            WebkitLineClamp: 2,
+                            WebkitBoxOrient: 'vertical',
+                          }}
+                        >
+                          {issue.title}
+                        </div>
+                      </foreignObject>
+
+                      <text
+                        x={14}
+                        y={NODE_H - 9}
+                        fill="var(--text-muted)"
+                        fontSize={10.5}
+                        fontFamily="var(--font-mono)"
+                      >
+                        {issue.unmet_dependencies.length > 0
+                          ? `blocked by ${issue.unmet_dependencies.map((d) => `#${d}`).join(', ')}`
+                          : issue.queue_position !== null
+                            ? `queue #${issue.queue_position}`
+                            : issue.dependents.length > 0
+                              ? `unblocks ${issue.dependents.length}`
+                              : issue.state}
+                      </text>
+                    </g>
+                  )
+                })}
+              </g>
+            </svg>
+          </div>
+        </div>
+
+        {/* Right Side Blocker Inspector */}
+        <aside className="dag-inspector">
+          {selectedIssue ? (
+            <>
+              <div>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 6 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                    <span className="mono" style={{ fontWeight: 700 }}>
+                      #{selectedIssue.number}
+                    </span>
+                    <span className={`priority-badge priority-${selectedIssue.priority}`}>
+                      {selectedIssue.priority}
+                    </span>
+                  </div>
+                  <span className={`badge badge-${BUCKET_META[selectedIssue.bucket].tone}`}>
+                    {BUCKET_META[selectedIssue.bucket].label}
+                  </span>
+                </div>
+
+                <h2
+                  style={{
+                    margin: 0,
+                    fontFamily: 'var(--font-display)',
+                    fontSize: 15.5,
+                    lineHeight: 1.35,
+                  }}
+                >
+                  {selectedIssue.title}
+                </h2>
+              </div>
+
+              {selectedIssue.reason && (
+                <div
+                  className={`issue-reason ${
+                    selectedIssue.bucket === 'needs_human'
+                      ? 'blocker'
+                      : selectedIssue.bucket === 'blocked'
+                        ? 'ochre'
+                        : ''
+                  }`}
+                >
+                  {selectedIssue.reason}
+                </div>
+              )}
+
+              <div>
+                <div className="drawer-section-title">
+                  Upstream Prerequisites ({selectedIssue.depends_on.length})
+                </div>
+                {selectedIssue.depends_on.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                    No declared upstream dependencies.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {selectedIssue.depends_on.map((depNum) => {
+                      const dep = issuesByNum.get(depNum)
+                      const satisfied = !selectedIssue.unmet_dependencies.includes(depNum)
+                      return (
+                        <button
+                          key={depNum}
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                          onClick={() => setSelectedNum(depNum)}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <strong className="mono">#{depNum}</strong>{' '}
+                            {dep ? dep.title : 'External issue'}
+                          </span>
+                          <span className={`badge badge-${satisfied ? 'sage' : 'amber'}`}>
+                            {satisfied ? 'Closed' : 'Open'}
+                          </span>
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div>
+                <div className="drawer-section-title">
+                  Downstream Impact ({selectedIssue.dependents.length})
+                </div>
+                {selectedIssue.dependents.length === 0 ? (
+                  <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
+                    Leaf issue — no other open issues depend on it.
+                  </div>
+                ) : (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {selectedIssue.dependents.map((childNum) => {
+                      const child = issuesByNum.get(childNum)
+                      return (
+                        <button
+                          key={childNum}
+                          type="button"
+                          className="btn btn-sm"
+                          style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                          onClick={() => setSelectedNum(childNum)}
+                        >
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            <strong className="mono">#{childNum}</strong>{' '}
+                            {child ? child.title : ''}
+                          </span>
+                          {child && (
+                            <span className={`badge badge-${BUCKET_META[child.bucket].tone}`}>
+                              {BUCKET_META[child.bucket].shortLabel}
+                            </span>
+                          )}
+                        </button>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              <div
+                style={{
+                  display: 'flex',
+                  flexDirection: 'column',
+                  gap: 8,
+                  paddingTop: 10,
+                  borderTop: '1px solid var(--border-subtle)',
+                }}
+              >
+                <button
+                  type="button"
+                  className="btn"
+                  onClick={() => onSelectIssue(selectedIssue.number)}
+                >
+                  Inspect Full Issue &amp; AC
+                </button>
+
+                {demoMode && selectedIssue.bucket === 'ready_for_uat' && (
+                  <button
+                    type="button"
+                    className="btn btn-emerald"
+                    onClick={() => onDemoMergePr(selectedIssue.number)}
+                  >
+                    <GitMerge size={14} />
+                    <span>Simulate Merge PR (Unblock Downstream)</span>
+                  </button>
+                )}
+
+                {selectedIssue.state === 'open' &&
+                  selectedIssue.bucket !== 'in_progress' &&
+                  selectedIssue.bucket !== 'ready_for_uat' && (
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={workerBusy}
+                      onClick={() =>
+                        onRunIssue(
+                          selectedIssue.number,
+                          selectedIssue.bucket === 'changes_requested',
+                        )
+                      }
+                    >
+                      <Play size={14} />
+                      <span>
+                        {selectedIssue.bucket === 'changes_requested'
+                          ? 'Run Rework Now'
+                          : 'Start Work on Issue'}
+                      </span>
+                    </button>
+                  )}
+              </div>
+            </>
+          ) : (
+            <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+              Select a node on the dependency graph to inspect its blocker chain.
+            </div>
+          )}
+        </aside>
+      </div>
+    </section>
+  )
+}

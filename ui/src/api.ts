@@ -1,0 +1,120 @@
+import type {
+  BoardPayload,
+  DaemonState,
+  IssueDetail,
+  OverviewPayload,
+  RoleEventArtifact,
+  RunDetailPayload,
+  RunSummary,
+  StreamEvent,
+} from './types'
+
+async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const headers: Record<string, string> = {}
+  if (init?.body) {
+    headers['Content-Type'] = 'application/json'
+  }
+  const res = await fetch(url, {
+    ...init,
+    headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
+  })
+  if (!res.ok) {
+    let detail = `HTTP ${res.status}`
+    try {
+      const errData = await res.json()
+      if (errData && typeof errData.detail === 'string') {
+        detail = errData.detail
+      }
+    } catch {
+      // keep status message
+    }
+    throw new Error(detail)
+  }
+  return (await res.json()) as T
+}
+
+export const api = {
+  getOverview: () => requestJson<OverviewPayload>('/api/overview'),
+  getBoard: (refresh = false) =>
+    requestJson<BoardPayload>(`/api/board${refresh ? '?refresh=true' : ''}`),
+  getIssueDetail: (issueNumber: number) =>
+    requestJson<IssueDetail>(`/api/issues/${issueNumber}`),
+  runNext: (profile?: string) =>
+    requestJson<{ started: boolean; profile: string }>('/api/actions/run-next', {
+      method: 'POST',
+      body: JSON.stringify({ profile: profile || null }),
+    }),
+  runIssue: (issueNumber: number, forceRework = false, profile?: string) =>
+    requestJson<{ started: boolean; issue_number: number }>('/api/actions/run-issue', {
+      method: 'POST',
+      body: JSON.stringify({
+        issue_number: issueNumber,
+        force_rework: forceRework,
+        profile: profile || null,
+      }),
+    }),
+  startDaemon: (intervalSeconds?: number, profile?: string) =>
+    requestJson<DaemonState>('/api/actions/daemon/start', {
+      method: 'POST',
+      body: JSON.stringify({
+        interval_seconds: intervalSeconds || null,
+        profile: profile || null,
+      }),
+    }),
+  stopDaemon: () =>
+    requestJson<DaemonState>('/api/actions/daemon/stop', {
+      method: 'POST',
+    }),
+  refreshBoard: () =>
+    requestJson<BoardPayload>('/api/actions/refresh', {
+      method: 'POST',
+    }),
+  demoMergePr: (issueNumber: number) =>
+    requestJson<{ merged: boolean; issue_number: number; affected_dependents: number[] }>(
+      `/api/demo/merge-pr/${issueNumber}`,
+      { method: 'POST' },
+    ),
+  listRuns: (limit = 50) =>
+    requestJson<{ runs: RunSummary[] }>(`/api/runs?limit=${limit}`),
+  getRunDetail: (runId: string) =>
+    requestJson<RunDetailPayload>(`/api/runs/${encodeURIComponent(runId)}`),
+  getRunEvent: (runId: string, eventId: number) =>
+    requestJson<RoleEventArtifact>(
+      `/api/runs/${encodeURIComponent(runId)}/events/${eventId}`,
+    ),
+  getRunDiff: async (runId: string): Promise<string> => {
+    const res = await fetch(`/api/runs/${encodeURIComponent(runId)}/diff`)
+    if (!res.ok) {
+      throw new Error(`No diff artifact available (HTTP ${res.status})`)
+    }
+    return await res.text()
+  },
+}
+
+export function subscribeEvents(
+  onEvent: (event: StreamEvent) => void,
+  onStatusChange?: (connected: boolean) => void,
+): () => void {
+  const source = new EventSource('/api/stream')
+
+  source.onopen = () => {
+    onStatusChange?.(true)
+  }
+
+  source.onmessage = (msg) => {
+    try {
+      const parsed = JSON.parse(msg.data) as StreamEvent
+      onEvent(parsed)
+    } catch {
+      // ignore malformed messages
+    }
+  }
+
+  source.onerror = () => {
+    onStatusChange?.(false)
+  }
+
+  return () => {
+    source.close()
+  }
+}

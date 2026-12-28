@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import logging
+import threading
 import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from typing import Any
 
 from software_factory.audit import AuditStore
 from software_factory.config import (
@@ -44,6 +46,7 @@ class FactoryOrchestrator:
         gateway: LLMGateway | None = None,
         audit: AuditStore | None = None,
         keep_worktree: bool = False,
+        on_event: Callable[[dict[str, Any]], None] | None = None,
     ) -> None:
         self.config = config
         self.github: GitHubControlPlane = github or RestGitHubClient(repo=config.target_repo)
@@ -58,6 +61,7 @@ class FactoryOrchestrator:
             artifacts_dir=config.audit_artifacts_dir,
         )
         self.keep_worktree = keep_worktree
+        self.on_event = on_event
 
     def queue_status(self) -> QueueSnapshot:
         issues = self.github.list_issues(state="all")
@@ -112,6 +116,7 @@ class FactoryOrchestrator:
                 existing_pr=existing_pr,
                 repo_instructions_source=instructions_source,
                 repo_instructions=instructions_text,
+                on_event=self.on_event,
             )
             return execute_issue_pipeline(ctx, run_id=run_id)
         finally:
@@ -146,11 +151,14 @@ class FactoryOrchestrator:
         max_polls: int | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
         on_summary: Callable[[RunSummary], None] | None = None,
+        stop_event: threading.Event | None = None,
     ) -> list[RunSummary]:
         """Continuously poll GitHub for eligible work one issue at a time."""
         completed: list[RunSummary] = []
         polls = 0
-        while max_polls is None or polls < max_polls:
+        while (max_polls is None or polls < max_polls) and (
+            stop_event is None or not stop_event.is_set()
+        ):
             polls += 1
             try:
                 summary = self.run_next()
@@ -167,6 +175,10 @@ class FactoryOrchestrator:
 
             if max_polls is not None and polls >= max_polls:
                 break
-            sleep_fn(self.config.poll_interval_seconds)
+            if stop_event is not None:
+                if stop_event.wait(self.config.poll_interval_seconds):
+                    break
+            else:
+                sleep_fn(self.config.poll_interval_seconds)
 
         return completed

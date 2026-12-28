@@ -278,5 +278,76 @@ def cmd_init_labels(
         console.print("[green]All SoftwareFactory labels already exist.[/green]")
 
 
+@app.command("ui")
+def cmd_ui(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    host: Annotated[str, typer.Option("--host", help="Host interface to bind")] = "127.0.0.1",
+    port: Annotated[int, typer.Option("--port", help="HTTP port to listen on")] = 8420,
+    profile: Annotated[
+        str | None, typer.Option("--profile", "-p", help="Override active model profile")
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option(
+            "--demo",
+            help="Launch in interactive sandbox demo mode (no GitHub token or local LLM needed)",
+        ),
+    ] = False,
+    no_open: Annotated[
+        bool,
+        typer.Option("--no-open", help="Do not automatically open the browser"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Launch the local SoftwareFactory web dashboard."""
+    import threading
+    import time
+    import webbrowser
+
+    import uvicorn
+
+    from software_factory.ui.demo import create_demo_runtime
+    from software_factory.ui.runtime import FactoryRuntimeManager
+    from software_factory.ui.server import create_app
+
+    _configure_logging(verbose=verbose)
+    if demo:
+        runtime = create_demo_runtime()
+        console.print(
+            f"[green]SoftwareFactory UI (DEMO sandbox)[/green] running at "
+            f"[bold]http://{host}:{port}[/bold] (repo={runtime.config.target_repo})"
+        )
+    else:
+        cfg = _load_config(config, profile=profile)
+        runtime = FactoryRuntimeManager(config=cfg)
+        console.print(
+            f"[green]SoftwareFactory UI[/green] running at [bold]http://{host}:{port}[/bold] "
+            f"(repo={cfg.target_repo}, profile={cfg.active_profile})"
+        )
+
+    web_app = create_app(runtime)
+    url = f"http://{host}:{port}"
+
+    if not no_open:
+        def _open_later() -> None:
+            time.sleep(0.8)
+            webbrowser.open(url)
+
+        threading.Thread(target=_open_later, daemon=True).start()
+
+    try:
+        uvicorn.run(
+            web_app,
+            host=host,
+            port=port,
+            log_level="info" if verbose else "warning",
+            access_log=verbose,
+        )
+    finally:
+        runtime.close()
+
+
 if __name__ == "__main__":
     app()
