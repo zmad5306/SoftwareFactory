@@ -44,10 +44,19 @@ from software_factory.safety import (
     BudgetExceededError,
     CostBudgetTracker,
     EnvironmentToolchainError,
+    compute_diff_fingerprint,
+    compute_failure_fingerprint,
 )
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 
 logger = logging.getLogger(__name__)
+
+_GATE_STAGE_RANK: dict[str, int] = {
+    "developer_verification": 1,
+    "qa_tester": 2,
+    "specialist_reviewers": 3,
+    "internal_uat": 4,
+}
 
 
 class FactoryGraphState(TypedDict, total=False):
@@ -57,6 +66,11 @@ class FactoryGraphState(TypedDict, total=False):
     issue_number: int
     is_rework: bool
     rework_cycles: int
+    stagnant_cycles: int
+    furthest_stage_rank: int
+    last_diff_fingerprint: str
+    last_failure_fingerprint: str
+    seen_failure_keys: list[str]
     step_counter: int
     current_stage: str
     rework_feedback: str
@@ -145,6 +159,11 @@ def render_status_comment(
     usage_summary: str = "",
 ) -> str:
     """Build the single live-updating status comment posted on the GitHub issue."""
+    rework_display = (
+        f"{rework_cycles}/{max_rework_cycles}"
+        if max_rework_cycles > 0
+        else str(rework_cycles)
+    )
     lines = [
         STATUS_COMMENT_MARKER,
         "### SoftwareFactory Status",
@@ -152,7 +171,7 @@ def render_status_comment(
         f"- **Stage:** `{stage}`",
         f"- **Run ID:** `{run_id}`",
         f"- **Branch:** `{branch_name}`",
-        f"- **Rework Cycles:** `{rework_cycles}/{max_rework_cycles}`",
+        f"- **Rework Cycles:** `{rework_display}`",
     ]
     if pr_url:
         lines.append(f"- **Pull Request:** {pr_url}")
@@ -878,9 +897,37 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_rework_router(state: FactoryGraphState) -> FactoryGraphState:
         next_cycles = state.get("rework_cycles", 0) + 1
+        gate = state.get("last_rejecting_gate", "unknown")
+        feedback = state.get("rework_feedback", "")
         max_cycles = ctx.config.guardrails.max_rework_cycles
+        max_stagnant = ctx.config.guardrails.max_stagnant_cycles
+
+        prev_stagnant = state.get("stagnant_cycles", 0)
+        prev_furthest_rank = state.get("furthest_stage_rank", 0)
+        prev_diff_fp = state.get("last_diff_fingerprint", "")
+        prev_fail_fp = state.get("last_failure_fingerprint", "")
+        seen_keys = list(state.get("seen_failure_keys") or [])
+
+        gate_rank = _GATE_STAGE_RANK.get(gate, 0)
+        diff_fp = compute_diff_fingerprint(ctx.workspace.get_diff(ctx.handle, against_base=True))
+        fail_fp = compute_failure_fingerprint(gate, [], feedback)
+        state_key = f"{gate}:{fail_fp}"
+
+        advanced_stage = gate_rank > prev_furthest_rank
+        diff_changed = (not prev_diff_fp) or (diff_fp != prev_diff_fp)
+        new_failure = (not prev_fail_fp) or (
+            fail_fp != prev_fail_fp and state_key not in seen_keys
+        )
+        made_progress = advanced_stage or (diff_changed and new_failure)
+        next_stagnant = 0 if made_progress else (prev_stagnant + 1)
+
         updates: FactoryGraphState = {
             "rework_cycles": next_cycles,
+            "stagnant_cycles": next_stagnant,
+            "furthest_stage_rank": max(prev_furthest_rank, gate_rank),
+            "last_diff_fingerprint": diff_fp,
+            "last_failure_fingerprint": fail_fp,
+            "seen_failure_keys": (seen_keys + [state_key])[-20:],
             "current_stage": "rework_router",
         }
         _emit_event(
@@ -890,14 +937,30 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             issue_number=ctx.issue.number,
             rework_cycles=next_cycles,
             max_rework_cycles=max_cycles,
-            rejecting_gate=state.get("last_rejecting_gate", "unknown"),
-            feedback=(state.get("rework_feedback") or "")[:400],
+            stagnant_cycles=next_stagnant,
+            max_stagnant_cycles=max_stagnant,
+            made_progress=made_progress,
+            rejecting_gate=gate,
+            feedback=feedback[:400],
         )
-        if next_cycles > max_cycles:
+
+        try:
+            ctx.budget.check()
+        except BudgetExceededError as exc:
+            updates["escalation_reason"] = str(exc)
+            return updates
+
+        if max_stagnant > 0 and next_stagnant >= max_stagnant:
+            updates["escalation_reason"] = (
+                f"Pipeline stalled: {next_stagnant} consecutive rework cycle(s) without forward "
+                f"progress at `{gate}` (total rework cycles: {next_cycles}).\n\n"
+                f"Last feedback:\n{feedback}"
+            )
+        elif max_cycles > 0 and next_cycles > max_cycles:
             updates["escalation_reason"] = (
                 f"Exceeded maximum rework cycles ({max_cycles}) after rejection from "
-                f"`{state.get('last_rejecting_gate', 'unknown')}`.\n\n"
-                f"Last feedback:\n{state.get('rework_feedback', '')}"
+                f"`{gate}`.\n\n"
+                f"Last feedback:\n{feedback}"
             )
         return updates
 
@@ -1152,6 +1215,8 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         is_rework=ctx.handle.is_rework,
         branch_name=ctx.handle.branch_name,
         max_rework_cycles=ctx.config.guardrails.max_rework_cycles,
+        max_stagnant_cycles=ctx.config.guardrails.max_stagnant_cycles,
+        max_wall_time_seconds=ctx.config.guardrails.max_wall_time_seconds,
         max_tokens=ctx.config.guardrails.max_tokens_per_issue,
         max_cost_usd=ctx.config.guardrails.max_cost_usd_per_issue,
     )
@@ -1161,6 +1226,11 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "issue_number": ctx.issue.number,
         "is_rework": ctx.handle.is_rework,
         "rework_cycles": 0,
+        "stagnant_cycles": 0,
+        "furthest_stage_rank": 0,
+        "last_diff_fingerprint": "",
+        "last_failure_fingerprint": "",
+        "seen_failure_keys": [],
         "step_counter": 0,
         "current_stage": "init",
         "rework_feedback": "",
@@ -1175,7 +1245,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         compiled = builder.compile(checkpointer=checkpointer)
         final_state = compiled.invoke(
             initial_state,
-            config={"configurable": {"thread_id": run_id}, "recursion_limit": 60},
+            config={"configurable": {"thread_id": run_id}, "recursion_limit": 200},
         )
 
     final_status = StatusLabel(final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value)

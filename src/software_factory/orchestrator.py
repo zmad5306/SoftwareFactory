@@ -98,6 +98,8 @@ class FactoryOrchestrator:
                     "is_rework": is_rework,
                     "profile": self.config.active_profile,
                     "max_rework_cycles": self.config.guardrails.max_rework_cycles,
+                    "max_stagnant_cycles": self.config.guardrails.max_stagnant_cycles,
+                    "max_wall_time_seconds": self.config.guardrails.max_wall_time_seconds,
                     "max_tokens": self.config.guardrails.max_tokens_per_issue,
                     "max_cost_usd": self.config.guardrails.max_cost_usd_per_issue,
                     "phase": "preparing_worktree",

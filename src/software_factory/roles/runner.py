@@ -34,6 +34,7 @@ from software_factory.safety import (
     CostBudgetTracker,
     EnvironmentToolchainError,
     check_toolchain_preflight,
+    compute_failure_fingerprint,
     is_missing_command_evidence,
 )
 from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
@@ -330,13 +331,17 @@ def run_developer(
     latest_failures: list[str] = []
     last_verified_mutation: int | None = None
     last_verified_passed = False
-    gate_rejections = 0
-    max_gate_rejections = 3
+    verify_attempts = 0
+    last_failure_fingerprint = ""
+    same_failure_streak = 0
+    failure_fingerprint_counts: dict[str, int] = {}
+    max_same_local = config.guardrails.max_consecutive_same_local_failures
 
     def _run_local_verification() -> tuple[bool, str]:
         nonlocal active_target_config, latest_evidence, latest_failures
         nonlocal last_verified_mutation, last_verified_passed
 
+        budget.check()
         if (
             active_target_config.stack == "generic"
             and config.target_repo_config_override is None
@@ -372,24 +377,44 @@ def run_developer(
         return False, failure_msg
 
     def _completion_gate() -> str | None:
-        nonlocal gate_rejections
+        nonlocal verify_attempts, last_failure_fingerprint, same_failure_streak
+        budget.check()
         # If no edits/commands ran since the previous check, don't spin re-running identical failures.
         if last_verified_mutation is not None and last_verified_mutation == toolbox.mutation_count:
             return None
-        if gate_rejections >= max_gate_rejections:
-            return None
         passed, failure_msg = _run_local_verification()
         if passed:
+            same_failure_streak = 0
+            last_failure_fingerprint = ""
             return None
-        gate_rejections += 1
+
+        verify_attempts += 1
+        fp = compute_failure_fingerprint("developer_verification", latest_failures, failure_msg)
+        if fp == last_failure_fingerprint:
+            same_failure_streak += 1
+        else:
+            same_failure_streak = 1
+            last_failure_fingerprint = fp
+        failure_fingerprint_counts[fp] = failure_fingerprint_counts.get(fp, 0) + 1
+
+        stagnant_local = max_same_local > 0 and (
+            same_failure_streak >= max_same_local
+            or failure_fingerprint_counts[fp] >= max_same_local + 1
+        )
         _emit_progress(
             on_event,
             "dev_verification_failed",
             role=role.value,
-            attempt=gate_rejections,
-            max_attempts=max_gate_rejections,
+            attempt=verify_attempts,
+            same_failure_streak=same_failure_streak,
+            max_same_failure_streak=max_same_local,
+            stagnant=stagnant_local,
             failures=list(latest_failures),
         )
+        # If stuck repeating the exact same local failure, exit cleanly so Option A
+        # resets into a fresh-context Developer retry instead of thrashing in-place.
+        if stagnant_local:
+            return None
         return failure_msg
 
     output, transcript, usage = run_structured_role_loop(

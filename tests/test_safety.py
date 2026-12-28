@@ -13,6 +13,8 @@ from software_factory.safety import (
     CostBudgetTracker,
     SafetyViolationError,
     check_toolchain_preflight,
+    compute_diff_fingerprint,
+    compute_failure_fingerprint,
     extract_leading_executables,
     is_missing_command_evidence,
     resolve_safe_path,
@@ -87,6 +89,48 @@ def test_cost_budget_tracker_does_not_penalize_kv_cached_tokens() -> None:
     # Pushing net uncached + completion tokens over 1000 trips the cap cleanly.
     with pytest.raises(BudgetExceededError, match="Token cap"):
         tracker.record(TokenUsage(prompt_tokens=5600, cached_tokens=5000, completion_tokens=100))
+
+
+def test_cost_budget_tracker_enforces_wall_clock_time_cap() -> None:
+    now = [100.0]
+    tracker = CostBudgetTracker(
+        GuardrailsConfig(max_wall_time_seconds=60),
+        clock=lambda: now[0],
+    )
+    now[0] = 159.0
+    tracker.check()  # Within 60s cap
+
+    now[0] = 161.0
+    with pytest.raises(BudgetExceededError, match="Wall-clock time cap"):
+        tracker.check()
+
+    unlimited = CostBudgetTracker(
+        GuardrailsConfig(max_wall_time_seconds=0),
+        clock=lambda: now[0],
+    )
+    now[0] = 99999.0
+    unlimited.check()  # 0 disables wall-clock cap
+
+
+def test_failure_and_diff_fingerprints_detect_stagnation_vs_progress() -> None:
+    fp_a = compute_failure_fingerprint(
+        "developer_verification",
+        ["Command `test` exited with code 1"],
+        "2026-12-28T03:00:01Z FAILED test_a at 0x7fff1234 in 0.42s",
+    )
+    fp_a_repeat = compute_failure_fingerprint(
+        "developer_verification",
+        ["Command `test` exited with code 1"],
+        "2026-12-28T03:05:19Z FAILED test_a at 0x7fff9999 in 1.85s",
+    )
+    fp_b = compute_failure_fingerprint(
+        "developer_verification",
+        ["Command `test` exited with code 1"],
+        "2026-12-28T03:06:00Z FAILED test_b assert 3 == 4 in 0.21s",
+    )
+    assert fp_a == fp_a_repeat
+    assert fp_a != fp_b
+    assert compute_diff_fingerprint("diff A") != compute_diff_fingerprint("diff B")
 
 
 def test_extract_leading_executables_and_toolchain_preflight() -> None:

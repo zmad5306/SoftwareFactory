@@ -105,12 +105,24 @@ export function LiveMonitorView({
 
   const activeRework = activeRun ? activeRun.rework_cycles : runtime.last_run?.rework_cycles ?? 0
   const maxRework = activeRun?.max_rework_cycles ?? overview.guardrails.max_rework_cycles
-  const reworkPct = Math.min(100, Math.round((activeRework / Math.max(1, maxRework)) * 100))
+  const activeStagnant = activeRun?.stagnant_cycles ?? 0
+  const maxStagnant =
+    activeRun?.max_stagnant_cycles ?? overview.guardrails.max_stagnant_cycles ?? 3
+  const reworkPct =
+    maxRework > 0
+      ? Math.min(100, Math.round((activeRework / maxRework) * 100))
+      : maxStagnant > 0
+        ? Math.min(100, Math.round((activeStagnant / maxStagnant) * 100))
+        : 0
 
   const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run)
 
   // Heartbeat & forward-progress timers
   const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, nowMs) : 0
+  const maxWallSecs =
+    activeRun?.max_wall_time_seconds ?? overview.guardrails.max_wall_time_seconds ?? 2700
+  const timePct =
+    maxWallSecs > 0 ? Math.min(100, Math.round((totalRunSecs / maxWallSecs) * 100)) : 0
   const stageSecs = activeRun
     ? secondsSince(activeRun.stage_started_at || activeRun.started_at, nowMs)
     : 0
@@ -480,17 +492,39 @@ export function LiveMonitorView({
 
                 <div className="meter-box">
                   <div className="meter-head">
-                    <span>Rework Cycles</span>
+                    <span>Time Budget</span>
                     <span className="mono">
-                      {activeRework} / {maxRework}
+                      {formatSecs(totalRunSecs)} /{' '}
+                      {maxWallSecs > 0 ? formatSecs(maxWallSecs) : '∞'}
                     </span>
                   </div>
                   <div className="meter-track">
                     <div
                       className={`meter-fill ${
-                        activeRework >= maxRework
+                        timePct > 85 ? 'danger' : timePct > 65 ? 'warn' : ''
+                      }`}
+                      style={{ width: `${timePct}%` }}
+                    />
+                  </div>
+                </div>
+
+                <div className="meter-box">
+                  <div className="meter-head">
+                    <span>{maxRework > 0 ? 'Rework Cycles' : 'Stagnation'}</span>
+                    <span className="mono">
+                      {maxRework > 0
+                        ? `${activeRework} / ${maxRework}`
+                        : `${activeStagnant} / ${maxStagnant} · #${activeRework}`}
+                    </span>
+                  </div>
+                  <div className="meter-track">
+                    <div
+                      className={`meter-fill ${
+                        (maxRework > 0
+                          ? activeRework >= maxRework
+                          : maxStagnant > 0 && activeStagnant >= maxStagnant)
                           ? 'danger'
-                          : activeRework > 0
+                          : (maxRework > 0 ? activeRework > 0 : activeStagnant > 0)
                             ? 'warn'
                             : ''
                       }`}

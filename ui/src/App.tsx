@@ -556,8 +556,14 @@ export function App() {
         <div className="subnav-meta">
           {overview && (
             <span className="mono">
-              Cap: {overview.guardrails.max_rework_cycles} rework ·{' '}
-              {(overview.guardrails.max_tokens_per_issue / 1000).toFixed(0)}k tok · $
+              Cap:{' '}
+              {overview.guardrails.max_rework_cycles > 0
+                ? `${overview.guardrails.max_rework_cycles} rework`
+                : `stagnation≤${overview.guardrails.max_stagnant_cycles ?? 3}`}
+              {(overview.guardrails.max_wall_time_seconds ?? 0) > 0
+                ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
+                : ''}{' '}
+              · {(overview.guardrails.max_tokens_per_issue / 1000).toFixed(0)}k tok · $
               {overview.guardrails.max_cost_usd_per_issue.toFixed(2)}
             </span>
           )}

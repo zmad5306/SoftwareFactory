@@ -45,9 +45,15 @@ class ModelProfile(BaseModel):
 
 
 class GuardrailsConfig(BaseModel):
-    """Execution, cost, and loop safety limits."""
+    """Execution, cost, wall-clock, and progress/stagnation safety limits."""
 
-    max_rework_cycles: int = 3
+    max_stagnant_cycles: int = 3
+    max_consecutive_same_local_failures: int = 2
+    # Optional hard safety ceiling on total rework cycles (0 = unbounded; rely on
+    # progress/stagnation detection + wall-clock + token/cost caps).
+    max_rework_cycles: int = 0
+    # Wall-clock cap per issue run in seconds (default 45 minutes; 0 = unlimited).
+    max_wall_time_seconds: int = 2700
     max_tokens_per_issue: int = 250_000
     max_cost_usd_per_issue: float = 2.50
     command_timeout_seconds: int = 120

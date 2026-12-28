@@ -90,7 +90,10 @@ profiles:
         max_tool_steps: 10
 
 guardrails:
-  max_rework_cycles: 3
+  max_stagnant_cycles: 3
+  max_consecutive_same_local_failures: 2
+  max_rework_cycles: 0 # 0 = unbounded (bounded by stagnation, wall-time & budget)
+  max_wall_time_seconds: 2700 # 45 minutes per issue (0 = unlimited)
   max_tokens_per_issue: 250000
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
