@@ -170,6 +170,31 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
 }
 
 
+_IGNORED_DIRS = {
+    ".git",
+    "__pycache__",
+    "node_modules",
+    "target",
+    ".venv",
+    "venv",
+    "dist",
+    "build",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+}
+_IGNORED_FILES = {".DS_Store"}
+
+
+def _is_ignored_path(rel_parts: tuple[str, ...]) -> bool:
+    if not rel_parts:
+        return False
+    if rel_parts[-1] in _IGNORED_FILES:
+        return True
+    # Check all parts (including leaf) because `.git` is a pointer file inside git worktrees.
+    return any(part in _IGNORED_DIRS for part in rel_parts)
+
+
 class WorkspaceToolbox:
     """Executes worktree-scoped tool calls for an agent role with forgiving error reporting."""
 
@@ -220,19 +245,28 @@ class WorkspaceToolbox:
         root = self.handle.worktree_path.resolve()
         results: list[str] = []
         for path in sorted(target.rglob("*")):
-            if ".git" in path.parts or "__pycache__" in path.parts or "node_modules" in path.parts:
+            if not path.is_file():
                 continue
-            if path.is_file():
-                results.append(str(path.relative_to(root)))
-                if len(results) >= max_results:
-                    break
+            rel = path.relative_to(root)
+            if _is_ignored_path(rel.parts):
+                continue
+            results.append(str(rel))
+            if len(results) >= max_results:
+                break
         return "\n".join(results) if results else "(no files found)"
 
     def _tool_search_code(self, pattern: str, path: str = ".") -> str:
         target = resolve_safe_path(self.handle.worktree_path, path)
+        root = self.handle.worktree_path.resolve()
+        rel_target = str(target.relative_to(root)) if target != root else "."
         if shutil.which("rg"):
+            glob_args: list[str] = []
+            for ignored in sorted(_IGNORED_DIRS):
+                glob_args.extend(["--glob", f"!{ignored}/**"])
+            for ignored_file in sorted(_IGNORED_FILES):
+                glob_args.extend(["--glob", f"!{ignored_file}"])
             proc = subprocess.run(
-                ["rg", "-n", "--max-count", "50", "--glob", "!.git", pattern, str(target)],
+                ["rg", "-n", "--max-count", "50", *glob_args, pattern, rel_target],
                 cwd=str(self.handle.worktree_path),
                 capture_output=True,
                 text=True,
@@ -243,11 +277,13 @@ class WorkspaceToolbox:
             return output[:8000] if output else "(no matches)"
 
         # Fallback pure-Python substring search if ripgrep is unavailable.
-        root = self.handle.worktree_path.resolve()
         matches: list[str] = []
         candidates = [target] if target.is_file() else sorted(target.rglob("*"))
         for file_path in candidates:
-            if not file_path.is_file() or ".git" in file_path.parts:
+            if not file_path.is_file():
+                continue
+            rel = file_path.relative_to(root)
+            if _is_ignored_path(rel.parts):
                 continue
             try:
                 lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -255,7 +291,7 @@ class WorkspaceToolbox:
                 continue
             for idx, line in enumerate(lines, start=1):
                 if pattern in line:
-                    matches.append(f"{file_path.relative_to(root)}:{idx}:{line}")
+                    matches.append(f"{rel}:{idx}:{line}")
                     if len(matches) >= 50:
                         return "\n".join(matches)
         return "\n".join(matches) if matches else "(no matches)"

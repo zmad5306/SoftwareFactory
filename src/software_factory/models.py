@@ -154,6 +154,11 @@ class TokenUsage(BaseModel):
     def total_tokens(self) -> int:
         return self.prompt_tokens + self.completion_tokens
 
+    @property
+    def uncached_tokens(self) -> int:
+        """Net new (non-KV-cached) prompt tokens plus completion tokens."""
+        return max(0, self.prompt_tokens - self.cached_tokens) + self.completion_tokens
+
     def add(self, other: TokenUsage) -> TokenUsage:
         return TokenUsage(
             prompt_tokens=self.prompt_tokens + other.prompt_tokens,

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
@@ -39,6 +40,8 @@ from software_factory.roles.runner import (
 from software_factory.routing import plan_specialist_reviews
 from software_factory.safety import BudgetExceededError, CostBudgetTracker
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+
+logger = logging.getLogger(__name__)
 
 
 class FactoryGraphState(TypedDict, total=False):
@@ -214,6 +217,7 @@ def _usage_summary(ctx: PipelineContext) -> str:
 
 def _update_issue_status(
     ctx: PipelineContext,
+    run_id: str,
     stage: str,
     status: StatusLabel,
     rework_cycles: int,
@@ -221,7 +225,7 @@ def _update_issue_status(
     detail: str = "",
 ) -> None:
     comment = render_status_comment(
-        run_id=ctx.handle.branch_name,
+        run_id=run_id,
         stage=stage,
         status=status,
         branch_name=ctx.handle.branch_name,
@@ -239,8 +243,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_product_owner(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
+        logger.info("=== Stage %d: Product Owner (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage="product_owner",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
@@ -264,6 +270,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+            )
+            logger.info(
+                "=== Product Owner done: decision=%s (tokens=%d) ===",
+                output.decision,
+                usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
@@ -289,8 +300,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_architect(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
+        logger.info("=== Stage %d: Architect (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage="architect",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
@@ -327,6 +340,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 transcript=transcript,
                 structured_output=output.model_dump(),
             )
+            logger.info(
+                "=== Architect done: decision=%s files=%d (tokens=%d) ===",
+                output.decision,
+                len(output.files_to_modify),
+                usage.total_tokens,
+            )
             updates: FactoryGraphState = {
                 "step_counter": step,
                 "current_stage": "architect",
@@ -352,8 +371,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def node_developer(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         rework_cycles = state.get("rework_cycles", 0)
+        logger.info(
+            "=== Stage %d: Developer (issue #%d, rework=%d) ===",
+            step,
+            ctx.issue.number,
+            rework_cycles,
+        )
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage="developer",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=rework_cycles,
@@ -391,6 +417,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 transcript=transcript,
                 structured_output=output.model_dump(),
             )
+            logger.info(
+                "=== Developer done: files_changed=%d local_checks_passed=%s (tokens=%d) ===",
+                len(output.files_changed),
+                output.local_checks_passed,
+                usage.total_tokens,
+            )
             return {
                 "step_counter": step,
                 "current_stage": "developer",
@@ -411,8 +443,25 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_qa_tester(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
+        # Re-detect target stack if repo started empty/generic and Developer scaffolded build files.
+        if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
+            refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
+            if refreshed.stack != "generic":
+                logger.info(
+                    "Detected stack after implementation: %s (%s)",
+                    refreshed.stack,
+                    refreshed.source,
+                )
+                ctx.target_config = refreshed
+        logger.info(
+            "=== Stage %d: QA Tester (issue #%d, stack=%s) ===",
+            step,
+            ctx.issue.number,
+            ctx.target_config.stack,
+        )
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage="qa_gate",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
@@ -446,6 +495,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+            )
+            logger.info(
+                "=== QA Tester done: decision=%s commands=%d (tokens=%d) ===",
+                output.decision,
+                len(output.command_evidence),
+                usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
@@ -502,8 +557,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         try:
             for reviewer_role in routing.reviewers:
                 step += 1
+                logger.info(
+                    "=== Stage %d: Specialist Reviewer %s (issue #%d) ===",
+                    step,
+                    reviewer_role.value,
+                    ctx.issue.number,
+                )
                 _update_issue_status(
                     ctx,
+                    run_id=state["run_id"],
                     stage=reviewer_role.value,
                     status=StatusLabel.IN_PROGRESS,
                     rework_cycles=rework_cycles,
@@ -532,6 +594,13 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     structured_output=output.model_dump(),
                 )
                 reviews[reviewer_role.value] = output
+                logger.info(
+                    "=== %s done: decision=%s findings=%d (tokens=%d) ===",
+                    reviewer_role.value,
+                    output.decision,
+                    len(output.findings),
+                    usage.total_tokens,
+                )
                 if output.decision == "reject":
                     finding_lines = [
                         f"- [{f.severity}] {f.file}:{f.line or ''} {f.message} ({f.suggestion})"
@@ -579,8 +648,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_internal_uat(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
+        logger.info("=== Stage %d: Internal UAT (issue #%d) ===", step, ctx.issue.number)
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage="internal_uat",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=state.get("rework_cycles", 0),
@@ -614,6 +685,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 usage=usage,
                 transcript=transcript,
                 structured_output=output.model_dump(),
+            )
+            logger.info(
+                "=== Internal UAT done: decision=%s criteria=%d (tokens=%d) ===",
+                output.decision,
+                len(output.criteria_results),
+                usage.total_tokens,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,
@@ -730,6 +807,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             ctx.github.set_status_label(ctx.issue.number, StatusLabel.READY_FOR_UAT)
             _update_issue_status(
                 ctx,
+                run_id=state["run_id"],
                 stage="ready_for_uat",
                 status=StatusLabel.READY_FOR_UAT,
                 rework_cycles=rework_cycles,
@@ -758,6 +836,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         ctx.github.set_status_label(ctx.issue.number, StatusLabel.BLOCKED)
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage=state.get("current_stage", "blocked"),
             status=StatusLabel.BLOCKED,
             rework_cycles=state.get("rework_cycles", 0),
@@ -773,6 +852,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         ctx.github.set_status_label(ctx.issue.number, StatusLabel.NEEDS_HUMAN)
         _update_issue_status(
             ctx,
+            run_id=state["run_id"],
             stage=state.get("current_stage", "needs_human"),
             status=StatusLabel.NEEDS_HUMAN,
             rework_cycles=state.get("rework_cycles", 0),

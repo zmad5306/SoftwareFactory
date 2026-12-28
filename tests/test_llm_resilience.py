@@ -1,0 +1,181 @@
+"""Tests for thinking-block stripping, JSON-repair retries, and greenfield stack detection."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+from conftest import ScriptedGateway, json_response
+
+from software_factory.config import GuardrailsConfig, ModelProfile, RoleModelConfig
+from software_factory.llm import (
+    LLMResponse,
+    ToolCallRequest,
+    _estimate_cost_usd,
+    _format_tool_args_preview,
+    parse_structured_output,
+    run_bounded_tool_loop,
+    run_structured_role_loop,
+)
+from software_factory.models import ProductOwnerOutput, RoleName
+from software_factory.safety import CostBudgetTracker
+from software_factory.tools import READ_ONLY_TOOLS, WorkspaceToolbox
+from software_factory.workspace.base import WorkspaceHandle
+from software_factory.workspace.git_worktree import GitWorktreeRunner
+
+
+def test_parse_structured_output_strips_think_blocks() -> None:
+    raw = (
+        "<think>\nLet me analyze the issue {not: valid json} carefully.\n</think>\n"
+        '{"decision": "proceed", "summary": "Ready to build", '
+        '"acceptance_criteria": ["AC 1"], "out_of_scope": [], '
+        '"blocked_reason": "", "missing_prerequisites": []}'
+    )
+    parsed = parse_structured_output(raw, ProductOwnerOutput)
+    assert parsed.decision == "proceed"
+    assert parsed.summary == "Ready to build"
+    assert parsed.acceptance_criteria == ["AC 1"]
+
+
+def test_run_structured_role_loop_repairs_invalid_json_once() -> None:
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx == 0:
+            return LLMResponse(content="I think we should proceed with this issue.")
+        return json_response(
+            {
+                "decision": "proceed",
+                "summary": "Repaired JSON",
+                "acceptance_criteria": ["Works"],
+                "out_of_scope": [],
+                "blocked_reason": "",
+                "missing_prerequisites": [],
+            }
+        )
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    output, transcript, _usage = run_structured_role_loop(
+        gateway=gateway,
+        role=RoleName.PRODUCT_OWNER,
+        model_config=RoleModelConfig(max_tool_steps=3),
+        system_prompt="Return JSON.",
+        user_prompt="Validate issue.",
+        budget=budget,
+        schema_cls=ProductOwnerOutput,
+        max_parse_retries=1,
+    )
+    assert output.decision == "proceed"
+    assert output.summary == "Repaired JSON"
+    assert len(gateway.calls) == 2
+    assert any("could not be parsed" in str(m.get("content", "")) for m in transcript)
+
+
+def test_local_api_base_skips_cloud_cost_lookup_and_profile_merges_reasoning_effort() -> None:
+    assert (
+        _estimate_cost_usd(
+            raw_response=None,
+            api_base="http://192.168.254.247:11434/v1",
+        )
+        == 0.0
+    )
+
+    profile = ModelProfile(
+        default=RoleModelConfig(
+            model="openai/qwen4:latest",
+            api_base="http://192.168.254.247:11434/v1",
+            reasoning_effort="low",
+            extra_body={"keep_alive": "15m"},
+        ),
+        roles={
+            RoleName.ARCHITECT: {
+                "reasoning_effort": "high",
+                "extra_body": {"num_ctx": 65536},
+            }
+        },
+    )
+    arch = profile.resolve_role(RoleName.ARCHITECT)
+    dev = profile.resolve_role(RoleName.DEVELOPER)
+    assert arch.reasoning_effort == "high"
+    assert arch.extra_body == {"keep_alive": "15m", "num_ctx": 65536}
+    assert dev.reasoning_effort == "low"
+    assert dev.extra_body == {"keep_alive": "15m"}
+
+
+def test_tool_args_preview_puts_path_first() -> None:
+    preview = _format_tool_args_preview("write_file", {"content": "x" * 500, "path": "src/lib.rs"})
+    assert preview == "path='src/lib.rs', 500 bytes"
+
+
+def test_toolbox_skips_target_and_ds_store_and_returns_relative_search_paths(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("pub fn veil_hello() {}\n", encoding="utf-8")
+    (tmp_path / "target" / "debug").mkdir(parents=True)
+    (tmp_path / "target" / "debug" / "junk.rs").write_text(
+        "pub fn veil_hello() {}\n", encoding="utf-8"
+    )
+    (tmp_path / ".DS_Store").write_bytes(b"\x00\x01")
+    (tmp_path / ".git").write_text("gitdir: /fake/worktree\n", encoding="utf-8")
+
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=1, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=READ_ONLY_TOOLS)
+
+    files_out = toolbox.execute("list_files", {})
+    assert "src/lib.rs" in files_out
+    assert "target/" not in files_out
+    assert ".DS_Store" not in files_out
+    assert ".git" not in files_out.splitlines()
+
+    search_out = toolbox.execute("search_code", {"pattern": "veil_hello"})
+    assert "src/lib.rs:1:" in search_out
+    assert "target/debug" not in search_out
+    assert str(tmp_path) not in search_out
+
+
+def test_worktree_run_command_respects_pipefail(tmp_path: Path) -> None:
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=1, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    ev = runner.run_command(handle, "false | cat")
+    assert ev.exit_code != 0
+
+
+def test_loop_detector_and_final_turn_notice(tmp_path: Path) -> None:
+    (tmp_path / "hello.txt").write_text("hi\n", encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=1, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=READ_ONLY_TOOLS)
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx < 3:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"c{idx}",
+                        name="read_file",
+                        arguments={"path": "hello.txt"},
+                    )
+                ]
+            )
+        return json_response({"ok": True})
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    _raw, transcript, _usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=RoleName.DEVELOPER,
+        model_config=RoleModelConfig(max_tool_steps=4),
+        system_prompt="Return JSON.",
+        user_prompt="Inspect.",
+        budget=budget,
+        toolbox=toolbox,
+    )
+    assert any("[LOOP DETECTOR WARNING]" in str(m.get("content", "")) for m in transcript)
+    assert any("[Final Turn Notice]" in str(m.get("content", "")) for m in transcript)
