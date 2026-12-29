@@ -124,19 +124,19 @@ export function BoardView({
               {issue.priority}
             </span>
             {issue.queue_position !== null && (
-              <span className="queue-rank" title="Deterministic scheduler execution order">
+              <span className="queue-rank" title="Queue order">
                 Next #{issue.queue_position}
               </span>
             )}
           </div>
           {issue.bucket === 'needs_human' && (
-            <span className="badge badge-crimson">Needs Human</span>
+            <span className="badge badge-crimson">Needs human</span>
           )}
           {issue.bucket === 'blocked' && (
             <span className="badge badge-ochre">Blocked</span>
           )}
           {issue.bucket === 'in_progress' && (
-            <span className="badge badge-cobalt">Active</span>
+            <span className="badge badge-cobalt">Running</span>
           )}
         </div>
 
@@ -174,7 +174,7 @@ export function BoardView({
                   <span
                     key={`s-${dep}`}
                     className="dep-chip satisfied"
-                    title={`Satisfied dependency #${dep}`}
+                    title={`Closed dependency #${dep}`}
                   >
                     ✓ #{dep}
                   </span>
@@ -210,10 +210,10 @@ export function BoardView({
                 type="button"
                 className="btn btn-sm btn-emerald"
                 onClick={() => onDemoMergePr(issue.number)}
-                title="Simulate Merge gate approval to close issue and unblock dependents"
+                title="Simulate merging this pull request to close the issue and unblock dependents"
               >
                 <GitMerge size={12} />
-                <span>Simulate Merge</span>
+                <span>Simulate merge</span>
               </button>
             )}
 
@@ -226,10 +226,10 @@ export function BoardView({
                 onClick={() => onRunIssue(issue.number, isRework)}
                 title={
                   isRework
-                    ? 'Start rework run re-entering at Plan'
+                    ? 'Run rework starting at Plan'
                     : isWaiting
-                      ? 'Force run this issue now'
-                      : 'Start 8-phase pipeline for this issue'
+                      ? 'Run this issue now despite open dependencies'
+                      : 'Run this issue'
                 }
               >
                 <Play size={11} />
@@ -243,14 +243,13 @@ export function BoardView({
   }
 
   return (
-    <section aria-label="Issue Queue and Board">
+    <section aria-label="Issue board">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Issue Queue &amp; Pipeline Board</h1>
+          <h1 className="page-title">Issue board</h1>
           <p className="page-subtitle">
-            Deterministic scheduler prioritizes <span className="mono">status:changes-requested</span>{' '}
-            before <span className="mono">status:ready</span> (P0→P3) and automatically holds issues
-            with open dependencies.
+            Rework runs before ready issues (P0 to P3). Issues with open dependencies wait until
+            blockers close.
           </p>
         </div>
       </div>
@@ -258,44 +257,44 @@ export function BoardView({
       {/* KPI Strip */}
       <div className="kpi-strip">
         <div className="kpi-card">
-          <div className="kpi-label">Eligible Queue</div>
+          <div className="kpi-label">Ready to run</div>
           <div className="kpi-value">
             {board.totals.eligible_count}
-            <span className="kpi-sub">next up</span>
+            <span className="kpi-sub">in queue</span>
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Preempting Rework</div>
+          <div className="kpi-label">Changes requested</div>
           <div className="kpi-value" style={{ color: board.counts.changes_requested > 0 ? 'var(--tone-amber-fg)' : undefined }}>
             {board.counts.changes_requested}
-            <span className="kpi-sub">changes-req</span>
+            <span className="kpi-sub">runs first</span>
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Waiting on Deps</div>
+          <div className="kpi-label">Waiting</div>
           <div className="kpi-value">
             {board.totals.waiting_on_deps}
-            <span className="kpi-sub">held by DAG</span>
+            <span className="kpi-sub">on dependencies</span>
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Blockers &amp; Escalated</div>
+          <div className="kpi-label">Blocked</div>
           <div className="kpi-value" style={{ color: board.totals.blocked_or_human > 0 ? 'var(--tone-crimson-fg)' : undefined }}>
             {board.totals.blocked_or_human}
             <span className="kpi-sub">
-              {board.counts.blocked} blk · {board.counts.needs_human} hum
+              {board.counts.blocked} blocked · {board.counts.needs_human} needs human
             </span>
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Ready for Merge</div>
+          <div className="kpi-label">Ready to merge</div>
           <div className="kpi-value" style={{ color: board.counts.ready_for_merge > 0 ? 'var(--tone-teal-fg)' : undefined }}>
             {board.counts.ready_for_merge}
             <span className="kpi-sub">open PRs</span>
           </div>
         </div>
         <div className="kpi-card">
-          <div className="kpi-label">Audit Runs &amp; Spend</div>
+          <div className="kpi-label">Recent runs</div>
           <div className="kpi-value">
             {board.totals.recent_runs}
             <span className="kpi-sub">
@@ -314,7 +313,7 @@ export function BoardView({
               id="board-search-input"
               type="text"
               className="input"
-              placeholder="Filter issues by #id, title, or blocker..."
+              placeholder="Filter by #number, title, or reason..."
               value={query}
               onChange={(e) => setQuery(e.target.value)}
             />
@@ -327,7 +326,7 @@ export function BoardView({
               className={`toggle-chip ${priorityFilter === p ? 'active' : ''}`}
               onClick={() => setPriorityFilter(p)}
             >
-              {p === 'ALL' ? 'All Priorities' : p}
+              {p === 'ALL' ? 'All priorities' : p}
             </button>
           ))}
           {phaseLabels.length > 0 && (
@@ -338,7 +337,7 @@ export function BoardView({
               value={phaseFilter}
               onChange={(e) => setPhaseFilter(e.target.value)}
             >
-              <option value="ALL">All Phases</option>
+              <option value="ALL">All phases</option>
               {phaseLabels.map((ph) => (
                 <option key={ph} value={ph}>
                   {ph}
@@ -356,7 +355,7 @@ export function BoardView({
               className={`toggle-chip ${hideEpics ? 'active' : ''}`}
               onClick={() => setHideEpics((v) => !v)}
             >
-              <span>{hideEpics ? 'Stories Only' : 'Showing Epics'}</span>
+              <span>{hideEpics ? 'Stories only' : 'Showing epics'}</span>
             </button>
           )}
           {board.counts.untracked > 0 && (
@@ -376,7 +375,7 @@ export function BoardView({
             onClick={() => setShowDone((v) => !v)}
           >
             <CheckCircle2 size={13} />
-            <span>Show Done ({byBucket.done.length})</span>
+            <span>Show done ({byBucket.done.length})</span>
           </button>
         </div>
       </div>
@@ -413,23 +412,23 @@ export function BoardView({
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot amber" />
-              <h2 className="col-title">Changes Requested</h2>
+              <h2 className="col-title">Changes requested</h2>
             </div>
             <span className="col-count">{byBucket.changesRequested.length}</span>
           </div>
           {byBucket.changesRequested.length === 0 ? (
-            <div className="col-empty">No PRs requesting rework.</div>
+            <div className="col-empty">No issues requesting changes.</div>
           ) : (
             byBucket.changesRequested.map(renderCard)
           )}
         </div>
 
-        {/* Column 2: Ready Queue (Eligible + Waiting on Dependencies) */}
+        {/* Column 2: Ready (Eligible + Waiting on Dependencies) */}
         <div className="board-col">
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot emerald" />
-              <h2 className="col-title">Ready Queue</h2>
+              <h2 className="col-title">Ready</h2>
             </div>
             <span className="col-count">
               {byBucket.readyEligible.length + byBucket.waitingDeps.length}
@@ -438,7 +437,7 @@ export function BoardView({
 
           {byBucket.readyEligible.length > 0 && (
             <>
-              <div className="col-subhead">Eligible Now ({byBucket.readyEligible.length})</div>
+              <div className="col-subhead">Ready now ({byBucket.readyEligible.length})</div>
               {byBucket.readyEligible.map(renderCard)}
             </>
           )}
@@ -447,14 +446,14 @@ export function BoardView({
             <>
               <div className="col-subhead" style={{ display: 'flex', alignItems: 'center', gap: 5, marginTop: 8 }}>
                 <Clock size={11} />
-                Waiting on Dependencies ({byBucket.waitingDeps.length})
+                Waiting on dependencies ({byBucket.waitingDeps.length})
               </div>
               {byBucket.waitingDeps.map(renderCard)}
             </>
           )}
 
           {byBucket.readyEligible.length === 0 && byBucket.waitingDeps.length === 0 && (
-            <div className="col-empty">No queued ready issues.</div>
+            <div className="col-empty">No ready issues.</div>
           )}
         </div>
 
@@ -463,12 +462,12 @@ export function BoardView({
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot cobalt" />
-              <h2 className="col-title">In Progress</h2>
+              <h2 className="col-title">In progress</h2>
             </div>
             <span className="col-count">{byBucket.inProgress.length}</span>
           </div>
           {byBucket.inProgress.length === 0 ? (
-            <div className="col-empty">Worker idle — click Run Next or any card to start.</div>
+            <div className="col-empty">No issues running.</div>
           ) : (
             byBucket.inProgress.map(renderCard)
           )}
@@ -479,31 +478,31 @@ export function BoardView({
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot crimson" />
-              <h2 className="col-title">Blocked &amp; Escalated</h2>
+              <h2 className="col-title">Blocked</h2>
             </div>
             <span className="col-count">{byBucket.blockedOrHuman.length}</span>
           </div>
           {byBucket.blockedOrHuman.length === 0 ? (
             <div className="col-empty">
               <AlertTriangle size={14} style={{ marginBottom: 4, opacity: 0.5 }} />
-              <div>No blocked or escalated issues.</div>
+              <div>No blocked issues.</div>
             </div>
           ) : (
             byBucket.blockedOrHuman.map(renderCard)
           )}
         </div>
 
-        {/* Column 5: Ready for Merge */}
+        {/* Column 5: Ready to Merge */}
         <div className="board-col">
           <div className="col-header">
             <div className="col-title-wrap">
               <span className="col-dot teal" />
-              <h2 className="col-title">Ready for Merge</h2>
+              <h2 className="col-title">Ready to merge</h2>
             </div>
             <span className="col-count">{byBucket.readyForMerge.length}</span>
           </div>
           {byBucket.readyForMerge.length === 0 ? (
-            <div className="col-empty">No PRs awaiting final Merge gate.</div>
+            <div className="col-empty">No pull requests waiting to merge.</div>
           ) : (
             byBucket.readyForMerge.map(renderCard)
           )}
@@ -520,7 +519,7 @@ export function BoardView({
               <span className="col-count">{byBucket.done.length}</span>
             </div>
             {byBucket.done.length === 0 ? (
-              <div className="col-empty">No closed foundation issues.</div>
+              <div className="col-empty">No completed issues.</div>
             ) : (
               byBucket.done.map(renderCard)
             )}

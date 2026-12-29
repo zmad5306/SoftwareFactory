@@ -201,7 +201,7 @@ export function NotificationsModal({
       setNtfyClearToken(false)
       setPoUserKey('')
       setPoApiToken('')
-      setNotice('Notification channels and preferences saved.')
+      setNotice('Notification settings saved.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save notification settings')
     } finally {
@@ -222,12 +222,16 @@ export function NotificationsModal({
       const failCount = res.delivery_results.length - okCount
       if (res.delivery_results.length === 0) {
         setNotice(
-          'Test alert dispatched to in-app / mobile WebView & browser stream. Configure ntfy, Pushover, or a webhook below for off-LAN push alerts.',
+          'Test alert sent to this dashboard. Configure ntfy, Pushover, or a webhook below for mobile push alerts.',
         )
       } else if (failCount === 0) {
-        setNotice(`Test alert delivered to ${okCount} external push channel(s).`)
+        setNotice(
+          `Test alert sent to ${okCount} ${okCount === 1 ? 'channel' : 'channels'}.`,
+        )
       } else {
-        setError(`Delivered to ${okCount} channel(s), but ${failCount} failed. See details below.`)
+        setError(
+          `Sent to ${okCount} ${okCount === 1 ? 'channel' : 'channels'}, ${failCount} failed. See details below.`,
+        )
       }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to send test alert')
@@ -277,19 +281,19 @@ export function NotificationsModal({
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Bell size={17} />
               <h2 id="notifications-modal-title" className="panel-title">
-                Human-Needed Alerts
+                Alerts
               </h2>
               {unreadCount > 0 && <span className="badge badge-crimson">{unreadCount} unread</span>}
             </div>
             <p className="modal-subtitle">
-              Instant alerts on mobile, desktop browser, and push channels when SoftwareFactory needs a human.
+              Get notified in your browser, Android app, or push channels when a run needs attention.
             </p>
           </div>
           <button
             type="button"
             className="btn btn-icon btn-ghost"
             onClick={onClose}
-            aria-label="Close notifications modal"
+            aria-label="Close alerts"
           >
             <X size={16} />
           </button>
@@ -305,7 +309,7 @@ export function NotificationsModal({
             onClick={() => setTab('inbox')}
           >
             <Bell size={13} />
-            <span>Alerts Inbox ({notifications.length})</span>
+            <span>Inbox ({notifications.length})</span>
           </button>
           <button
             id="tab-notif-settings"
@@ -319,7 +323,7 @@ export function NotificationsModal({
             }}
           >
             <Settings2 size={13} />
-            <span>Mobile &amp; Push Channels</span>
+            <span>Channels</span>
           </button>
         </div>
 
@@ -381,7 +385,7 @@ export function NotificationsModal({
                     onClick={() => void handleSendTest()}
                   >
                     {testing ? <Loader2 size={13} className="spin" /> : <Send size={13} />}
-                    <span>Test Alert</span>
+                    <span>Test alert</span>
                   </button>
                   {unreadCount > 0 && (
                     <button
@@ -402,8 +406,8 @@ export function NotificationsModal({
                   <BellOff size={20} style={{ marginBottom: 8, opacity: 0.6 }} />
                   <div>
                     {filterUnread
-                      ? 'All human-needed alerts have been acknowledged.'
-                      : 'No alerts yet. You will be notified here and on mobile whenever an issue needs a human.'}
+                      ? 'All alerts have been read.'
+                      : 'No alerts yet. Alerts appear here when an issue needs human review.'}
                   </div>
                 </div>
               ) : (
@@ -429,12 +433,12 @@ export function NotificationsModal({
                               }`}
                             >
                               {item.kind === 'needs_human'
-                                ? 'Needs Human'
+                                ? 'Needs human'
                                 : item.kind === 'run_error'
-                                  ? 'Worker Error'
+                                  ? 'Run error'
                                   : item.kind === 'blocked'
                                     ? 'Blocked'
-                                    : 'Test Alert'}
+                                    : 'Test alert'}
                             </span>
                             {item.target_repo && (
                               <span className="badge badge-slate mono">{item.target_repo}</span>
@@ -478,7 +482,7 @@ export function NotificationsModal({
                             >
                               <AlertTriangle size={13} />
                               <span>
-                                Inspect #{item.issue_number}
+                                View #{item.issue_number}
                                 {item.target_repo &&
                                 item.target_repo.toLowerCase() !== activeRepo.toLowerCase()
                                   ? ` (${item.target_repo.split('/').pop()})`
@@ -526,15 +530,15 @@ export function NotificationsModal({
                 <div className="notif-section-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                     <Smartphone size={15} />
-                    <strong>On-Device Mobile &amp; Browser Alerts</strong>
+                    <strong>Device alerts</strong>
                   </div>
                 </div>
 
                 {inAndroid ? (
                   <div className="notif-device-box">
                     <div style={{ fontSize: 13 }}>
-                      Running inside <strong>SoftwareFactory Android App</strong>. Native heads-up
-                      notifications and periodic background checks are built in.
+                      Connected to the <strong>SoftwareFactory Android app</strong>. Native
+                      notifications and background checks are built in.
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>
                       <span
@@ -546,12 +550,12 @@ export function NotificationsModal({
                       >
                         {androidStatus?.permissionGranted
                           ? androidStatus.enabled
-                            ? 'Native Alerts Active'
-                            : 'Disabled in App Settings'
-                          : 'Notification Permission Needed'}
+                            ? 'Alerts active'
+                            : 'Disabled in app settings'
+                          : 'Permission needed'}
                       </span>
                       {androidStatus?.backgroundPolling && (
-                        <span className="badge badge-teal">Background Polling On</span>
+                        <span className="badge badge-teal">Background polling on</span>
                       )}
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 10 }}>
@@ -564,7 +568,7 @@ export function NotificationsModal({
                             setTimeout(() => setAndroidStatus(getAndroidNotificationStatus()), 800)
                           }}
                         >
-                          Grant Notification Permission
+                          Allow notifications
                         </button>
                       )}
                       <button
@@ -572,7 +576,7 @@ export function NotificationsModal({
                         className="btn btn-sm"
                         onClick={openAndroidServerSettings}
                       >
-                        Open Android Alert Settings
+                        Open Android settings
                       </button>
                     </div>
                   </div>
@@ -588,15 +592,15 @@ export function NotificationsModal({
                       }}
                     >
                       <div style={{ fontSize: 13 }}>
-                        <strong>Browser Notifications</strong>
+                        <strong>Browser notifications</strong>
                         <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
                           {!browserSupported
-                            ? 'This browser does not support Web Notifications.'
+                            ? 'Not supported in this browser.'
                             : browserPermission === 'denied'
-                              ? 'Blocked in browser site settings. Re-enable notifications for this origin to receive OS popups.'
+                              ? 'Blocked in browser settings. Allow notifications for this site to receive alerts.'
                               : browserNotificationsEnabled && browserPermission === 'granted'
-                                ? 'Enabled — OS popups will fire when a run needs a human.'
-                                : 'Get desktop/mobile browser popups whenever an alert arrives.'}
+                                ? 'Enabled. Browser alerts appear when an issue needs attention.'
+                                : 'Show browser notifications when alerts arrive.'}
                         </div>
                       </div>
                       <button
@@ -611,8 +615,8 @@ export function NotificationsModal({
                         onClick={() => void handleBrowserToggle()}
                       >
                         {browserNotificationsEnabled && browserPermission === 'granted'
-                          ? 'Disable Browser Popups'
-                          : 'Enable Browser Popups'}
+                          ? 'Turn off'
+                          : 'Turn on'}
                       </button>
                     </div>
                   </div>
@@ -622,14 +626,14 @@ export function NotificationsModal({
               {/* Event Triggers & Deep Link */}
               <div className="notif-section">
                 <div className="notif-section-head">
-                  <strong>Triggers &amp; Deep Links</strong>
+                  <strong>Triggers</strong>
                   <label className="notif-toggle-label">
                     <input
                       type="checkbox"
                       checked={enabled}
                       onChange={(e) => setEnabled(e.target.checked)}
                     />
-                    <span>Master enabled</span>
+                    <span>Enable alerts</span>
                   </label>
                 </div>
 
@@ -640,7 +644,9 @@ export function NotificationsModal({
                       checked={evNeedsHuman}
                       onChange={(e) => setEvNeedsHuman(e.target.checked)}
                     />
-                    <span>Needs Human (`status:needs-human`)</span>
+                    <span>
+                      Needs human (<code className="mono">status:needs-human</code>)
+                    </span>
                   </label>
                   <label className="notif-toggle-label">
                     <input
@@ -648,7 +654,7 @@ export function NotificationsModal({
                       checked={evRunError}
                       onChange={(e) => setEvRunError(e.target.checked)}
                     />
-                    <span>Worker / Pipeline Crash</span>
+                    <span>Run error</span>
                   </label>
                   <label className="notif-toggle-label">
                     <input
@@ -656,13 +662,15 @@ export function NotificationsModal({
                       checked={evBlocked}
                       onChange={(e) => setEvBlocked(e.target.checked)}
                     />
-                    <span>Blocked Issues (`status:blocked`)</span>
+                    <span>
+                      Blocked issues (<code className="mono">status:blocked</code>)
+                    </span>
                   </label>
                 </div>
 
                 <div className="notif-field" style={{ marginTop: 10 }}>
                   <label htmlFor="notif-dashboard-url">
-                    Dashboard URL (optional deep-link opened when tapping mobile push alerts)
+                    Dashboard URL (optional, opened when tapping mobile push alerts)
                   </label>
                   <input
                     id="notif-dashboard-url"
@@ -675,14 +683,14 @@ export function NotificationsModal({
                 </div>
               </div>
 
-              {/* ntfy Mobile Push (iOS & Android, works off-LAN!) */}
+              {/* ntfy Mobile Push */}
               <div className="notif-section">
                 <div className="notif-section-head">
                   <div>
-                    <strong>ntfy Mobile Push (iOS &amp; Android — instant, works off-LAN)</strong>
+                    <strong>ntfy push (iOS and Android)</strong>
                     <div style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2 }}>
-                      Install the free <code>ntfy</code> app on your phone and subscribe to a private
-                      topic name below for instant lock-screen alerts anywhere.
+                      Install the free <code>ntfy</code> app on your phone and subscribe to a
+                      private topic for lock-screen alerts.
                     </div>
                   </div>
                   <label className="notif-toggle-label">
@@ -731,16 +739,16 @@ export function NotificationsModal({
                         )
                       }
                     >
-                      <option value="urgent">Urgent (max / alarm)</option>
+                      <option value="urgent">Urgent (alarm)</option>
                       <option value="high">High (default)</option>
-                      <option value="default">Default</option>
+                      <option value="default">Normal</option>
                       <option value="low">Low</option>
                       <option value="min">Min (silent)</option>
                     </select>
                   </div>
                   <div className="notif-field">
                     <label htmlFor="notif-ntfy-token">
-                      Access Token (optional{ntfyHasToken ? ' · saved' : ''})
+                      Access token (optional{ntfyHasToken ? ' · saved' : ''})
                     </label>
                     <input
                       id="notif-ntfy-token"
@@ -760,7 +768,7 @@ export function NotificationsModal({
               {/* Pushover */}
               <div className="notif-section">
                 <div className="notif-section-head">
-                  <strong>Pushover (iOS &amp; Android)</strong>
+                  <strong>Pushover (iOS and Android)</strong>
                   <label className="notif-toggle-label">
                     <input
                       type="checkbox"
@@ -775,7 +783,7 @@ export function NotificationsModal({
                   <div className="notif-field-grid">
                     <div className="notif-field">
                       <label htmlFor="notif-po-user">
-                        User Key {poHasUserKey ? '(saved)' : ''}
+                        User key {poHasUserKey ? '(saved)' : ''}
                       </label>
                       <input
                         id="notif-po-user"
@@ -788,7 +796,7 @@ export function NotificationsModal({
                     </div>
                     <div className="notif-field">
                       <label htmlFor="notif-po-token">
-                        API Token {poHasApiToken ? '(saved)' : ''}
+                        API token {poHasApiToken ? '(saved)' : ''}
                       </label>
                       <input
                         id="notif-po-token"
@@ -807,10 +815,10 @@ export function NotificationsModal({
                         value={poPriority}
                         onChange={(e) => setPoPriority(Number(e.target.value))}
                       >
-                        <option value={2}>Emergency (2 — repeats until ack)</option>
-                        <option value={1}>High (1 — bypasses quiet hours)</option>
-                        <option value={0}>Normal (0)</option>
-                        <option value={-1}>Low (-1 — quiet)</option>
+                        <option value={2}>Emergency (repeats until acknowledged)</option>
+                        <option value={1}>High (bypasses quiet hours)</option>
+                        <option value={0}>Normal</option>
+                        <option value={-1}>Low (quiet)</option>
                       </select>
                     </div>
                     <div className="notif-field">
@@ -833,7 +841,7 @@ export function NotificationsModal({
                 <div className="notif-section-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                     <Webhook size={15} />
-                    <strong>Webhooks (Discord, Slack, Custom JSON)</strong>
+                    <strong>Webhooks (Discord, Slack, JSON)</strong>
                   </div>
                   <button
                     type="button"
@@ -841,13 +849,13 @@ export function NotificationsModal({
                     onClick={addWebhookRow}
                   >
                     <Plus size={13} />
-                    <span>Add Webhook</span>
+                    <span>Add webhook</span>
                   </button>
                 </div>
 
                 {webhooks.length === 0 ? (
                   <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                    No outgoing webhooks configured. Add a Discord, Slack, or generic webhook URL.
+                    No webhooks configured. Add a Discord, Slack, or custom webhook URL.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -856,7 +864,7 @@ export function NotificationsModal({
                         <input
                           type="text"
                           className="input mono"
-                          placeholder="Name (e.g. discord)"
+                          placeholder="discord"
                           value={wh.name}
                           onChange={(e) =>
                             setWebhooks((prev) =>
@@ -928,7 +936,7 @@ export function NotificationsModal({
                   onClick={() => void handleSendTest()}
                 >
                   {testing ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-                  <span>Send Test Alert</span>
+                  <span>Send test alert</span>
                 </button>
                 <button
                   id="btn-save-notif-settings"
@@ -937,7 +945,7 @@ export function NotificationsModal({
                   disabled={busy}
                 >
                   {busy ? <Loader2 size={14} className="spin" /> : <Check size={14} />}
-                  <span>Save Notification Settings</span>
+                  <span>Save settings</span>
                 </button>
               </div>
             </form>

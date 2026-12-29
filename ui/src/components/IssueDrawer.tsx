@@ -92,7 +92,7 @@ export function IssueDrawer({
                       detail.state === 'closed' ? 'pass' : detail.status_label || 'slate',
                     )}`}
                   >
-                    {detail.state === 'closed' ? 'Closed / Done' : formatStatusLabel(detail.status_label)}
+                    {detail.state === 'closed' ? 'Closed' : formatStatusLabel(detail.status_label)}
                   </span>
                 </>
               )}
@@ -128,11 +128,11 @@ export function IssueDrawer({
               {/* Dependencies & Dependents */}
               {(detail.dependencies.length > 0 || detail.dependents.length > 0) && (
                 <div>
-                  <h3 className="drawer-section-title">Dependency Graph Links</h3>
+                  <h3 className="drawer-section-title">Dependencies</h3>
                   {detail.dependencies.length > 0 && (
                     <div style={{ marginBottom: 10 }}>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 5 }}>
-                        Depends on (upstream prerequisites):
+                        Depends on
                       </div>
                       <div style={{ display: 'flex', flexDirection: 'column', gap: 5 }}>
                         {detail.dependencies.map((d) => (
@@ -166,7 +166,7 @@ export function IssueDrawer({
                   {detail.dependents.length > 0 && (
                     <div>
                       <div style={{ fontSize: 12, color: 'var(--text-muted)', marginBottom: 5 }}>
-                        Unblocks (downstream issues):
+                        Unblocks
                       </div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
                         {detail.dependents.map((dep) => (
@@ -189,7 +189,7 @@ export function IssueDrawer({
               {/* Open Pull Request */}
               {detail.existing_pr && (
                 <div>
-                  <h3 className="drawer-section-title">Active Pull Request</h3>
+                  <h3 className="drawer-section-title">Pull request</h3>
                   <div
                     style={{
                       border: '1px solid var(--border-subtle)',
@@ -241,10 +241,10 @@ export function IssueDrawer({
                 </div>
               )}
 
-              {/* Merge Gate Agent Settings */}
+              {/* Merge Gate Settings */}
               {(detail.uat_overrides || detail.existing_pr) && (
                 <div>
-                  <h3 className="drawer-section-title">Merge Gate Agent</h3>
+                  <h3 className="drawer-section-title">Merge gate</h3>
                   <div
                     style={{
                       border: '1px solid var(--border-subtle)',
@@ -285,7 +285,7 @@ export function IssueDrawer({
               {detail.acceptance_criteria.length > 0 && (
                 <div>
                   <h3 className="drawer-section-title">
-                    Acceptance Criteria ({detail.acceptance_criteria.length})
+                    Acceptance criteria ({detail.acceptance_criteria.length})
                   </h3>
                   <ul
                     style={{
@@ -309,7 +309,7 @@ export function IssueDrawer({
               {/* Description */}
               {detail.body && (
                 <div>
-                  <h3 className="drawer-section-title">Issue Body</h3>
+                  <h3 className="drawer-section-title">Description</h3>
                   <pre className="code-block" style={{ maxHeight: 210 }}>
                     {detail.body}
                   </pre>
@@ -320,7 +320,7 @@ export function IssueDrawer({
               {detail.comments.length > 0 && (
                 <div>
                   <h3 className="drawer-section-title">
-                    Status &amp; Comments ({detail.comments.length})
+                    Comments ({detail.comments.length})
                   </h3>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
                     {detail.comments.map((c) => (
@@ -357,7 +357,7 @@ export function IssueDrawer({
               {/* Past Runs */}
               {detail.runs.length > 0 && (
                 <div>
-                  <h3 className="drawer-section-title">Audit Runs ({detail.runs.length})</h3>
+                  <h3 className="drawer-section-title">Past runs ({detail.runs.length})</h3>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
                     {detail.runs.map((r) => (
                       <button
@@ -402,7 +402,7 @@ export function IssueDrawer({
                     checked={forceRework}
                     onChange={(e) => setForceRework(e.target.checked)}
                   />
-                  <span style={{ fontSize: 12.5 }}>Force rework (enter at Plan)</span>
+                  <span style={{ fontSize: 12.5 }}>Force rework (start at Plan)</span>
                 </label>
               )}
               {detail.html_url && (
@@ -425,7 +425,7 @@ export function IssueDrawer({
                   type="button"
                   className="btn btn-emerald"
                   disabled={workerBusy}
-                  title={`Run Merge gate (${
+                  title={`Run merge gate (${
                     detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
                   } / ${
                     detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'
@@ -438,7 +438,7 @@ export function IssueDrawer({
                   }}
                 >
                   <ShieldCheck size={14} />
-                  <span>Run Merge Gate</span>
+                  <span>Run merge gate</span>
                 </button>
               )}
               {demoMode &&
@@ -454,7 +454,7 @@ export function IssueDrawer({
                   }}
                 >
                   <GitMerge size={14} />
-                  <span>Simulate Merge PR</span>
+                  <span>Simulate merge</span>
                 </button>
               )}
               {detail.state === 'open' && (
@@ -469,7 +469,7 @@ export function IssueDrawer({
                   }}
                 >
                   <Play size={14} />
-                  <span>{forceRework ? 'Run Rework' : 'Start Work'}</span>
+                  <span>{forceRework ? 'Run rework' : 'Run issue'}</span>
                 </button>
               )}
             </div>

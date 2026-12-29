@@ -126,7 +126,7 @@ export function TopBar({
             type="button"
             className="repo-switcher-btn"
             onClick={onOpenRepoModal}
-            title="Switch active repository or configure root repos directory"
+            title="Switch repository or configure local folder"
           >
             <GitBranch size={13} />
             <span>{overview.target_repo}</span>
@@ -143,24 +143,24 @@ export function TopBar({
               isAppAuth ? 'is-app' : ghAuth?.mode === 'token' ? 'is-token' : 'is-unconfigured'
             }`}
             onClick={onOpenGitHubModal}
-            title="Configure GitHub App authentication, installation, and webhooks"
+            title="GitHub App authentication and webhooks"
           >
             {isAppAuth ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
             <span>
               {ghAuth?.mode === 'app'
                 ? `App: ${ghAuth.app_slug || ghAuth.app_id || 'connected'}`
                 : ghAuth?.mode === 'demo'
-                  ? 'Demo App'
+                  ? 'Demo app'
                   : ghAuth?.mode === 'token'
-                    ? 'Token Auth'
+                    ? 'Token auth'
                     : 'Connect GitHub App'}
             </span>
           </button>
         )}
 
         {overview?.demo_mode && (
-          <span className="demo-tag" id="demo-mode-badge" title="Simulated sandbox mode">
-            Demo Sandbox
+          <span className="demo-tag" id="demo-mode-badge" title="Simulated demo mode">
+            Demo mode
           </span>
         )}
       </div>
@@ -168,7 +168,7 @@ export function TopBar({
       <div className="topbar-controls">
         <div
           className="repo-pill"
-          title={connected ? 'Live SSE event stream connected' : 'Reconnecting to event stream'}
+          title={connected ? 'Connected to live updates' : 'Reconnecting...'}
         >
           <span
             className={`conn-dot ${
@@ -181,8 +181,8 @@ export function TopBar({
               : isRunning
                 ? `Running #${runtime?.active_run?.issue_number ?? ''}`
                 : daemonRunning
-                  ? 'Daemon Active'
-                  : 'Worker Idle'}
+                  ? 'Daemon running'
+                  : 'Idle'}
           </span>
         </div>
 
@@ -202,15 +202,15 @@ export function TopBar({
               onClick={() => setProfileMenuOpen((prev) => !prev)}
               title={
                 isRunning
-                  ? `Active model profile: ${selectedProfile} (switching locked while run is active)`
-                  : `Active model profile: ${selectedProfile}${
+                  ? `Active profile: ${selectedProfile} (locked while a run is active)`
+                  : `Active profile: ${selectedProfile}${
                       activePrimaryModel ? ` (${activePrimaryModel})` : ''
                     }`
               }
             >
               <span className="profile-switcher-left">
                 <Cpu size={13} />
-                <span className="profile-switcher-prefix">profile:</span>
+                <span className="profile-switcher-prefix">Profile</span>
                 <span className="profile-switcher-name">{selectedProfile}</span>
               </span>
               <span className="profile-switcher-right">
@@ -231,7 +231,7 @@ export function TopBar({
                 aria-label="Model profiles"
               >
                 <div className="profile-menu-header">
-                  <span>Model Profiles</span>
+                  <span>Model profiles</span>
                   <span className="profile-menu-count">{overview.available_profiles.length}</span>
                 </div>
 
@@ -294,10 +294,10 @@ export function TopBar({
           className="btn btn-primary"
           onClick={onRunNext}
           disabled={isRunning || busyAction}
-          title="Run the highest-priority eligible issue (changes-requested preempts ready)"
+          title="Run the next ready issue (rework runs first)"
         >
           <Play size={14} />
-          <span>Run Next</span>
+          <span>Run next</span>
         </button>
 
         <button
@@ -306,10 +306,10 @@ export function TopBar({
           className={`btn ${daemonRunning ? 'btn-danger' : ''}`}
           onClick={onToggleDaemon}
           disabled={busyAction}
-          title={daemonRunning ? 'Stop polling daemon' : 'Start continuous polling daemon'}
+          title={daemonRunning ? 'Stop polling daemon' : 'Start polling daemon'}
         >
           {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
-          <span>{daemonRunning ? 'Stop Daemon' : 'Start Daemon'}</span>
+          <span>{daemonRunning ? 'Stop daemon' : 'Start daemon'}</span>
         </button>
 
         <button
@@ -319,13 +319,13 @@ export function TopBar({
           onClick={onOpenNotifications}
           title={
             unreadNotifications > 0
-              ? `${unreadNotifications} unread human-needed alert(s)`
-              : 'Human-needed alerts & mobile push settings'
+              ? `${unreadNotifications} unread ${unreadNotifications === 1 ? 'alert' : 'alerts'}`
+              : 'Alerts and push settings'
           }
           aria-label={
             unreadNotifications > 0
               ? `Alerts (${unreadNotifications} unread)`
-              : 'Human-needed alerts'
+              : 'Alerts'
           }
         >
           <Bell size={15} />
@@ -342,8 +342,8 @@ export function TopBar({
           className="btn btn-icon"
           onClick={onRefresh}
           disabled={refreshing}
-          title="Refresh GitHub queue"
-          aria-label="Refresh GitHub queue"
+          title="Refresh issues"
+          aria-label="Refresh issues"
         >
           <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
         </button>
@@ -365,7 +365,7 @@ export function TopBar({
             type="button"
             className="btn btn-icon btn-ghost"
             onClick={openAndroidServerSettings}
-            title="Switch SoftwareFactory server or app settings"
+            title="Server and app settings"
             aria-label="Server settings"
           >
             <Server size={15} />

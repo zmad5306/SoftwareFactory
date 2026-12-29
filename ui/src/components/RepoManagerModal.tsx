@@ -107,11 +107,11 @@ export function RepoManagerModal({
       const localCount = updated.repos.filter((r) => r.source === 'local').length
       setNotice(
         updated.repos_dir
-          ? `Scanned ${updated.repos_dir} — found ${localCount} git repo(s).`
-          : 'Cleared root repos directory.',
+          ? `Scanned ${updated.repos_dir} — found ${localCount} git ${localCount === 1 ? 'repository' : 'repositories'}.`
+          : 'Cleared local repositories folder.',
       )
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to update repos directory')
+      setError(err instanceof Error ? err.message : 'Failed to update repositories folder')
     } finally {
       setBusy(false)
     }
@@ -175,11 +175,10 @@ export function RepoManagerModal({
                 fontSize: 17,
               }}
             >
-              Repositories &amp; Root Directory
+              Repositories
             </h2>
             <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Switch the active target repository or configure a local root folder to scan on your
-              AI server. Settings persist in <span className="mono">.factory-state/ui_settings.json</span>.
+              Switch the active repository or scan a local folder for git checkouts.
             </p>
           </div>
           <button
@@ -201,7 +200,7 @@ export function RepoManagerModal({
             className={`inspector-tab ${tab === 'local' ? 'active' : ''}`}
             onClick={() => setTab('local')}
           >
-            Local &amp; Saved ({reposData?.repos.length ?? 0})
+            Local and saved ({reposData?.repos.length ?? 0})
           </button>
           <button
             id="repo-tab-github"
@@ -211,19 +210,19 @@ export function RepoManagerModal({
             className={`inspector-tab ${tab === 'github' ? 'active' : ''}`}
             onClick={() => setTab('github')}
           >
-            Add / Browse GitHub
+            GitHub
           </button>
         </div>
 
         <div className="modal-body">
           {workerBusy && (
             <div className="alert-banner error" style={{ marginBottom: 12 }}>
-              A pipeline run is actively executing. Wait for it to finish before switching repos.
+              Wait for the active run to finish before switching repositories.
             </div>
           )}
           {demoMode && (
             <div className="alert-banner info" style={{ marginBottom: 12 }}>
-              Running in Demo Sandbox mode. Launch with <span className="mono">factory ui --config factory.yml</span> to switch live repositories.
+              Running in demo mode. Launch with <span className="mono">factory ui --config factory.yml</span> to switch repositories.
             </div>
           )}
           {error && <div className="alert-banner error">{error}</div>}
@@ -231,11 +230,11 @@ export function RepoManagerModal({
 
           {tab === 'local' && (
             <>
-              {/* Root Repos Directory Config */}
+              {/* Local Repos Folder Config */}
               <form onSubmit={handleSaveReposDir} className="repos-dir-bar">
                 <div style={{ flex: 1, minWidth: 0 }}>
                   <label className="form-label" htmlFor="repos-dir-input">
-                    Root Repositories Directory (scanned 1–2 levels deep for GitHub checkouts)
+                    Local repositories folder
                   </label>
                   <div style={{ display: 'flex', gap: 8, marginTop: 5 }}>
                     <div className="search-wrap" style={{ flex: 1 }}>
@@ -257,7 +256,7 @@ export function RepoManagerModal({
                       className="btn btn-primary"
                       disabled={demoMode || busy}
                     >
-                      Save &amp; Scan
+                      Save and scan
                     </button>
                   </div>
                 </div>
@@ -271,7 +270,7 @@ export function RepoManagerModal({
                   type="text"
                   className="input"
                   style={{ width: '100%' }}
-                  placeholder="Filter discovered and saved repositories..."
+                  placeholder="Filter repositories..."
                   value={search}
                   onChange={(e) => setSearch(e.target.value)}
                 />
@@ -280,8 +279,8 @@ export function RepoManagerModal({
               <div className="repo-list">
                 {filteredSaved.length === 0 ? (
                   <div className="col-empty">
-                    No matching repositories. Set a Root Repositories Directory above or browse
-                    GitHub in the next tab.
+                    No matching repositories. Set a local folder above or add one from the GitHub
+                    tab.
                   </div>
                 ) : (
                   filteredSaved.map((repo) => (
@@ -380,7 +379,7 @@ export function RepoManagerModal({
               >
                 <div style={{ flex: 1 }}>
                   <label className="form-label" htmlFor="manual-repo-input">
-                    Add Any GitHub Repository (`owner/repo`)
+                    Add a GitHub repository (<code className="mono">owner/repo</code>)
                   </label>
                   <div style={{ display: 'flex', gap: 8, marginTop: 5 }}>
                     <input
@@ -410,7 +409,7 @@ export function RepoManagerModal({
                       disabled={demoMode || workerBusy || busy || !manualRepo.includes('/')}
                     >
                       <Plus size={14} />
-                      <span>Add &amp; Switch</span>
+                      <span>Add and switch</span>
                     </button>
                   </div>
                 </div>
@@ -429,9 +428,9 @@ export function RepoManagerModal({
               >
                 <span style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
                   {ghAuthMode === 'app'
-                    ? 'Showing repositories from your GitHub App installations'
+                    ? 'Repositories from your GitHub App'
                     : ghAuthMode === 'token'
-                      ? 'Showing repositories via personal token fallback'
+                      ? 'Repositories from your personal token'
                       : 'GitHub repositories'}
                 </span>
                 {ghInstallUrl && (
@@ -442,7 +441,7 @@ export function RepoManagerModal({
                     className="btn btn-sm btn-ghost"
                   >
                     <ExternalLink size={12} />
-                    <span>Manage App Repo Access</span>
+                    <span>Manage repository access</span>
                   </a>
                 )}
               </div>
@@ -454,11 +453,7 @@ export function RepoManagerModal({
                   type="text"
                   className="input"
                   style={{ width: '100%' }}
-                  placeholder={
-                    ghAuthMode === 'app'
-                      ? 'Search repositories installed on your GitHub App...'
-                      : 'Search your GitHub repositories...'
-                  }
+                  placeholder="Search GitHub repositories..."
                   value={ghSearch}
                   onChange={(e) => setGhSearch(e.target.value)}
                 />
@@ -468,7 +463,7 @@ export function RepoManagerModal({
                 {loadingGh ? (
                   <div className="col-empty" style={{ display: 'flex', justifyContent: 'center', gap: 8 }}>
                     <Loader2 size={15} className="spin" />
-                    <span>Fetching repositories from GitHub...</span>
+                    <span>Loading GitHub repositories...</span>
                   </div>
                 ) : filteredGh.length === 0 ? (
                   <div className="col-empty">No matching GitHub repositories found.</div>

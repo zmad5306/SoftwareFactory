@@ -313,13 +313,12 @@ export function DependencyGraphView({
   }
 
   return (
-    <section aria-label="Dependency and Blocker DAG">
+    <section aria-label="Dependency graph">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Dependency &amp; Blocker Graph</h1>
+          <h1 className="page-title">Dependency graph</h1>
           <p className="page-subtitle">
-            Trace <span className="mono">depends_on</span> chains left-to-right. Click any node to
-            highlight its upstream blockers and downstream issues it unblocks. Drag to pan, scroll to zoom.
+            Select an issue to highlight its blockers and dependents. Drag to pan, scroll to zoom.
           </p>
         </div>
       </div>
@@ -330,11 +329,11 @@ export function DependencyGraphView({
             <div className="dag-legend">
               <span className="legend-item">
                 <span className="legend-line satisfied" />
-                <span>Satisfied (closed)</span>
+                <span>Closed</span>
               </span>
               <span className="legend-item">
                 <span className="legend-line unmet" />
-                <span>Unmet blocker</span>
+                <span>Open blocker</span>
               </span>
               <button
                 id="btn-dag-only-blockers"
@@ -343,7 +342,7 @@ export function DependencyGraphView({
                 onClick={() => setOnlyBlockers((v) => !v)}
               >
                 <AlertOctagon size={13} />
-                <span>Highlight Unmet Blockers</span>
+                <span>Highlight blockers</span>
               </button>
               <button
                 id="btn-dag-connected-only"
@@ -351,17 +350,17 @@ export function DependencyGraphView({
                 className={`toggle-chip ${connectedOnly ? 'active' : ''}`}
                 onClick={() => setConnectedOnly((v) => !v)}
               >
-                <span>{connectedOnly ? 'Connected Only' : 'All Issues'}</span>
+                <span>{connectedOnly ? 'Connected only' : 'All issues'}</span>
               </button>
               {phaseLabels.length > 0 && (
                 <select
                   id="dag-phase-filter"
                   className="select"
-                  aria-label="Filter DAG by phase"
+                  aria-label="Filter dependencies by phase"
                   value={phaseFilter}
                   onChange={(e) => setPhaseFilter(e.target.value)}
                 >
-                  <option value="ALL">All Phases</option>
+                  <option value="ALL">All phases</option>
                   {phaseLabels.map((ph) => (
                     <option key={ph} value={ph}>
                       {ph}
@@ -638,11 +637,11 @@ export function DependencyGraphView({
 
               <div>
                 <div className="drawer-section-title">
-                  Upstream Prerequisites ({selectedIssue.depends_on.length})
+                  Depends on ({selectedIssue.depends_on.length})
                 </div>
                 {selectedIssue.depends_on.length === 0 ? (
                   <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                    No declared upstream dependencies.
+                    No dependencies.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -673,11 +672,11 @@ export function DependencyGraphView({
 
               <div>
                 <div className="drawer-section-title">
-                  Downstream Impact ({selectedIssue.dependents.length})
+                  Unblocks ({selectedIssue.dependents.length})
                 </div>
                 {selectedIssue.dependents.length === 0 ? (
                   <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>
-                    Leaf issue — no other open issues depend on it.
+                    No other open issues depend on this one.
                   </div>
                 ) : (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -721,7 +720,7 @@ export function DependencyGraphView({
                   className="btn"
                   onClick={() => onSelectIssue(selectedIssue.number)}
                 >
-                  Inspect Full Issue &amp; AC
+                  Open issue details
                 </button>
 
                 {demoMode && selectedIssue.bucket === 'ready_for_merge' && (
@@ -731,7 +730,7 @@ export function DependencyGraphView({
                     onClick={() => onDemoMergePr(selectedIssue.number)}
                   >
                     <GitMerge size={14} />
-                    <span>Simulate Merge PR (Unblock Downstream)</span>
+                    <span>Simulate merge</span>
                   </button>
                 )}
 
@@ -752,8 +751,8 @@ export function DependencyGraphView({
                       <Play size={14} />
                       <span>
                         {selectedIssue.bucket === 'changes_requested'
-                          ? 'Run Rework Now'
-                          : 'Start Work on Issue'}
+                          ? 'Run rework'
+                          : 'Run issue'}
                       </span>
                     </button>
                   )}
@@ -761,7 +760,7 @@ export function DependencyGraphView({
             </>
           ) : (
             <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
-              Select a node on the dependency graph to inspect its blocker chain.
+              Select an issue to inspect its dependencies.
             </div>
           )}
         </aside>
