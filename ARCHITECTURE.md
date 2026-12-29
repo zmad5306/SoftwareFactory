@@ -5,16 +5,18 @@
 
 ---
 
-## 1. Vision & Two-Tier Model Strategy
+## 1. Vision & Hybrid Local + Frontier Model Strategy
 
-SoftwareFactory separates **high-level reasoning & acceptance** from **autonomous implementation & verification**:
+SoftwareFactory separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 
-1. **Upstream Planner & Out-of-Band Reviewer (Human / Frontier Cloud Model):**
-   - Defines requirements, system architecture (`ARCHITECTURE.md` / ADRs), and structured GitHub Issues with explicit priorities, dependencies, and Acceptance Criteria.
-   - Performs out-of-band UAT on Pull Requests opened by the factory—either merging the PR to promote the issue to **Done**, or posting actionable feedback and applying `status:changes-requested` to trigger autonomous rework.
+1. **Frontier Agent Layer (Human / Antigravity CLI `agy` or Custom CLI):**
+   - **Grooming Studio (`grooming:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
+   - **Automated Rescoper (`rescope:`):** Decomposes oversized issues rejected by **Spec** Scope Check or the **Plan** `plan_max_files` tripwire into atomic DAG-chained child stories *before* Build runs.
+   - **Fallback Unblock (`fallback:`):** When local **Build** stalls or exceeds `trigger_after_build_retries`, performs a single targeted unblock pass inside the live worktree (preserving local WIP), verified deterministically before handing back to the local pipeline.
+   - **Merge Gate (`merge:`):** Performs independent final acceptance review on published Pull Requests—either approving and merging the PR to promote the issue to **Done**, or posting actionable findings and applying `status:changes-requested` to trigger autonomous local rework.
 2. **Execution Factory (Local AI Server):**
    - Connects to a **local AI server** exposing an OpenAI-compatible `/v1/chat/completions` endpoint (such as Ollama, vLLM, or `llama-server`) routed via LiteLLM.
-   - Supports either a single resident model across all roles or per-role model overrides via `factory.yml` with zero pipeline code changes.
+   - Handles ~90% of engineering work (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, supporting either a single resident model across all roles or per-role overrides via `factory.yml`.
 
 ---
 
@@ -44,17 +46,20 @@ GitHub Issues, Labels, and Pull Requests serve as the single source of truth.
 | `status:in-progress` | Actively being worked by the factory pipeline. | Factory |
 | `status:ready-for-merge` | PR is published and internal gates (Test, Review, Accept) passed. Awaiting Merge gate / human review. | Factory |
 | `status:changes-requested` | Merge gate or human review left feedback; preempts new work and re-enters Plan on the existing PR branch. | Merge Gate / Human |
+| `status:needs-rescope` | Spec Scope Check or Plan `plan_max_files` tripwire flagged the issue as oversized; queued for automated Rescoper decomposition. | Factory / Rescoper |
 | `status:blocked` | Out-of-order issue or missing prerequisite detected in Spec or Plan; factory skips it and moves to the next ready issue. | Factory |
-| `status:needs-human` | Factory exhausted its stagnation/rework/cost budget or hit an unrecoverable error; requires human triage. | Factory |
-| `status:done` | PR approved and merged via Merge gate (issue closed). | Merge Gate / Factory |
+| `status:needs-human` | Factory exhausted its stagnation/rework/budget caps (and any configured Fallback Unblock pass) or hit an unrecoverable toolchain error; requires human triage (WIP preserved). | Factory |
+| `status:done` | PR approved and merged via Merge gate (issue closed), or parent closed after atomic rescope split. | Merge Gate / Factory |
 
 ```mermaid
 stateDiagram-v2
     [*] --> Ready: Issue created (status:ready)
     Ready --> InProgress: Scheduler picks issue
+    InProgress --> NeedsRescope: Spec Scope Check or Plan > plan_max_files
+    NeedsRescope --> Done: Rescoper splits into atomic child stories & closes parent
     InProgress --> Blocked: Spec/Plan detects missing prereq
     Blocked --> Ready: Blocker resolved & relabeled
-    InProgress --> NeedsHuman: Stagnation, rework, or budget cap exceeded
+    InProgress --> NeedsHuman: Stagnation, budget cap, or failed Fallback Unblock (WIP checkpointed)
     InProgress --> ReadyForMerge: Accept passes & Publish opens/updates PR
     ReadyForMerge --> Done: Merge gate or human approves & merges PR
     ReadyForMerge --> ChangesRequested: Merge gate or human comments + status:changes-requested
@@ -103,9 +108,11 @@ See `ARCHITECTURE.md` §Auth. Depends on #12 (User model) and #15 (Token signing
 
 The scheduler runs deterministically before invoking any LLM:
 
-1. **Preemption Order:**
+1. **Preemption Order (`run_next` / Polling Daemon):**
    - **Bucket 1 (Highest):** Open issues labeled `status:changes-requested` (sorted by `priority:P0` → `P3`, then lowest issue number). Finishing open PRs always takes precedence over starting new work.
-   - **Bucket 2:** Open issues labeled `status:ready` whose `depends_on` issues are **all closed/merged** (sorted by `priority:P0` → `P3`, then lowest issue number).
+   - **Bucket 2:** Open issues labeled `status:ready-for-merge` with an open PR (when `merge.enabled` & `merge.run_in_daemon` are true).
+   - **Bucket 3:** Open issues labeled `status:needs-rescope` (when `rescope.enabled` & `rescope.run_in_daemon` are true).
+   - **Bucket 4:** Open issues labeled `status:ready` whose `depends_on` issues are **all closed/merged** (sorted by `priority:P0` → `P3`, then lowest issue number).
    - Issues with open dependencies are silently skipped until their dependencies close.
 2. **Branch Sync & Autonomous Merge Conflict Resolution (No Human Conflict Sorting):**
    - When picking up a `status:changes-requested` issue on an existing PR branch, the factory fetches and runs `git merge origin/main` inside the issue's git worktree (preferring `merge` over `rebase` to preserve PR review comment history and avoid force-pushes).
@@ -124,13 +131,16 @@ flowchart TD
     S -->|"Rework status:changes-requested\n(+ git merge main)"| PLAN["2. Plan"]
 
     SPEC -->|"Missing prereq / unclear"| BLK["Label status:blocked\n& move to next issue"]
+    SPEC -->|"Oversized (Scope Check)"| RESC["Automated Rescoper\n(split into atomic DAG children)"]
     SPEC -->|"Structured AC"| PLAN
 
     PLAN -->|"Out-of-order / missing code prereq"| BLK
+    PLAN -->|"files > rescope.plan_max_files"| RESC
     PLAN -->|"Implementation & Test Plan\n(+ risk_surfaces & conflict plan)"| BUILD["3. Build"]
 
-    BUILD -->|"Branch diff"| TEST["4. Test\n(deterministic checks -> Test verification)"]
-    TEST -->|"Checks/tests failed\n(skip LLM reviewers)"| BUDGET{"Within stagnation &\nbudget limits?"}
+    BUILD -->|"Local checks fail"| BUDGET{"Progressing within\nbudget & retries?"}
+    BUILD -->|"Local checks pass"| TEST["4. Test\n(deterministic checks -> Test verification)"]
+    TEST -->|"Checks/tests failed\n(skip LLM reviewers)"| BUDGET
     TEST -->|"All checks passed + evidence"| REV["5. Review\n(Code + conditional Security & UX/UI)"]
 
     REV -->|"Any reviewer rejects"| BUDGET
@@ -142,7 +152,11 @@ flowchart TD
     PUB -->|"Merge gate enabled"| MERGE["8. Merge\n(CLI agent or human verdict)"]
 
     BUDGET -->|"Yes: route structured feedback"| BUILD
-    BUDGET -->|"No"| HUM["Label status:needs-human\nwith diagnostic report"]
+    BUDGET -->|"Stalled / >= N Build retries\n(fallback.enabled)"| UNBLK["Fallback Unblock\n(1x frontier CLI pass on live WIP\n+ deterministic verify)"]
+    BUDGET -->|"Budget exhausted / fallback off"| HUM["Checkpoint WIP + label\nstatus:needs-human + notify"]
+
+    UNBLK -->|"Deterministic checks pass"| TEST
+    UNBLK -->|"Still failing / error"| HUM
 ```
 
 ### 5.1 Phase Responsibilities & Specialist Review Routing
@@ -162,9 +176,20 @@ All models are configurable per phase in YAML (`factory.yml`), targeting a singl
 | 7 | **`publish`** | Push branch & open/update Pull Request | Git + GitHub API | Verified worktree branch + phase handoff reports | Pushes branch, opens/updates PR with Test/Review/Accept summary, and sets `status:ready-for-merge`. |
 | 8 | **`merge`** | Final external acceptance gate & merge | Isolated worktree + CLI agent / human | Published PR, diff, repo `.agents/skills/factory-merge/SKILL.md` | `approve` → merges PR & sets `status:done`; `request_changes` → comments feedback & sets `status:changes-requested`. |
 
-### 5.2 Rework & Re-entry Rules
-- **Internal Rejections (QA Gate, Specialist Reviewers, Internal UAT):** Route back to **Developer** with structured critique under a **shared cap of 3 rework cycles per run**. Exceeding 3 cycles (or the per-issue cost/token budget) labels the issue `status:needs-human` with a concise diagnostic report.
-- **Out-of-Band Feedback (`status:changes-requested`):** Syncs `origin/main` (capturing any conflicts for autonomous resolution) and re-enters at **Architect** on the existing PR branch so design/plan updates are considered before **Developer → Pre-Review QA Gate → Specialist Reviewers → Internal UAT → PR update → `status:ready-for-uat`**.
+### 5.2 Rework, Rescope & Fallback Unblock Rules
+- **Two-Layer Scope Guard (`Spec` + `Plan`):**
+  - **Spec** checks for bundled subsystems, mixed risk surfaces, or compound Acceptance Criteria and returns `decision="needs_rescope"`.
+  - **Plan** enforces `rescope.plan_max_files` (default `8`; `0` = off) on initial non-rework runs: if the concrete file plan exceeds `plan_max_files`, the graph routes straight to `rescope` before entering **Build**.
+  - When `rescope.enabled: true` and `rescope.run_inline: true`, `node_rescope` immediately invokes the configured Rescoper provider (default `agy` / `gemini-4-neon`), creates atomic DAG-chained child stories, rewires any downstream `depends_on` references, and closes the parent.
+- **Progress-Driven Internal Rework & Stagnation Detection:**
+  - Internal rejections (Build local verification, Test, Review, Accept) route through `rework_router`, which computes diff and failure fingerprints.
+  - As long as the pipeline makes forward progress (advancing to a further stage or producing a new diff with a new failure) within token, USD cost, and wall-clock budgets, rework continues (`guardrails.max_rework_cycles: 0` = unbounded by default).
+  - Repeating stagnant cycles (`guardrails.max_stagnant_cycles`, default `3`) or exceeding `max_rework_cycles` triggers escalation.
+- **Optional Fallback Unblock (`fallback:`):**
+  - Before escalating to `status:needs-human`, if `fallback.enabled: true` and `fallback_attempts < fallback.max_attempts_per_issue` (default `1`), `rework_router` routes to `fallback_unblock` whenever local Build hits `fallback.trigger_after_build_retries` (default `3`) or stagnates (never on budget or missing-toolchain errors).
+  - `node_fallback_unblock` runs the configured frontier CLI (`antigravity`, `command`, or `mock`) directly inside the live worktree with all existing WIP, then runs deterministic `.factory.yml` checks (`_run_deterministic_checks`).
+  - If deterministic checks pass, the pipeline resets stagnation/retry counters and resumes seamlessly at **Test → Review → Accept → Publish → Merge**. If checks still fail (or the provider errors), the run escalates to `status:needs-human` with WIP checkpointed (`wip: checkpoint before escalation`) and protected from orphan worktree GC.
+- **Out-of-Band Feedback (`status:changes-requested`):** Syncs `origin/main` (capturing any conflicts for autonomous resolution) and re-enters at **Plan** on the existing PR branch before **Build → Test → Review → Accept → Publish → Merge**.
 
 ---
 
@@ -172,11 +197,12 @@ All models are configurable per phase in YAML (`factory.yml`), targeting a singl
 
 To maximize speed, quality, and reliability against a local AI server:
 
-- **No LLM Reviews on Failing Builds:** The deterministic pre-review gate rejects broken builds/lint/tests before calling specialist reviewers.
-- **Conditional Specialists:** Only run Security and UX/UI reviewers when the diff or Architect risk flags warrant them—keeping single-node local inference fast.
-- **Stable System Prefixes:** Role system prompts sit statically at the top of each prompt so KV prefix caches hit across multi-turn tool loops.
-- **Small, Forgiving Tool Surface (6–9 tools):** `read_file` (line-ranged), `edit_file`, `write_file`, `search_code` (`rg`), `list_files`, `run_command`, `git_status`, `git_diff`, `git_log`. Clear structured error messages let models self-correct malformed tool arguments.
-- **Single-Model Residency by Default:** `factory.yml` defaults to a single resident model on the local AI server (`profile: local`) so all roles share loaded weights without thrashing VRAM/memory, while supporting per-role model overrides (`profile: local-split`) when desired.
+- **No LLM Reviews on Failing Builds:** The deterministic pre-review **Test** gate rejects broken builds/lint/tests before calling specialist reviewers.
+- **Conditional Specialists:** Only run Security and UX/UI reviewers when the diff or Plan risk flags warrant them—keeping single-node local inference fast.
+- **Stable System Prefixes & Rolling Tool-Output Compaction:** Role system prompts stay static for KV-cache prefix hits during normal turns. When prompt tokens cross `65%` of `num_ctx` (default `42k` for `64k` local models), `llm.py` compacts older bulky `tool` outputs down to 1-line stubs while keeping the latest 8 tool outputs intact so long Build loops never starve on context.
+- **Empty / Truncated Thinking-Turn Recovery & Low-Effort JSON Repair:** If a thinking model exhausts `max_tokens` inside reasoning mid-loop (emitting no tool calls and empty text), `run_bounded_tool_loop` injects up to 3 in-context recovery nudges instead of breaking early; JSON-repair turns automatically drop `reasoning_effort` to `"low"`.
+- **Small, Forgiving Tool Surface + Read-Only Dependency Cache Inspection:** `read_file` (line-ranged), `edit_file`, `write_file`, `search_code` (`rg`), `list_files`, `run_command`, `git_status`, `git_diff`, `git_log`. Read-only tools (`list_files`, `search_code`, `read_file`) may also inspect unpacked local dependency source caches (`$CARGO_HOME/registry/src`, `$CARGO_HOME/git/checkouts`, `$GOMODCACHE`)—with top-level package listing at cache roots—so local models can verify post-cutoff crate/library APIs while write tools remain strictly worktree-only.
+- **Single-Model Residency by Default:** `factory.yml` defaults to a single resident model on the local AI server (`profile: local`) so all roles share loaded weights without thrashing VRAM/memory, while supporting per-role overrides (`profile: local-split`) and opt-in `retry_reasoning_effort` when desired.
 - **Sequential Single-Worker Queue:** Matches single-node local AI server throughput naturally and eliminates cross-PR merge storms on evolving repos.
 
 ---
@@ -220,30 +246,25 @@ timeouts:
   - Internal UAT Acceptance Criteria checklist
 - **Local Audit Store (SQLite + JSON artifacts):** Every run persists LangGraph checkpoints, full per-role transcripts, diffs, tool invocations, token counts (prompt/cached/completion), and estimated USD cost per role and per issue.
 
-### 8.2 Guardrails (Enabled by Default in v1)
-- **Per-Issue Cost & Token Cap:** Hard configurable ceiling (e.g., max tokens and max USD per issue run); breaches halt cleanly and label `status:needs-human`.
-- **Max Tool Steps per Role:** Prevents infinite agent tool loops (e.g., max 25 tool calls for Developer, 15 for QA, 10 for read-only roles).
-- **Command Timeouts:** Configurable per-command wall-clock timeout (default 120s) to kill hung tests or servers.
-- **Worktree-Scoped Shell Safety Checks:** Every command runs with `cwd` locked to the issue's git worktree, rejecting obvious destructive escape patterns (e.g., writing/deleting paths outside the worktree, `rm -rf /`, force-pushing `main`, credential exfiltration). *(Full OS/network isolation upgrades to Docker in v2 via the `WorkspaceRunner` interface.)*
+### 8.2 Guardrails (Enabled by Default)
+- **Per-Issue Uncached Token, Cost & Wall-Clock Caps:** Hard configurable ceilings (`max_tokens_per_issue`, `max_cost_usd_per_issue`, `max_wall_time_seconds`); breaches halt cleanly, checkpoint WIP (`wip: checkpoint before escalation` preserved across orphan cleanup), notify configured human-needed channels, and label `status:needs-human`.
+- **Max Tool Steps per Role & Loop Detection:** Prevents infinite agent tool loops, with automatic duplicate-call detection and blocking.
+- **Command Timeouts & POSIX Process-Group Cleanup (`killpg`):** Every `run_command` executes in its own POSIX session (`start_new_session=True`). On timeout or completion, the entire process group is terminated (`SIGTERM` → `SIGKILL`) so hanging test binaries never leak orphans or hold build locks (such as `target/.cargo-lock`).
+- **Toolchain Preflight & Worktree-Scoped Shell Safety Checks:** Preflights required host compilers/linkers before burning LLM tokens, locks `cwd` and all file writes/shell mutations strictly inside the issue's git worktree, and blocks destructive escape patterns (`rm -rf /`, force-pushing `main`, credential exfiltration, host package/toolchain mutations). *(Full OS/network isolation upgrades to Docker in v2 via the `WorkspaceRunner` interface.)*
 
 ---
 
-## 9. Milestone 1 Deliverables & Roadmap
+## 9. Delivered Capabilities & Roadmap
 
-### Milestone 1 (v1 MVP)
-1. **Architecture & Configuration (`ARCHITECTURE.md`, `factory.example.yml`):** Complete spec and per-role local AI server YAML configuration via LiteLLM.
-2. **Python Package & CLI/Daemon (`software_factory/`):**
-   - GitHub client + hybrid issue metadata parser + deterministic priority/DAG scheduler.
-   - `WorkspaceRunner` interface + `GitWorktreeRunner` implementation with autonomous `git merge origin/main` conflict capture.
-   - 6-role LangGraph state machine with SQLite checkpointing, guardrails, and local audit logging.
-   - CLI (`factory run`, `factory daemon`, `factory status`, `factory audit`, `factory init-labels`).
-3. **Upstream Prompt Kit (`prompts/upstream/`):**
-   - Reusable system/task prompt templates so any upstream frontier model outputs factory-ready GitHub Issues (`priority` labels, `depends_on`, verifiable Acceptance Criteria) and structured out-of-band UAT reviews (`changes-requested` feedback).
-4. **Verification Suite:**
-   - Automated unit & mocked-LLM LangGraph tests covering priority ordering, dependency blocking, PO/Architect out-of-order detection, internal self-review loops, retry-cap escalation, autonomous merge conflict resolution, and `status:changes-requested` rework.
-   - Sandbox test-repo harness script to validate the full end-to-end loop against a disposable target repository.
+### Shipped (v1)
+1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `factory.example.yml`):**
+   - `Spec → Plan → Build → Test → Review → Accept → Publish → Merge` with SQLite checkpoints, local audit logging, and private GitHub App authentication.
+   - Four extensible frontier CLI touchpoints (`agy` default, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
+2. **Harness Resilience & Local-Model Ergonomics:**
+   - Rolling tool-output compaction, empty/truncated thinking-turn recovery, low-effort JSON repair, read-only dependency cache inspection, POSIX `killpg` timeout cleanup, toolchain preflight, and WIP branch preservation on escalation.
+3. **Web Dashboard (`factory ui`), Android App (`android/`) & Human-Needed Notifications:**
+   - Live SSE Monitor, Kanban Board, Dependency DAG, Run History, Grooming Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ### Future (v2+)
 - `DockerWorkspaceRunner` (drop-in container isolation per target repo).
-- Optional local-to-cloud escalation routing when a task exhausts local retries.
-- Optional parallel worktree workers for disjoint modules and multi-repo fleet support.
+- Optional parallel worktree workers for disjoint modules and multi-repo fleet scheduling.
