@@ -7,6 +7,7 @@ import {
   History,
   Play,
   ShieldCheck,
+  Sparkles,
   X,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -31,6 +32,7 @@ interface IssueDrawerProps {
   onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string) => void
+  onGroomIssue?: (issueNumber: number) => void
 }
 
 export function IssueDrawer({
@@ -44,6 +46,7 @@ export function IssueDrawer({
   onRunUat,
   onDemoMergePr,
   onInspectRun,
+  onGroomIssue,
 }: IssueDrawerProps) {
   const [detail, setDetail] = useState<IssueDetail | null>(null)
   const [loading, setLoading] = useState(true)
@@ -419,6 +422,20 @@ export function IssueDrawer({
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+              {detail.state === 'open' && onGroomIssue && (
+                <button
+                  id="drawer-btn-groom-issue"
+                  type="button"
+                  className="btn"
+                  onClick={() => {
+                    onGroomIssue(detail.number)
+                    onClose()
+                  }}
+                >
+                  <Sparkles size={14} />
+                  <span>Groom / Re-Slice</span>
+                </button>
+              )}
               {detail.state === 'open' && detail.existing_pr && (
                 <button
                   id="drawer-btn-run-uat"

@@ -506,6 +506,235 @@ def create_app(
         return runtime.send_test_notification(issue_number=req.issue_number)
 
     # ------------------------------------------------------------------
+    # Grooming Studio (Frontier Prep Workflow)
+    # ------------------------------------------------------------------
+
+    @app.get("/api/grooming/context")
+    def api_grooming_context() -> dict[str, Any]:
+        return runtime.get_grooming_context()
+
+    @app.get("/api/grooming/sessions")
+    def api_list_grooming_sessions(
+        limit: int = Query(default=50, ge=1, le=200),
+    ) -> dict[str, Any]:
+        return runtime.list_grooming_sessions(limit=limit)
+
+    @app.post("/api/grooming/sessions")
+    async def api_create_grooming_session(request: Request) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        try:
+            return runtime.create_grooming_session(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.get("/api/grooming/sessions/{session_id}")
+    def api_get_grooming_session(session_id: str) -> dict[str, Any]:
+        try:
+            return runtime.get_grooming_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.patch("/api/grooming/sessions/{session_id}")
+    async def api_update_grooming_session(session_id: str, request: Request) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        try:
+            return runtime.update_grooming_session(session_id, raw)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.delete("/api/grooming/sessions/{session_id}")
+    def api_delete_grooming_session(session_id: str) -> dict[str, Any]:
+        try:
+            return runtime.delete_grooming_session(session_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/ground")
+    def api_grooming_ground(
+        session_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return runtime.run_grooming_ground(session_id, async_run=async_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/clarify")
+    def api_grooming_clarify(
+        session_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return runtime.run_grooming_clarify(session_id, async_run=async_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/decisions")
+    async def api_grooming_decisions(session_id: str, request: Request) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        try:
+            return runtime.submit_grooming_decisions(
+                session_id,
+                selections=dict(raw.get("selections") or {}),
+                custom_answers=dict(raw.get("custom_answers") or {}),
+                adr_mode_selected=raw.get("adr_mode_selected"),
+                adr_markdown=raw.get("adr_markdown"),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/slice")
+    def api_grooming_slice(
+        session_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return runtime.run_grooming_slice(session_id, async_run=async_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/stories/{story_key}/refine")
+    async def api_grooming_refine_story(
+        session_id: str,
+        story_key: str,
+        request: Request,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        try:
+            return runtime.refine_grooming_story(
+                session_id,
+                story_key,
+                action=str(raw.get("action") or "custom"),
+                instruction=str(raw.get("instruction") or ""),
+                async_run=async_run,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/dor-audit")
+    def api_grooming_dor_audit(
+        session_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return runtime.run_grooming_dor_audit(session_id, async_run=async_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/auto-fix")
+    def api_grooming_auto_fix(
+        session_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return runtime.run_grooming_auto_fix(session_id, async_run=async_run)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/publish")
+    async def api_grooming_publish(session_id: str, request: Request) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        body_bytes = await request.body()
+        if body_bytes.strip():
+            parsed = json.loads(body_bytes)
+            if isinstance(parsed, dict):
+                raw = parsed
+        try:
+            return runtime.publish_grooming_session(
+                session_id,
+                queue_label=raw.get("queue_label"),
+                adr_mode=raw.get("adr_mode"),
+                dry_run=bool(raw.get("dry_run", False)),
+                allow_dor_override=bool(raw.get("allow_dor_override", False)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/sessions/{session_id}/cancel")
+    def api_grooming_cancel(session_id: str) -> dict[str, Any]:
+        return runtime.cancel_grooming_session(session_id)
+
+    @app.get("/api/grooming/lessons")
+    def api_list_grooming_lessons() -> dict[str, Any]:
+        return runtime.list_grooming_lessons()
+
+    @app.post("/api/grooming/lessons/harvest")
+    def api_harvest_grooming_lessons() -> dict[str, Any]:
+        return runtime.harvest_grooming_lessons()
+
+    @app.post("/api/grooming/lessons/{lesson_id}/promote")
+    async def api_promote_grooming_lesson(lesson_id: str, request: Request) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        body_bytes = await request.body()
+        if body_bytes.strip():
+            parsed = json.loads(body_bytes)
+            if isinstance(parsed, dict):
+                raw = parsed
+        try:
+            return runtime.promote_grooming_lesson(
+                lesson_id,
+                open_pr=bool(raw.get("open_pr", True)),
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/lessons/{lesson_id}/dismiss")
+    def api_dismiss_grooming_lesson(lesson_id: str) -> dict[str, Any]:
+        try:
+            return runtime.dismiss_grooming_lesson(lesson_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/grooming/scaffold-overlay")
+    async def api_scaffold_grooming_overlay(request: Request) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        body_bytes = await request.body()
+        if body_bytes.strip():
+            parsed = json.loads(body_bytes)
+            if isinstance(parsed, dict):
+                raw = parsed
+        return runtime.scaffold_grooming_overlay(open_pr=bool(raw.get("open_pr", False)))
+
+    # ------------------------------------------------------------------
     # Real-Time Server-Sent Events (SSE) Stream
     # ------------------------------------------------------------------
 

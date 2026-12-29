@@ -293,6 +293,26 @@ class RestGitHubClient:
             for pr in raw_prs
         ]
 
+    def list_pr_files(self, pr_number: int) -> list[str]:
+        files: list[str] = []
+        page = 1
+        while True:
+            batch = self._request(
+                "GET",
+                f"/repos/{self.repo}/pulls/{pr_number}/files",
+                params={"per_page": 100, "page": page},
+            )
+            if not batch:
+                break
+            for item in batch:
+                fname = str(item.get("filename") or "").strip()
+                if fname:
+                    files.append(fname)
+            if len(batch) < 100:
+                break
+            page += 1
+        return files
+
     def find_open_pr_for_issue(self, issue_number: int) -> PullRequestInfo | None:
         for pr in self.list_open_prs():
             if _pr_matches_issue(pr, issue_number):
@@ -349,10 +369,13 @@ class RestGitHubClient:
         title: str,
         body: str = "",
         labels: list[str] | None = None,
+        milestone: int | None = None,
     ) -> GitHubIssue:
         payload: dict[str, Any] = {"title": title, "body": body}
         if labels:
             payload["labels"] = list(labels)
+        if milestone is not None:
+            payload["milestone"] = milestone
         created = self._request(
             "POST",
             f"/repos/{self.repo}/issues",
@@ -369,6 +392,7 @@ class RestGitHubClient:
                 if isinstance(lbl, dict) and lbl.get("name")
             ],
             html_url=created.get("html_url") or "",
+            database_id=int(created["id"]) if created.get("id") is not None else None,
         )
 
     def update_issue(
@@ -496,6 +520,9 @@ class RestGitHubClient:
         return merged
 
     def ensure_factory_labels(self) -> list[str]:
+        return self.ensure_labels(FACTORY_LABEL_SPECS)
+
+    def ensure_labels(self, specs: dict[str, tuple[str, str]]) -> list[str]:
         existing_raw = self._request(
             "GET",
             f"/repos/{self.repo}/labels",
@@ -503,16 +530,116 @@ class RestGitHubClient:
         )
         existing_names = {item["name"].lower() for item in existing_raw}
         created: list[str] = []
-        for name, (color, description) in FACTORY_LABEL_SPECS.items():
+        for name, (color, description) in specs.items():
             if name.lower() in existing_names:
                 continue
+            try:
+                self._request(
+                    "POST",
+                    f"/repos/{self.repo}/labels",
+                    json={"name": name, "color": color, "description": description},
+                )
+                created.append(name)
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code != 422:
+                    raise
+        return created
+
+    def ensure_milestone(self, title: str, description: str = "") -> int:
+        cleaned = title.strip()
+        if not cleaned:
+            raise ValueError("Milestone title cannot be empty.")
+        existing = self._request(
+            "GET",
+            f"/repos/{self.repo}/milestones",
+            params={"state": "all", "per_page": 100},
+        )
+        for item in existing:
+            if str(item.get("title") or "").strip().lower() == cleaned.lower():
+                return int(item["number"])
+        created = self._request(
+            "POST",
+            f"/repos/{self.repo}/milestones",
+            json={"title": cleaned, "description": description},
+        )
+        return int(created["number"])
+
+    def link_sub_issue(self, parent_issue_number: int, child_issue_id: int) -> bool:
+        """Link a child issue to a parent Epic via GitHub's native Sub-issues REST API."""
+        try:
             self._request(
                 "POST",
-                f"/repos/{self.repo}/labels",
-                json={"name": name, "color": color, "description": description},
+                f"/repos/{self.repo}/issues/{parent_issue_number}/sub_issues",
+                json={"sub_issue_id": int(child_issue_id)},
             )
-            created.append(name)
-        return created
+            return True
+        except httpx.HTTPStatusError as exc:
+            # Graceful fallback on older GitHub Enterprise or duplicate link (404/422/410)
+            if exc.response.status_code in {404, 410, 422}:
+                return False
+            raise
+
+    def create_file_pr(
+        self,
+        *,
+        branch_name: str,
+        base_branch: str,
+        file_path: str,
+        content: str,
+        commit_message: str,
+        pr_title: str,
+        pr_body: str,
+    ) -> PullRequestInfo:
+        """Create a branch off base_branch, commit a single file via Contents API, and open a PR."""
+        import base64
+
+        ref_data = self._request("GET", f"/repos/{self.repo}/git/ref/heads/{base_branch}")
+        base_sha = str((ref_data.get("object") or {}).get("sha") or "")
+        if not base_sha:
+            raise RuntimeError(f"Unable to resolve SHA for base branch '{base_branch}'.")
+
+        try:
+            self._request(
+                "POST",
+                f"/repos/{self.repo}/git/refs",
+                json={"ref": f"refs/heads/{branch_name}", "sha": base_sha},
+            )
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 422:
+                raise
+
+        existing_sha: str | None = None
+        try:
+            existing_file = self._request(
+                "GET",
+                f"/repos/{self.repo}/contents/{file_path.lstrip('/')}",
+                params={"ref": branch_name},
+            )
+            if isinstance(existing_file, dict) and existing_file.get("sha"):
+                existing_sha = str(existing_file["sha"])
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code != 404:
+                raise
+
+        put_payload: dict[str, Any] = {
+            "message": commit_message,
+            "content": base64.b64encode(content.encode("utf-8")).decode("ascii"),
+            "branch": branch_name,
+        }
+        if existing_sha:
+            put_payload["sha"] = existing_sha
+
+        self._request(
+            "PUT",
+            f"/repos/{self.repo}/contents/{file_path.lstrip('/')}",
+            json=put_payload,
+        )
+        return self.open_or_update_pr(
+            head_branch=branch_name,
+            base_branch=base_branch,
+            title=pr_title,
+            body=pr_body,
+        )
 
 
 class InMemoryGitHubControlPlane:
@@ -522,9 +649,13 @@ class InMemoryGitHubControlPlane:
         self.repo = repo
         self._issues: dict[int, GitHubIssue] = {}
         self._prs: dict[int, PullRequestInfo] = {}
+        self._pr_files: dict[int, list[str]] = {}
+        self._milestones: dict[str, int] = {}
+        self._sub_issues: dict[int, list[int]] = {}
         self._next_issue_number = 1
         self._next_pr_number = 100
         self._next_comment_id = 1
+        self._next_milestone_number = 1
         self.labels: dict[str, tuple[str, str]] = {}
 
     def create_issue(
@@ -534,7 +665,9 @@ class InMemoryGitHubControlPlane:
         labels: list[str] | None = None,
         state: str = "open",
         number: int | None = None,
+        milestone: int | None = None,
     ) -> GitHubIssue:
+        del milestone
         issue_num = number if number is not None else self._next_issue_number
         self._next_issue_number = max(self._next_issue_number, issue_num + 1)
         issue = GitHubIssue(
@@ -544,6 +677,7 @@ class InMemoryGitHubControlPlane:
             state="closed" if state == "closed" else "open",
             labels=list(labels or []),
             html_url=f"https://github.com/{self.repo}/issues/{issue_num}",
+            database_id=100_000 + issue_num,
         )
         self._issues[issue_num] = issue
         return issue.model_copy(deep=True)
@@ -691,9 +825,55 @@ class InMemoryGitHubControlPlane:
         return True
 
     def ensure_factory_labels(self) -> list[str]:
+        return self.ensure_labels(FACTORY_LABEL_SPECS)
+
+    def ensure_labels(self, specs: dict[str, tuple[str, str]]) -> list[str]:
         created: list[str] = []
-        for name, spec in FACTORY_LABEL_SPECS.items():
-            if name not in self.labels:
+        existing = {k.lower() for k in self.labels}
+        for name, spec in specs.items():
+            if name.lower() not in existing:
                 self.labels[name] = spec
+                existing.add(name.lower())
                 created.append(name)
         return created
+
+    def list_pr_files(self, pr_number: int) -> list[str]:
+        return list(self._pr_files.get(pr_number, []))
+
+    def set_pr_files(self, pr_number: int, files: list[str]) -> None:
+        self._pr_files[pr_number] = list(files)
+
+    def ensure_milestone(self, title: str, description: str = "") -> int:
+        del description
+        key = title.strip().lower()
+        if key not in self._milestones:
+            self._milestones[key] = self._next_milestone_number
+            self._next_milestone_number += 1
+        return self._milestones[key]
+
+    def link_sub_issue(self, parent_issue_number: int, child_issue_id: int) -> bool:
+        bucket = self._sub_issues.setdefault(parent_issue_number, [])
+        if child_issue_id not in bucket:
+            bucket.append(child_issue_id)
+        return True
+
+    def create_file_pr(
+        self,
+        *,
+        branch_name: str,
+        base_branch: str,
+        file_path: str,
+        content: str,
+        commit_message: str,
+        pr_title: str,
+        pr_body: str,
+    ) -> PullRequestInfo:
+        del content, commit_message
+        pr = self.open_or_update_pr(
+            head_branch=branch_name,
+            base_branch=base_branch,
+            title=pr_title,
+            body=pr_body,
+        )
+        self._pr_files[pr.number] = [file_path]
+        return pr

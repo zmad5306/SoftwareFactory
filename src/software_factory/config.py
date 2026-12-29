@@ -182,6 +182,46 @@ class ExternalUATConfig(BaseModel):
         return {**defaults, **configured}
 
 
+def _default_grooming_providers() -> dict[str, dict[str, Any]]:
+    return {
+        "antigravity": {
+            "binary": "agy",
+            "mode": "auto",
+            "stream_json": True,
+            "resume_sessions": True,
+            "dangerously_skip_permissions": False,
+            "sandbox": False,
+            "extra_args": [],
+        }
+    }
+
+
+class GroomingConfig(BaseModel):
+    """Configuration for the frontier-model Grooming Studio workflow."""
+
+    enabled: bool = True
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    auditor_model: str | None = None
+    auditor_effort: str | None = None
+    skill: str | None = None
+    timeout_seconds: int = 600
+    default_queue_label: Literal["status:ready", "status:backlog"] = "status:ready"
+    adr_default_mode: Literal["adr_pr_first", "inline_with_stories"] = "adr_pr_first"
+    link_github_sub_issues: bool = True
+    max_stories_per_epic: int = 12
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_grooming_providers)
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in defaults if applicable."""
+        key = provider_name.strip().lower()
+        defaults = _default_grooming_providers().get(key, {})
+        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
+        return {**defaults, **configured}
+
+
+
 def _default_profiles() -> dict[str, ModelProfile]:
     return {
         "local": ModelProfile(
@@ -351,6 +391,7 @@ class FactoryConfig(BaseModel):
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
+    grooming: GroomingConfig = Field(default_factory=GroomingConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     target_repo_config_override: Path | None = None
@@ -397,6 +438,10 @@ class FactoryConfig(BaseModel):
     @property
     def workspaces_dir(self) -> Path:
         return self.state_dir / "workspaces"
+
+    @property
+    def grooming_worktrees_dir(self) -> Path:
+        return self.state_dir / "grooming-worktrees"
 
     @property
     def ui_settings_path(self) -> Path:
@@ -474,6 +519,71 @@ class TargetRepoUATConfig(BaseModel):
         return self.skill_path or self.skill
 
 
+class CollisionHotspotConfig(BaseModel):
+    """High-contention file/pattern tracked in the Grooming Studio Collision Radar."""
+
+    path: str
+    kind: Literal[
+        "sequential_migration",
+        "central_router",
+        "schema_contract",
+        "shared_state",
+        "other",
+    ] = "other"
+    pattern: str = ""
+    note: str = ""
+
+
+class ADRTriggersConfig(BaseModel):
+    """Conditions that trigger the Design-Only ADR Gate in Grooming Studio."""
+
+    min_subsystems: int = 3
+    keywords: list[str] = Field(
+        default_factory=lambda: [
+            "crypto",
+            "wire protocol",
+            "schema migration",
+            "trust boundary",
+            "authentication",
+        ]
+    )
+
+
+class LabelTaxonomyConfig(BaseModel):
+    """Repository-specific GitHub label taxonomy applied when publishing groomed Epics & Stories."""
+
+    types: list[str] = Field(default_factory=lambda: ["epic", "story"])
+    areas: list[str] = Field(default_factory=list)
+    platforms: list[str] = Field(default_factory=list)
+    phases: list[str] = Field(default_factory=list)
+
+
+class SanitizationConfig(BaseModel):
+    """Optional clean-room regex checks preventing leaked repo/PR references."""
+
+    enabled: bool = False
+    forbidden_patterns: list[str] = Field(default_factory=list)
+
+
+class TargetRepoGroomingConfig(BaseModel):
+    """Optional `.factory.yml` `grooming:` policy block for repository-specific grooming rules."""
+
+    skill: str | None = None
+    skill_path: str | None = None
+    adr_dir: str = "docs/adr"
+    adr_triggers: ADRTriggersConfig = Field(default_factory=ADRTriggersConfig)
+    layer_order: list[str] = Field(default_factory=list)
+    collision_hotspots: list[CollisionHotspotConfig] = Field(default_factory=list)
+    frozen_boundaries: list[str] = Field(default_factory=list)
+    label_taxonomy: LabelTaxonomyConfig = Field(default_factory=LabelTaxonomyConfig)
+    sanitization: SanitizationConfig = Field(default_factory=SanitizationConfig)
+    standing_invariants: list[str] = Field(default_factory=list)
+
+    @property
+    def configured_skill(self) -> str | None:
+        return self.skill_path or self.skill
+
+
 class TargetRepoConfig(BaseModel):
     """Contract loaded from `.factory.yml` or auto-detected from repository files."""
 
@@ -482,6 +592,7 @@ class TargetRepoConfig(BaseModel):
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
+    grooming: TargetRepoGroomingConfig = Field(default_factory=TargetRepoGroomingConfig)
     source: str = "auto-detected"
 
     @model_validator(mode="before")

@@ -1,0 +1,1674 @@
+"""Grooming Studio orchestration engine: Stages 1-6, surgical story refine, DoR auto-fix, & lessons."""
+
+from __future__ import annotations
+
+import json
+import logging
+import subprocess
+import threading
+import uuid
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+from software_factory.audit import AuditStore
+from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.frontier import (
+    FrontierProviderRegistry,
+    FrontierTurnRequest,
+    FrontierTurnResult,
+    RepoGroomingContext,
+    build_repo_grooming_context,
+    compose_grooming_prompt,
+    default_frontier_registry,
+)
+from software_factory.grooming.deterministic import (
+    merge_dor_reports,
+    probe_open_pr_collisions,
+    probe_sequence_counters,
+    run_deterministic_dor_checks,
+    toposort_draft_stories,
+)
+from software_factory.grooming.models import (
+    ADRAssessment,
+    ADRPolicyMode,
+    ADRProposal,
+    CandidateModule,
+    DecisionCard,
+    DecisionOption,
+    DoRAuditReport,
+    DoRGateResult,
+    DraftEpic,
+    DraftStory,
+    FrozenBoundaryItem,
+    GroomingDraft,
+    GroomingLesson,
+    GroomingMode,
+    GroomingSession,
+    GroomingTurnRecord,
+    GroundingReport,
+    LessonHarvestReport,
+    OpenPRCollision,
+    PublishResult,
+    RefinementPlan,
+    SequenceCounter,
+    StoryDoRReport,
+)
+from software_factory.grooming.publisher import build_publish_plan, publish_grooming_session
+from software_factory.grooming.store import GroomingStore
+from software_factory.models import PullRequestInfo, StatusLabel, TokenUsage
+
+logger = logging.getLogger(__name__)
+
+EventCallback = Callable[[dict[str, Any]], None]
+
+
+def _git_head_sha(repo_path: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "--short", "HEAD"],
+            cwd=str(repo_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if proc.returncode == 0:
+            return proc.stdout.strip()
+    except OSError:
+        pass
+    return ""
+
+
+def _add_usage(base: TokenUsage, delta: TokenUsage) -> TokenUsage:
+    return TokenUsage(
+        prompt_tokens=base.prompt_tokens + delta.prompt_tokens,
+        cached_tokens=base.cached_tokens + delta.cached_tokens,
+        completion_tokens=base.completion_tokens + delta.completion_tokens,
+        estimated_cost_usd=round(base.estimated_cost_usd + delta.estimated_cost_usd, 6),
+    )
+
+
+def _demo_grounding(
+    session: GroomingSession,
+    repo_context: RepoGroomingContext | None,
+    open_prs: list[tuple[PullRequestInfo, list[str]]],
+) -> GroundingReport:
+    """Rich deterministic Stage 2 grounding fixture for demo/mock mode."""
+    stack = repo_context.target_config.stack if repo_context else "python"
+    is_rust = stack == "rust" or "veil" in session.repo_full_name.lower()
+    agent_files = [a.path for a in repo_context.agent_files] if repo_context else ["AGENTS.md"]
+    overlay = repo_context.overlay_skill.path if (repo_context and repo_context.overlay_skill) else None
+    verify_cmds = (
+        dict(repo_context.target_config.commands.ordered_verification_steps())
+        if repo_context
+        else {"lint": "ruff check .", "test": "pytest -q"}
+    )
+
+    if is_rust:
+        return GroundingReport(
+            base_sha=session.base_sha or "a8f4c21",
+            detected_stack="rust",
+            discovered_agent_files=agent_files or ["AGENTS.md"],
+            overlay_skill=overlay,
+            factory_yml_found=True,
+            candidate_modules=[
+                CandidateModule(path="crates/veil-crypto/src/lib.rs", role="Core cryptographic envelope & transcript types", pattern_notes="ZeroizeOnDrop + redacted Debug"),
+                CandidateModule(path="crates/veil-server/src/http.rs", role="Central HTTP router & epoch endpoints", pattern_notes="Axum Router with AppState"),
+                CandidateModule(path="crates/veil-client/src/upload.rs", role="Client upload & staged blob recovery", pattern_notes="0600 O_NOFOLLOW staging"),
+                CandidateModule(path="crates/veil-desktop/src/ipc.rs", role="Desktop Tauri IPC boundary", pattern_notes="Narrow command handlers"),
+            ],
+            sequence_counters=[
+                SequenceCounter(name="sql_migrations", current_max="0014", next_available="0015", location="crates/veil-server/migrations/"),
+            ],
+            open_pr_collisions=[
+                OpenPRCollision(
+                    pr_number=142,
+                    issue_number=138,
+                    pr_title="[Factory #138] Add audit log index migration 0014",
+                    severity="direct",
+                    overlapping_paths=["crates/veil-server/migrations/0014_audit_idx.sql"],
+                    recommendation="Touches EMBEDDED_MIGRATIONS (0014). Reserve migration 0015 and sequence Server story after #138.",
+                    pinned_dependency=True,
+                ),
+                OpenPRCollision(
+                    pr_number=145,
+                    issue_number=140,
+                    pr_title="[Factory #140] Add workspace export health route",
+                    severity="soft",
+                    overlapping_paths=["crates/veil-server/src/http.rs", "crates/veil-server/openapi.json"],
+                    recommendation="Shared router & OpenAPI route count; note rebase point in Server story.",
+                    pinned_dependency=False,
+                ),
+            ],
+            frozen_boundaries=[
+                FrozenBoundaryItem(path="scripts/audit-unsafe.sh", source=".factory.yml", reason="Fail-closed unsafe audit gate"),
+                FrozenBoundaryItem(path="deny.toml", source=".factory.yml", reason="Dependency & advisory policy"),
+                FrozenBoundaryItem(path="crates/veil-sandbox/**", source=".factory.yml", reason="Unrelated isolation crate"),
+            ],
+            verification_commands=verify_cmds or {
+                "lint": "cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings && bash scripts/audit-unsafe.sh",
+                "test": "cargo test --workspace",
+            },
+            adr_assessment=ADRAssessment(
+                recommended=True,
+                reasons=["Spans 4 crates", "Touches cryptographic trust boundary & sequential migration 0015"],
+                suggested_adr_path="docs/adr/ADR-0019-scoped-initiative.md",
+            ),
+            summary="Grounded against Rust workspace; detected migration 0014 in PR #142, 3 frozen boundaries, and cross-crate ADR trigger.",
+        )
+
+    collisions: list[OpenPRCollision] = []
+    for pr, files in open_prs[:3]:
+        collisions.append(
+            OpenPRCollision(
+                pr_number=pr.number,
+                issue_number=3 if pr.number == 101 else None,
+                pr_title=pr.title,
+                severity="soft" if pr.number == 101 else "clear",
+                overlapping_paths=files or ["src/auth/middleware.py"],
+                recommendation="Touches shared auth middleware; coordinate rebase if modifying request auth context."
+                if pr.number == 101
+                else "Disjoint modules — safe to execute in parallel.",
+                pinned_dependency=False,
+            )
+        )
+    if not collisions:
+        collisions.append(
+            OpenPRCollision(
+                pr_number=101,
+                issue_number=3,
+                pr_title="[Factory #3] Add JWT bearer authentication middleware",
+                severity="soft",
+                overlapping_paths=["src/auth/middleware.py"],
+                recommendation="Shared middleware layer; note rebase checkpoint in API story.",
+                pinned_dependency=False,
+            )
+        )
+
+    return GroundingReport(
+        base_sha=session.base_sha or "4d91e0b",
+        detected_stack=stack,
+        discovered_agent_files=agent_files,
+        overlay_skill=overlay,
+        factory_yml_found=bool(repo_context and repo_context.target_config.source.startswith(".factory")),
+        candidate_modules=[
+            CandidateModule(path="src/gateway/models.py", role="Core Pydantic domain contracts", pattern_notes="Frozen dataclasses & Pydantic v2"),
+            CandidateModule(path="src/gateway/routes.py", role="FastAPI HTTP router", pattern_notes="Dependency-injected handlers"),
+            CandidateModule(path="tests/test_gateway.py", role="Pytest integration suite", pattern_notes="TestClient fixtures"),
+        ],
+        sequence_counters=[
+            SequenceCounter(name="migrations", current_max="0012", next_available="0013", location="migrations/"),
+        ],
+        open_pr_collisions=collisions,
+        frozen_boundaries=[
+            FrozenBoundaryItem(path=".github/workflows/**", source=".factory.yml", reason="CI/CD pipelines"),
+            FrozenBoundaryItem(path="src/auth/**", source=".factory.yml", reason="Authentication trust boundary"),
+        ],
+        verification_commands=verify_cmds or {"lint": "ruff check .", "typecheck": "mypy src", "test": "pytest -q"},
+        adr_assessment=ADRAssessment(
+            recommended=session.adr_policy == "adr_pr_first" or "architecture" in session.raw_input.lower() or "protocol" in session.raw_input.lower(),
+            reasons=["Multi-layer API + persistence contract"],
+            suggested_adr_path="docs/adr/ADR-0010-design.md",
+        ),
+        summary=f"Grounded `{session.title}` on `{session.repo_full_name}` ({stack}); scanned {len(collisions)} open PR(s) and verified frozen boundaries.",
+    )
+
+
+def _demo_refinement(session: GroomingSession) -> RefinementPlan:
+    adr_req = bool(
+        session.adr_policy == "adr_pr_first"
+        or (session.adr_policy == "auto" and session.grounding and session.grounding.adr_assessment.recommended)
+    )
+    adr_path = (
+        session.grounding.adr_assessment.suggested_adr_path
+        if (session.grounding and session.grounding.adr_assessment.suggested_adr_path)
+        else "docs/adr/ADR-0019-design.md"
+    )
+    return RefinementPlan(
+        needs_human_input=True,
+        decision_cards=[
+            DecisionCard(
+                id="conflict-semantics",
+                title="Conflict & Transient Failure Semantics",
+                category="API & Fail-Closed Contract",
+                question="When a concurrent conflict or stale state version occurs during write/commit, how should the server and client respond?",
+                why_it_matters="Pins exact HTTP status code, machine-readable error code, and whether staged work is preserved on transient errors.",
+                selected_option_id="fail-closed-409",
+                options=[
+                    DecisionOption(
+                        id="fail-closed-409",
+                        label="Return HTTP 409 CONFLICT_STALE_STATE; preserve staged state on 408/429/5xx, roll back only on definitive 4xx",
+                        pros=["Fail-closed before mutation", "Zero data loss on transient retries", "Deterministic client recovery"],
+                        cons=["Requires bounded retry cap (max 2) and TTL cleanup"],
+                        recommended=True,
+                    ),
+                    DecisionOption(
+                        id="purge-immediately",
+                        label="Return HTTP 409 and immediately discard staged state",
+                        pros=["Simpler server cleanup"],
+                        cons=["Forces full caller retry from scratch on concurrent races"],
+                        recommended=False,
+                    ),
+                ],
+            ),
+            DecisionCard(
+                id="concurrency-locking",
+                title="Concurrency & Lock Ordering Strategy",
+                category="Concurrency & State",
+                question="How should concurrent state transitions guarantee deterministic winners with zero deadlocks?",
+                why_it_matters="Prevents TOCTOU races and database deadlocks under parallel factory or user requests.",
+                selected_option_id="deterministic-cas",
+                options=[
+                    DecisionOption(
+                        id="deterministic-cas",
+                        label="Explicit parent-before-child lock order + version CAS guard; zero external I/O inside transactions",
+                        pros=["Deadlock-free total order", "Short transaction hold time"],
+                        cons=["Requires explicit transaction helper"],
+                        recommended=True,
+                    ),
+                    DecisionOption(
+                        id="optimistic-retry",
+                        label="Serializable isolation with unbounded retry loop",
+                        pros=["Less boilerplate"],
+                        cons=["Risk of retry storms under contention"],
+                        recommended=False,
+                    ),
+                ],
+            ),
+        ],
+        inline_technical_decisions=[
+            "Every write path fails closed on malformed, oversized, or stale-version inputs before mutating state.",
+            "No secrets or raw tokens appear in logs, error responses, or Debug representations.",
+        ],
+        adr_proposal=ADRProposal(
+            required=adr_req,
+            path=adr_path,
+            title=f"ADR: {session.title}",
+            markdown=(
+                f"# ADR: {session.title}\n\n"
+                "## Status\nProposed (Design-Only ADR)\n\n"
+                "## Locked Contracts\n"
+                "- **Conflict Response:** `HTTP 409` with `{ \"code\": \"CONFLICT_STALE_STATE\", \"current_version\": <int> }`.\n"
+                "- **Retry & Rollback:** Preserve staged payload on `408`/`429`/`5xx`; roll back deterministically on definitive `4xx`.\n"
+                "- **Lock Order:** Lock parent resource row before child state rows; zero network I/O inside DB transactions.\n"
+                "- **Migration Reservation:** Reserve next contiguous sequence slot before implementation stories execute.\n"
+            )
+            if adr_req
+            else "",
+        ),
+    )
+
+
+def _demo_draft(session: GroomingSession) -> GroomingDraft:
+    g = session.grounding
+    is_rust = bool(g and g.detected_stack == "rust")
+    frozen = [f.path for f in g.frozen_boundaries] if g and g.frozen_boundaries else [".github/workflows/**"]
+    verify_cmds = list(g.verification_commands.values()) if (g and g.verification_commands) else ["ruff check .", "pytest -q"]
+    pinned_ext = [
+        c.issue_number
+        for c in (g.open_pr_collisions if g else [])
+        if c.pinned_dependency and c.issue_number is not None
+    ]
+    base_title = session.title.strip() or "New Initiative"
+    seq_next = g.sequence_counters[0].next_available if (g and g.sequence_counters) else "0015"
+    adr_ref = (
+        session.refinement.adr_proposal.path
+        if (session.refinement and session.refinement.adr_proposal.required)
+        else ""
+    )
+
+    if is_rust:
+        stories = [
+            DraftStory(
+                key="S1",
+                title=f"[Story] Core Contracts & Zeroizing Envelope Types for {base_title}",
+                layer="Core / Crypto",
+                wave=1,
+                parallel_lane="Foundation",
+                depends_on_keys=[],
+                reserved_sequence="Contract v2",
+                priority="P0",
+                labels=["story", "phase-2", "area:crypto"],
+                merge_effort="xhigh",
+                estimated_scope="~220 LOC · 3 files",
+                problem_goal=f"Define canonical binary transcript and zeroizing envelope types for {base_title} so server and client share one tamper-evident contract.",
+                target_modules=["crates/veil-crypto/src/lib.rs", "crates/veil-crypto/src/envelope.rs"],
+                contract_spec="Canonical little-endian transcript with magic header, u16 version, u64 epoch, and digest; ZeroizeOnDrop + redacted Debug.",
+                invariants=["Zero .await while unwrapped keys are live", "Redacted Debug prints '[REDACTED]'", "Fail closed before decryption on version/epoch mismatch"],
+                non_goals=["HTTP endpoints or migrations (S2)", "Client retry loop (S3)"],
+                frozen_boundaries=frozen,
+                adversarial_edge_cases=[
+                    "Replay / downgrade attempt (epoch N-1 against expected N) -> fails closed with CryptoError::EpochDowngrade before decryption",
+                    "Tampered header byte in canonical transcript -> AEAD verification fails deterministically",
+                    "0-length or >64KB malformed payload -> rejected with CryptoError::MalformedEnvelope without panic",
+                ],
+                acceptance_criteria=[
+                    "Canonical transcript encode/decode roundtrips cleanly in crates/veil-crypto unit tests",
+                    "Dedicated negative unit tests verify downgrade, tamper, boundary size, and redacted Debug invariants",
+                    f"Zero diffs to frozen boundaries; {' && '.join(verify_cmds)} pass with 0 warnings",
+                ],
+                verification_commands=verify_cmds,
+            ),
+            DraftStory(
+                key="S2",
+                title=f"[Story] Server Migration {seq_next}, Atomic State Endpoint & 409 Conflict Contract",
+                layer="Server / DB",
+                wave=2,
+                parallel_lane="Lane A (Backend)",
+                depends_on_keys=["S1"],
+                depends_on_issues=pinned_ext,
+                reserved_sequence=f"mig {seq_next}",
+                priority="P1",
+                labels=["story", "phase-2", "area:server"],
+                merge_effort="high",
+                estimated_scope="~300 LOC · 4 files",
+                problem_goal=f"Add SQL migration {seq_next}, enforce deadlock-free lock ordering, and expose atomic endpoint returning 409 CONFLICT_STALE_STATE on races.",
+                target_modules=[f"crates/veil-server/migrations/{seq_next}_state.sql", "crates/veil-server/src/http.rs", "crates/veil-server/openapi.json"],
+                contract_spec="POST /v1/state/rotate -> 201 {version, updated_at}; stale commit -> 409 {code: 'CONFLICT_STALE_STATE', current_version}.",
+                invariants=["Lock parent row FOR UPDATE before child rows", "Zero network I/O inside DB transactions", "Update OpenAPI route parity test"],
+                non_goals=["Client retry orchestration (S3)", "Desktop settings UI (S4)"],
+                frozen_boundaries=frozen,
+                adversarial_edge_cases=[
+                    "Concurrent dual requests on same workspace -> single CAS winner (201), loser gets deterministic 409, zero deadlocks",
+                    "Stale version write attempt -> returns 409 CONFLICT_STALE_STATE with zero partial mutation",
+                    "Unauthorized non-admin caller -> fails closed with 403 FORBIDDEN",
+                ],
+                acceptance_criteria=[
+                    f"Migration {seq_next} applies cleanly and server integration tests verify 201/409/403 behavior",
+                    "Concurrent race test confirms deterministic CAS winner and zero SQL deadlocks",
+                    f"OpenAPI parity + {' && '.join(verify_cmds)} pass with 0 warnings",
+                ],
+                verification_commands=verify_cmds,
+            ),
+            DraftStory(
+                key="S3",
+                title=f"[Story] Client Recovery Engine & Staged Payload Preservation for {base_title}",
+                layer="Client / CLI",
+                wave=3,
+                parallel_lane="Lane A (Client)",
+                depends_on_keys=["S2"],
+                reserved_sequence="0600 O_NOFOLLOW",
+                priority="P1",
+                labels=["story", "phase-2", "area:client"],
+                merge_effort="high",
+                estimated_scope="~260 LOC · 3 files",
+                problem_goal="Handle 409 CONFLICT_STALE_STATE cleanly with bounded re-wrap retries while preserving 0600 O_NOFOLLOW staged payloads on transient network errors.",
+                target_modules=["crates/veil-client/src/upload.rs", "crates/veil-client/tests/recovery.rs"],
+                contract_spec="Catch 409 CONFLICT_STALE_STATE -> refresh version -> retry max 2 times; preserve staged file on 408/429/5xx; rollback only on definitive 4xx.",
+                invariants=["Staged files created 0600 with O_NOFOLLOW", "Zero .await while unwrapped secret is live", "Bounded retry cap (max 2)"],
+                non_goals=["Server endpoints (S2)", "Desktop UI (S4)"],
+                frozen_boundaries=frozen,
+                adversarial_edge_cases=[
+                    "Mid-operation cancellation / drop -> deterministic resource & secret cleanup",
+                    "Symlinked staging path -> rejected fail-closed via O_NOFOLLOW",
+                ],
+                acceptance_criteria=[
+                    "Client recovers from 409 CONFLICT_STALE_STATE and works well under retries",
+                ],
+                verification_commands=verify_cmds,
+            ),
+        ]
+    else:
+        stories = [
+            DraftStory(
+                key="S1",
+                title=f"[Story] Core Schema, Migration {seq_next} & Persistence Contract for {base_title}",
+                layer="Core / Storage",
+                wave=1,
+                parallel_lane="Foundation",
+                depends_on_keys=[],
+                reserved_sequence=f"mig {seq_next}",
+                priority="P0",
+                labels=["story", "area:storage"],
+                estimated_scope="~210 LOC · 3 files",
+                problem_goal=f"Introduce versioned schema migration {seq_next} and transactional repository helpers for {base_title}.",
+                target_modules=[f"migrations/{seq_next}_init.sql", "src/gateway/models.py", "tests/test_models.py"],
+                contract_spec="Unique idempotency constraint + optimistic version column; atomic parent-before-child lock order.",
+                invariants=["Idempotent inserts ignore duplicate keys deterministically", "Zero network I/O inside DB transactions"],
+                non_goals=["HTTP route handlers (S2)", "Background retry worker (S3)"],
+                frozen_boundaries=frozen,
+                adversarial_edge_cases=[
+                    "Duplicate idempotency key insert -> returns existing record cleanly without IntegrityError",
+                    "Concurrent version CAS conflict -> deterministic winner, StaleStateError for loser, zero deadlocks",
+                    "Oversized or empty payload boundary -> rejected with ValidationError before DB write",
+                ],
+                acceptance_criteria=[
+                    f"Migration {seq_next} upgrades/downgrades cleanly and unit tests verify CRUD + version CAS",
+                    "Dedicated negative tests cover duplicate key, concurrent CAS conflict, and boundary inputs",
+                    f"Zero diffs to frozen boundaries; {' && '.join(verify_cmds)} pass",
+                ],
+                verification_commands=verify_cmds,
+            ),
+            DraftStory(
+                key="S2",
+                title=f"[Story] HTTP API Endpoints & 409 Stale-State Contract for {base_title}",
+                layer="API / Server",
+                wave=2,
+                parallel_lane="Lane A (API)",
+                depends_on_keys=["S1"],
+                depends_on_issues=pinned_ext,
+                reserved_sequence="v1 API",
+                priority="P1",
+                labels=["story", "area:api"],
+                estimated_scope="~250 LOC · 3 files",
+                problem_goal=f"Expose validated REST endpoints for {base_title} returning structured 409 CONFLICT_STALE_STATE and 403 error envelopes.",
+                target_modules=["src/gateway/routes.py", "tests/test_gateway.py"],
+                contract_spec="POST /v1/items -> 201; stale version -> 409 {code: 'CONFLICT_STALE_STATE', current_version}; unauthorized -> 403.",
+                invariants=["Validate caller permissions before loading or mutating state", "Verify response schemas explicitly in integration tests"],
+                non_goals=["Frontend UI or CLI commands", "Modifying auth middleware"],
+                frozen_boundaries=frozen,
+                adversarial_edge_cases=[
+                    "Unauthenticated or unauthorized caller -> fails closed with HTTP 401/403 before DB mutation",
+                    "Stale version header/body -> returns 409 CONFLICT_STALE_STATE without mutating state",
+                ],
+                acceptance_criteria=[
+                    "API routes handle happy path and works well under concurrent clients",
+                ],
+                verification_commands=verify_cmds,
+            ),
+        ]
+
+    ordered, _ = toposort_draft_stories(stories)
+    return GroomingDraft(
+        epic=DraftEpic(
+            create_epic=True,
+            title=f"[Epic] {base_title}",
+            summary=session.raw_input.strip() or f"Autonomous execution-ready Epic for {base_title}.",
+            milestone="Next Milestone",
+            labels=["epic"],
+            adr_reference=adr_ref,
+        ),
+        stories=ordered,
+        rationale="Sliced bottom-up so every Story ships one green, independently testable PR with explicit frozen boundaries and adversarial edge cases.",
+    )
+
+
+class GroomingEngine:
+    """Executes the 6-stage Grooming Studio workflow + Continuous Lesson Harvester."""
+
+    def __init__(
+        self,
+        *,
+        config: FactoryConfig,
+        store: GroomingStore,
+        github_provider: Callable[[], Any],
+        repo_path_resolver: Callable[[str], Path | None] | None = None,
+        registry: FrontierProviderRegistry | None = None,
+        demo_mode: bool = False,
+    ) -> None:
+        self.config = config
+        self.store = store
+        self._github_provider = github_provider
+        self._repo_path_resolver = repo_path_resolver
+        self.registry = registry or default_frontier_registry
+        self.demo_mode = demo_mode
+        self._cancel_events: dict[str, threading.Event] = {}
+        self._lock = threading.RLock()
+
+    def _resolve_repo_path(self, repo_full_name: str) -> Path | None:
+        if self._repo_path_resolver is not None:
+            resolved = self._repo_path_resolver(repo_full_name)
+            if resolved is not None and resolved.is_dir():
+                return resolved
+        return None
+
+    def _effective_provider_name(self, requested: str | None = None) -> str:
+        if self.demo_mode:
+            return "mock"
+        return (requested or self.config.grooming.provider or "antigravity").strip().lower()
+
+    def inspect_repo_context(self, repo_full_name: str | None = None) -> dict[str, Any]:
+        """Fast Stage 1 readiness probe: agent files, .factory.yml, overlay skill, open PRs, providers."""
+        repo = repo_full_name or self.config.target_repo
+        repo_path = self._resolve_repo_path(repo)
+        promoted_lessons = self.store.list_lessons(repo_full_name=repo, status="promoted")
+        extra_invs = [les.rule_text for les in promoted_lessons]
+
+        ctx: RepoGroomingContext | None = None
+        base_sha = ""
+        seq_counters: list[dict[str, Any]] = []
+        if repo_path is not None:
+            ctx = build_repo_grooming_context(
+                repo_path,
+                target_config_override=self.config.target_repo_config_override,
+                factory_skill=self.config.grooming.skill,
+                extra_invariants=extra_invs,
+            )
+            base_sha = _git_head_sha(repo_path)
+            seq_counters = [
+                c.model_dump()
+                for c in probe_sequence_counters(
+                    repo_path, ctx.target_config.grooming.collision_hotspots
+                )
+            ]
+
+        open_pr_count = 0
+        try:
+            gh = self._github_provider()
+            open_pr_count = len(gh.list_open_prs())
+        except Exception:  # noqa: BLE001
+            open_pr_count = 0
+
+        providers_info = self.registry.describe_providers(self.config.grooming.providers)
+        default_provider = self._effective_provider_name()
+
+        return {
+            "repo_full_name": repo,
+            "default_branch": self.config.default_branch,
+            "base_sha": base_sha or ("demo-sha" if self.demo_mode else ""),
+            "local_repo_found": repo_path is not None,
+            "detected_stack": ctx.target_config.stack if ctx else ("python" if self.demo_mode else "generic"),
+            "factory_yml_found": bool(ctx and ctx.target_config.source.startswith(".factory")),
+            "agent_files": [af.path for af in ctx.agent_files] if ctx else (["AGENTS.md"] if self.demo_mode else []),
+            "overlay_skill": (
+                {
+                    "name": ctx.overlay_skill.name,
+                    "path": ctx.overlay_skill.path,
+                    "source": ctx.overlay_skill.source,
+                    "has_learned_invariants": bool(ctx.overlay_skill.learned_invariants),
+                }
+                if (ctx and ctx.overlay_skill)
+                else None
+            ),
+            "frozen_boundaries": ctx.frozen_boundaries if ctx else [],
+            "standing_invariants": ctx.standing_invariants if ctx else extra_invs,
+            "sequence_counters": seq_counters,
+            "open_pr_count": open_pr_count,
+            "pending_lessons_count": len(self.store.list_lessons(repo_full_name=repo, status="pending")),
+            "default_provider": default_provider,
+            "default_model": "mock-frontier" if self.demo_mode else self.config.grooming.model,
+            "default_effort": self.config.grooming.effort,
+            "adr_default_mode": self.config.grooming.adr_default_mode,
+            "default_queue_label": self.config.grooming.default_queue_label,
+            "providers": providers_info,
+        }
+
+    def create_session(
+        self,
+        *,
+        title: str,
+        raw_input: str = "",
+        mode: GroomingMode = "idea",
+        source_issue_number: int | None = None,
+        adr_policy: ADRPolicyMode = "auto",
+        sanitization_enabled: bool = False,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        overlay_skill: str | None = None,
+        repo_full_name: str | None = None,
+    ) -> GroomingSession:
+        repo = repo_full_name or self.config.target_repo
+        eff_title = title.strip()
+        eff_input = raw_input.strip()
+
+        if source_issue_number is not None and (not eff_title or not eff_input):
+            try:
+                issue = self._github_provider().get_issue(source_issue_number)
+                if not eff_title:
+                    eff_title = issue.title
+                if not eff_input:
+                    eff_input = issue.body
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not hydrate source issue #%s: %s", source_issue_number, exc)
+
+        if not eff_title:
+            eff_title = f"Groom Issue #{source_issue_number}" if source_issue_number else "Untitled Initiative"
+
+        repo_path = self._resolve_repo_path(repo)
+        base_sha = _git_head_sha(repo_path) if repo_path else ("demo-sha" if self.demo_mode else "")
+
+        eff_provider = self._effective_provider_name(provider)
+        eff_model = (model or ("mock-frontier" if self.demo_mode else self.config.grooming.model)).strip()
+        eff_effort = (effort or self.config.grooming.effort).strip().lower()
+
+        session = GroomingSession(
+            id=f"groom-{uuid.uuid4().hex[:10]}",
+            repo_full_name=repo,
+            base_branch=self.config.default_branch,
+            base_sha=base_sha,
+            title=eff_title,
+            mode=mode,
+            raw_input=eff_input,
+            source_issue_number=source_issue_number,
+            adr_policy=adr_policy,
+            sanitization_enabled=sanitization_enabled,
+            stage="intake",
+            provider=eff_provider,
+            model=eff_model,
+            effort=eff_effort,
+            overlay_skill=overlay_skill,
+            adr_mode_selected=self.config.grooming.adr_default_mode,
+        )
+        return self.store.save_session(session)
+
+    def _begin_stage(self, session_id: str, stage_name: str) -> tuple[GroomingSession, threading.Event]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        with self._lock:
+            cancel_ev = threading.Event()
+            self._cancel_events[session_id] = cancel_ev
+        session.active_stage_running = stage_name
+        session.last_error = None
+        session.activities.append(
+            {
+                "stage": stage_name,
+                "kind": "stage",
+                "label": f"Started {stage_name}",
+                "status": "running",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.store.save_session(session)
+        return session, cancel_ev
+
+    def _finish_stage(self, session: GroomingSession, *, error: str | None = None) -> GroomingSession:
+        with self._lock:
+            self._cancel_events.pop(session.id, None)
+        session.active_stage_running = None
+        if error:
+            session.last_error = error
+            session.activities.append(
+                {
+                    "stage": session.stage,
+                    "kind": "error",
+                    "label": error[:200],
+                    "status": "error",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+        return self.store.save_session(session)
+
+    def cancel_session(self, session_id: str) -> bool:
+        with self._lock:
+            ev = self._cancel_events.get(session_id)
+            if ev is not None:
+                ev.set()
+                return True
+        return False
+
+    def _load_repo_context(
+        self,
+        session: GroomingSession,
+        *,
+        touched_subdirs: list[str] | None = None,
+    ) -> tuple[Path | None, RepoGroomingContext | None]:
+        repo_path = self._resolve_repo_path(session.repo_full_name)
+        promoted = [
+            les.rule_text
+            for les in self.store.list_lessons(repo_full_name=session.repo_full_name, status="promoted")
+        ]
+        if repo_path is None:
+            return None, None
+        ctx = build_repo_grooming_context(
+            repo_path,
+            target_config_override=self.config.target_repo_config_override,
+            override_skill=session.overlay_skill,
+            factory_skill=self.config.grooming.skill,
+            touched_subdirs=touched_subdirs,
+            extra_invariants=promoted,
+        )
+        return repo_path, ctx
+
+    def _invoke_frontier(
+        self,
+        *,
+        session: GroomingSession,
+        stage: str,
+        core_skill_name: str,
+        task_body: str,
+        json_schema: dict[str, Any],
+        required_keys: tuple[str, ...],
+        repo_path: Path | None,
+        repo_context: RepoGroomingContext | None,
+        resume_session: bool,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        on_event: EventCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> FrontierTurnResult:
+        eff_ctx = repo_context or RepoGroomingContext(
+            repo_root=str(repo_path or Path.cwd()),
+            target_config=TargetRepoConfig(),
+        )
+        prompt, skill_label = compose_grooming_prompt(
+            core_skill_name=core_skill_name,
+            repo_context=eff_ctx,
+            task_body=task_body,
+            json_schema=json_schema,
+        )
+        provider_name = self._effective_provider_name(session.provider)
+        opts = self.config.grooming.provider_options(provider_name)
+        provider = self.registry.create(provider_name, opts)
+
+        def _forward(ev: dict[str, Any]) -> None:
+            entry = {
+                "stage": stage,
+                "kind": ev.get("kind", "tool"),
+                "label": ev.get("label") or ev.get("type", "activity"),
+                "status": ev.get("status", "running"),
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+            session.activities.append(entry)
+            if on_event is not None:
+                on_event({"type": "grooming_event", "session_id": session.id, **entry})
+
+        req = FrontierTurnRequest(
+            prompt=prompt,
+            worktree_path=repo_path or Path.cwd(),
+            model=model_override or session.model,
+            effort=effort_override or session.effort,
+            json_schema=json_schema,
+            required_keys=required_keys,
+            session_id=session.frontier_conversation_id if resume_session and session.frontier_conversation_id else None,
+            timeout_seconds=self.config.grooming.timeout_seconds,
+            read_only=True,
+            skill_name=skill_label,
+            skill_path=eff_ctx.overlay_skill.path if eff_ctx.overlay_skill else "",
+            repo_name=session.repo_full_name,
+            stage=stage,
+        )
+        result = provider.run_turn(req, on_event=_forward, cancel_event=cancel_event)
+        if resume_session and result.conversation_id:
+            session.frontier_conversation_id = result.conversation_id
+        session.total_usage = _add_usage(session.total_usage, result.usage)
+        self.store.record_turn(
+            GroomingTurnRecord(
+                session_id=session.id,
+                stage=stage,
+                provider=result.provider,
+                model=result.model,
+                effort=result.effort,
+                skill_used=result.skill_used or skill_label,
+                conversation_id=result.conversation_id,
+                duration_seconds=result.duration_seconds,
+                usage=result.usage,
+                status="ok",
+            )
+        )
+        return result
+
+    def _fetch_open_prs_with_files(self) -> list[tuple[PullRequestInfo, list[str]]]:
+        result: list[tuple[PullRequestInfo, list[str]]] = []
+        try:
+            gh = self._github_provider()
+            for pr in gh.list_open_prs():
+                files: list[str] = []
+                if hasattr(gh, "list_pr_files"):
+                    try:
+                        files = gh.list_pr_files(pr.number)
+                    except Exception:  # noqa: BLE001
+                        files = []
+                result.append((pr, files))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Failed to list open PRs during grounding: %s", exc)
+        return result
+
+    # ------------------------------------------------------------------
+    # Stage 2: Live Repo Grounding & Collision Radar
+    # ------------------------------------------------------------------
+
+    def run_grounding(
+        self,
+        session_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        session, cancel_ev = self._begin_stage(session_id, "grounding")
+        try:
+            repo_path, repo_ctx = self._load_repo_context(session)
+            open_prs = self._fetch_open_prs_with_files()
+
+            det_sequences = (
+                probe_sequence_counters(repo_path, repo_ctx.target_config.grooming.collision_hotspots)
+                if (repo_path and repo_ctx)
+                else []
+            )
+            det_collisions = (
+                probe_open_pr_collisions(open_prs, repo_ctx.target_config.grooming.collision_hotspots)
+                if repo_ctx
+                else []
+            )
+
+            if self._effective_provider_name(session.provider) == "mock":
+                report = _demo_grounding(session, repo_ctx, open_prs)
+                if det_sequences:
+                    report.sequence_counters = det_sequences
+                session.total_usage = _add_usage(
+                    session.total_usage,
+                    TokenUsage(prompt_tokens=3400, completion_tokens=820, estimated_cost_usd=0.04),
+                )
+                session.activities.append(
+                    {
+                        "stage": "grounding",
+                        "kind": "tool",
+                        "label": f"factory-repo-scout grounded origin/{session.base_branch} ({len(report.open_pr_collisions)} PRs audited)",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            else:
+                open_prs_summary = [
+                    {"pr_number": pr.number, "title": pr.title, "head_branch": pr.head_branch, "files": files[:40]}
+                    for pr, files in open_prs[:25]
+                ]
+                task_body = (
+                    f"## Initiative To Ground\n"
+                    f"- **Repository:** `{session.repo_full_name}` (branch `{session.base_branch}`)\n"
+                    f"- **Mode:** `{session.mode}`\n"
+                    f"- **Title:** {session.title}\n\n"
+                    f"### Raw Requirements\n{session.raw_input or '(none)'}\n\n"
+                    f"### Pre-Fetched Active Open PRs ({len(open_prs_summary)})\n"
+                    f"```json\n{json.dumps(open_prs_summary, indent=2)}\n```\n\n"
+                    f"### Pre-Probed Sequence Counters\n"
+                    f"```json\n{json.dumps([c.model_dump() for c in det_sequences], indent=2)}\n```\n"
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="grounding",
+                    core_skill_name="factory-repo-scout",
+                    task_body=task_body,
+                    json_schema=GroundingReport.model_json_schema(),
+                    required_keys=("candidate_modules",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=True,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                report = GroundingReport.model_validate(res.payload)
+                if not report.sequence_counters and det_sequences:
+                    report.sequence_counters = det_sequences
+                if not report.open_pr_collisions and det_collisions:
+                    report.open_pr_collisions = det_collisions
+                if repo_ctx:
+                    report.discovered_agent_files = [a.path for a in repo_ctx.agent_files]
+                    report.overlay_skill = repo_ctx.overlay_skill.path if repo_ctx.overlay_skill else None
+                    report.factory_yml_found = repo_ctx.target_config.source.startswith(".factory")
+                    if not report.verification_commands:
+                        report.verification_commands = dict(
+                            repo_ctx.target_config.commands.ordered_verification_steps()
+                        )
+
+            session.grounding = report
+            if report.base_sha:
+                session.base_sha = report.base_sha
+            session.stage = "grounding"
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    # ------------------------------------------------------------------
+    # Stage 3: Clarify Ambiguities & ADR Gate
+    # ------------------------------------------------------------------
+
+    def run_clarify(
+        self,
+        session_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        session, cancel_ev = self._begin_stage(session_id, "clarifying")
+        try:
+            repo_path, repo_ctx = self._load_repo_context(session)
+            if self._effective_provider_name(session.provider) == "mock":
+                plan = _demo_refinement(session)
+                session.total_usage = _add_usage(
+                    session.total_usage,
+                    TokenUsage(prompt_tokens=4100, completion_tokens=1150, estimated_cost_usd=0.05),
+                )
+                session.activities.append(
+                    {
+                        "stage": "clarifying",
+                        "kind": "tool",
+                        "label": f"factory-arch-refiner generated {len(plan.decision_cards)} Decision Cards",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            else:
+                task_body = (
+                    f"## Initiative & Grounding Context\n"
+                    f"- **Title:** {session.title}\n"
+                    f"- **ADR Policy:** `{session.adr_policy}`\n\n"
+                    f"### Raw Requirements\n{session.raw_input}\n\n"
+                    f"### Grounding Report\n"
+                    f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n"
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="clarifying",
+                    core_skill_name="factory-arch-refiner",
+                    task_body=task_body,
+                    json_schema=RefinementPlan.model_json_schema(),
+                    required_keys=("decision_cards",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=True,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                plan = RefinementPlan.model_validate(res.payload)
+                # Pre-select recommended option on each card for smooth UX
+                for card in plan.decision_cards:
+                    if not card.selected_option_id and card.options:
+                        rec = next((o for o in card.options if o.recommended), card.options[0])
+                        card.selected_option_id = rec.id
+
+            session.refinement = plan
+            session.stage = "clarifying"
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    def submit_decisions(
+        self,
+        session_id: str,
+        *,
+        selections: dict[str, str],
+        custom_answers: dict[str, str] | None = None,
+        adr_mode_selected: str | None = None,
+        adr_markdown: str | None = None,
+    ) -> GroomingSession:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        if session.refinement is not None:
+            custom_map = custom_answers or {}
+            for card in session.refinement.decision_cards:
+                if card.id in selections:
+                    card.selected_option_id = selections[card.id]
+                if card.id in custom_map:
+                    card.custom_answer = custom_map[card.id]
+            if adr_markdown is not None:
+                session.refinement.adr_proposal.markdown = adr_markdown
+        if adr_mode_selected in ("adr_pr_first", "inline_with_stories"):
+            session.adr_mode_selected = adr_mode_selected  # type: ignore[assignment]
+        return self.store.save_session(session)
+
+    # ------------------------------------------------------------------
+    # Stage 4: Slice Epics into Atomic Stories & Live DAG
+    # ------------------------------------------------------------------
+
+    def run_slice(
+        self,
+        session_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        session, cancel_ev = self._begin_stage(session_id, "slicing")
+        try:
+            touched = (
+                [m.path for m in session.grounding.candidate_modules]
+                if session.grounding
+                else []
+            )
+            repo_path, repo_ctx = self._load_repo_context(session, touched_subdirs=touched)
+
+            if self._effective_provider_name(session.provider) == "mock":
+                draft = _demo_draft(session)
+                session.total_usage = _add_usage(
+                    session.total_usage,
+                    TokenUsage(prompt_tokens=6200, completion_tokens=2100, estimated_cost_usd=0.07),
+                )
+                session.activities.append(
+                    {
+                        "stage": "slicing",
+                        "kind": "tool",
+                        "label": f"factory-story-slicer drafted {len(draft.stories)} atomic stories in DAG",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            else:
+                task_body = (
+                    f"## Slice & Author Canonical Story Cards\n"
+                    f"- **Title:** {session.title}\n"
+                    f"- **Max Stories:** {self.config.grooming.max_stories_per_epic}\n\n"
+                    f"### Raw Requirements\n{session.raw_input}\n\n"
+                    f"### Grounding Report (Live Repo + Pinned Open PR Collisions)\n"
+                    f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n\n"
+                    f"### Locked Architectural Decisions & ADR\n"
+                    f"```json\n{json.dumps(session.refinement.model_dump() if session.refinement else {}, indent=2)}\n```\n"
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="slicing",
+                    core_skill_name="factory-story-slicer",
+                    task_body=task_body,
+                    json_schema=GroomingDraft.model_json_schema(),
+                    required_keys=("stories",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=True,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                draft = GroomingDraft.model_validate(res.payload)
+
+            ordered, _ = toposort_draft_stories(draft.stories)
+            draft.stories = ordered
+            session.draft = draft
+            # Instant zero-token deterministic DoR preview right after slicing!
+            session.dor_report = run_deterministic_dor_checks(
+                draft=draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+            session.stage = "slicing"
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    def refine_story(
+        self,
+        session_id: str,
+        story_key: str,
+        *,
+        action: str,
+        instruction: str = "",
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        """Surgical single-story AI refinement (`tighten_edge_cases`, `split`, `check_collisions`, `custom`)."""
+        session, cancel_ev = self._begin_stage(session_id, f"refine:{story_key}")
+        try:
+            if session.draft is None:
+                raise ValueError("No drafted stories to refine yet.")
+            target_idx = next(
+                (i for i, st in enumerate(session.draft.stories) if st.key == story_key),
+                None,
+            )
+            if target_idx is None:
+                raise KeyError(f"Story '{story_key}' not found in draft.")
+            target = session.draft.stories[target_idx]
+            repo_path, repo_ctx = self._load_repo_context(session, touched_subdirs=target.target_modules)
+
+            if self._effective_provider_name(session.provider) == "mock":
+                if action == "tighten_edge_cases":
+                    extra = "Transient 408/429/5xx server error -> preserves staged state without rollback; definitive 4xx rolls back deterministically"
+                    if extra not in target.adversarial_edge_cases:
+                        target.adversarial_edge_cases.append(extra)
+                    target.acceptance_criteria = [
+                        ac.replace("works well", "passes automated recovery & negative assertions")
+                        for ac in target.acceptance_criteria
+                    ]
+                    if len(target.acceptance_criteria) < 2:
+                        target.acceptance_criteria.append(
+                            "Negative integration tests assert every adversarial edge case and exact error code"
+                        )
+                elif action == "split":
+                    new_key = f"{target.key}b"
+                    part_b = target.model_copy(deep=True)
+                    part_b.key = new_key
+                    part_b.title = f"{target.title} — Part 2 (Negative Tests & Hardening)"
+                    part_b.depends_on_keys = [target.key]
+                    target.title = f"{target.title} — Part 1 (Core Implementation)"
+                    session.draft.stories.insert(target_idx + 1, part_b)
+                elif action == "check_collisions":
+                    if session.grounding:
+                        for col in session.grounding.open_pr_collisions:
+                            if col.severity == "direct" and col.issue_number and col.issue_number not in target.depends_on_issues:
+                                target.depends_on_issues.append(col.issue_number)
+                elif instruction.strip():
+                    target.invariants.append(f"PO note: {instruction.strip()}")
+                session.activities.append(
+                    {
+                        "stage": "slicing",
+                        "kind": "tool",
+                        "label": f"Refined {story_key} ({action})",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            else:
+                task_body = (
+                    f"## Surgical Story Refinement (`{action}` on `{story_key}`)\n"
+                    f"Instruction: {instruction or action}\n\n"
+                    f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
+                    "Return the full updated `GroomingDraft` JSON modifying ONLY the requested story "
+                    "(or splitting it cleanly with updated downstream `depends_on_keys`)."
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage=f"refine:{story_key}",
+                    core_skill_name="factory-story-slicer",
+                    task_body=task_body,
+                    json_schema=GroomingDraft.model_json_schema(),
+                    required_keys=("stories",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=True,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                session.draft = GroomingDraft.model_validate(res.payload)
+
+            ordered, _ = toposort_draft_stories(session.draft.stories)
+            session.draft.stories = ordered
+            session.dor_report = run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    # ------------------------------------------------------------------
+    # Stage 5: Hybrid 10-Point DoR Audit (Deterministic + Cold Auditor)
+    # ------------------------------------------------------------------
+
+    def run_dor_audit(
+        self,
+        session_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        session, cancel_ev = self._begin_stage(session_id, "dor_audit")
+        try:
+            if session.draft is None or not session.draft.stories:
+                raise ValueError("Cannot run DoR audit before stories are drafted.")
+            repo_path, repo_ctx = self._load_repo_context(session)
+            det_report = run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+
+            auditor_report: DoRAuditReport | None = None
+            if self._effective_provider_name(session.provider) == "mock":
+                # Mirror deterministic checks with cold-context auditor phrasing
+                auditor_stories: list[StoryDoRReport] = []
+                for ds in det_report.stories:
+                    gates = [
+                        DoRGateResult(
+                            gate_id=g.gate_id,
+                            status=g.status,
+                            source="auditor",
+                            evidence=g.evidence,
+                            fix_hint=g.fix_hint,
+                        )
+                        for g in ds.gates
+                    ]
+                    auditor_stories.append(
+                        StoryDoRReport(story_key=ds.story_key, passed=ds.passed, gates=gates)
+                    )
+                auditor_report = DoRAuditReport(
+                    overall_passed=det_report.overall_passed,
+                    failing_gate_count=det_report.failing_gate_count,
+                    warning_gate_count=det_report.warning_gate_count,
+                    stories=auditor_stories,
+                    sanitization=det_report.sanitization,
+                    summary=(
+                        "Cold-context 10-point DoR audit passed on all stories."
+                        if det_report.overall_passed
+                        else f"Cold-context DoR audit found {det_report.failing_gate_count} blocking gate failure(s)."
+                    ),
+                    auditor_model="mock-frontier (cold)",
+                )
+                session.total_usage = _add_usage(
+                    session.total_usage,
+                    TokenUsage(prompt_tokens=2900, completion_tokens=900, estimated_cost_usd=0.03),
+                )
+            else:
+                task_body = (
+                    "## Cold-Context 10-Point Definition-of-Ready Audit\n"
+                    "Evaluate every Story independently across gates 1..10.\n\n"
+                    f"### Grounding Report\n```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n\n"
+                    f"### Drafted Epic & Stories\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
+                    f"### Deterministic Pre-Check Findings\n```json\n{json.dumps(det_report.model_dump(), indent=2)}\n```\n"
+                )
+                # Deliberately cold context (`resume_session=False`) for unbiased verification!
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="dor_audit",
+                    core_skill_name="factory-dor-auditor",
+                    task_body=task_body,
+                    json_schema=DoRAuditReport.model_json_schema(),
+                    required_keys=("stories",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=False,
+                    model_override=self.config.grooming.auditor_model or session.model,
+                    effort_override=self.config.grooming.auditor_effort or session.effort,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                auditor_report = DoRAuditReport.model_validate(res.payload)
+                auditor_report.auditor_model = res.model
+
+            merged = merge_dor_reports(det_report, auditor_report)
+            session.dor_report = merged
+            session.stage = "ready_to_publish" if merged.overall_passed else "dor_audit"
+            session.activities.append(
+                {
+                    "stage": "dor_audit",
+                    "kind": "check",
+                    "label": (
+                        "10-Point DoR Gate: PASS (all stories execution-ready)"
+                        if merged.overall_passed
+                        else f"10-Point DoR Gate: {merged.failing_gate_count} failing gate(s)"
+                    ),
+                    "status": "ok" if merged.overall_passed else "warn",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    def run_auto_fix_dor(
+        self,
+        session_id: str,
+        *,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        """Repair every failing DoR gate in the draft and immediately re-run Stage 5 DoR Audit."""
+        session, cancel_ev = self._begin_stage(session_id, "auto_fix_dor")
+        try:
+            if session.draft is None:
+                raise ValueError("No drafted stories to auto-fix.")
+            repo_path, repo_ctx = self._load_repo_context(session)
+            current_dor = session.dor_report or run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+
+            if self._effective_provider_name(session.provider) == "mock":
+                verify_cmds = (
+                    list(session.grounding.verification_commands.values())
+                    if (session.grounding and session.grounding.verification_commands)
+                    else ["ruff check .", "pytest -q"]
+                )
+                frozen = (
+                    [f.path for f in session.grounding.frozen_boundaries]
+                    if (session.grounding and session.grounding.frozen_boundaries)
+                    else [".github/workflows/**"]
+                )
+                for st in session.draft.stories:
+                    if not st.title.startswith("[Story]"):
+                        st.title = f"[Story] {st.title}"
+                    if "story" not in {lbl.lower() for lbl in st.labels}:
+                        st.labels.insert(0, "story")
+                    if not st.frozen_boundaries:
+                        st.frozen_boundaries = list(frozen)
+                    if not st.contract_spec.strip():
+                        st.contract_spec = "Strict request/response schema with deterministic 4xx/409 error codes."
+                    while len(st.adversarial_edge_cases) < 3:
+                        defaults = [
+                            "Transient 408/429/5xx response -> preserves staged state without rollback; definitive 4xx rolls back deterministically",
+                            "Concurrent race / CAS conflict -> deterministic winner, clean 409 for loser, zero deadlocks",
+                            "Boundary / malformed input (0-length, oversized DoS, invalid UTF-8) -> rejected fail-closed with 400",
+                        ]
+                        st.adversarial_edge_cases.append(defaults[len(st.adversarial_edge_cases) % len(defaults)])
+                    st.acceptance_criteria = [
+                        ac.replace("works well", "passes deterministic automated integration assertions")
+                        .replace("clean UI", "passes layout & accessibility component tests")
+                        for ac in st.acceptance_criteria
+                    ]
+                    if len(st.acceptance_criteria) < 2:
+                        st.acceptance_criteria.append(
+                            "Every adversarial edge case above has a dedicated negative test asserting the exact error code/status"
+                        )
+                    if not st.verification_commands:
+                        st.verification_commands = list(verify_cmds)
+                    joined_cmd = " && ".join(st.verification_commands)
+                    if not any(st.verification_commands[0] in ac for ac in st.acceptance_criteria):
+                        st.acceptance_criteria.append(
+                            f"Zero diffs to frozen boundaries; `{joined_cmd}` pass with 0 warnings"
+                        )
+            else:
+                failing_summary = [
+                    {
+                        "story_key": sr.story_key,
+                        "failing_gates": [g.model_dump() for g in sr.gates if g.status in ("fail", "warn")],
+                    }
+                    for sr in current_dor.stories
+                    if any(g.status in ("fail", "warn") for g in sr.gates)
+                ]
+                task_body = (
+                    "## Auto-Fix Failing 10-Point DoR Gates\n"
+                    "Repair every failing/warning gate below while keeping all passing stories intact.\n\n"
+                    f"### Failing Gates\n```json\n{json.dumps(failing_summary, indent=2)}\n```\n\n"
+                    f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n"
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="auto_fix_dor",
+                    core_skill_name="factory-story-slicer",
+                    task_body=task_body,
+                    json_schema=GroomingDraft.model_json_schema(),
+                    required_keys=("stories",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=True,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                session.draft = GroomingDraft.model_validate(res.payload)
+
+            self._finish_stage(session)
+            return self.run_dor_audit(session_id, on_event=on_event)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    # ------------------------------------------------------------------
+    # Stage 6: Atomic GitHub Publish & Dry-Run Preview
+    # ------------------------------------------------------------------
+
+    def publish_session(
+        self,
+        session_id: str,
+        *,
+        queue_label: str | None = None,
+        adr_mode: str | None = None,
+        dry_run: bool = False,
+        allow_dor_override: bool = False,
+    ) -> tuple[GroomingSession, PublishResult]:
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        eff_queue = queue_label or self.config.grooming.default_queue_label
+        eff_adr_mode = adr_mode or session.adr_mode_selected
+
+        if (
+            not dry_run
+            and eff_queue == StatusLabel.READY.value
+            and not allow_dor_override
+            and (session.dor_report is None or not session.dor_report.overall_passed)
+        ):
+            raise ValueError(
+                "DoR Gate blocked publishing as `status:ready`: run Stage 5 DoR Audit and fix "
+                "failing gates first (or publish as `status:backlog`)."
+            )
+
+        if dry_run:
+            plan = build_publish_plan(
+                session,
+                queue_label=eff_queue,
+                adr_mode=eff_adr_mode,
+                link_sub_issues=self.config.grooming.link_github_sub_issues,
+            )
+            return session, plan
+
+        result = publish_grooming_session(
+            session,
+            self._github_provider(),
+            queue_label=eff_queue,
+            adr_mode=eff_adr_mode,
+            link_sub_issues=self.config.grooming.link_github_sub_issues,
+            dry_run=False,
+        )
+        session.publish_result = result
+        session.stage = "published"
+        session.activities.append(
+            {
+                "stage": "published",
+                "kind": "stage",
+                "label": f"Published {len(result.story_issues)} stories (+ Epic) to {session.repo_full_name}",
+                "status": "ok",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.store.save_session(session)
+        return session, result
+
+    # ------------------------------------------------------------------
+    # Stage 7: Continuous Grooming Loop (Lesson Harvester & Overlay Scaffold)
+    # ------------------------------------------------------------------
+
+    def harvest_lessons(
+        self,
+        audit: AuditStore,
+        *,
+        repo_full_name: str | None = None,
+    ) -> list[GroomingLesson]:
+        repo = repo_full_name or self.config.target_repo
+        existing = self.store.list_lessons(repo_full_name=repo)
+        if self.demo_mode and not existing:
+            demo_lessons = [
+                GroomingLesson(
+                    id=f"les-{uuid.uuid4().hex[:8]}",
+                    repo_full_name=repo,
+                    title="Unverified Server Create/Update Responses",
+                    rule_text="Every client write/create call must explicitly assert HTTP 2xx status and parse the response payload rather than ignoring response codes.",
+                    applies_to_globs=["src/**", "crates/**"],
+                    adversarial_test_template="Mock server returns 400/500 on create -> client fails closed and surfaces typed error.",
+                    evidence_run_ids=["demo-run-01", "demo-run-02"],
+                    evidence_summary="Detected across 2 recent Merge gate / review rework cycles.",
+                    occurrences=2,
+                    status="pending",
+                ),
+                GroomingLesson(
+                    id=f"les-{uuid.uuid4().hex[:8]}",
+                    repo_full_name=repo,
+                    title="Missing Negative Auth Boundary Tests on New Routes",
+                    rule_text="Every Story adding or modifying an HTTP/IPC endpoint must include dedicated negative tests asserting 401/403 fail-closed behavior and `alg: none` / malformed token rejection.",
+                    applies_to_globs=["**/routes*", "**/http*", "**/middleware*"],
+                    adversarial_test_template="Unauthenticated & forbidden caller requests -> fail closed with 401/403 before mutating state.",
+                    evidence_run_ids=["demo-run-03"],
+                    evidence_summary="Detected from recent PR #101 review feedback.",
+                    occurrences=2,
+                    status="pending",
+                ),
+            ]
+            for les in demo_lessons:
+                self.store.upsert_lesson(les)
+            return self.store.list_lessons(repo_full_name=repo)
+
+        runs = audit.list_runs(limit=30, target_repo=repo)
+        problem_runs = [
+            r
+            for r in runs
+            if r.rework_cycles > 0
+            or r.final_status in {StatusLabel.NEEDS_HUMAN, StatusLabel.CHANGES_REQUESTED}
+        ]
+        if not problem_runs:
+            return existing
+
+        if self._effective_provider_name() == "mock":
+            proposal = GroomingLesson(
+                id=f"les-{uuid.uuid4().hex[:8]}",
+                repo_full_name=repo,
+                title="Require Explicit Negative Tests for Recurring Rework Failures",
+                rule_text=f"Add explicit negative tests covering prior failure reason: {problem_runs[0].reason or 'rework cycle finding'}.",
+                evidence_run_ids=[r.run_id for r in problem_runs[:3]],
+                evidence_summary=f"Harvested from {len(problem_runs)} recent run(s) with rework/escalation.",
+                occurrences=len(problem_runs),
+                status="pending",
+            )
+            self.store.upsert_lesson(proposal)
+            return self.store.list_lessons(repo_full_name=repo)
+
+        repo_path = self._resolve_repo_path(repo)
+        ctx = build_repo_grooming_context(repo_path) if repo_path else RepoGroomingContext(
+            repo_root=str(Path.cwd()), target_config=TargetRepoConfig()
+        )
+        run_briefs = [
+            {
+                "run_id": r.run_id,
+                "issue_number": r.issue_number,
+                "issue_title": r.issue_title,
+                "final_status": r.final_status.value,
+                "rework_cycles": r.rework_cycles,
+                "reason": r.reason,
+            }
+            for r in problem_runs[:15]
+        ]
+        task_body = (
+            f"## Harvest Standing Invariants for `{repo}`\n"
+            f"Existing invariants: {json.dumps(ctx.standing_invariants)}\n\n"
+            f"Recent runs with rework/rejections/escalations:\n"
+            f"```json\n{json.dumps(run_briefs, indent=2)}\n```\n"
+        )
+        prompt, skill_label = compose_grooming_prompt(
+            core_skill_name="factory-lesson-harvester",
+            repo_context=ctx,
+            task_body=task_body,
+            json_schema=LessonHarvestReport.model_json_schema(),
+        )
+        provider_name = self._effective_provider_name()
+        provider = self.registry.create(provider_name, self.config.grooming.provider_options(provider_name))
+        res = provider.run_turn(
+            FrontierTurnRequest(
+                prompt=prompt,
+                worktree_path=repo_path or Path.cwd(),
+                model=self.config.grooming.model,
+                effort=self.config.grooming.effort,
+                json_schema=LessonHarvestReport.model_json_schema(),
+                required_keys=("proposals",),
+                skill_name=skill_label,
+                repo_name=repo,
+                stage="harvest_lessons",
+            )
+        )
+        report = LessonHarvestReport.model_validate(res.payload)
+        for prop in report.proposals:
+            if not prop.id:
+                prop.id = f"les-{uuid.uuid4().hex[:8]}"
+            prop.repo_full_name = repo
+            self.store.upsert_lesson(prop)
+        return self.store.list_lessons(repo_full_name=repo)
+
+    def promote_lesson(
+        self,
+        lesson_id: str,
+        *,
+        open_pr: bool = True,
+    ) -> GroomingLesson:
+        lesson = self.store.get_lesson(lesson_id)
+        if lesson is None:
+            raise KeyError(f"Lesson '{lesson_id}' not found.")
+
+        pr_url = ""
+        if open_pr:
+            gh = self._github_provider()
+            if hasattr(gh, "create_file_pr"):
+                promoted_all = [
+                    *self.store.list_lessons(repo_full_name=lesson.repo_full_name, status="promoted"),
+                    lesson,
+                ]
+                lines = [
+                    "# Learned Repository Grooming Invariants",
+                    "",
+                    "_Promoted automatically by SoftwareFactory Grooming Studio Lesson Harvester._",
+                    "",
+                ]
+                seen_ids: set[str] = set()
+                for item in promoted_all:
+                    if item.id in seen_ids:
+                        continue
+                    seen_ids.add(item.id)
+                    lines.extend(
+                        [
+                            f"## {item.title}",
+                            f"- **Invariant:** {item.rule_text}",
+                        ]
+                    )
+                    if item.adversarial_test_template:
+                        lines.append(f"- **Adversarial Test Requirement:** {item.adversarial_test_template}")
+                    if item.evidence_summary:
+                        lines.append(f"- **Evidence:** {item.evidence_summary}")
+                    lines.append("")
+                try:
+                    pr = gh.create_file_pr(
+                        branch_name=f"docs/grooming-invariant-{lesson.id}",
+                        base_branch=self.config.default_branch,
+                        file_path=lesson.promoted_target,
+                        content="\n".join(lines),
+                        commit_message=f"docs(grooming): promote invariant '{lesson.title}'",
+                        pr_title=f"[Grooming Invariant] {lesson.title}",
+                        pr_body=(
+                            f"Promotes recurring SoftwareFactory defect lesson into `{lesson.promoted_target}`.\n\n"
+                            f"- **Rule:** {lesson.rule_text}\n"
+                            f"- **Evidence:** {lesson.evidence_summary}"
+                        ),
+                    )
+                    pr_url = pr.html_url
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Could not open GitHub PR for lesson %s (persisted locally): %s", lesson_id, exc)
+
+        updated = self.store.update_lesson_status(lesson_id, "promoted", promoted_pr_url=pr_url)
+        assert updated is not None
+        return updated
+
+    def dismiss_lesson(self, lesson_id: str) -> GroomingLesson:
+        updated = self.store.update_lesson_status(lesson_id, "dismissed")
+        if updated is None:
+            raise KeyError(f"Lesson '{lesson_id}' not found.")
+        return updated
+
+    def scaffold_repo_overlay(
+        self,
+        *,
+        repo_full_name: str | None = None,
+        open_pr: bool = False,
+    ) -> dict[str, Any]:
+        """Generate a tailored starter `.agents/skills/factory-grooming/SKILL.md` for a target repo."""
+        repo = repo_full_name or self.config.target_repo
+        repo_path = self._resolve_repo_path(repo)
+        ctx = build_repo_grooming_context(repo_path) if repo_path else None
+        stack = ctx.target_config.stack if ctx else "generic"
+        frozen = ctx.frozen_boundaries if ctx else [".github/workflows/**"]
+        cmds = (
+            [cmd for _, cmd in ctx.target_config.commands.ordered_verification_steps()]
+            if ctx
+            else ["pytest -q"]
+        )
+
+        content = (
+            "---\n"
+            "name: factory-grooming\n"
+            f"description: Repository-specific grooming policy overlay for {repo} ({stack} stack).\n"
+            "factory_role: grooming\n"
+            "---\n\n"
+            f"# {repo} — SoftwareFactory Grooming Overlay\n\n"
+            "Apply these repository-specific rules on top of SoftwareFactory's core grooming skills:\n\n"
+            "## Frozen Boundaries (Untouchable Unless Explicitly Owned)\n"
+            + "\n".join(f"- `{p}`" for p in frozen)
+            + "\n\n## Mandatory Verification Commands\n"
+            + "\n".join(f"- `{c}`" for c in cmds)
+            + "\n\n## Standing Domain Invariants\n"
+            "- Enforce fail-closed input validation and explicit negative tests on every new boundary.\n"
+            "- Read `references/learned-invariants.md` (if present) for promoted post-review lessons.\n"
+        )
+
+        pr_url = ""
+        if open_pr:
+            gh = self._github_provider()
+            if hasattr(gh, "create_file_pr"):
+                pr = gh.create_file_pr(
+                    branch_name="docs/add-factory-grooming-overlay",
+                    base_branch=self.config.default_branch,
+                    file_path=".agents/skills/factory-grooming/SKILL.md",
+                    content=content,
+                    commit_message="docs(grooming): scaffold SoftwareFactory repo grooming overlay skill",
+                    pr_title="[Grooming] Add repository factory-grooming overlay skill",
+                    pr_body="Adds `.agents/skills/factory-grooming/SKILL.md` scaffolded by SoftwareFactory Grooming Studio.",
+                )
+                pr_url = pr.html_url
+
+        return {
+            "repo_full_name": repo,
+            "path": ".agents/skills/factory-grooming/SKILL.md",
+            "content": content,
+            "pr_url": pr_url,
+        }

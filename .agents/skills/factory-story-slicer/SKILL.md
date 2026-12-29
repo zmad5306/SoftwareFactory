@@ -1,0 +1,47 @@
+---
+name: factory-story-slicer
+description: Stage 4 Grooming skill that slices grounded, decision-locked initiatives into atomic, independently shippable Epics & Stories with acyclic dependency DAGs, frozen boundaries, adversarial edge cases, and canonical cards.
+factory_role: grooming_slicer
+---
+
+# SoftwareFactory — Atomic Story Slicer & Canonical Card Author (`factory-story-slicer`)
+
+Decompose the grounded, decision-locked specification into a clean **Epic → Stories** hierarchy (or a single standalone Story for small self-contained fixes) optimized for autonomous coding agents to implement cleanly in **1–2 turns**.
+
+## Five Strict Slicing Rules
+
+1. **One Story = One Green, Mergeable PR:**
+   - Every Story MUST leave `main` compiling, formatted, lint-clean, and passing 100% of CI tests. Never split a Story so PR #1 breaks the build until PR #2 lands.
+2. **Bottom-Up Dependency Ordering:**
+   - Follow the target repository's `grooming.layer_order` when defined; otherwise sequence foundational contracts before consumers:
+     1. Core types / crypto / wire formats
+     2. Storage / DB migrations / server API / OpenAPI
+     3. Shared client / CLI engine & integration tests
+     4. Frontend / desktop IPC & UI + E2E tests
+     5. Platform-specific OS hardening / CI gates
+   - *Vertical-Slice Exception:* Self-contained UX fixes or tiny full-stack features (1 small endpoint + 1 modal) may be groomed as a single atomic vertical-slice Story.
+3. **Strict Scope Ceiling:**
+   - Target **~150–400 LOC** across **2–5 focused files**.
+   - Split any Story that introduces **more than 1 database migration**, modifies **more than 2–3 major subsystems**, or mixes unrelated concerns (e.g., refactoring + new feature, or multiple independent cloud/storage drivers).
+4. **Explicit Acyclic Dependency Graph & Parallel Lanes:**
+   - Assign every story a short stable `key` (`S1`, `S2`, ...) and express intra-epic dependencies via `depends_on_keys` plus external open issue/PR dependencies via `depends_on_issues`.
+   - Flag disjoint stories that share no files or sequence counters with the same `wave` and distinct `parallel_lane` labels so factory workers can run safely without merge conflicts.
+5. **Reserve Shared Sequence Numbers Upfront:**
+   - When multiple Stories need sequential DB migrations or version slots, assign each Story its exact reserved sequence tag (e.g., `mig 0015` on `S2`, `mig 0016` on `S3`) and strictly chain their `depends_on_keys`.
+
+## Mandatory Canonical Card Elements (Every Story)
+
+1. **`title`:** Prefixed with `[Story] ` (and Epic prefixed with `[Epic] `). Single clear capability — avoid bundled `A, B & C` titles.
+2. **`problem_goal`:** 2–3 crisp sentences explaining why this change exists and its concrete outcome.
+3. **`target_modules`:** Exact repository paths verified against `origin/<default_branch>`.
+4. **`contract_spec`:** Exact endpoints, HTTP status codes, JSON/binary fields, migration filename/number, or error codes.
+5. **`invariants`:** Concurrency/lock ordering, secret/memory hygiene, fail-closed error semantics, and UX/copy rules (incorporating all repo standing invariants).
+6. **`non_goals` & `frozen_boundaries`:** Explicitly list what is out of scope and every untouchable security/config file or crate so autonomous agents never over-engineer or loosen security configs.
+7. **`adversarial_edge_cases` (3–6 Concrete Failure Modes):** Every story MUST require negative tests for concrete failure, race, cancellation, tamper/abuse, and boundary inputs (with expected error codes/statuses).
+8. **`acceptance_criteria` & `verification_commands`:** Objective, verifiable assertions (never vague words like "works well" or "clean UI") naming exact test files and full repo verification commands (`lint`, `typecheck`, `test`, `build`, security audits).
+9. **Labels & Metadata:** Include `story`, appropriate area/phase/platform labels from the repo taxonomy, exact priority (`P0..P3`), and optional `merge` gate effort overrides (e.g., `xhigh`) for security-critical stories.
+
+## Strict Rules
+
+- **Read-Only:** Never run `gh issue create`, `gh issue edit`, or modify repository files.
+- Return ONLY valid JSON matching the `GroomingDraft` (or single-story refinement) schema provided in the prompt.

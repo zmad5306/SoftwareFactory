@@ -1032,5 +1032,137 @@ def cmd_notify_test(
         raise typer.Exit(code=1)
 
 
+@app.command("groom")
+def cmd_groom(
+    idea: Annotated[
+        str | None,
+        typer.Argument(help="Raw idea, bug description, or feature request to groom"),
+    ] = None,
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None, typer.Option("--issue", "-i", help="Groom or re-slice an existing GitHub issue")
+    ] = None,
+    provider: Annotated[
+        str | None, typer.Option("--provider", help="Override frontier provider (antigravity/command/mock)")
+    ] = None,
+    model: Annotated[str | None, typer.Option("--model", help="Override frontier model")] = None,
+    effort: Annotated[str | None, typer.Option("--effort", help="Override frontier effort")] = None,
+    publish: Annotated[
+        bool,
+        typer.Option("--publish", help="Publish to GitHub immediately if 10-point DoR passes"),
+    ] = False,
+    queue_label: Annotated[
+        str,
+        typer.Option("--queue-label", help="Initial queue label (status:ready or status:backlog)"),
+    ] = "status:ready",
+    list_providers: Annotated[
+        bool,
+        typer.Option("--list-providers", help="List available frontier grooming providers and exit"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run the 6-stage frontier Grooming Studio pipeline from the CLI (idea -> DoR-verified stories)."""
+    from software_factory.frontier import default_frontier_registry
+    from software_factory.github_client import RestGitHubClient
+    from software_factory.grooming import GroomingEngine, GroomingStore
+
+    if list_providers:
+        table = Table(title="Registered Frontier Grooming Providers")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Default Model")
+        table.add_column("Resume")
+        table.add_column("Stream")
+        table.add_column("Availability")
+        for item in default_frontier_registry.describe_providers():
+            caps = item["capabilities"]
+            status_str = (
+                f"[green]available[/green] ({item['detail']})"
+                if item["available"]
+                else f"[yellow]unavailable[/yellow] ({item['detail']})"
+            )
+            table.add_row(
+                str(item["name"]),
+                str(item["default_model"]),
+                "yes" if caps["supports_session_resume"] else "no",
+                "yes" if caps["supports_stream_events"] else "no",
+                status_str,
+            )
+        console.print(table)
+        return
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    store = GroomingStore(db_path=cfg.audit_db_path)
+    gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
+    engine = GroomingEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _: Path.cwd(),
+    )
+
+    if not idea and issue is None:
+        console.print("[red]Provide an IDEA string or --issue NUMBER (or use `factory ui` -> Groom tab).[/red]")
+        raise typer.Exit(code=1)
+
+    session = engine.create_session(
+        title=(idea or f"Groom Issue #{issue}")[:100],
+        raw_input=idea or "",
+        mode="existing_issue" if issue is not None else "idea",
+        source_issue_number=issue,
+        provider=provider,
+        model=model,
+        effort=effort,
+    )
+    console.print(f"[cyan]Created grooming session {session.id}[/cyan] — running Stage 2 (Repo Grounding)...")
+    session = engine.run_grounding(session.id)
+    console.print("[cyan]Running Stage 3 (Clarify & ADR)...[/cyan]")
+    session = engine.run_clarify(session.id)
+    console.print("[cyan]Running Stage 4 (Slice & Draft)...[/cyan]")
+    session = engine.run_slice(session.id)
+    console.print("[cyan]Running Stage 5 (Cold-Context 10-Point DoR Audit)...[/cyan]")
+    session = engine.run_dor_audit(session.id)
+
+    dor = session.dor_report
+    story_count = len(session.draft.stories) if session.draft else 0
+    console.print(
+        f"[bold]Session {session.id}:[/bold] {story_count} story/stories drafted | "
+        f"DoR={'[green]PASS[/green]' if (dor and dor.overall_passed) else '[yellow]NEEDS FIX[/yellow]'}"
+    )
+    if publish:
+        session, pub = engine.publish_session(session.id, queue_label=queue_label, dry_run=False)
+        console.print(
+            f"[green]Published {len(pub.story_issues)} stories[/green]"
+            + (f" under Epic #{pub.epic_issue.number}" if pub.epic_issue else "")
+        )
+    else:
+        console.print("Open `factory ui` -> Groom tab to inspect/edit visually or re-run with `--publish`.")
+
+
+@app.command("harvest-lessons")
+def cmd_harvest_lessons(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Scan recent Merge rejections & needs-human runs and propose standing grooming invariants."""
+    from software_factory.github_client import RestGitHubClient
+    from software_factory.grooming import GroomingEngine, GroomingStore
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    store = GroomingStore(db_path=cfg.audit_db_path)
+    gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
+    engine = GroomingEngine(config=cfg, store=store, github_provider=lambda: gh)
+    lessons = engine.harvest_lessons(audit, repo_full_name=cfg.target_repo)
+    console.print(f"[green]Harvested {len(lessons)} lesson(s) for {cfg.target_repo}.[/green]")
+    for les in lessons:
+        console.print(f"- [{les.status}] {les.title}: {les.rule_text}")
+
+
 if __name__ == "__main__":
     app()

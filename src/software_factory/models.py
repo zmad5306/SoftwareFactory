@@ -146,6 +146,7 @@ class GitHubIssue(BaseModel):
     state: Literal["open", "closed"] = "open"
     labels: list[str] = Field(default_factory=list)
     html_url: str = ""
+    database_id: int | None = None
     comments: list[IssueComment] = Field(default_factory=list)
     is_pull_request: bool = False
 

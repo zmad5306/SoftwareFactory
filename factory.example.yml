@@ -196,6 +196,36 @@ fallback:
       dangerously_skip_permissions: false
       extra_args: []
 
+# Frontier-model Grooming Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
+# Starts with Antigravity CLI (`agy`) supporting `--resume` and `stream-json`; extensible to
+# any CLI via `command` or tests/demo via `mock`. Automatically composes target repo `AGENTS.md`,
+# `.factory.yml` (`grooming:`), and optional `.agents/skills/factory-grooming/SKILL.md` overlays.
+grooming:
+  enabled: true
+  provider: "antigravity"           # antigravity | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  # auditor_model: "gemini-4-neon"  # Optional separate model for cold-context 10-point DoR audit
+  # auditor_effort: "high"
+  # skill: "factory-grooming"       # Optional repo overlay override
+  timeout_seconds: 600
+  default_queue_label: "status:ready"       # status:ready | status:backlog
+  adr_default_mode: "adr_pr_first"          # adr_pr_first | inline_with_stories
+  link_github_sub_issues: true
+  max_stories_per_epic: 12
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      stream_json: true
+      resume_sessions: true
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    # command:
+    #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
+    #   resume_command: ["claude", "--resume", "{session_id}", "-p", "{prompt}", "--output-format", "json"]
+
 # Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
 # and optional external mobile/chat push channels). Can also be configured in the Web UI.
 notifications:
