@@ -20,6 +20,7 @@ from software_factory.safety import (
     extract_leading_executables,
     is_missing_command_evidence,
     resolve_safe_path,
+    resolve_safe_read_path,
     validate_shell_command,
 )
 from software_factory.workspace.git_worktree import build_command_env
@@ -34,6 +35,49 @@ def test_resolve_safe_path_allows_internal_and_blocks_escape(tmp_path: Path) -> 
 
     with pytest.raises(SafetyViolationError):
         resolve_safe_path(tmp_path, "/etc/passwd")
+
+
+def test_resolve_safe_read_path_allows_readonly_cargo_cache_and_blocks_secrets(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktree = tmp_path / "worktree"
+    worktree.mkdir()
+    cargo_home = tmp_path / "cargo_home"
+    crate_dir = cargo_home / "registry" / "src" / "index.crates.io-abc" / "ml-kem-0.3.3" / "src"
+    crate_dir.mkdir(parents=True)
+    crate_file = crate_dir / "lib.rs"
+    crate_file.write_text("pub trait Encapsulate {}\n", encoding="utf-8")
+    (cargo_home / "credentials.toml").write_text("[registry]\ntoken='secret'\n", encoding="utf-8")
+    (cargo_home / "config.toml").write_text("[build]\n", encoding="utf-8")
+
+    monkeypatch.setenv("CARGO_HOME", str(cargo_home))
+
+    # Worktree paths still work.
+    assert resolve_safe_read_path(worktree, "src/lib.rs") == (worktree / "src/lib.rs").resolve()
+
+    # Unpacked crate source under $CARGO_HOME/registry/src is allowed for read-only inspection.
+    assert resolve_safe_read_path(worktree, str(crate_file)) == crate_file.resolve()
+    assert (
+        resolve_safe_read_path(
+            worktree, "$CARGO_HOME/registry/src/index.crates.io-abc/ml-kem-0.3.3/src/lib.rs"
+        )
+        == crate_file.resolve()
+    )
+
+    # Sensitive files in $CARGO_HOME (credentials/config) and arbitrary host files stay blocked.
+    with pytest.raises(SafetyViolationError):
+        resolve_safe_read_path(worktree, str(cargo_home / "credentials.toml"))
+    with pytest.raises(SafetyViolationError):
+        resolve_safe_read_path(worktree, str(cargo_home / "config.toml"))
+    with pytest.raises(SafetyViolationError):
+        resolve_safe_read_path(worktree, "/etc/passwd")
+    with pytest.raises(SafetyViolationError):
+        resolve_safe_read_path(worktree, "../outside.txt")
+
+    # Write path resolution (`resolve_safe_path`) STILL strictly rejects the dependency cache.
+    with pytest.raises(SafetyViolationError):
+        resolve_safe_path(worktree, str(crate_file))
 
 
 @pytest.mark.parametrize(

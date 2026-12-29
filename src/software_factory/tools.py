@@ -5,9 +5,14 @@ from __future__ import annotations
 import json
 import shutil
 import subprocess
+from pathlib import Path
 from typing import Any
 
-from software_factory.safety import SafetyViolationError, resolve_safe_path
+from software_factory.safety import (
+    SafetyViolationError,
+    resolve_safe_path,
+    resolve_safe_read_path,
+)
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 
 READ_ONLY_TOOLS = {
@@ -31,13 +36,19 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "list_files",
-            "description": "List files inside the repository worktree (optionally under a relative directory).",
+            "description": (
+                "List files inside the repository worktree (optionally under a relative directory) "
+                "or inside a read-only local dependency source cache (e.g. `~/.cargo/registry/src`)."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
                     "directory": {
                         "type": "string",
-                        "description": "Relative directory path (defaults to repo root '.').",
+                        "description": (
+                            "Relative directory path (defaults to repo root '.') or a path "
+                            "inside a read-only dependency source cache (e.g. '~/.cargo/registry/src')."
+                        ),
                     },
                     "max_results": {
                         "type": "integer",
@@ -51,7 +62,10 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "search_code",
-            "description": "Search code in the worktree using ripgrep/regex.",
+            "description": (
+                "Search code in the worktree (or in a read-only local dependency source cache "
+                "like `~/.cargo/registry/src`) using ripgrep/regex."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -61,7 +75,9 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "path": {
                         "type": "string",
-                        "description": "Optional relative subdirectory or file.",
+                        "description": (
+                            "Optional relative subdirectory/file or read-only dependency cache path."
+                        ),
                     },
                 },
                 "required": ["pattern"],
@@ -72,11 +88,17 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
         "type": "function",
         "function": {
             "name": "read_file",
-            "description": "Read a file inside the worktree with 1-indexed line numbers.",
+            "description": (
+                "Read a file inside the worktree (or inside a read-only local dependency source "
+                "cache such as `~/.cargo/registry/src`) with 1-indexed line numbers."
+            ),
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "path": {"type": "string", "description": "Relative file path."},
+                    "path": {
+                        "type": "string",
+                        "description": "Relative worktree file path or read-only dependency cache file path.",
+                    },
                     "start_line": {
                         "type": "integer",
                         "description": "1-indexed start line (default 1).",
@@ -245,26 +267,32 @@ class WorkspaceToolbox:
             return f"ERROR: Tool '{tool_name}' failed: {exc}"
 
     def _tool_list_files(self, directory: str = ".", max_results: int = 200) -> str:
-        target = resolve_safe_path(self.handle.worktree_path, directory)
+        target = resolve_safe_read_path(self.handle.worktree_path, directory)
         if not target.exists():
             return f"ERROR: Directory does not exist: {directory}"
         root = self.handle.worktree_path.resolve()
+        in_worktree = target == root or root in target.parents
         results: list[str] = []
         for path in sorted(target.rglob("*")):
             if not path.is_file():
                 continue
-            rel = path.relative_to(root)
-            if _is_ignored_path(rel.parts):
+            rel_for_ignore = path.relative_to(root) if in_worktree else path.relative_to(target)
+            if _is_ignored_path(rel_for_ignore.parts):
                 continue
-            results.append(str(rel))
+            results.append(str(path.relative_to(root)) if in_worktree else str(path))
             if len(results) >= max_results:
                 break
         return "\n".join(results) if results else "(no files found)"
 
     def _tool_search_code(self, pattern: str, path: str = ".") -> str:
-        target = resolve_safe_path(self.handle.worktree_path, path)
+        target = resolve_safe_read_path(self.handle.worktree_path, path)
         root = self.handle.worktree_path.resolve()
-        rel_target = str(target.relative_to(root)) if target != root else "."
+        in_worktree = target == root or root in target.parents
+        search_target = (
+            (str(target.relative_to(root)) if target != root else ".")
+            if in_worktree
+            else str(target)
+        )
         if shutil.which("rg"):
             glob_args: list[str] = []
             for ignored in sorted(_IGNORED_DIRS):
@@ -272,7 +300,7 @@ class WorkspaceToolbox:
             for ignored_file in sorted(_IGNORED_FILES):
                 glob_args.extend(["--glob", f"!{ignored_file}"])
             proc = subprocess.run(
-                ["rg", "-n", "--max-count", "50", *glob_args, pattern, rel_target],
+                ["rg", "-n", "--max-count", "50", *glob_args, pattern, search_target],
                 cwd=str(self.handle.worktree_path),
                 capture_output=True,
                 text=True,
@@ -288,22 +316,27 @@ class WorkspaceToolbox:
         for file_path in candidates:
             if not file_path.is_file():
                 continue
-            rel = file_path.relative_to(root)
-            if _is_ignored_path(rel.parts):
+            rel_for_ignore = (
+                file_path.relative_to(root)
+                if in_worktree
+                else (file_path.relative_to(target) if target.is_dir() else Path(file_path.name))
+            )
+            if _is_ignored_path(rel_for_ignore.parts):
                 continue
             try:
                 lines = file_path.read_text(encoding="utf-8", errors="replace").splitlines()
             except OSError:
                 continue
+            display_path = str(file_path.relative_to(root)) if in_worktree else str(file_path)
             for idx, line in enumerate(lines, start=1):
                 if pattern in line:
-                    matches.append(f"{rel}:{idx}:{line}")
+                    matches.append(f"{display_path}:{idx}:{line}")
                     if len(matches) >= 50:
                         return "\n".join(matches)
         return "\n".join(matches) if matches else "(no matches)"
 
     def _tool_read_file(self, path: str, start_line: int = 1, end_line: int = 250) -> str:
-        target = resolve_safe_path(self.handle.worktree_path, path)
+        target = resolve_safe_read_path(self.handle.worktree_path, path)
         if not target.is_file():
             return f"ERROR: File not found: {path}"
         lines = target.read_text(encoding="utf-8", errors="replace").splitlines()

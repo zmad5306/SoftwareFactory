@@ -606,6 +606,88 @@ def resolve_safe_path(worktree_root: Path, raw_path: str) -> Path:
     return target
 
 
+def get_readonly_dependency_cache_roots() -> list[Path]:
+    """Return existing local package/crate source cache directories safe for read-only inspection.
+
+    Only unpacked public dependency source directories (never credential files, config files,
+    or arbitrary home directories) are included so agents can inspect third-party library APIs
+    without relaxing write confinement.
+    """
+    cargo_home = Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo"))
+    gomodcache_env = os.environ.get("GOMODCACHE")
+    if gomodcache_env:
+        go_mod_cache = Path(gomodcache_env)
+    else:
+        gopath = Path(os.environ.get("GOPATH") or (Path.home() / "go"))
+        go_mod_cache = gopath / "pkg" / "mod"
+
+    candidates = [
+        cargo_home / "registry" / "src",
+        cargo_home / "git" / "checkouts",
+        go_mod_cache,
+    ]
+    roots: list[Path] = []
+    seen: set[Path] = set()
+    for candidate in candidates:
+        try:
+            resolved = candidate.expanduser().resolve()
+        except OSError:
+            continue
+        if resolved.is_dir() and resolved not in seen:
+            seen.add(resolved)
+            roots.append(resolved)
+    return roots
+
+
+def _expand_readonly_cache_vars(raw_path: str) -> str:
+    """Expand `~` and safe package-cache env vars (`$CARGO_HOME`, `$GOMODCACHE`, `$GOPATH`)."""
+    expanded = raw_path.strip()
+    cargo_home = str(Path(os.environ.get("CARGO_HOME") or (Path.home() / ".cargo")).expanduser())
+    gopath = str(Path(os.environ.get("GOPATH") or (Path.home() / "go")).expanduser())
+    gomodcache = str(
+        Path(os.environ.get("GOMODCACHE") or (Path(gopath) / "pkg" / "mod")).expanduser()
+    )
+    for token, value in (
+        ("${CARGO_HOME}", cargo_home),
+        ("$CARGO_HOME", cargo_home),
+        ("${GOMODCACHE}", gomodcache),
+        ("$GOMODCACHE", gomodcache),
+        ("${GOPATH}", gopath),
+        ("$GOPATH", gopath),
+    ):
+        if token in expanded:
+            expanded = expanded.replace(token, value)
+    if expanded.startswith("~"):
+        expanded = os.path.expanduser(expanded)
+    return expanded
+
+
+def resolve_safe_read_path(worktree_root: Path, raw_path: str) -> Path:
+    """Resolve a read-only path inside `worktree_root` or an allowed local dependency source cache."""
+    if not raw_path or not raw_path.strip():
+        raise SafetyViolationError("Path must not be empty")
+
+    root_resolved = worktree_root.resolve()
+    expanded = _expand_readonly_cache_vars(raw_path)
+    candidate = Path(expanded)
+    target = (
+        candidate.resolve() if candidate.is_absolute() else (root_resolved / candidate).resolve()
+    )
+
+    if _is_path_within(target, root_resolved):
+        return target
+
+    for cache_root in get_readonly_dependency_cache_roots():
+        if _is_path_within(target, cache_root):
+            return target
+
+    raise SafetyViolationError(
+        f"Path '{raw_path}' escapes worktree root '{root_resolved}' and is not inside an "
+        "allowed read-only dependency source cache (e.g., `~/.cargo/registry/src`, "
+        "`~/.cargo/git/checkouts`, or `$GOMODCACHE`)"
+    )
+
+
 def _is_path_within(path: Path, base: Path) -> bool:
     try:
         path.relative_to(base)

@@ -60,6 +60,7 @@ class LLMResponse:
     tool_calls: list[ToolCallRequest] = field(default_factory=list)
     usage: TokenUsage = field(default_factory=TokenUsage)
     reasoning_content: str = ""
+    finish_reason: str = ""
 
 
 class LLMGateway(Protocol):
@@ -171,6 +172,7 @@ class LiteLLMGateway:
 
         content = getattr(message, "content", None) or ""
         reasoning = getattr(message, "reasoning_content", None) or ""
+        finish_reason = str(getattr(choice, "finish_reason", None) or "")
 
         raw_tool_calls = getattr(message, "tool_calls", None) or []
         parsed_calls: list[ToolCallRequest] = []
@@ -207,6 +209,7 @@ class LiteLLMGateway:
                 estimated_cost_usd=cost,
             ),
             reasoning_content=reasoning,
+            finish_reason=finish_reason,
         )
 
 
@@ -243,6 +246,8 @@ def run_bounded_tool_loop(
 
     last_content = ""
     recent_signatures: list[tuple[tuple[str, str], ...]] = []
+    consecutive_empty_turns = 0
+    max_empty_turn_retries = 3
     for step in range(max_steps):
         budget.check()
         # On the final allowed turn, disable tools and tell the model explicitly to emit JSON.
@@ -293,6 +298,7 @@ def run_bounded_tool_loop(
         )
 
         if response.tool_calls and toolbox is not None and not is_final_turn:
+            consecutive_empty_turns = 0
             logger.info(
                 "[%s] step %d/%d (%.1fs, +%d tok): %d tool call(s)",
                 role.value,
@@ -397,6 +403,62 @@ def run_bounded_tool_loop(
                 )
             continue
 
+        # Thinking/reasoning models can exhaust `max_tokens` inside reasoning and return
+        # empty content + no tool calls mid-loop (especially with finish_reason="length").
+        # Recover in-context instead of mistaking a truncated turn for the final JSON output.
+        if (
+            not response.tool_calls
+            and not (response.content or "").strip()
+            and not is_final_turn
+            and step < max_steps - 1
+            and consecutive_empty_turns < max_empty_turn_retries
+        ):
+            consecutive_empty_turns += 1
+            logger.warning(
+                "[%s] empty/truncated assistant turn at step %d/%d "
+                "(finish_reason=%s, reasoning_chars=%d); injecting recovery nudge (%d/%d)",
+                role.value,
+                step + 1,
+                max_steps,
+                response.finish_reason or "unknown",
+                len(response.reasoning_content or ""),
+                consecutive_empty_turns,
+                max_empty_turn_retries,
+            )
+            _emit_progress(
+                on_event,
+                "empty_turn_retry",
+                role=role.value,
+                step=step + 1,
+                max_steps=max_steps,
+                attempt=consecutive_empty_turns,
+                max_attempts=max_empty_turn_retries,
+                finish_reason=response.finish_reason,
+            )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": "(response truncated before emitting a tool call or output)",
+                }
+            )
+            messages.append(
+                {
+                    "role": "user",
+                    "content": (
+                        "[Empty / Truncated Turn Recovery] Your previous turn produced no tool "
+                        "calls and no visible output (this typically happens when internal "
+                        "reasoning hits the max_tokens output limit before emitting an action). "
+                        "Keep your reasoning very brief and immediately emit a small, "
+                        "incremental tool call (e.g., write_file or edit_file on one file at a "
+                        "time) — or if all work is already complete and verified, output ONLY "
+                        "your final JSON object."
+                    ),
+                }
+            )
+            continue
+
+        consecutive_empty_turns = 0
+
         # Before allowing the role to exit early, run any completion gate (e.g. Developer
         # self-verification) while at least one tool turn + one final turn remain.
         if (
@@ -413,7 +475,7 @@ def run_bounded_tool_loop(
                     step + 1,
                     max_steps,
                 )
-                messages.append({"role": "assistant", "content": response.content})
+                messages.append({"role": "assistant", "content": response.content or ""})
                 messages.append({"role": "user", "content": gate_feedback})
                 continue
 
@@ -425,7 +487,7 @@ def run_bounded_tool_loop(
             elapsed,
             response.usage.total_tokens,
         )
-        messages.append({"role": "assistant", "content": response.content})
+        messages.append({"role": "assistant", "content": response.content or ""})
         break
 
     return last_content, messages, role_usage
@@ -481,6 +543,12 @@ def run_structured_role_loop[TModel: BaseModel](
                 model=model_config.model,
                 error=str(exc)[:180],
             )
+            empty_hint = (
+                " Your previous turn was empty (likely truncated during long reasoning); "
+                "skip extended thinking and emit the JSON immediately."
+                if not (raw or "").strip()
+                else ""
+            )
             messages.append(
                 {
                     "role": "user",
@@ -488,14 +556,21 @@ def run_structured_role_loop[TModel: BaseModel](
                         f"Your previous response could not be parsed as valid `{schema_cls.__name__}` JSON.\n"
                         f"Error: {exc}\n"
                         "Respond ONLY with a single valid JSON object matching the required schema "
-                        "(no prose or extra markdown outside the JSON)."
+                        f"(no prose or extra markdown outside the JSON).{empty_hint}"
                     ),
                 }
+            )
+            # Lower reasoning effort on JSON-repair turns so thinking models don't exhaust
+            # max_tokens inside reasoning and return empty content a second time.
+            repair_config = (
+                model_config.model_copy(update={"reasoning_effort": "low"})
+                if (model_config.reasoning_effort or "").lower() in {"medium", "high", "xhigh", "max"}
+                else model_config
             )
             t0 = time.monotonic()
             response = gateway.complete(
                 role=role,
-                model_config=model_config,
+                model_config=repair_config,
                 messages=messages,
                 tools=None,
             )
@@ -550,6 +625,12 @@ def parse_structured_output[TModel: BaseModel](raw_text: str, schema_cls: type[T
             return schema_cls.model_validate(data)
         except Exception as exc:  # noqa: BLE001
             last_error = exc
+
+    if not text:
+        raise ValueError(
+            f"Failed to parse {schema_cls.__name__} JSON from model output: "
+            "empty response (model emitted no visible text outside thinking tags)"
+        )
 
     raise ValueError(
         f"Failed to parse {schema_cls.__name__} JSON from model output: {last_error}\n"
