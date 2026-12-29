@@ -119,6 +119,7 @@ guardrails:
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
 
 # Automated Merge gate (final acceptance review & merge via an installed CLI agent).
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
 # Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.
 # Target repos define their Merge skill via convention (`.agents/skills/factory-merge/SKILL.md`
 # or legacy `.agents/skills/factory-uat/SKILL.md`) or via `.factory.yml` (`merge.skill`).
@@ -126,8 +127,8 @@ guardrails:
 # `merge-model:*` / `merge-effort:*` labels (legacy `external_uat:` / `uat-*` keys remain supported).
 merge:
   enabled: false
-  provider: "antigravity"
-  model: "gemini-4-neon"
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"       # Defaults per provider if omitted: gemini-4-neon | opus | default
   effort: "high"
   # skill: "factory-merge"     # Optional override (defaults to repo convention or .factory.yml)
   run_inline: true             # Run automatically right after Publish opens/updates a PR
@@ -146,16 +147,30 @@ merge:
       sandbox: false
       dangerously_skip_permissions: false
       extra_args: []
-    # Example extensible CLI provider (switch provider: "command" above to use any local CLI):
+    claude:
+      binary: "claude"
+      permission_mode: ""      # Optional: auto | acceptEdits | dontAsk | plan | bypassPermissions
+      allowed_tools: []        # Optional tool allowlist (e.g. ["Read", "Grep", "Glob", "Bash"])
+      dangerously_skip_permissions: false
+      max_turns: 0
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "workspace-write"  # read-only | workspace-write | danger-full-access
+      approval_policy: ""
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+    # Example custom CLI provider (switch provider: "command" above to use any other CLI):
     # command:
-    #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
+    #   command: ["my-cli", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
 
 # Automated rescoping/decomposition when Product Owner Scope Check rejects an oversized issue.
-# Smart default: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
 # Auto-discovers `.agents/skills/factory-issue-planner/SKILL.md` by convention.
 rescope:
   enabled: false               # Set true to auto-decompose oversized issues rejected by Scope Check
-  provider: "antigravity"      # antigravity | command | mock
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
   model: "gemini-4-neon"
   effort: "high"
   # skill: "factory-issue-planner"  # Optional override
@@ -173,16 +188,25 @@ rescope:
       sandbox: false
       dangerously_skip_permissions: false
       extra_args: []
-    # command:
-    #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
 
 # Optional stronger-model/CLI fallback unblock pass before escalating a stalled Build to a human.
 # When local Build stalls or exceeds `trigger_after_build_retries`, hands the preserved worktree
-# WIP to a frontier CLI (e.g., Antigravity `agy`) for one targeted unblock pass, then verifies
-# deterministically before continuing into Test -> Review -> Accept -> Publish -> Merge.
+# WIP to a frontier CLI (`antigravity`, `claude`, `codex`, or custom `command`) for one targeted
+# unblock pass, then verifies deterministically before continuing into Test -> Review -> Accept -> Publish -> Merge.
 fallback:
   enabled: false               # Set true to auto-unblock stalled builds before status:needs-human
-  provider: "antigravity"      # antigravity | command | mock
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
   model: "gemini-4-neon"
   effort: "high"
   trigger_after_build_retries: 3
@@ -195,14 +219,26 @@ fallback:
       sandbox: false
       dangerously_skip_permissions: false
       extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: "acceptEdits"
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "workspace-write"
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
 
 # Frontier-model Grooming Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
-# Starts with Antigravity CLI (`agy`) supporting `--resume` and `stream-json`; extensible to
-# any CLI via `command` or tests/demo via `mock`. Automatically composes target repo `AGENTS.md`,
-# `.factory.yml` (`grooming:`), and optional `.agents/skills/factory-grooming/SKILL.md` overlays.
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), and `codex` (`codex`) all support
+# session resume, structured JSON schemas, and live stream telemetry; extensible via `command` or `mock`.
+# Automatically composes target repo `AGENTS.md` / `CLAUDE.md`, `.factory.yml` (`grooming:`), and
+# optional `.agents/skills/factory-grooming/SKILL.md` overlays.
 grooming:
   enabled: true
-  provider: "antigravity"           # antigravity | command | mock
+  provider: "antigravity"           # antigravity | claude | codex | command | mock
   model: "gemini-4-neon"
   effort: "high"
   # auditor_model: "gemini-4-neon"  # Optional separate model for cold-context 10-point DoR audit
@@ -222,9 +258,21 @@ grooming:
       sandbox: false
       dangerously_skip_permissions: false
       extra_args: []
-    # command:
-    #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
-    #   resume_command: ["claude", "--resume", "{session_id}", "-p", "{prompt}", "--output-format", "json"]
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      stream_json: true
+      resume_sessions: true
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      stream_json: true
+      resume_sessions: true
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
 
 # Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
 # and optional external mobile/chat push channels). Can also be configured in the Web UI.

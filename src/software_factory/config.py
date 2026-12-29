@@ -14,6 +14,58 @@ from software_factory.models import RoleName
 DEFAULT_UAT_PROVIDER = "antigravity"
 DEFAULT_UAT_MODEL = "gemini-4-neon"
 DEFAULT_UAT_EFFORT = "high"
+DEFAULT_CLAUDE_MODEL = "opus"
+DEFAULT_CODEX_MODEL = "default"
+
+_PROVIDER_ALIAS_TO_CANONICAL: dict[str, str] = {
+    "antigravity": "antigravity",
+    "agy": "antigravity",
+    "gemini-agy": "antigravity",
+    "antigravity-cli": "antigravity",
+    "gemini-antigravity": "antigravity",
+    "claude": "claude",
+    "claude-code": "claude",
+    "claude-cli": "claude",
+    "codex": "codex",
+    "codex-cli": "codex",
+    "openai-codex": "codex",
+    "command": "command",
+    "custom": "command",
+    "cli": "command",
+    "shell": "command",
+    "gemini-cli": "command",
+    "mock": "mock",
+    "demo": "mock",
+    "fake": "mock",
+    "dry-run": "mock",
+}
+
+
+def canonical_provider_name(provider: str) -> str:
+    """Resolve known frontier CLI provider aliases to their canonical config key."""
+    key = (provider or "").strip().lower()
+    return _PROVIDER_ALIAS_TO_CANONICAL.get(key, key)
+
+
+def default_model_for_provider(provider: str) -> str:
+    """Return the built-in default model string for a given CLI provider name or alias."""
+    canonical = canonical_provider_name(provider)
+    if canonical == "claude":
+        return DEFAULT_CLAUDE_MODEL
+    if canonical == "codex":
+        return DEFAULT_CODEX_MODEL
+    if canonical == "command":
+        return "default"
+    return DEFAULT_UAT_MODEL
+
+
+def _apply_provider_default_model(data: dict[str, Any]) -> dict[str, Any]:
+    """Default `model` to the chosen provider's built-in default when omitted."""
+    provider = data.get("provider")
+    raw_model = data.get("model")
+    if provider and (raw_model is None or not str(raw_model).strip()):
+        data["model"] = default_model_for_provider(str(provider))
+    return data
 
 
 class RoleModelConfig(BaseModel):
@@ -82,7 +134,7 @@ class GuardrailsConfig(BaseModel):
     preserve_wip_on_escalation: bool = True
 
 
-def _default_uat_providers() -> dict[str, dict[str, Any]]:
+def _default_uat_providers(*, read_only: bool = False) -> dict[str, dict[str, Any]]:
     return {
         "antigravity": {
             "binary": "agy",
@@ -90,8 +142,49 @@ def _default_uat_providers() -> dict[str, dict[str, Any]]:
             "dangerously_skip_permissions": False,
             "sandbox": False,
             "extra_args": [],
-        }
+        },
+        "claude": {
+            "binary": "claude",
+            "permission_mode": "",
+            "allowed_tools": [],
+            "disallowed_tools": [],
+            "dangerously_skip_permissions": False,
+            "max_turns": 0,
+            "max_budget_usd": None,
+            "bare": False,
+            "extra_args": [],
+        },
+        "codex": {
+            "binary": "codex",
+            "sandbox": "read-only" if read_only else "workspace-write",
+            "approval_policy": "",
+            "dangerously_bypass_approvals_and_sandbox": False,
+            "skip_git_repo_check": False,
+            "ephemeral": False,
+            "extra_args": [],
+        },
     }
+
+
+def _default_rescope_providers() -> dict[str, dict[str, Any]]:
+    return _default_uat_providers(read_only=True)
+
+
+def _merge_provider_options(
+    defaults_map: dict[str, dict[str, Any]],
+    configured_map: dict[str, dict[str, Any]],
+    provider_name: str,
+) -> dict[str, Any]:
+    key = provider_name.strip().lower()
+    canonical = canonical_provider_name(key)
+    defaults = defaults_map.get(canonical, defaults_map.get(key, {}))
+    configured = (
+        configured_map.get(provider_name)
+        or configured_map.get(key)
+        or configured_map.get(canonical)
+        or {}
+    )
+    return {**defaults, **configured}
 
 
 class RescopeConfig(BaseModel):
@@ -111,14 +204,18 @@ class RescopeConfig(BaseModel):
     # more than this many files, route straight to Rescope before burning Build tokens (0 = off).
     plan_max_files: int = 8
     on_provider_error: Literal["leave_needs_rescope", "needs_human"] = "leave_needs_rescope"
-    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_rescope_providers)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
-        key = provider_name.strip().lower()
-        defaults = _default_uat_providers().get(key, {})
-        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
-        return {**defaults, **configured}
+        return _merge_provider_options(_default_rescope_providers(), self.providers, provider_name)
 
 
 class FallbackConfig(BaseModel):
@@ -135,12 +232,16 @@ class FallbackConfig(BaseModel):
     timeout_seconds: int = 900
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
+
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
-        key = provider_name.strip().lower()
-        defaults = _default_uat_providers().get(key, {})
-        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
-        return {**defaults, **configured}
+        return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
 
 
 class ExternalUATConfig(BaseModel):
@@ -172,14 +273,11 @@ class ExternalUATConfig(BaseModel):
         data = dict(value)
         if "max_merge_rounds" in data and "max_uat_rounds" not in data:
             data["max_uat_rounds"] = data.pop("max_merge_rounds")
-        return data
+        return _apply_provider_default_model(data)
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
-        key = provider_name.strip().lower()
-        defaults = _default_uat_providers().get(key, {})
-        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
-        return {**defaults, **configured}
+        return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
 
 
 def _default_grooming_providers() -> dict[str, dict[str, Any]]:
@@ -192,7 +290,31 @@ def _default_grooming_providers() -> dict[str, dict[str, Any]]:
             "dangerously_skip_permissions": False,
             "sandbox": False,
             "extra_args": [],
-        }
+        },
+        "claude": {
+            "binary": "claude",
+            "permission_mode": "",
+            "stream_json": True,
+            "resume_sessions": True,
+            "allowed_tools": [],
+            "disallowed_tools": [],
+            "dangerously_skip_permissions": False,
+            "max_turns": 0,
+            "max_budget_usd": None,
+            "bare": False,
+            "extra_args": [],
+        },
+        "codex": {
+            "binary": "codex",
+            "sandbox": "read-only",
+            "approval_policy": "",
+            "stream_json": True,
+            "resume_sessions": True,
+            "dangerously_bypass_approvals_and_sandbox": False,
+            "skip_git_repo_check": False,
+            "ephemeral": False,
+            "extra_args": [],
+        },
     }
 
 
@@ -213,12 +335,16 @@ class GroomingConfig(BaseModel):
     max_stories_per_epic: int = 12
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_grooming_providers)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
+
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
-        key = provider_name.strip().lower()
-        defaults = _default_grooming_providers().get(key, {})
-        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
-        return {**defaults, **configured}
+        return _merge_provider_options(_default_grooming_providers(), self.providers, provider_name)
 
 
 

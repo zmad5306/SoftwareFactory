@@ -215,11 +215,18 @@ def cmd_merge(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="Merge gate provider (e.g. antigravity, command, mock)"),
+        typer.Option(
+            "--provider",
+            help="Merge gate provider (e.g. antigravity, claude, codex, command, mock)",
+        ),
     ] = None,
     model: Annotated[
         str | None,
-        typer.Option("--model", "-m", help="Merge gate model override (e.g. neon, gemini-4-neon, carbon)"),
+        typer.Option(
+            "--model",
+            "-m",
+            help="Merge gate model override (e.g. neon, opus, sonnet, gpt-5.4)",
+        ),
     ] = None,
     effort: Annotated[
         str | None,
@@ -302,11 +309,18 @@ def cmd_rescope(
     ] = None,
     provider: Annotated[
         str | None,
-        typer.Option("--provider", help="Rescope provider (e.g. antigravity, command, mock)"),
+        typer.Option(
+            "--provider",
+            help="Rescope provider (e.g. antigravity, claude, codex, command, mock)",
+        ),
     ] = None,
     model: Annotated[
         str | None,
-        typer.Option("--model", "-m", help="Rescope model override (e.g. neon, gemini-4-neon)"),
+        typer.Option(
+            "--model",
+            "-m",
+            help="Rescope model override (e.g. neon, opus, sonnet, gpt-5.4)",
+        ),
     ] = None,
     effort: Annotated[
         str | None,
@@ -1127,7 +1141,11 @@ def cmd_groom(
         int | None, typer.Option("--issue", "-i", help="Groom or re-slice an existing GitHub issue")
     ] = None,
     provider: Annotated[
-        str | None, typer.Option("--provider", help="Override frontier provider (antigravity/command/mock)")
+        str | None,
+        typer.Option(
+            "--provider",
+            help="Override frontier provider (antigravity/claude/codex/command/mock)",
+        ),
     ] = None,
     model: Annotated[str | None, typer.Option("--model", help="Override frontier model")] = None,
     effort: Annotated[str | None, typer.Option("--effort", help="Override frontier effort")] = None,

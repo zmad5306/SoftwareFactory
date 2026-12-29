@@ -1,4 +1,4 @@
-"""Extensible automated issue rescoping framework (Antigravity CLI default + custom command)."""
+"""Extensible automated issue rescoping framework (Antigravity, Claude, Codex, custom CLI)."""
 
 from __future__ import annotations
 
@@ -9,6 +9,8 @@ from software_factory.rescope.base import (
     extract_rescope_plan_from_payload,
     extract_rescope_plan_from_text,
 )
+from software_factory.rescope.claude import ClaudeRescopeProvider
+from software_factory.rescope.codex import CodexRescopeProvider
 from software_factory.rescope.custom_command import (
     CustomCommandRescopeProvider,
     MockRescopeProvider,
@@ -36,12 +38,22 @@ from software_factory.rescope.models import (
 
 
 def create_default_rescope_registry() -> RescopeProviderRegistry:
-    """Create the built-in rescope provider registry (Antigravity default, command, mock)."""
+    """Create the built-in rescope provider registry (Antigravity, Claude, Codex, command, mock)."""
     registry = RescopeProviderRegistry()
     registry.register(
         "antigravity",
         AntigravityRescopeProvider,
         aliases=("agy", "gemini-antigravity"),
+    )
+    registry.register(
+        "claude",
+        ClaudeRescopeProvider,
+        aliases=("claude-code", "claude-cli"),
+    )
+    registry.register(
+        "codex",
+        CodexRescopeProvider,
+        aliases=("codex-cli", "openai-codex"),
     )
     registry.register(
         "command",
@@ -59,6 +71,8 @@ def create_default_rescope_registry() -> RescopeProviderRegistry:
 __all__ = [
     "RESCOPE_COMMENT_MARKER",
     "AntigravityRescopeProvider",
+    "ClaudeRescopeProvider",
+    "CodexRescopeProvider",
     "CustomCommandRescopeProvider",
     "MockRescopeProvider",
     "RescopeExecutionOutcome",

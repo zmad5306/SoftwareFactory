@@ -11,10 +11,11 @@ import yaml
 
 from software_factory.config import (
     DEFAULT_UAT_EFFORT,
-    DEFAULT_UAT_MODEL,
     DEFAULT_UAT_PROVIDER,
     ExternalUATConfig,
     TargetRepoConfig,
+    canonical_provider_name,
+    default_model_for_provider,
 )
 from software_factory.models import GitHubIssue, ParsedIssueMetadata, PullRequestInfo
 from software_factory.uat.models import (
@@ -260,8 +261,21 @@ def resolve_uat_settings(
         issue_uat.model,
         repo_uat.model,
         factory_uat.model,
-        DEFAULT_UAT_MODEL,
+        default_model_for_provider(provider),
     )
+    source_rank = {
+        "default": 0,
+        "factory_config": 1,
+        "repo_config": 2,
+        "issue": 3,
+        "cli": 4,
+    }
+    if (
+        source_rank.get(sources["provider"], 0) > source_rank.get(sources["model"], 0)
+        and canonical_provider_name(provider) != canonical_provider_name(factory_uat.provider)
+    ):
+        model = default_model_for_provider(provider)
+        sources["model"] = "default"
     effort = _pick(
         "effort",
         cli_effort,

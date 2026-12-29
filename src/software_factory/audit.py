@@ -32,6 +32,8 @@ FRONTIER_ROLES: frozenset[str] = frozenset(
 FRONTIER_MODEL_PREFIXES: tuple[str, ...] = (
     "antigravity/",
     "agy/",
+    "claude/",
+    "codex/",
     "command/",
     "mock/",
     "gemini-",

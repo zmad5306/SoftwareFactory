@@ -92,7 +92,7 @@ def test_rewrite_issue_depends_on_updates_meta_and_plain_lines_without_touching_
 
 def test_antigravity_and_custom_command_rescope_providers(tmp_path: Path) -> None:
     reg = create_default_rescope_registry()
-    assert reg.list_providers() == ["antigravity", "command", "mock"]
+    assert reg.list_providers() == ["antigravity", "claude", "codex", "command", "mock"]
     agy = reg.create("agy", {"binary": "agy", "mode": "auto"})
     assert isinstance(agy, AntigravityRescopeProvider)
     assert agy.normalize_model("neon") == "gemini-4-neon"
