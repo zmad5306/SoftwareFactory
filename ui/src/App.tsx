@@ -521,6 +521,7 @@ export function App() {
   }
 
   const handleProfileChange = async (profile: string) => {
+    if (profile === selectedProfile) return
     const previous = selectedProfile
     setSelectedProfile(profile)
     setBusyAction(true)
@@ -534,7 +535,7 @@ export function App() {
           prev ? { ...prev, daemon: updated.runtime.daemon } : prev,
         )
       }
-      const primaryModel = updated.roles?.developer?.model
+      const primaryModel = updated.roles?.build?.model ?? updated.roles?.developer?.model
       setBanner({
         kind: 'info',
         message: `Switched active profile to ${updated.active_profile}${

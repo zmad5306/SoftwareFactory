@@ -1,7 +1,10 @@
 import {
   Activity,
+  Check,
   ChevronDown,
+  Cpu,
   GitBranch,
+  Lock,
   Moon,
   Play,
   Radio,
@@ -12,6 +15,7 @@ import {
   Square,
   Sun,
 } from 'lucide-react'
+import { useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
 import type { OverviewPayload, RuntimeState } from '../types'
 
@@ -48,11 +52,56 @@ export function TopBar({
   theme,
   onToggleTheme,
 }: TopBarProps) {
+  const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const profileWrapRef = useRef<HTMLDivElement | null>(null)
+  const profileBtnRef = useRef<HTMLButtonElement | null>(null)
+
   const isRunning = runtime?.worker_state === 'running'
   const daemonRunning = runtime?.daemon.running ?? false
   const inAndroidApp = isAndroidApp()
   const ghAuth = overview?.github_auth
   const isAppAuth = ghAuth?.mode === 'app' || ghAuth?.mode === 'demo'
+
+  const activePrimaryModel =
+    overview?.roles?.build?.model ?? overview?.roles?.developer?.model ?? ''
+
+  useEffect(() => {
+    if (!profileMenuOpen) return
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (profileWrapRef.current && !profileWrapRef.current.contains(e.target as Node)) {
+        setProfileMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setProfileMenuOpen(false)
+        profileBtnRef.current?.focus()
+      }
+    }
+
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [profileMenuOpen])
+
+  const getProfileModelSummary = (profileName: string): string | null => {
+    const info = overview?.profiles?.[profileName]
+    if (info) {
+      if (info.models.length > 1) {
+        return `${info.build_model} (+${info.models.length - 1} split)`
+      }
+      return info.build_model || info.default_model || null
+    }
+    if (profileName === selectedProfile && activePrimaryModel) {
+      return activePrimaryModel
+    }
+    return null
+  }
 
   return (
     <header className="topbar">
@@ -133,29 +182,105 @@ export function TopBar({
         </div>
 
         {overview && overview.available_profiles.length > 0 && (
-          <select
-            id="profile-selector"
-            className="select"
-            aria-label="Model profile"
-            value={selectedProfile}
-            onChange={(e) => onProfileChange(e.target.value)}
-            disabled={isRunning || busyAction}
-            title={
-              overview.available_profiles.length <= 1
-                ? `Active model profile: ${selectedProfile} (add more entries under profiles: in factory.yml to switch)`
-                : `Active model profile: ${selectedProfile}${
-                    overview.roles?.developer?.model
-                      ? ` (${overview.roles.developer.model})`
-                      : ''
-                  }`
-            }
-          >
-            {overview.available_profiles.map((p) => (
-              <option key={p} value={p}>
-                profile: {p}
-              </option>
-            ))}
-          </select>
+          <div className="profile-dropdown-wrap" ref={profileWrapRef}>
+            <button
+              ref={profileBtnRef}
+              id="profile-selector"
+              type="button"
+              className={`profile-switcher-btn ${profileMenuOpen ? 'open' : ''} ${
+                isRunning ? 'is-locked' : ''
+              }`}
+              aria-label="Model profile"
+              aria-haspopup="listbox"
+              aria-expanded={profileMenuOpen}
+              aria-controls="profile-dropdown-menu"
+              onClick={() => setProfileMenuOpen((prev) => !prev)}
+              title={
+                isRunning
+                  ? `Active model profile: ${selectedProfile} (switching locked while run is active)`
+                  : `Active model profile: ${selectedProfile}${
+                      activePrimaryModel ? ` (${activePrimaryModel})` : ''
+                    }`
+              }
+            >
+              <span className="profile-switcher-left">
+                <Cpu size={13} />
+                <span className="profile-switcher-prefix">profile:</span>
+                <span className="profile-switcher-name">{selectedProfile}</span>
+              </span>
+              <span className="profile-switcher-right">
+                {isRunning && <Lock size={11} className="profile-lock-icon" aria-hidden="true" />}
+                <ChevronDown
+                  size={13}
+                  className={`profile-chevron ${profileMenuOpen ? 'open' : ''}`}
+                  aria-hidden="true"
+                />
+              </span>
+            </button>
+
+            {profileMenuOpen && (
+              <div
+                id="profile-dropdown-menu"
+                className="profile-menu"
+                role="listbox"
+                aria-label="Model profiles"
+              >
+                <div className="profile-menu-header">
+                  <span>Model Profiles</span>
+                  <span className="profile-menu-count">{overview.available_profiles.length}</span>
+                </div>
+
+                {isRunning && (
+                  <div className="profile-menu-notice" role="status">
+                    <Lock size={12} />
+                    <span>Profile switching is locked while a run is active.</span>
+                  </div>
+                )}
+
+                <div className="profile-menu-list">
+                  {overview.available_profiles.map((p) => {
+                    const isSelected = p === selectedProfile
+                    const summary = getProfileModelSummary(p)
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        role="option"
+                        aria-selected={isSelected}
+                        className={`profile-menu-item ${isSelected ? 'active' : ''}`}
+                        disabled={isRunning || busyAction}
+                        onClick={() => {
+                          setProfileMenuOpen(false)
+                          if (!isSelected) {
+                            onProfileChange(p)
+                          }
+                        }}
+                      >
+                        <div className="profile-menu-item-main">
+                          <span className="profile-menu-item-name mono">{p}</span>
+                          {summary && (
+                            <span className="profile-menu-item-model mono" title={summary}>
+                              {summary}
+                            </span>
+                          )}
+                        </div>
+                        {isSelected && (
+                          <Check size={14} className="profile-menu-check" aria-hidden="true" />
+                        )}
+                      </button>
+                    )
+                  })}
+                </div>
+
+                {overview.available_profiles.length <= 1 && (
+                  <div className="profile-menu-footer">
+                    Add more entries under <code>profiles:</code> in <code>factory.yml</code> to
+                    switch profiles.
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         <button
