@@ -155,8 +155,72 @@ export interface ReviewRoutingLive {
   reasons: Record<string, string>
 }
 
+export type ExecutionTier = 'local' | 'frontier' | 'deterministic'
+
+export type ProvenanceBadge =
+  | 'local_only'
+  | 'frontier_merged'
+  | 'frontier_unblocked'
+  | 'frontier_rescoped'
+
+export interface RunProvenance {
+  local_calls: number
+  frontier_calls: number
+  deterministic_calls?: number
+  frontier_calls_by_purpose: {
+    fallback_unblock: number
+    merge: number
+    rescope: number
+  }
+  local_uncached_tokens: number
+  frontier_uncached_tokens: number
+  local_total_tokens?: number
+  frontier_total_tokens?: number
+  local_cost_usd?: number
+  frontier_cost_usd?: number
+  local_share_pct: number
+  frontier_share_pct: number
+  used_fallback_unblock: boolean
+  used_frontier_merge?: boolean
+  used_frontier_rescope?: boolean
+  local_models?: string[]
+  frontier_models: string[]
+  badge: ProvenanceBadge
+}
+
+export interface ProvenanceSummary {
+  total_runs: number
+  local_only_runs: number
+  fallback_unblocked_runs: number
+  frontier_merged_runs: number
+  frontier_rescoped_runs?: number
+  local_calls: number
+  frontier_calls: number
+  deterministic_calls?: number
+  frontier_calls_by_purpose: {
+    fallback_unblock: number
+    merge: number
+    rescope: number
+  }
+  local_uncached_tokens: number
+  frontier_uncached_tokens: number
+  local_share_pct: number
+  frontier_share_pct: number
+  local_only_pct: number
+}
+
 export interface LiveActivityItem {
-  kind: 'prep' | 'llm' | 'tool' | 'check' | 'qa' | 'routing' | 'repair' | 'stage' | 'rework'
+  kind:
+    | 'prep'
+    | 'llm'
+    | 'tool'
+    | 'check'
+    | 'qa'
+    | 'routing'
+    | 'repair'
+    | 'stage'
+    | 'rework'
+    | 'frontier'
   role: string
   label: string
   detail?: string
@@ -179,6 +243,8 @@ export interface ActiveRunState {
   current_step?: number
   max_steps?: number
   active_model?: string
+  active_tier?: ExecutionTier
+  fallback_reason?: string
   rework_cycles: number
   dev_retry_cycles?: number
   stagnant_cycles?: number
@@ -188,6 +254,7 @@ export interface ActiveRunState {
   max_tokens: number
   max_cost_usd: number
   usage: TokenUsage
+  provenance?: RunProvenance
   started_at: string
   stage_started_at?: string
   action_started_at?: string
@@ -244,6 +311,14 @@ export interface RunSummary {
   started_at: string
   finished_at: string
   has_diff?: boolean
+  provenance?: RunProvenance
+}
+
+export interface RunsListPayload {
+  runs: RunSummary[]
+  provenance_summary?: ProvenanceSummary
+  scope?: string
+  target_repo?: string
 }
 
 export interface RuntimeState {
@@ -412,7 +487,16 @@ export interface OverviewPayload {
     command_timeout_seconds: number
   }
   external_uat?: ExternalUATOverview
+  fallback?: {
+    enabled: boolean
+    provider: string
+    model: string
+    effort: string
+    trigger_after_build_retries: number
+    max_attempts_per_issue: number
+  }
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
+  provenance_summary?: ProvenanceSummary
   github_auth?: GitHubAuthStatus
   notifications?: NotificationSettings
   runtime: RuntimeState
@@ -453,6 +537,8 @@ export interface RoleEventSummary {
   id: number
   run_id: string
   role: string
+  effective_role?: string
+  tier?: ExecutionTier
   model: string
   iteration: number
   decision: string
@@ -460,6 +546,7 @@ export interface RoleEventSummary {
   cached_tokens: number
   completion_tokens: number
   total_tokens: number
+  uncached_tokens?: number
   estimated_cost_usd: number
   created_at: string
   structured_output: Record<string, unknown>
@@ -472,6 +559,7 @@ export interface RoleEventArtifact extends RoleEventSummary {
 
 export interface RunDetailPayload {
   run: RunSummary
+  provenance?: RunProvenance
   has_diff: boolean
   events: RoleEventSummary[]
 }

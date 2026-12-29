@@ -74,7 +74,13 @@ export const PIPELINE_STAGES = [
 export function normalizeStageKey(stage: string): string {
   if (stage === 'spec' || stage === 'product_owner') return 'spec'
   if (stage === 'plan' || stage === 'architect') return 'plan'
-  if (stage === 'build' || stage === 'developer' || stage === 'build_verification' || stage === 'developer_verification') {
+  if (
+    stage === 'build' ||
+    stage === 'developer' ||
+    stage === 'fallback_unblock' ||
+    stage === 'build_verification' ||
+    stage === 'developer_verification'
+  ) {
     return 'build'
   }
   if (stage === 'test' || stage === 'qa_tester' || stage === 'qa_gate') return 'test'
@@ -208,6 +214,7 @@ export function formatRoleName(role: string): string {
     spec: 'Spec',
     plan: 'Plan',
     build: 'Build',
+    fallback_unblock: 'Fallback unblock',
     build_verification: 'Build local checks',
     test: 'Test',
     code_review: 'Code review',
@@ -217,6 +224,9 @@ export function formatRoleName(role: string): string {
     accept: 'Accept',
     publish: 'Publish',
     merge: 'Merge',
+    rescoper: 'Rescope',
+    rescope: 'Rescope',
+    grooming: 'Grooming',
     rework_router: 'Rework router',
     ready_for_merge: 'Ready to merge',
     blocked: 'Blocked',
@@ -238,6 +248,54 @@ export function formatRoleName(role: string): string {
     ready_for_uat: 'Ready to merge',
   }
   return map[role] || role.replace(/_/g, ' ')
+}
+
+export function formatProvenanceBadge(badge?: string | null): {
+  label: string
+  tone: string
+  description: string
+} {
+  switch (badge) {
+    case 'frontier_unblocked':
+      return {
+        label: 'Frontier unblocked',
+        tone: 'amber',
+        description: 'A frontier model stepped in to unblock a stalled local build',
+      }
+    case 'frontier_merged':
+      return {
+        label: 'Frontier merged',
+        tone: 'cobalt',
+        description: 'Built locally and reviewed at the merge gate by a frontier model',
+      }
+    case 'frontier_rescoped':
+      return {
+        label: 'Rescoped',
+        tone: 'teal',
+        description: 'Split into smaller stories by a frontier rescoper',
+      }
+    case 'local_only':
+    default:
+      return {
+        label: 'Local only',
+        tone: 'emerald',
+        description: 'Completed using only local models',
+      }
+  }
+}
+
+export function formatTierLabel(tier?: string | null): string {
+  if (tier === 'frontier') return 'Frontier'
+  if (tier === 'deterministic') return 'Check'
+  return 'Local'
+}
+
+export function tierTone(tier?: string | null, role?: string | null): string {
+  if (tier === 'deterministic') return 'slate'
+  if (tier === 'frontier') {
+    return role === 'fallback_unblock' ? 'amber' : 'cobalt'
+  }
+  return 'emerald'
 }
 
 export function formatStatusLabel(status: string | null): string {

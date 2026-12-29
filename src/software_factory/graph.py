@@ -224,6 +224,7 @@ def render_pr_description(
     uat: InternalUATOutput | None,
     rework_cycles: int,
     conflicts_auto_resolved: bool,
+    provenance: dict[str, Any] | None = None,
 ) -> str:
     """Build the structured PR description for the Merge gate."""
     lines = [f"Closes #{issue.number}"]
@@ -245,6 +246,40 @@ def render_pr_description(
             "",
             "## Summary",
             developer.summary if (developer and developer.summary) else issue.title,
+        ]
+    )
+
+    if provenance is not None:
+        local_models = [str(m) for m in (provenance.get("local_models") or []) if m]
+        frontier_models = [str(m) for m in (provenance.get("frontier_models") or []) if m]
+        local_model_str = ", ".join(f"`{m}`" for m in local_models) if local_models else "`local`"
+        frontier_model_str = (
+            ", ".join(f"`{m}`" for m in frontier_models) if frontier_models else "`frontier`"
+        )
+        used_fallback = bool(provenance.get("used_fallback_unblock"))
+        local_calls = int(provenance.get("local_calls") or 0)
+        frontier_calls = int(provenance.get("frontier_calls") or 0)
+        local_uncached = int(provenance.get("local_uncached_tokens") or 0)
+        frontier_uncached = int(provenance.get("frontier_uncached_tokens") or 0)
+
+        if used_fallback:
+            impl_summary = f"Local ({local_model_str}) + Fallback Unblock ({frontier_model_str})"
+        else:
+            impl_summary = f"100% Local ({local_model_str})"
+
+        lines.extend(
+            [
+                "",
+                "## Execution Provenance",
+                "| Field | Details |",
+                "| --- | --- |",
+                f"| **Implementation** | {impl_summary} |",
+                f"| **Local vs. Frontier** | Local: `{local_uncached:,}` uncached tokens ({local_calls} calls) · Frontier: `{frontier_uncached:,}` uncached tokens ({frontier_calls} calls) |",
+            ]
+        )
+
+    lines.extend(
+        [
             "",
             "## Plan",
             architect.plan_summary if (architect and architect.plan_summary) else "_(rework pass)_",
@@ -1140,7 +1175,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 handle=ctx.handle,
                 target_config=ctx.target_config,
                 timeout=timeout,
-                role=RoleName.BUILD,
+                role=RoleName.FALLBACK_UNBLOCK,
                 event_prefix="dev_command",
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
@@ -1166,7 +1201,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _record_role_step(
             ctx,
             run_id=state["run_id"],
-            role=RoleName.BUILD,
+            role=RoleName.FALLBACK_UNBLOCK,
             model=f"{result.provider}/{result.model} ({result.effort})",
             iteration=step,
             decision="completed" if passed else "fail",
@@ -1262,6 +1297,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             conflicts_resolved = bool(
                 ctx.handle.conflict_info and ctx.handle.conflict_info.has_conflicts
             )
+            run_provenance = ctx.audit.get_run_provenance(state["run_id"])
             pr_body = render_pr_description(
                 issue=ctx.issue,
                 architect=arch_out,
@@ -1271,6 +1307,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 uat=uat_out,
                 rework_cycles=rework_cycles,
                 conflicts_auto_resolved=conflicts_resolved,
+                provenance=run_provenance,
             )
             pr_title = f"[Factory #{ctx.issue.number}] {ctx.issue.title}"
             pr = ctx.github.open_or_update_pr(

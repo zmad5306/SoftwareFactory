@@ -68,26 +68,65 @@ _EFFORT_SUFFIXES = ("-low", "-medium", "-high", "-xhigh", "-max")
 def _extract_usage(envelope: dict[str, Any]) -> TokenUsage:
     raw = envelope.get("usage")
     if not isinstance(raw, dict):
-        return TokenUsage()
-    prompt_tokens = int(
-        raw.get("prompt_tokens")
-        or raw.get("input_tokens")
-        or raw.get("total_input_tokens")
-        or 0
+        result_obj = envelope.get("result")
+        if isinstance(result_obj, dict) and isinstance(result_obj.get("usage"), dict):
+            raw = result_obj["usage"]
+        else:
+            return TokenUsage()
+
+    has_prompt_tokens = raw.get("prompt_tokens") is not None
+    raw_prompt = max(0, int(raw.get("prompt_tokens") or 0))
+    raw_input = max(0, int(raw.get("input_tokens") or raw.get("total_input_tokens") or 0))
+    cached_tokens = max(
+        0,
+        int(
+            raw.get("cached_tokens")
+            or raw.get("cache_read_tokens")
+            or raw.get("cached_input_tokens")
+            or 0
+        ),
     )
-    cached_tokens = int(
-        raw.get("cached_tokens")
-        or raw.get("cache_read_tokens")
-        or raw.get("cached_input_tokens")
-        or 0
+    cache_creation_tokens = max(
+        0,
+        int(
+            raw.get("cache_creation_tokens")
+            or raw.get("cache_creation_input_tokens")
+            or 0
+        ),
     )
-    completion_tokens = int(
-        raw.get("completion_tokens")
-        or raw.get("output_tokens")
-        or raw.get("total_output_tokens")
-        or 0
+    completion_tokens = max(
+        0,
+        int(
+            raw.get("completion_tokens")
+            or raw.get("output_tokens")
+            or raw.get("total_output_tokens")
+            or 0
+        ),
     )
-    cost = float(raw.get("estimated_cost_usd") or raw.get("cost_usd") or 0.0)
+    reported_total = max(0, int(raw.get("total_tokens") or 0))
+
+    if has_prompt_tokens:
+        prompt_tokens = raw_prompt
+        if prompt_tokens < cached_tokens:
+            prompt_tokens = raw_prompt + cached_tokens + cache_creation_tokens
+    else:
+        prompt_tokens = raw_input
+        if cached_tokens > 0 or cache_creation_tokens > 0:
+            additive_prompt = raw_input + cached_tokens + cache_creation_tokens
+            if reported_total > 0:
+                additive_total = additive_prompt + completion_tokens
+                inclusive_total = raw_input + completion_tokens
+                if raw_input < cached_tokens or abs(additive_total - reported_total) < abs(
+                    inclusive_total - reported_total
+                ):
+                    prompt_tokens = additive_prompt
+            elif raw_input < cached_tokens:
+                prompt_tokens = additive_prompt
+
+    if prompt_tokens < cached_tokens:
+        prompt_tokens = prompt_tokens + cached_tokens
+
+    cost = max(0.0, float(raw.get("estimated_cost_usd") or raw.get("cost_usd") or 0.0))
     return TokenUsage(
         prompt_tokens=prompt_tokens,
         cached_tokens=cached_tokens,
