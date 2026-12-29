@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <network-security-config>
-    <!-- Allow cleartext HTTP so the app can connect to local, LAN, Tailscale, or emulator factory ui instances. -->
+    <!-- Allow cleartext HTTP so the app can connect to local, LAN, Tailscale, or emulator vibefab ui instances. -->
     <base-config cleartextTrafficPermitted="true">
         <trust-anchors>
             <certificates src="system" />

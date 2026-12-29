@@ -6,13 +6,13 @@ from pathlib import Path
 
 from fastapi.testclient import TestClient
 
-from software_factory.audit import AuditStore
-from software_factory.config import (
+from vibefab.audit import AuditStore
+from vibefab.config import (
     CollisionHotspotConfig,
     FactoryConfig,
     SanitizationConfig,
 )
-from software_factory.frontier import (
+from vibefab.frontier import (
     AntigravityFrontierProvider,
     CustomCommandFrontierProvider,
     FrontierTurnRequest,
@@ -23,8 +23,8 @@ from software_factory.frontier import (
     discover_grooming_overlay_skill,
     load_bundled_core_skill,
 )
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.grooming import (
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.grooming import (
     DraftEpic,
     DraftStory,
     GroomingDraft,
@@ -36,8 +36,8 @@ from software_factory.grooming import (
     run_sanitization_scan,
     toposort_draft_stories,
 )
-from software_factory.ui.runtime import FactoryRuntimeManager
-from software_factory.ui.server import create_app
+from vibefab.ui.runtime import FactoryRuntimeManager
+from vibefab.ui.server import create_app
 
 
 def _make_sample_repo(tmp_path: Path) -> Path:
@@ -357,7 +357,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     # Overlay Scaffold
     scaf_resp = client.post("/api/grooming/scaffold-overlay", json={"open_pr": False})
     assert scaf_resp.status_code == 200
-    assert "factory_role: grooming" in scaf_resp.json()["content"]
+    assert "vibefab_role: grooming" in scaf_resp.json()["content"]
 
     runtime.close()
 

@@ -3,9 +3,9 @@ requires = ["hatchling>=1.25.0"]
 build-backend = "hatchling.build"
 
 [project]
-name = "software-factory"
+name = "vibefab"
 version = "0.1.0"
-description = "Autonomous 6-role GitHub-driven software factory built with LangGraph and LiteLLM"
+description = "VibeFab: Autonomous 8-phase GitHub-driven software factory built with LangGraph and LiteLLM"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
@@ -30,11 +30,12 @@ dev = [
 ]
 
 [project.scripts]
-factory = "software_factory.cli:app"
+vibefab = "vibefab.cli:app"
+factory = "vibefab.cli:app"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/software_factory"]
-artifacts = ["src/software_factory/ui/static/**"]
+packages = ["src/vibefab"]
+artifacts = ["src/vibefab/ui/static/**"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

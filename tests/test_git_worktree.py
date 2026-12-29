@@ -9,8 +9,8 @@ from pathlib import Path
 import pytest
 from conftest import push_main_commit
 
-from software_factory.safety import SafetyViolationError
-from software_factory.workspace.git_worktree import (
+from vibefab.safety import SafetyViolationError
+from vibefab.workspace.git_worktree import (
     GitWorktreeRunner,
     prune_orphaned_worktrees,
 )

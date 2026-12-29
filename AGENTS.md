@@ -1,4 +1,4 @@
-# Agent Guidelines for SoftwareFactory
+# Agent Guidelines for VibeFab
 
 ## Pull Request Workflow (Required)
 
@@ -11,5 +11,5 @@
 
 ## Build & Verification Checklist
 
-- **Web UI changes (`ui/`):** Always run `npm run lint && npm run build` inside `ui/` and include the updated bundled assets under `src/software_factory/ui/static/` in the commit so `factory ui` serves the latest SPA.
+- **Web UI changes (`ui/`):** Always run `npm run lint && npm run build` inside `ui/` and include the updated bundled assets under `src/vibefab/ui/static/` in the commit so `vibefab ui` serves the latest SPA.
 - **Python changes (`src/`, `tests/`):** Run the relevant `pytest` suite along with `ruff check` and `mypy` on modified modules before opening the PR.

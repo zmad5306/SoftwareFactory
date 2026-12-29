@@ -1,4 +1,4 @@
-# SoftwareFactory — v1 Architecture & Specification
+# VibeFab — v1 Architecture & Specification
 
 > **Status:** Agreed v1 Design Specification
 > **Scope:** Standalone autonomous software factory driven by GitHub Issues and Pull Requests, powered by Python + LangGraph + LiteLLM against a local AI server (OpenAI-compatible endpoint).
@@ -7,7 +7,7 @@
 
 ## 1. Vision & Hybrid Local + Frontier Model Strategy
 
-SoftwareFactory separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
+VibeFab separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 
 1. **Frontier Agent Layer (Human / Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, or Custom CLI):**
    - **Grooming Studio (`grooming:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
@@ -16,7 +16,7 @@ SoftwareFactory separates **high-leverage reasoning, decomposition, unblocking &
    - **Merge Gate (`merge:`):** Performs independent final acceptance review on published Pull Requests—either approving and merging the PR to promote the issue to **Done**, or posting actionable findings and applying `status:changes-requested` to trigger autonomous local rework.
 2. **Execution Factory (Local AI Server):**
    - Connects to a **local AI server** exposing an OpenAI-compatible `/v1/chat/completions` endpoint (such as Ollama, vLLM, or `llama-server`) routed via LiteLLM.
-   - Handles ~90% of engineering work (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, supporting either a single resident model across all roles or per-role overrides via `factory.yml`.
+   - Handles ~90% of engineering work (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, supporting either a single resident model across all roles or per-role overrides via `vibefab.yml`.
 
 ---
 
@@ -27,8 +27,8 @@ SoftwareFactory separates **high-leverage reasoning, decomposition, unblocking &
 | **Language** | Python 3.12+ | First-class LangGraph and LiteLLM ecosystem. |
 | **Orchestrator** | **LangGraph** + SQLite checkpointer | Native stateful directed graphs with cycles, durable pause/resume, and deterministic control flow around LLM calls. |
 | **Model Gateway** | **LiteLLM** (OpenAI-compatible) | Uniform per-role routing to a local AI server (and any other OpenAI-compatible provider via YAML config). |
-| **Trigger Mode** | **Local CLI + GitHub Polling Daemon** | Supports single-issue CLI runs (`factory run --issue 42`) and continuous polling (`factory daemon`). No inbound webhooks or public tunnels needed. |
-| **Repo Topology** | **Standalone Orchestrator** | `SoftwareFactory` lives in its own repository and targets **one configured external GitHub repository at a time** (single-worker sequential queue). |
+| **Trigger Mode** | **Local CLI + GitHub Polling Daemon** | Supports single-issue CLI runs (`vibefab run --issue 42`) and continuous polling (`vibefab daemon`). No inbound webhooks or public tunnels needed. |
+| **Repo Topology** | **Standalone Orchestrator** | `VibeFab` lives in its own repository and targets **one configured external GitHub repository at a time** (single-worker sequential queue). |
 | **Execution Workspace** | **Local Git Worktrees** behind a `WorkspaceRunner` interface | Fast, zero-overhead setup in v1; cleanly abstracted so a `DockerWorkspaceRunner` plugs in for full container isolation in v2. |
 | **GitHub Integration** | GitHub REST API (`GITHUB_TOKEN` or `gh auth token` fallback) + `git` CLI | Clean, inspectable state machine using standard Issues, Labels, PRs, and Comments. |
 
@@ -68,8 +68,8 @@ stateDiagram-v2
 ```
 
 ### 3.2 Merge Authority & Merge Gate Contract
-- **Internal pipeline phases never merge to `main`.** They create or update `factory/issue-<number>-<slug>` and publish a Pull Request referencing `Closes #<number>`.
-- Merging the PR (promoting the issue to **Done**) is controlled strictly by the **Merge** phase — either a human reviewer or an automated CLI agent (default: **Antigravity CLI `agy`** running **Gemini Neon** at **`high`** effort) executing the target repository's Merge skill (`.agents/skills/factory-merge/SKILL.md` or legacy `factory-uat`) under the v1.0 JSON verdict contract (`approve` → merge PR; `request_changes` → comment feedback + `status:changes-requested`).
+- **Internal pipeline phases never merge to `main`.** They create or update `vibefab/issue-<number>-<slug>` and publish a Pull Request referencing `Closes #<number>`.
+- Merging the PR (promoting the issue to **Done**) is controlled strictly by the **Merge** phase — either a human reviewer or an automated CLI agent (default: **Antigravity CLI `agy`** running **Gemini Neon** at **`high`** effort) executing the target repository's Merge skill (`.agents/skills/vibefab-merge/SKILL.md` or legacy `vibefab-merge`) under the v1.0 JSON verdict contract (`approve` → merge PR; `request_changes` → comment feedback + `status:changes-requested`).
 
 ### 3.3 Hybrid Issue Contract
 Upstream issues combine standard GitHub labels with lightweight, human-readable body metadata:
@@ -79,7 +79,7 @@ Upstream issues combine standard GitHub labels with lightweight, human-readable 
 - **Issue Body Metadata:** Lightweight dependency declaration, optional per-issue Merge gate settings, and explicit Acceptance Criteria:
 
 ```markdown
-<!-- factory-meta
+<!-- vibefab-meta
 depends_on: [#12, #15]
 merge:
   provider: antigravity
@@ -161,20 +161,20 @@ flowchart TD
 
 ### 5.1 Phase Responsibilities & Specialist Review Routing
 
-All models are configurable per phase in YAML (`factory.yml`), targeting a single resident local AI server model by default (with optional per-phase overrides via `profile: local-split`):
+All models are configurable per phase in YAML (`vibefab.yml`), targeting a single resident local AI server model by default (with optional per-phase overrides via `profile: local-split`):
 
 | Phase | Key | Focus | Tool Access | Inputs | Outputs / Gate |
 |---|---|---|---|---|---|
 | 1 | **`spec`** | Requirements & scope | Read-only (issue + repo docs) | GitHub Issue, comments, repo `ARCHITECTURE.md` | Normalized Acceptance Criteria, scope boundaries, or `BLOCKED` if requirements/feature prereqs are missing. |
 | 2 | **`plan`** | Design, risk tagging & out-of-order check | Read-only (`list_files`, `search_code`, `read_file`, `git_log`) | Issue + Spec + `AGENTS.md` + current repo state (+ review feedback & conflict state on rework) | Concrete file-level implementation & test plan, `risk_surfaces` (`security`, `ui`), or `BLOCKED` if required codebase prerequisites do not exist yet. |
 | 3 | **`build`** | Code, tests & conflict resolution | Read/Write/Exec in worktree (`read_file`, `edit_file`, `write_file`, `search_code`, `list_files`, `run_command`, `git_status/diff`) | Plan + `AGENTS.md` + any prior Test/Review/Accept feedback or merge conflicts | Code changes, unit/integration tests, resolved conflicts, passing local build/test run. |
-| 4 | **`test`** | Deterministic build, lint & test verification | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + Acceptance Criteria + `.factory.yml` commands | Runs deterministic checks first and **short-circuits directly to rework on failure** (0 LLM tokens wasted); once green, verifies test coverage and emits `PASS`/`FAIL` + command logs. |
+| 4 | **`test`** | Deterministic build, lint & test verification | Read/Write tests + Exec (`run_command`, `read_file`, `edit_file`) | Issue + Acceptance Criteria + `.vibefab.yml` commands | Runs deterministic checks first and **short-circuits directly to rework on failure** (0 LLM tokens wasted); once green, verifies test coverage and emits `PASS`/`FAIL` + command logs. |
 | 5a | **`code_review`** _(always)_ | Cold-context engineering quality review | Read-only (`git_diff`, `read_file`, `search_code`) | Issue + Spec + Plan + `git diff` (cold context) | `APPROVE` or `REJECT` with file/line-referenced findings. |
 | 5b | **`security_review`** _(conditional)_ | Vulnerabilities, auth, secrets & protected paths | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches `protected_paths`, auth/security/migration/billing paths, or Plan flags `"security"` | `APPROVE` or `REJECT` with security findings & mitigations. |
 | 5c | **`ux_ui_review`** _(conditional)_ | User flow, accessibility, states & visual consistency | Read-only (`git_diff`, `read_file`, `search_code`) | Triggered when diff touches UI/frontend paths (`*.tsx`, `*.vue`, `*.css`, `components/`, etc.) or Plan flags `"ui"` | `APPROVE` or `REJECT` with UX/UI findings. |
 | 6 | **`accept`** | Pre-PR acceptance criteria gate | Read-only (`git_diff`, `read_file`) | Original Issue + Acceptance Criteria + `git diff` + Review & Test evidence | Criterion-by-criterion checklist verdict (`ACCEPT` → Publish PR & `status:ready-for-merge`, or `REJECT` → back to Build). |
 | 7 | **`publish`** | Push branch & open/update Pull Request | Git + GitHub API | Verified worktree branch + phase handoff reports | Pushes branch, opens/updates PR with Test/Review/Accept summary, and sets `status:ready-for-merge`. |
-| 8 | **`merge`** | Final external acceptance gate & merge | Isolated worktree + CLI agent / human | Published PR, diff, repo `.agents/skills/factory-merge/SKILL.md` | `approve` → merges PR & sets `status:done`; `request_changes` → comments feedback & sets `status:changes-requested`. |
+| 8 | **`merge`** | Final external acceptance gate & merge | Isolated worktree + CLI agent / human | Published PR, diff, repo `.agents/skills/vibefab-merge/SKILL.md` | `approve` → merges PR & sets `status:done`; `request_changes` → comments feedback & sets `status:changes-requested`. |
 
 ### 5.2 Rework, Rescope & Fallback Unblock Rules
 - **Two-Layer Scope Guard (`Spec` + `Plan`):**
@@ -187,7 +187,7 @@ All models are configurable per phase in YAML (`factory.yml`), targeting a singl
   - Repeating stagnant cycles (`guardrails.max_stagnant_cycles`, default `3`) or exceeding `max_rework_cycles` triggers escalation.
 - **Optional Fallback Unblock (`fallback:`):**
   - Before escalating to `status:needs-human`, if `fallback.enabled: true` and `fallback_attempts < fallback.max_attempts_per_issue` (default `1`), `rework_router` routes to `fallback_unblock` whenever local Build hits `fallback.trigger_after_build_retries` (default `3`) or stagnates (never on budget or missing-toolchain errors).
-  - `node_fallback_unblock` runs the configured frontier CLI (`antigravity`, `claude`, `codex`, `command`, or `mock`) directly inside the live worktree with all existing WIP, then runs deterministic `.factory.yml` checks (`_run_deterministic_checks`).
+  - `node_fallback_unblock` runs the configured frontier CLI (`antigravity`, `claude`, `codex`, `command`, or `mock`) directly inside the live worktree with all existing WIP, then runs deterministic `.vibefab.yml` checks (`_run_deterministic_checks`).
   - If deterministic checks pass, the pipeline resets stagnation/retry counters and resumes seamlessly at **Test → Review → Accept → Publish → Merge**. If checks still fail (or the provider errors), the run escalates to `status:needs-human` with WIP checkpointed (`wip: checkpoint before escalation`) and protected from orphan worktree GC.
 - **Out-of-Band Feedback (`status:changes-requested`):** Syncs `origin/main` (capturing any conflicts for autonomous resolution) and re-enters at **Plan** on the existing PR branch before **Build → Test → Review → Accept → Publish → Merge**.
 
@@ -202,17 +202,17 @@ To maximize speed, quality, and reliability against a local AI server:
 - **Stable System Prefixes & Rolling Tool-Output Compaction:** Role system prompts stay static for KV-cache prefix hits during normal turns. When prompt tokens cross `65%` of `num_ctx` (default `42k` for `64k` local models), `llm.py` compacts older bulky `tool` outputs down to 1-line stubs while keeping the latest 8 tool outputs intact so long Build loops never starve on context.
 - **Empty / Truncated Thinking-Turn Recovery & Low-Effort JSON Repair:** If a thinking model exhausts `max_tokens` inside reasoning mid-loop (emitting no tool calls and empty text), `run_bounded_tool_loop` injects up to 3 in-context recovery nudges instead of breaking early; JSON-repair turns automatically drop `reasoning_effort` to `"low"`.
 - **Small, Forgiving Tool Surface + Read-Only Dependency Cache Inspection:** `read_file` (line-ranged), `edit_file`, `write_file`, `search_code` (`rg`), `list_files`, `run_command`, `git_status`, `git_diff`, `git_log`. Read-only tools (`list_files`, `search_code`, `read_file`) may also inspect unpacked local dependency source caches (`$CARGO_HOME/registry/src`, `$CARGO_HOME/git/checkouts`, `$GOMODCACHE`)—with top-level package listing at cache roots—so local models can verify post-cutoff crate/library APIs while write tools remain strictly worktree-only.
-- **Single-Model Residency by Default:** `factory.yml` defaults to a single resident model on the local AI server (`profile: local`) so all roles share loaded weights without thrashing VRAM/memory, while supporting per-role overrides (`profile: local-split`) and opt-in `retry_reasoning_effort` when desired.
+- **Single-Model Residency by Default:** `vibefab.yml` defaults to a single resident model on the local AI server (`profile: local`) so all roles share loaded weights without thrashing VRAM/memory, while supporting per-role overrides (`profile: local-split`) and opt-in `retry_reasoning_effort` when desired.
 - **Sequential Single-Worker Queue:** Matches single-node local AI server throughput naturally and eliminates cross-PR merge storms on evolving repos.
 
 ---
 
-## 7. Target Repository Contract (`.factory.yml` & `AGENTS.md`)
+## 7. Target Repository Contract (`.vibefab.yml` & `AGENTS.md`)
 
-Target repositories can include an optional `.factory.yml` (or supply an override in SoftwareFactory's config directory) to specify deterministic verification commands and sensitive `protected_paths`:
+Target repositories can include an optional `.vibefab.yml` (or supply an override in VibeFab's config directory) to specify deterministic verification commands and sensitive `protected_paths`:
 
 ```yaml
-# .factory.yml (optional in target repo)
+# .vibefab.yml (optional in target repo)
 stack: python
 commands:
   install: "pip install -e '.[dev]'"
@@ -229,17 +229,17 @@ timeouts:
   command_seconds: 120
 ```
 
-- If `.factory.yml` is absent, SoftwareFactory auto-detects common stacks (`pyproject.toml` / `pytest`, `package.json` / `npm test`, `Cargo.toml` / `cargo test`, `go.mod` / `go test ./...`) and applies sensible default `protected_paths` (CI workflows, auth, security, migrations, billing, deploy/Dockerfiles).
-- If the target repo contains an **`AGENTS.md`** (or `CLAUDE.md` fallback), SoftwareFactory automatically injects those repo-specific conventions into **Architect** and **Developer**.
+- If `.vibefab.yml` is absent, VibeFab auto-detects common stacks (`pyproject.toml` / `pytest`, `package.json` / `npm test`, `Cargo.toml` / `cargo test`, `go.mod` / `go test ./...`) and applies sensible default `protected_paths` (CI workflows, auth, security, migrations, billing, deploy/Dockerfiles).
+- If the target repo contains an **`AGENTS.md`** (or `CLAUDE.md` fallback), VibeFab automatically injects those repo-specific conventions into **Architect** and **Developer**.
 
-### 7.1 Testing Sandbox & Headless UI Verification (`.factory.yml` & `factory.yml`)
+### 7.1 Testing Sandbox & Headless UI Verification (`.vibefab.yml` & `vibefab.yml`)
 
-SoftwareFactory supports running target-repository builds, tests, and headless UI verification inside ephemeral **Docker** or **Podman** containers behind the `WorkspaceRunner` protocol (`DockerWorkspaceRunner`), while keeping `backend: "worktree"` as the zero-config default.
+VibeFab supports running target-repository builds, tests, and headless UI verification inside ephemeral **Docker** or **Podman** containers behind the `WorkspaceRunner` protocol (`DockerWorkspaceRunner`), while keeping `backend: "worktree"` as the zero-config default.
 
 - **Host owns git & credentials:** `DockerWorkspaceRunner` composes `GitWorktreeRunner` for all git operations (`prepare_*`, `diff`, `commit_all`, `push_branch`). Only the issue's worktree directory is bind-mounted at `/workspace` (matching host UID/GID). Host SSH keys, git credentials, `GITHUB_TOKEN`, and LLM API keys are never mounted or forwarded into the container.
 - **Container hardening & ceilings:** Containers start with `--init --cap-drop=ALL --security-opt=no-new-privileges`, CPU/memory/PID limits, and `softwarefactory.managed=true` labels for deterministic teardown and orphan GC. Server-level `FactoryConfig.sandbox` enforces `allowed_backends`, `allow_custom_dockerfile`, and max CPU/memory/PID caps.
 - **Headless Web (Playwright) & Desktop (`Xvfb`) verification:** When `sandbox.ui_verification.enabled` is true (and UI/desktop files changed or `trigger: "always"`), the `Test` phase runs either a live Playwright probe across `routes × viewports` (checking HTTP status, `console.error`, `pageerror`, broken images, horizontal overflow, and full-page PNG screenshots) or a desktop `xvfb-run` verification command, persisting `ui_verification.json` and PNG screenshots into `AuditStore` for `UX_UI_REVIEW`, `Accept`, PR summaries, and the Web UI.
-- **Operator CLI exercise tools:** Run `factory sandbox check` (verifies container daemon, policy ceilings, image build/pull, and `xvfb-run`) and `factory sandbox smoke` (creates a temporary worktree on the default branch, boots the sandbox container, runs all checks + UI verification, saves screenshots/report, and cleans up).
+- **Operator CLI exercise tools:** Run `vibefab sandbox check` (verifies container daemon, policy ceilings, image build/pull, and `xvfb-run`) and `vibefab sandbox smoke` (creates a temporary worktree on the default branch, boots the sandbox container, runs all checks + UI verification, saves screenshots/report, and cleans up).
 
 ```yaml
 # Example A: Headless Web App (Playwright in Docker)
@@ -270,7 +270,7 @@ sandbox:
 # Example B: Rust + Desktop App on a Headless Server (Docker + Xvfb)
 sandbox:
   backend: "docker"
-  dockerfile: ".factory/Dockerfile.sandbox" # requires sandbox.allow_custom_dockerfile: true in factory.yml
+  dockerfile: ".factory/Dockerfile.sandbox" # requires sandbox.allow_custom_dockerfile: true in vibefab.yml
   network: "bridge"
   xvfb: true
   cpus: 2
@@ -309,14 +309,14 @@ sandbox:
 ## 9. Delivered Capabilities & Roadmap
 
 ### Shipped
-1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `factory.example.yml`):**
+1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `vibefab.example.yml`):**
    - `Spec → Plan → Build → Test → Review → Accept → Publish → Merge` with SQLite checkpoints, local audit logging, and private GitHub App authentication.
    - Four extensible frontier CLI touchpoints (`antigravity` / `agy`, `claude`, `codex`, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
 2. **Testing Sandbox (`DockerWorkspaceRunner`) & Headless UI Verification:**
-   - Ephemeral hardened Docker/Podman containers behind `WorkspaceRunner` with host-owned git/credentials, server-level security ceilings, named build cache volumes, `Xvfb` desktop support, Playwright web probes, screenshot artifact persistence, and `factory sandbox check` / `smoke` CLI tools.
+   - Ephemeral hardened Docker/Podman containers behind `WorkspaceRunner` with host-owned git/credentials, server-level security ceilings, named build cache volumes, `Xvfb` desktop support, Playwright web probes, screenshot artifact persistence, and `vibefab sandbox check` / `smoke` CLI tools.
 3. **Harness Resilience & Local-Model Ergonomics:**
    - Rolling tool-output compaction, empty/truncated thinking-turn recovery, low-effort JSON repair, read-only dependency cache inspection, POSIX `killpg` timeout cleanup, toolchain preflight, and WIP branch preservation on escalation.
-4. **Web Dashboard (`factory ui`), Android App (`android/`) & Human-Needed Notifications:**
+4. **Web Dashboard (`vibefab ui`), Android App (`android/`) & Human-Needed Notifications:**
    - Live SSE Monitor, Kanban Board, Dependency DAG, Run History (including sandbox badges & UI verification screenshots), Grooming Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ### Future (v2+)

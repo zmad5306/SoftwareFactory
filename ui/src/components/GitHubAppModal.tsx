@@ -34,7 +34,7 @@ export function GitHubAppModal({
   const [notice, setNotice] = useState<string | null>(null)
 
   // Manifest flow fields
-  const [appName, setAppName] = useState('SoftwareFactory')
+  const [appName, setAppName] = useState('VibeFab')
   const [orgName, setOrgName] = useState('')
   const [webhookUrl, setWebhookUrl] = useState('')
   const [manifestAutoRun, setManifestAutoRun] = useState(false)
@@ -88,7 +88,7 @@ export function GitHubAppModal({
     setNotice(null)
     try {
       const res = await api.startGitHubAppManifest({
-        app_name: appName.trim() || 'SoftwareFactory',
+        app_name: appName.trim() || 'VibeFab',
         org: orgName.trim() || null,
         webhook_url: webhookUrl.trim() || null,
         webhook_auto_run: manifestAutoRun,
@@ -149,7 +149,7 @@ export function GitHubAppModal({
     try {
       const updated = await api.disconnectGitHubApp()
       onAuthChanged(updated)
-      setNotice('Removed saved GitHub App credentials from .factory-state.')
+      setNotice('Removed saved GitHub App credentials from .vibefab-state.')
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to disconnect GitHub App')
     } finally {
@@ -228,7 +228,7 @@ export function GitHubAppModal({
           {demoMode && (
             <div className="alert-banner info">
               Running in demo mode. Launch with{' '}
-              <span className="mono">factory ui --config factory.yml</span> to connect a real
+              <span className="mono">vibefab ui --config vibefab.yml</span> to connect a real
               GitHub App.
             </div>
           )}
@@ -326,7 +326,7 @@ export function GitHubAppModal({
                   <div>
                     <div className="form-label">Commit identity</div>
                     <div className="mono" style={{ fontSize: 12.5 }}>
-                      {status?.bot_name || 'SoftwareFactory'}
+                      {status?.bot_name || 'VibeFab'}
                     </div>
                   </div>
                   <div>
@@ -377,12 +377,12 @@ export function GitHubAppModal({
                 </div>
                 <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
                   Creates a private GitHub App on your account or organization with only the
-                  repository permissions SoftwareFactory needs (
+                  repository permissions VibeFab needs (
                   <span className="mono">contents</span>,{' '}
                   <span className="mono">issues</span>,{' '}
                   <span className="mono">pull_requests</span>,{' '}
                   <span className="mono">metadata</span>). Credentials are saved locally in{' '}
-                  <span className="mono">.factory-state/</span>.
+                  <span className="mono">.vibefab-state/</span>.
                 </p>
 
                 <div className="auth-meta-grid">
@@ -398,7 +398,7 @@ export function GitHubAppModal({
                       value={appName}
                       disabled={demoMode || busy}
                       onChange={(e) => setAppName(e.target.value)}
-                      placeholder="SoftwareFactory"
+                      placeholder="VibeFab"
                     />
                   </div>
                   <div>
@@ -468,7 +468,7 @@ export function GitHubAppModal({
               <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
                 Connect an existing GitHub App with its App ID and private key (
                 <span className="mono">.pem</span> file path or pasted key). Saved to{' '}
-                <span className="mono">.factory-state/github_app.json</span>.
+                <span className="mono">.vibefab-state/github_app.json</span>.
               </p>
 
               <div className="auth-meta-grid">
@@ -500,7 +500,7 @@ export function GitHubAppModal({
                     value={manualSlug}
                     disabled={demoMode || busy}
                     onChange={(e) => setManualSlug(e.target.value)}
-                    placeholder="my-software-factory"
+                    placeholder="my-vibefab"
                   />
                 </div>
               </div>
@@ -535,7 +535,7 @@ export function GitHubAppModal({
                     value={manualKeyPath}
                     disabled={demoMode || busy}
                     onChange={(e) => setManualKeyPath(e.target.value)}
-                    placeholder="/path/to/software-factory.private-key.pem"
+                    placeholder="/path/to/vibefab.private-key.pem"
                   />
                 </div>
               ) : (

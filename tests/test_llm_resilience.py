@@ -8,8 +8,8 @@ from typing import Any
 import pytest
 from conftest import ScriptedGateway, json_response
 
-from software_factory.config import GuardrailsConfig, ModelProfile, RoleModelConfig
-from software_factory.llm import (
+from vibefab.config import GuardrailsConfig, ModelProfile, RoleModelConfig
+from vibefab.llm import (
     LLMResponse,
     ToolCallRequest,
     _estimate_cost_usd,
@@ -18,11 +18,11 @@ from software_factory.llm import (
     run_bounded_tool_loop,
     run_structured_role_loop,
 )
-from software_factory.models import ProductOwnerOutput, RoleName
-from software_factory.safety import CostBudgetTracker
-from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
-from software_factory.workspace.base import WorkspaceHandle
-from software_factory.workspace.git_worktree import GitWorktreeRunner
+from vibefab.models import ProductOwnerOutput, RoleName
+from vibefab.safety import CostBudgetTracker
+from vibefab.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
+from vibefab.workspace.base import WorkspaceHandle
+from vibefab.workspace.git_worktree import GitWorktreeRunner
 
 
 def test_parse_structured_output_strips_think_blocks() -> None:

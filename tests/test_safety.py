@@ -6,10 +6,10 @@ from pathlib import Path
 
 import pytest
 
-from software_factory.config import GuardrailsConfig, TargetRepoCommands
-from software_factory.models import CommandEvidence, RoleName, TokenUsage
-from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
-from software_factory.safety import (
+from vibefab.config import GuardrailsConfig, TargetRepoCommands
+from vibefab.models import CommandEvidence, RoleName, TokenUsage
+from vibefab.roles.prompts import ROLE_SYSTEM_PROMPTS
+from vibefab.safety import (
     BudgetExceededError,
     CostBudgetTracker,
     SafetyViolationError,
@@ -23,7 +23,7 @@ from software_factory.safety import (
     resolve_safe_read_path,
     validate_shell_command,
 )
-from software_factory.workspace.git_worktree import build_command_env
+from vibefab.workspace.git_worktree import build_command_env
 
 
 def test_resolve_safe_path_allows_internal_and_blocks_escape(tmp_path: Path) -> None:

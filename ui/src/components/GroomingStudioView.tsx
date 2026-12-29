@@ -680,7 +680,7 @@ export function GroomingStudioView({
           <span className="groom-pill">
             <span className={`groom-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
             <span className="mono">
-              .factory.yml ({context?.detected_stack ?? 'generic'})
+              .vibefab.yml ({context?.detected_stack ?? 'generic'})
             </span>
           </span>
           <span className="groom-pill">
@@ -896,7 +896,7 @@ export function GroomingStudioView({
             <div className="groom-stack-layer">
               <span className="groom-stack-k">Layer 2 · Repo Agents &amp; Contract</span>
               <span className="mono groom-stack-v">
-                {context?.agent_files[0] ?? 'Auto-detected'} + .factory.yml
+                {context?.agent_files[0] ?? 'Auto-detected'} + .vibefab.yml
               </span>
             </div>
             <div className="groom-stack-layer">
@@ -1865,7 +1865,7 @@ export function GroomingStudioView({
                   <p className="groom-subtitle">
                     Creates the Epic and Stories in topological order, wires real{' '}
                     <code>depends_on: [#N]</code> + native Sub-issues, and queues work for
-                    SoftwareFactory.
+                    VibeFab.
                   </p>
                 </div>
                 {activeSession.publish_result && (
@@ -1898,7 +1898,7 @@ export function GroomingStudioView({
                           <strong>Initial Factory Queue Label</strong>
                           <div className="groom-muted">
                             <code>status:ready</code> makes Wave 1 immediately eligible for{' '}
-                            <code>factory daemon</code>.
+                            <code>vibefab daemon</code>.
                           </div>
                         </div>
                         <div style={{ display: 'flex', gap: 6 }}>

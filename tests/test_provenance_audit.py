@@ -11,19 +11,19 @@ from conftest import ScriptedGateway, json_response
 from fastapi.testclient import TestClient
 from typer.testing import CliRunner
 
-from software_factory.audit import (
+from vibefab.audit import (
     AuditStore,
     aggregate_provenance_summaries,
     classify_role_event,
     compute_run_provenance,
     event_uncached_tokens,
 )
-from software_factory.cli import app as cli_app
-from software_factory.config import FactoryConfig, FallbackConfig
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.graph import render_pr_description
-from software_factory.llm import LLMResponse, ToolCallRequest
-from software_factory.models import (
+from vibefab.cli import app as cli_app
+from vibefab.config import FactoryConfig, FallbackConfig
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.graph import render_pr_description
+from vibefab.llm import LLMResponse, ToolCallRequest
+from vibefab.models import (
     ArchitectOutput,
     DeveloperOutput,
     GitHubIssue,
@@ -32,10 +32,10 @@ from software_factory.models import (
     StatusLabel,
     TokenUsage,
 )
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.uat.antigravity import _extract_usage
-from software_factory.ui.runtime import FactoryRuntimeManager
-from software_factory.ui.server import create_app
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.uat.antigravity import _extract_usage
+from vibefab.ui.runtime import FactoryRuntimeManager
+from vibefab.ui.server import create_app
 
 # ---------------------------------------------------------------------------
 # 1. RoleName & agy Token Usage Normalization
@@ -788,7 +788,7 @@ def test_cli_audit_displays_tier_provenance_and_summary(
 ) -> None:
     from rich.console import Console
 
-    import software_factory.cli as cli_mod
+    import vibefab.cli as cli_mod
 
     monkeypatch.setattr(cli_mod, "console", Console(width=160, force_terminal=False))
 

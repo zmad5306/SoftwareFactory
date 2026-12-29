@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from software_factory.config import TargetRepoConfig
-from software_factory.models import RoleName
-from software_factory.routing import find_protected_paths_hit, plan_specialist_reviews
+from vibefab.config import TargetRepoConfig
+from vibefab.models import RoleName
+from vibefab.routing import find_protected_paths_hit, plan_specialist_reviews
 
 
 def test_plain_backend_change_runs_only_code_reviewer() -> None:

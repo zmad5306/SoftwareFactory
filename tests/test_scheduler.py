@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from software_factory.models import GitHubIssue, PullRequestInfo, StatusLabel
-from software_factory.scheduler import build_queue_snapshot, select_next_work_item
+from vibefab.models import GitHubIssue, PullRequestInfo, StatusLabel
+from vibefab.scheduler import build_queue_snapshot, select_next_work_item
 
 
 def test_scheduler_respects_priority_and_dependencies() -> None:

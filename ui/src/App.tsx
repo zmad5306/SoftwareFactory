@@ -92,7 +92,7 @@ function readInitialGitHubCallback(): {
   return { openModal: false, banner: null, initialIssue, initialRepo }
 }
 
-const DEFAULT_PAGE_TITLE = 'SoftwareFactory'
+const DEFAULT_PAGE_TITLE = 'VibeFab'
 
 export function App() {
   const [initialCallback] = useState(readInitialGitHubCallback)
@@ -997,7 +997,7 @@ export function App() {
         {!board || !overview || !runtime ? (
           <div className="panel">
             <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Connecting to SoftwareFactory...
+              Connecting to VibeFab...
             </div>
           </div>
         ) : (

@@ -1,25 +1,25 @@
-# SoftwareFactory Android App
+# VibeFab Android App
 
-Native Kotlin Android client (`com.softwarefactory.app`) wrapping the SoftwareFactory web dashboard in an edge-to-edge WebView with native mobile ergonomics.
+Native Kotlin Android client (`dev.zachmaddox.vibefab`) wrapping the VibeFab web dashboard in an edge-to-edge WebView with native mobile ergonomics.
 
 ## Features
 
-- **Server Manager & Connection Tester:** Save and switch between multiple SoftwareFactory servers (LAN IP, Tailscale, HTTPS reverse proxy, Android Emulator `10.0.2.2:8420`, or ADB reverse `127.0.0.1:8420`) with live `/api/overview` health checks.
-- **Native Theme & System Bar Sync:** Automatically syncs Android status/navigation bar colors and icons with SoftwareFactory's Alabaster Light and Carbon Dark themes via the `SoftwareFactoryAndroid` JS bridge.
+- **Server Manager & Connection Tester:** Save and switch between multiple VibeFab servers (LAN IP, Tailscale, HTTPS reverse proxy, Android Emulator `10.0.2.2:8420`, or ADB reverse `127.0.0.1:8420`) with live `/api/overview` health checks.
+- **Native Theme & System Bar Sync:** Automatically syncs Android status/navigation bar colors and icons with VibeFab's Alabaster Light and Carbon Dark themes via the `VibeFabAndroid` JS bridge.
 - **Smart Back Navigation:** Android back gesture/button closes an open Issue Drawer first, returns to the Queue & Board tab second, and only exits the app at root.
 - **Gesture-Safe Pull-to-Refresh:** Pull down to refresh the dashboard; automatically yields to touch-panning/pinch-zooming on the Dependency DAG and scrolling inside drawers.
 - **External Link Handling:** GitHub issue and PR links open cleanly in Chrome Custom Tabs instead of replacing the dashboard.
 - **Keep Screen Awake:** Optional toggle in Server & App Settings for watching live pipeline runs hands-free.
-- **Human-Needed Mobile Notifications:** High-priority Android notifications whenever SoftwareFactory escalates an issue to `status:needs-human` (instant via live SSE bridge + automatic WorkManager background polling), with tap-to-open deep linking straight to the issue and a lock-screen **Mark Read** action.
+- **Human-Needed Mobile Notifications:** High-priority Android notifications whenever VibeFab escalates an issue to `status:needs-human` (instant via live SSE bridge + automatic WorkManager background polling), with tap-to-open deep linking straight to the issue and a lock-screen **Mark Read** action.
 
 ## Quick Connect
 
-Start the SoftwareFactory UI on your workstation so your phone can reach it over Wi-Fi / Tailscale:
+Start the VibeFab UI on your workstation so your phone can reach it over Wi-Fi / Tailscale:
 
 ```bash
-factory ui --host 0.0.0.0 --port 8420
+vibefab ui --host 0.0.0.0 --port 8420
 # Or run the interactive demo sandbox (no API keys required):
-factory ui --demo --host 0.0.0.0
+vibefab ui --demo --host 0.0.0.0
 ```
 
 Or connect over USB using ADB port forwarding:
@@ -45,7 +45,7 @@ cd android
 Pushing changes under `android/` to `main` (or triggering the **Android APK Release** workflow manually via `workflow_dispatch`) automatically:
 
 1. Runs `./gradlew testDebugUnitTest`.
-2. Builds a signed release APK (`SoftwareFactory-v<version>-b<run>.apk`) + `.sha256` checksum.
+2. Builds a signed release APK (`VibeFab-v<version>-b<run>.apk`) + `.sha256` checksum.
 3. Publishes a GitHub Release with the APK attached.
 
 ### Optional: Persistent Production Signing Key

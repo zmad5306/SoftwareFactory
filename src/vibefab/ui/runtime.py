@@ -1,0 +1,2869 @@
+"""Thread-safe runtime controller and SSE event hub for the VibeFab web UI."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import json
+import logging
+import secrets
+import threading
+import time
+from collections import deque
+from collections.abc import Callable
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from typing import Any
+
+import httpx
+
+from vibefab.audit import (
+    AuditStore,
+    classify_role_event,
+    compute_run_provenance,
+    event_uncached_tokens,
+)
+from vibefab.config import FactoryConfig, NotificationsConfig
+from vibefab.github_auth import (
+    GitHubAppCredentialsStore,
+    GitHubAuthProvider,
+    build_github_app_manifest,
+    create_github_auth_provider,
+    exchange_manifest_code,
+    manifest_creation_url,
+    resolve_webhook_auto_run,
+    resolve_webhook_secret,
+    verify_github_webhook_signature,
+)
+from vibefab.github_client import GitHubControlPlane, RestGitHubClient
+from vibefab.grooming import (
+    GroomingDraft,
+    GroomingEngine,
+    GroomingStore,
+    GroundingReport,
+    RefinementPlan,
+)
+from vibefab.models import RoleName, RunSummary
+from vibefab.notifications import (
+    NotificationService,
+    merge_notifications_update,
+    sanitize_notifications_config,
+)
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.ui.board import build_board_payload, build_issue_detail_payload
+from vibefab.ui.repos import (
+    UISettingsStore,
+    fetch_github_user_repos,
+    scan_local_repos,
+    validate_repo_full_name,
+)
+
+logger = logging.getLogger(__name__)
+
+CustomRunnerFn = Callable[
+    [int | None, bool, str, Callable[[dict[str, Any]], None]],
+    RunSummary | None,
+]
+CustomUATRunnerFn = Callable[
+    [
+        int,
+        str | None,
+        str | None,
+        str | None,
+        str | None,
+        bool | None,
+        Callable[[dict[str, Any]], None],
+    ],
+    RunSummary,
+]
+
+
+class _RuntimeLogHandler(logging.Handler):
+    """Forwards `vibefab` logger records to the UI runtime event hub."""
+
+    def __init__(self, runtime: FactoryRuntimeManager) -> None:
+        super().__init__(level=logging.INFO)
+        self._runtime = runtime
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            msg = self.format(record)
+            self._runtime.push_log(
+                level=record.levelname.lower(),
+                logger_name=record.name,
+                message=msg,
+            )
+        except Exception:  # noqa: BLE001
+            pass
+
+
+class FactoryRuntimeManager:
+    """Manages active runs, polling daemon lifecycle, board caching, and live SSE streaming."""
+
+    def __init__(
+        self,
+        config: FactoryConfig,
+        github: GitHubControlPlane | None = None,
+        audit: AuditStore | None = None,
+        orchestrator_factory: Callable[
+            [FactoryConfig, Callable[[dict[str, Any]], None]], FactoryOrchestrator
+        ]
+        | None = None,
+        custom_runner: CustomRunnerFn | None = None,
+        custom_uat_runner: CustomUATRunnerFn | None = None,
+        demo_mode: bool = False,
+        demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
+        board_cache_ttl_seconds: float | None = None,
+        auth: GitHubAuthProvider | None = None,
+    ) -> None:
+        self.config = config
+        self.demo_mode = demo_mode
+        self._custom_runner = custom_runner
+        self._custom_uat_runner = custom_uat_runner
+        self._demo_merge_fn = demo_merge_fn
+        self._orchestrator_factory = orchestrator_factory
+
+        self._initial_target_repo = config.target_repo
+        self._initial_default_branch = config.default_branch
+        self._initial_clone_url = config.repo_clone_url
+        self._settings_store = UISettingsStore(config.ui_settings_path)
+        self._app_store = GitHubAppCredentialsStore(config.state_dir)
+        self._repos_dir: Path | None = config.repos_dir
+        self._custom_repos: list[dict[str, Any]] = []
+
+        if not demo_mode:
+            saved = self._settings_store.load()
+            if saved.get("repos_dir"):
+                self._repos_dir = Path(str(saved["repos_dir"]))
+                self.config.repos_dir = self._repos_dir
+            if saved.get("custom_repos"):
+                self._custom_repos = list(saved["custom_repos"])
+            if saved.get("active_repo") and github is None:
+                restored_repo = str(saved["active_repo"])
+                self.config.target_repo = restored_repo
+                if saved.get("active_default_branch"):
+                    self.config.default_branch = str(saved["active_default_branch"])
+                if restored_repo.lower() != self._initial_target_repo.lower():
+                    self.config.repo_clone_url = None
+            saved_profile = saved.get("active_profile")
+            if isinstance(saved_profile, str) and saved_profile in self.config.profiles:
+                self.config.active_profile = saved_profile
+            saved_notifications = saved.get("notifications")
+            if isinstance(saved_notifications, dict):
+                try:
+                    self.config.notifications = NotificationsConfig.model_validate(
+                        saved_notifications
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Ignoring invalid persisted notifications settings: %s", exc)
+
+        self.audit = audit or AuditStore(
+            db_path=config.audit_db_path,
+            artifacts_dir=config.audit_artifacts_dir,
+        )
+        self.notifications = NotificationService(
+            audit=self.audit,
+            config_provider=lambda: self.config.notifications,
+            on_notification=self._on_notification_created,
+        )
+        self.grooming_store = GroomingStore(db_path=self.audit.db_path)
+        self.grooming_engine = GroomingEngine(
+            config=self.config,
+            store=self.grooming_store,
+            github_provider=lambda: self.github,
+            repo_path_resolver=self._resolve_local_repo_path,
+            demo_mode=self.demo_mode,
+        )
+        self._injected_auth = auth is not None
+        self._auth_provider: GitHubAuthProvider | None = auth
+        self._github_instance: GitHubControlPlane | None = github
+        self._manifest_states: dict[str, dict[str, Any]] = {}
+        self._board_cache_ttl = (
+            0.0 if demo_mode else (board_cache_ttl_seconds if board_cache_ttl_seconds is not None else 5.0)
+        )
+
+        self._lock = threading.RLock()
+        self._worker_running = False
+        self._worker_thread: threading.Thread | None = None
+        self._active_run: dict[str, Any] | None = None
+        self._in_flight_tier: str = "local"
+        self._in_flight_uncached: int = 0
+        self._committed_gen_seconds: float = 0.0
+        self._committed_comp_tokens: int = 0
+        self._last_run: dict[str, Any] | None = None
+        self._last_error: str | None = None
+
+        self._daemon_thread: threading.Thread | None = None
+        self._daemon_stop = threading.Event()
+        self._daemon_wake = threading.Event()
+        self._daemon_state: dict[str, Any] = {
+            "running": False,
+            "interval_seconds": config.poll_interval_seconds,
+            "profile": config.active_profile,
+            "polls": 0,
+            "completed_runs": 0,
+            "started_at": None,
+            "next_poll_at": None,
+        }
+
+        self._logs: deque[dict[str, Any]] = deque(maxlen=400)
+        self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+
+        self._board_cache: dict[str, Any] | None = None
+        self._board_cache_at: float = 0.0
+
+        self._log_handler = _RuntimeLogHandler(self)
+        self._log_handler.setFormatter(logging.Formatter("%(message)s"))
+        pkg_logger = logging.getLogger("vibefab")
+        pkg_logger.addHandler(self._log_handler)
+        if pkg_logger.level == logging.NOTSET or pkg_logger.level > logging.INFO:
+            pkg_logger.setLevel(logging.INFO)
+
+        # Hydrate last_run from AuditStore for active repo if available.
+        recent = self.audit.list_runs(limit=1, target_repo=self.config.target_repo)
+        if recent:
+            last_dict = recent[0].model_dump()
+            last_dict["provenance"] = self.audit.get_run_provenance(recent[0].run_id)
+            self._last_run = last_dict
+
+        # Reclaim any orphaned worktrees and sandbox containers left behind by prior crashes/restarts.
+        if not demo_mode:
+            from vibefab.workspace.docker_runner import prune_orphaned_containers
+            from vibefab.workspace.git_worktree import prune_orphaned_worktrees
+
+            try:
+                prune_orphaned_worktrees(self.config.workspaces_dir)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Startup orphaned worktree cleanup failed: %s", exc)
+            for backend in ("docker", "podman"):
+                if backend in self.config.sandbox.allowed_backends:
+                    try:
+                        prune_orphaned_containers(runtime_binary=backend)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Startup orphaned %s container cleanup failed: %s", backend, exc)
+
+    @property
+    def github_auth(self) -> GitHubAuthProvider | None:
+        if self.demo_mode:
+            return None
+        with self._lock:
+            if self._auth_provider is None:
+                self._auth_provider = create_github_auth_provider(self.config)
+            return self._auth_provider
+
+    @property
+    def github(self) -> GitHubControlPlane:
+        if self._github_instance is None:
+            self._github_instance = RestGitHubClient(
+                repo=self.config.target_repo,
+                auth=self.github_auth,
+                api_base=self.config.github.api_base,
+            )
+        return self._github_instance
+
+    def close(self) -> None:
+        self.stop_daemon()
+        logging.getLogger("vibefab").removeHandler(self._log_handler)
+
+    # ------------------------------------------------------------------
+    # Pub/sub & logging
+    # ------------------------------------------------------------------
+
+    def subscribe(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]:
+        loop = asyncio.get_running_loop()
+        queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=250)
+        with self._lock:
+            self._subscribers.append((loop, queue))
+        return loop, queue
+
+    def unsubscribe(
+        self, sub: tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
+    ) -> None:
+        with self._lock:
+            if sub in self._subscribers:
+                self._subscribers.remove(sub)
+
+    def broadcast(self, event: dict[str, Any]) -> None:
+        with self._lock:
+            subscribers = list(self._subscribers)
+        for loop, queue in subscribers:
+            if loop.is_closed():
+                continue
+
+            def _put(q: asyncio.Queue[dict[str, Any]] = queue, ev: dict[str, Any] = event) -> None:
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait(ev)
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_put)
+
+    def push_log(
+        self,
+        *,
+        level: str,
+        logger_name: str,
+        message: str,
+        run_id: str | None = None,
+    ) -> None:
+        entry = {
+            "type": "log",
+            "timestamp": datetime.now(UTC).isoformat(),
+            "level": level,
+            "logger": logger_name,
+            "message": message,
+            "run_id": run_id or (self._active_run["run_id"] if self._active_run else None),
+        }
+        with self._lock:
+            self._logs.append(entry)
+        self.broadcast(entry)
+
+    # ------------------------------------------------------------------
+    # Pipeline event handling
+    # ------------------------------------------------------------------
+
+    def _init_active_run_unlocked(self, event: dict[str, Any], ts: str) -> dict[str, Any]:
+        self._in_flight_tier = "local"
+        self._in_flight_uncached = 0
+        self._committed_gen_seconds = 0.0
+        self._committed_comp_tokens = 0
+        return {
+            "run_id": event.get("run_id", ""),
+            "issue_number": event.get("issue_number"),
+            "issue_title": event.get("issue_title", ""),
+            "branch_name": event.get("branch_name", ""),
+            "is_rework": bool(event.get("is_rework", False)),
+            "profile": event.get("profile") or self.config.active_profile,
+            "current_stage": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
+            "current_phase": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
+            "current_action": event.get("message") or "Starting run...",
+            "current_step": 0,
+            "max_steps": 0,
+            "active_model": "",
+            "active_tier": "local",
+            "fallback_reason": "",
+            "rework_cycles": 0,
+            "dev_retry_cycles": 0,
+            "stagnant_cycles": 0,
+            "max_rework_cycles": event.get(
+                "max_rework_cycles", self.config.guardrails.max_rework_cycles
+            ),
+            "max_stagnant_cycles": event.get(
+                "max_stagnant_cycles", self.config.guardrails.max_stagnant_cycles
+            ),
+            "max_wall_time_seconds": event.get(
+                "max_wall_time_seconds", self.config.guardrails.max_wall_time_seconds
+            ),
+            "max_tokens": event.get(
+                "max_tokens", self.config.guardrails.max_tokens_per_issue
+            ),
+            "max_cost_usd": event.get(
+                "max_cost_usd", self.config.guardrails.max_cost_usd_per_issue
+            ),
+            "usage": {
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "estimated_cost_usd": 0.0,
+            },
+            "throughput": {
+                "current_tps": 0.0,
+                "last_tps": 0.0,
+                "avg_tps": 0.0,
+                "max_tps": 0.0,
+                "streaming_state": "idle",
+                "generation_seconds": 0.0,
+                "timed_completion_tokens": 0,
+                "samples": 0,
+                "recent_points": [],
+            },
+            "provenance": compute_run_provenance([]),
+            "started_at": ts,
+            "stage_started_at": ts,
+            "action_started_at": ts,
+            "last_activity_at": ts,
+            "dev_commands": [],
+            "qa_commands": [],
+            "review_routing": None,
+            "activities": [],
+            "stages": [],
+            "rework_events": [],
+        }
+
+    def _recompute_active_provenance_unlocked(self) -> None:
+        if self._active_run is None:
+            return
+        stage_events: list[dict[str, Any]] = []
+        for s in self._active_run.get("stages") or []:
+            u = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+            stage_events.append(
+                {
+                    "role": s.get("role") or s.get("stage") or "",
+                    "model": s.get("model") or "",
+                    "prompt_tokens": u.get("prompt_tokens", 0),
+                    "cached_tokens": u.get("cached_tokens", 0),
+                    "completion_tokens": u.get("completion_tokens", 0),
+                    "estimated_cost_usd": u.get("estimated_cost_usd", 0.0),
+                    "summary": s.get("summary") or "",
+                }
+            )
+        prov = compute_run_provenance(stage_events)
+        if self._in_flight_uncached > 0:
+            if self._in_flight_tier == "frontier":
+                prov["frontier_uncached_tokens"] += self._in_flight_uncached
+            elif self._in_flight_tier == "local":
+                prov["local_uncached_tokens"] += self._in_flight_uncached
+            total_u = prov["local_uncached_tokens"] + prov["frontier_uncached_tokens"]
+            if total_u > 0:
+                prov["frontier_share_pct"] = round(
+                    (prov["frontier_uncached_tokens"] / total_u) * 100.0, 1
+                )
+                prov["local_share_pct"] = round(100.0 - prov["frontier_share_pct"], 1)
+        if self._active_run.get("current_stage") == "fallback_unblock" or self._active_run.get(
+            "fallback_reason"
+        ):
+            prov["used_fallback_unblock"] = True
+            prov["badge"] = "frontier_unblocked"
+            active_model = str(self._active_run.get("active_model") or "").strip()
+            if (
+                self._active_run.get("active_tier") == "frontier"
+                and active_model
+                and active_model not in prov["frontier_models"]
+            ):
+                prov["frontier_models"].append(active_model)
+        self._active_run["provenance"] = prov
+
+    def _append_activity_unlocked(self, item: dict[str, Any]) -> None:
+        if self._active_run is None:
+            return
+        activities: list[dict[str, Any]] = self._active_run["activities"]
+        activities.append(item)
+        if len(activities) > 45:
+            del activities[:-45]
+
+    def handle_pipeline_event(self, event: dict[str, Any]) -> None:
+        ev_type = event.get("type", "")
+        ts = str(event.get("timestamp") or datetime.now(UTC).isoformat())
+        active_snapshot: dict[str, Any] | None = None
+
+        with self._lock:
+            if ev_type == "workspace_prep":
+                if self._active_run is None or self._active_run.get("run_id") != event.get("run_id"):
+                    self._active_run = self._init_active_run_unlocked(event, ts)
+                self._active_run["current_stage"] = "workspace_prep"
+                self._active_run["current_phase"] = str(event.get("phase") or "workspace_prep")
+                self._active_run["current_action"] = str(
+                    event.get("message") or "Preparing workspace..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "prep",
+                        "role": "workspace",
+                        "label": str(event.get("phase") or "workspace_prep").replace("_", " "),
+                        "detail": str(event.get("message") or ""),
+                        "status": "ok" if event.get("phase") == "workspace_ready" else "running",
+                        "timestamp": ts,
+                    }
+                )
+                self._invalidate_board_cache_unlocked()
+
+            elif ev_type == "run_started":
+                if self._active_run is not None and self._active_run.get("run_id") == event.get("run_id"):
+                    # Preserve workspace_prep activities from the same run_id.
+                    self._active_run["current_stage"] = "init"
+                    self._active_run["current_phase"] = "starting"
+                    self._active_run["current_action"] = "Starting pipeline..."
+                    self._active_run["action_started_at"] = ts
+                    self._active_run["last_activity_at"] = ts
+                else:
+                    self._active_run = self._init_active_run_unlocked(event, ts)
+                self._invalidate_board_cache_unlocked()
+
+            elif ev_type == "stage_started" and self._active_run is not None:
+                stage = str(event.get("stage") or "init")
+                self._in_flight_uncached = 0
+                stage_tier, _ = classify_role_event(stage, "")
+                self._in_flight_tier = stage_tier
+                self._active_run["current_stage"] = stage
+                self._active_run["active_tier"] = stage_tier
+                self._active_run["current_phase"] = (
+                    "fallback_unblock_running"
+                    if stage == "fallback_unblock"
+                    else "stage_starting"
+                )
+                self._active_run["current_action"] = (
+                    "Starting fallback unblock..."
+                    if stage == "fallback_unblock"
+                    else f"Starting {stage.replace('_', ' ')}..."
+                )
+                self._active_run["current_step"] = 0
+                self._active_run["max_steps"] = 0
+                self._active_run["stage_started_at"] = ts
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                if stage in {"build", "developer", "fallback_unblock"}:
+                    self._active_run["dev_commands"] = []
+                    self._active_run["qa_commands"] = []
+                elif stage in {"test", "qa_gate", "qa_tester"}:
+                    self._active_run["qa_commands"] = []
+                if "rework_cycles" in event:
+                    self._active_run["rework_cycles"] = event["rework_cycles"]
+                if isinstance(event.get("usage"), dict):
+                    self._active_run["usage"] = event["usage"]
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
+                self._recompute_active_provenance_unlocked()
+
+            elif ev_type == "step_started" and self._active_run is not None:
+                step = int(event.get("step") or 0)
+                max_steps = int(event.get("max_steps") or 0)
+                model = str(event.get("model") or "")
+                role = str(event.get("role") or self._active_run.get("current_stage") or "")
+                step_tier, _ = classify_role_event(role, model)
+                self._in_flight_tier = step_tier
+                is_final = bool(event.get("is_final_turn"))
+                self._active_run["current_step"] = step
+                self._active_run["max_steps"] = max_steps
+                self._active_run["active_model"] = model
+                self._active_run["active_tier"] = step_tier
+                self._active_run["current_phase"] = "llm_thinking"
+                self._active_run["current_action"] = (
+                    f"Waiting on {model} (final response {step}/{max_steps})..."
+                    if is_final
+                    else f"Waiting on {model} (step {step}/{max_steps})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "prefill"
+                tp["current_tps"] = 0.0
+
+            elif ev_type == "token_rate" and self._active_run is not None:
+                live_tps = round(max(0.0, float(event.get("tokens_per_second") or 0.0)), 2)
+                streamed_tokens = max(0, int(event.get("streamed_tokens") or 0))
+                gen_secs = max(0.0, float(event.get("generation_seconds") or 0.0))
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "generating"
+                tp["current_tps"] = live_tps
+                if live_tps > 0:
+                    tp["last_tps"] = live_tps
+                total_comp = self._committed_comp_tokens + streamed_tokens
+                total_gen = self._committed_gen_seconds + gen_secs
+                if total_gen > 0 and total_comp > 0:
+                    tp["avg_tps"] = round(total_comp / total_gen, 2)
+                raw_tp = event.get("throughput")
+                if isinstance(raw_tp, dict):
+                    reported_max = float(raw_tp.get("max_tokens_per_second") or 0.0)
+                    if reported_max > tp["max_tps"]:
+                        tp["max_tps"] = round(reported_max, 2)
+                if streamed_tokens >= 8 and gen_secs >= 0.4 and live_tps > tp["max_tps"]:
+                    tp["max_tps"] = live_tps
+                if live_tps > 0:
+                    pts: list[float] = tp["recent_points"]
+                    pts.append(live_tps)
+                    if len(pts) > 30:
+                        del pts[:-30]
+                self._active_run["last_activity_at"] = ts
+
+            elif ev_type == "step_completed" and self._active_run is not None:
+                step = int(event.get("step") or 0)
+                max_steps = int(event.get("max_steps") or 0)
+                elapsed = float(event.get("elapsed_seconds") or 0.0)
+                tc_count = int(event.get("tool_call_count") or 0)
+                raw_step_usage = event.get("usage")
+                step_usage: dict[str, Any] = (
+                    raw_step_usage if isinstance(raw_step_usage, dict) else {}
+                )
+                step_tokens = int(step_usage.get("prompt_tokens", 0)) + int(
+                    step_usage.get("completion_tokens", 0)
+                )
+                step_comp_tokens = max(0, int(step_usage.get("completion_tokens", 0) or 0))
+                gen_secs = float(event.get("generation_seconds") or 0.0)
+                if gen_secs <= 0:
+                    gen_secs = elapsed
+                step_tps = float(event.get("tokens_per_second") or 0.0)
+                if step_tps <= 0 and step_comp_tokens > 0 and gen_secs > 0:
+                    step_tps = round(step_comp_tokens / gen_secs, 2)
+
+                tp = self._active_run["throughput"]
+                raw_tp = event.get("throughput")
+                if isinstance(raw_tp, dict) and int(raw_tp.get("samples") or 0) > 0:
+                    self._committed_gen_seconds = float(raw_tp.get("generation_seconds") or 0.0)
+                    self._committed_comp_tokens = int(
+                        raw_tp.get("timed_completion_tokens") or 0
+                    )
+                    tp["avg_tps"] = round(float(raw_tp.get("avg_tokens_per_second") or 0.0), 2)
+                    tp["max_tps"] = round(
+                        max(
+                            float(tp.get("max_tps") or 0.0),
+                            float(raw_tp.get("max_tokens_per_second") or 0.0),
+                            step_tps,
+                        ),
+                        2,
+                    )
+                    tp["generation_seconds"] = round(self._committed_gen_seconds, 2)
+                    tp["timed_completion_tokens"] = self._committed_comp_tokens
+                    tp["samples"] = int(raw_tp.get("samples") or 0)
+                elif step_comp_tokens > 0 and gen_secs > 0:
+                    self._committed_comp_tokens += step_comp_tokens
+                    self._committed_gen_seconds += gen_secs
+                    tp["samples"] = int(tp.get("samples") or 0) + 1
+                    tp["generation_seconds"] = round(self._committed_gen_seconds, 2)
+                    tp["timed_completion_tokens"] = self._committed_comp_tokens
+                    tp["avg_tps"] = round(
+                        self._committed_comp_tokens / self._committed_gen_seconds, 2
+                    )
+                    if step_tps > tp["max_tps"]:
+                        tp["max_tps"] = round(step_tps, 2)
+                tp["streaming_state"] = "idle"
+                if step_tps > 0:
+                    tp["last_tps"] = round(step_tps, 2)
+                    pts = tp["recent_points"]
+                    pts.append(round(step_tps, 2))
+                    if len(pts) > 30:
+                        del pts[:-30]
+                tp["current_tps"] = 0.0 if tc_count > 0 else round(step_tps, 2)
+
+                self._in_flight_uncached += event_uncached_tokens(step_usage)
+                if isinstance(event.get("total_usage"), dict):
+                    self._active_run["usage"] = event["total_usage"]
+                self._recompute_active_provenance_unlocked()
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                call_word = "call" if tc_count == 1 else "calls"
+                if tc_count > 0:
+                    self._active_run["current_phase"] = "tool_dispatch"
+                    self._active_run["current_action"] = (
+                        f"Running {tc_count} tool {call_word} ({elapsed:.1f}s)"
+                    )
+                else:
+                    self._active_run["current_phase"] = "parsing_output"
+                    self._active_run["current_action"] = (
+                        f"Processing response ({elapsed:.1f}s)"
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair" if event.get("is_json_repair") else "llm",
+                        "role": str(event.get("role") or ""),
+                        "label": (
+                            "Format retry response"
+                            if event.get("is_json_repair")
+                            else f"Model step {step}/{max_steps}"
+                        ),
+                        "detail": (
+                            f"{tc_count} tool {call_word}"
+                            if tc_count > 0
+                            else "Final response"
+                        ),
+                        "status": "ok",
+                        "elapsed_seconds": elapsed,
+                        "tokens": step_tokens,
+                        "tokens_per_second": round(step_tps, 1) if step_tps > 0 else None,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "tool_started" and self._active_run is not None:
+                tool_name = str(event.get("tool") or "")
+                args_preview = str(event.get("args_preview") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total_in_step") or 1)
+                self._active_run["current_phase"] = "tool_running"
+                suffix = f" ({idx}/{total})" if total > 1 else ""
+                preview = f" {args_preview}" if args_preview else ""
+                self._active_run["current_action"] = f"Running {tool_name}{preview}{suffix}"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
+
+            elif ev_type == "tool_completed" and self._active_run is not None:
+                tool_name = str(event.get("tool") or "")
+                args_preview = str(event.get("args_preview") or "")
+                elapsed = float(event.get("elapsed_seconds") or 0.0)
+                ok = bool(event.get("ok", True))
+                loop_warn = bool(event.get("loop_warning")) or bool(event.get("blocked_loop"))
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "tool",
+                        "role": str(event.get("role") or ""),
+                        "label": f"{tool_name}({args_preview})" if args_preview else tool_name,
+                        "detail": (
+                            "Stopped repeated tool call"
+                            if event.get("blocked_loop")
+                            else str(event.get("output_preview") or "")
+                        ),
+                        "status": "warn" if loop_warn else ("ok" if ok else "error"),
+                        "elapsed_seconds": elapsed,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "json_repair_started" and self._active_run is not None:
+                attempt = int(event.get("attempt") or 1)
+                max_attempts = int(event.get("max_attempts") or 1)
+                self._active_run["current_phase"] = "json_repair"
+                self._active_run["current_action"] = (
+                    f"Fixing response format (retry {attempt}/{max_attempts})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair",
+                        "role": str(event.get("role") or ""),
+                        "label": f"Response format retry {attempt}/{max_attempts}",
+                        "detail": str(event.get("error") or ""),
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "dev_command_started" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total") or 1)
+                if idx == 1:
+                    self._active_run["dev_commands"] = []
+                self._active_run["current_phase"] = "dev_command"
+                self._active_run["current_action"] = f"Local check {idx}/{total}: {name} ({cmd})"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
+                self._active_run["dev_commands"].append(
+                    {
+                        "name": name,
+                        "command": cmd,
+                        "status": "running",
+                        "exit_code": None,
+                        "duration_seconds": None,
+                    }
+                )
+
+            elif ev_type == "dev_command_completed" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                passed = bool(event.get("passed", False))
+                exit_code = int(event.get("exit_code") or 0)
+                duration = float(event.get("duration_seconds") or 0.0)
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                updated = False
+                for dcmd in reversed(self._active_run["dev_commands"]):
+                    if dcmd["name"] == name and dcmd["status"] == "running":
+                        dcmd["status"] = "passed" if passed else "failed"
+                        dcmd["exit_code"] = exit_code
+                        dcmd["duration_seconds"] = duration
+                        updated = True
+                        break
+                if not updated:
+                    self._active_run["dev_commands"].append(
+                        {
+                            "name": name,
+                            "command": cmd,
+                            "status": "passed" if passed else "failed",
+                            "exit_code": exit_code,
+                            "duration_seconds": duration,
+                        }
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "check",
+                        "role": str(event.get("role") or self._active_run.get("current_stage") or "build"),
+                        "label": f"Local {name} ({cmd})",
+                        "detail": f"exit {exit_code}",
+                        "status": "ok" if passed else "error",
+                        "elapsed_seconds": duration,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "dev_verification_failed" and self._active_run is not None:
+                attempt = int(event.get("attempt") or 1)
+                same_streak = int(event.get("same_failure_streak") or 1)
+                max_streak = int(event.get("max_same_failure_streak") or 0)
+                stagnant = bool(event.get("stagnant", False))
+                failures = list(event.get("failures") or [])
+                self._active_run["current_phase"] = "dev_fixing"
+                if stagnant and max_streak > 0:
+                    self._active_run["current_action"] = (
+                        f"Same check failed {same_streak}/{max_streak} times — "
+                        "retrying fresh..."
+                    )
+                else:
+                    self._active_run["current_action"] = (
+                        f"Local check #{attempt} failed — fixing..."
+                    )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "check",
+                        "role": "build",
+                        "label": (
+                            f"Local check #{attempt} repeated ({same_streak}/{max_streak})"
+                            if stagnant and max_streak > 0
+                            else f"Local check #{attempt} failed — fixing"
+                        ),
+                        "detail": "; ".join(str(f) for f in failures[:2]),
+                        "status": "error" if stagnant else "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "qa_command_started" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                idx = int(event.get("index") or 1)
+                total = int(event.get("total") or 1)
+                self._active_run["current_phase"] = "qa_command"
+                self._active_run["current_step"] = idx
+                self._active_run["max_steps"] = total
+                self._active_run["current_action"] = f"Test check {idx}/{total}: {name} ({cmd})"
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
+                self._active_run["qa_commands"].append(
+                    {
+                        "name": name,
+                        "command": cmd,
+                        "status": "running",
+                        "exit_code": None,
+                        "duration_seconds": None,
+                    }
+                )
+
+            elif ev_type == "qa_command_completed" and self._active_run is not None:
+                name = str(event.get("name") or "")
+                cmd = str(event.get("command") or "")
+                passed = bool(event.get("passed", False))
+                exit_code = int(event.get("exit_code") or 0)
+                duration = float(event.get("duration_seconds") or 0.0)
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                updated = False
+                for qcmd in reversed(self._active_run["qa_commands"]):
+                    if qcmd["name"] == name and qcmd["status"] == "running":
+                        qcmd["status"] = "passed" if passed else "failed"
+                        qcmd["exit_code"] = exit_code
+                        qcmd["duration_seconds"] = duration
+                        updated = True
+                        break
+                if not updated:
+                    self._active_run["qa_commands"].append(
+                        {
+                            "name": name,
+                            "command": cmd,
+                            "status": "passed" if passed else "failed",
+                            "exit_code": exit_code,
+                            "duration_seconds": duration,
+                        }
+                    )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "qa",
+                        "role": "test",
+                        "label": f"Test {name} ({cmd})",
+                        "detail": f"exit {exit_code}",
+                        "status": "ok" if passed else "error",
+                        "elapsed_seconds": duration,
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "review_routing" and self._active_run is not None:
+                reviewers = list(event.get("reviewers") or [])
+                protected = list(event.get("protected_paths_hit") or [])
+                reasons = dict(event.get("reasons") or {})
+                self._active_run["review_routing"] = {
+                    "reviewers": reviewers,
+                    "protected_paths_hit": protected,
+                    "reasons": reasons,
+                }
+                self._active_run["last_activity_at"] = ts
+                file_count = len(event.get("touched_files") or [])
+                file_word = "file" if file_count == 1 else "files"
+                self._append_activity_unlocked(
+                    {
+                        "kind": "routing",
+                        "role": "review",
+                        "label": "Reviewers: " + ", ".join(reviewers),
+                        "detail": (
+                            f"Protected paths: {', '.join(protected)}"
+                            if protected
+                            else f"{file_count} {file_word} changed"
+                        ),
+                        "status": "warn" if protected else "ok",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "fallback_unblock_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                reason = str(event.get("reason") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "fallback_unblock"
+                self._active_run["current_phase"] = "fallback_unblock_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["fallback_reason"] = reason
+                self._active_run["current_action"] = (
+                    f"Fallback unblock running via {model_label}..."
+                )
+                self._active_run["dev_commands"] = []
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._recompute_active_provenance_unlocked()
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "fallback_unblock",
+                        "label": f"Fallback unblock: {model_label}",
+                        "detail": reason or "Frontier model stepping in after local stall",
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "rescope_cli_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "rescope"
+                self._active_run["current_phase"] = "rescope_cli_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["current_action"] = f"Rescoping issue via {model_label}..."
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "rescoper",
+                        "label": f"Rescope: {model_label}",
+                        "detail": "Splitting oversized issue into atomic stories",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "uat_cli_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                skill = str(event.get("skill") or "")
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "merge"
+                self._active_run["current_phase"] = "uat_cli_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = f"{provider}/{model} ({effort})"
+                skill_part = f" via /{skill}" if skill else ""
+                self._active_run["current_action"] = (
+                    f"Running merge gate ({provider}/{model}, effort={effort}{skill_part})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "merge",
+                        "label": f"Merge gate: {provider}/{model} ({effort})",
+                        "detail": f"Skill: {skill}" if skill else "Default merge rules",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "stage_completed" and self._active_run is not None:
+                self._in_flight_uncached = 0
+                self._active_run["last_activity_at"] = ts
+                self._active_run["action_started_at"] = ts
+                self._active_run["stages"].append(
+                    {
+                        "role": event.get("role", ""),
+                        "stage": event.get("stage", ""),
+                        "model": event.get("model", ""),
+                        "iteration": event.get("iteration", 0),
+                        "decision": event.get("decision", ""),
+                        "rework_cycles": event.get("rework_cycles", 0),
+                        "usage": event.get("usage", {}),
+                        "summary": event.get("summary", ""),
+                        "timestamp": ts,
+                    }
+                )
+                if isinstance(event.get("total_usage"), dict):
+                    self._active_run["usage"] = event["total_usage"]
+                self._recompute_active_provenance_unlocked()
+                self._append_activity_unlocked(
+                    {
+                        "kind": "stage",
+                        "role": str(event.get("role") or ""),
+                        "label": f"Stage complete: {event.get('decision', '')}",
+                        "detail": str(event.get("summary") or ""),
+                        "status": (
+                            "error"
+                            if event.get("decision")
+                            in {"fail", "reject", "blocked", "request_changes", "error"}
+                            else "ok"
+                        ),
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "rework_triggered" and self._active_run is not None:
+                self._active_run["last_activity_at"] = ts
+                self._active_run["rework_cycles"] = event.get(
+                    "rework_cycles", self._active_run["rework_cycles"]
+                )
+                if "dev_retry_cycles" in event:
+                    self._active_run["dev_retry_cycles"] = event["dev_retry_cycles"]
+                if "stagnant_cycles" in event:
+                    self._active_run["stagnant_cycles"] = event["stagnant_cycles"]
+                self._active_run["rework_events"].append(
+                    {
+                        "rework_cycles": event.get("rework_cycles", 0),
+                        "dev_retry_cycles": event.get("dev_retry_cycles", 0),
+                        "is_dev_retry": bool(event.get("is_dev_retry", False)),
+                        "stagnant_cycles": event.get("stagnant_cycles", 0),
+                        "made_progress": event.get("made_progress", True),
+                        "rejecting_gate": event.get("rejecting_gate", ""),
+                        "feedback": event.get("feedback", ""),
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "run_finished":
+                if isinstance(event.get("summary"), dict):
+                    last_dict = dict(event["summary"])
+                    rid = str(last_dict.get("run_id") or "")
+                    if rid:
+                        last_dict["provenance"] = self.audit.get_run_provenance(rid)
+                    elif self._active_run and isinstance(self._active_run.get("provenance"), dict):
+                        last_dict["provenance"] = dict(self._active_run["provenance"])
+                    self._last_run = last_dict
+                self._active_run = None
+                self._in_flight_tier = "local"
+                self._in_flight_uncached = 0
+                self._committed_gen_seconds = 0.0
+                self._committed_comp_tokens = 0
+                self._invalidate_board_cache_unlocked()
+
+            if self._active_run is not None:
+                tp_raw = self._active_run.get("throughput") or {}
+                active_snapshot = {
+                    **self._active_run,
+                    "throughput": {
+                        **tp_raw,
+                        "recent_points": list(tp_raw.get("recent_points") or []),
+                    },
+                    "provenance": dict(self._active_run.get("provenance") or {}),
+                    "dev_commands": list(self._active_run["dev_commands"]),
+                    "qa_commands": list(self._active_run["qa_commands"]),
+                    "activities": list(self._active_run["activities"]),
+                    "stages": list(self._active_run["stages"]),
+                    "rework_events": list(self._active_run["rework_events"]),
+                }
+
+        outbound = {**event, "active_run": active_snapshot} if active_snapshot is not None else event
+        self.broadcast(outbound)
+        if ev_type == "run_finished" and isinstance(event.get("summary"), dict):
+            try:
+                summary_obj = RunSummary.model_validate(event["summary"])
+                if not summary_obj.target_repo:
+                    summary_obj = summary_obj.model_copy(
+                        update={"target_repo": self.config.target_repo}
+                    )
+                self.notifications.notify_from_summary(summary_obj)
+            except Exception:  # noqa: BLE001
+                logger.debug("Failed to process run_finished notification", exc_info=True)
+        if ev_type in {"run_started", "run_finished"}:
+            self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+
+    # ------------------------------------------------------------------
+    # Human-Needed Notifications
+    # ------------------------------------------------------------------
+
+    def _on_notification_created(self, notification: dict[str, Any]) -> None:
+        unread = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notification",
+                "notification": notification,
+                "unread_count": unread,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def list_notifications(
+        self,
+        *,
+        limit: int = 50,
+        unread_only: bool = False,
+        since_id: int | None = None,
+        scope: str = "all",
+    ) -> dict[str, Any]:
+        repo_filter = self.config.target_repo if scope == "repo" else None
+        items = self.audit.list_notifications(
+            limit=limit,
+            unread_only=unread_only,
+            since_id=since_id,
+            target_repo=repo_filter,
+        )
+        unread_count = self.audit.count_unread_notifications(target_repo=repo_filter)
+        latest_id = self.audit.latest_notification_id(target_repo=repo_filter)
+        return {
+            "notifications": items,
+            "unread_count": unread_count,
+            "latest_id": latest_id,
+            "scope": scope,
+            "target_repo": self.config.target_repo,
+        }
+
+    def acknowledge_notification(self, notification_id: int) -> dict[str, Any]:
+        updated = self.audit.acknowledge_notification(notification_id)
+        if updated is None:
+            raise KeyError(f"Notification {notification_id} not found")
+        unread_count = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notifications_updated",
+                "unread_count": unread_count,
+                "acknowledged_id": notification_id,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "notification": updated,
+            "unread_count": unread_count,
+        }
+
+    def acknowledge_all_notifications(self, *, scope: str = "all") -> dict[str, Any]:
+        repo_filter = self.config.target_repo if scope == "repo" else None
+        cleared = self.audit.acknowledge_all_notifications(target_repo=repo_filter)
+        unread_count = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notifications_updated",
+                "unread_count": unread_count,
+                "acknowledged_all": True,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "acknowledged_count": cleared,
+            "unread_count": unread_count,
+        }
+
+    def get_notification_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return sanitize_notifications_config(self.config.notifications)
+
+    def update_notification_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self.config.notifications = merge_notifications_update(
+                self.config.notifications,
+                payload,
+            )
+            self._save_ui_settings_unlocked()
+            sanitized = sanitize_notifications_config(self.config.notifications)
+        self.broadcast(
+            {
+                "type": "notification_settings_updated",
+                "notifications": sanitized,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return sanitized
+
+    def send_test_notification(self, *, issue_number: int | None = None) -> dict[str, Any]:
+        issue_title = ""
+        if issue_number is not None:
+            try:
+                issue = self.github.get_issue(issue_number)
+                issue_title = issue.title
+            except Exception:  # noqa: BLE001
+                issue_title = f"Issue #{issue_number}"
+        record = self.notifications.send_test_notification(
+            target_repo=self.config.target_repo,
+            issue_number=issue_number,
+            issue_title=issue_title,
+        )
+        return {
+            "notification": record,
+            "delivery_results": list(record.get("delivery_results") or []),
+            "unread_count": self.audit.count_unread_notifications(),
+        }
+
+    # ------------------------------------------------------------------
+    # Queries
+    # ------------------------------------------------------------------
+
+    def _invalidate_board_cache_unlocked(self) -> None:
+        self._board_cache = None
+        self._board_cache_at = 0.0
+
+    def invalidate_board_cache(self) -> None:
+        with self._lock:
+            self._invalidate_board_cache_unlocked()
+
+    def get_overview(self) -> dict[str, Any]:
+        from vibefab.uat.executor import default_uat_registry
+
+        with self._lock:
+            non_local_roles = {
+                RoleName.EXTERNAL_UAT,
+                RoleName.FALLBACK_UNBLOCK,
+                RoleName.RESCOPER,
+            }
+            active_profile = self.config.get_active_profile()
+            roles_summary = {
+                role.value: {
+                    "model": active_profile.resolve_role(role).model,
+                    "max_tool_steps": active_profile.resolve_role(role).max_tool_steps,
+                    "max_tokens": active_profile.resolve_role(role).max_tokens,
+                }
+                for role in RoleName
+                if role not in non_local_roles
+            }
+            profiles_summary: dict[str, dict[str, Any]] = {}
+            for profile_name in sorted(self.config.profiles.keys()):
+                prof = self.config.profiles[profile_name]
+                unique_models: list[str] = []
+                for role in RoleName:
+                    if role in non_local_roles:
+                        continue
+                    model_name = prof.resolve_role(role).model
+                    if model_name and model_name not in unique_models:
+                        unique_models.append(model_name)
+                profiles_summary[profile_name] = {
+                    "default_model": prof.default.model,
+                    "build_model": prof.resolve_role(RoleName.BUILD).model,
+                    "models": unique_models,
+                    "api_base": prof.default.api_base,
+                }
+            ext_uat = self.config.external_uat
+            fb = self.config.fallback
+            sb = self.config.sandbox
+            return {
+                "target_repo": self.config.target_repo,
+                "default_branch": self.config.default_branch,
+                "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
+                "demo_mode": self.demo_mode,
+                "active_profile": self.config.active_profile,
+                "available_profiles": sorted(self.config.profiles.keys()),
+                "profiles": profiles_summary,
+                "poll_interval_seconds": self.config.poll_interval_seconds,
+                "guardrails": self.config.guardrails.model_dump(),
+                "sandbox": {
+                    "backend": sb.backend,
+                    "allowed_backends": list(sb.allowed_backends),
+                    "allow_custom_dockerfile": sb.allow_custom_dockerfile,
+                    "image": sb.image,
+                    "dockerfile": sb.dockerfile,
+                    "network": sb.network,
+                    "xvfb": sb.xvfb,
+                    "cpus": sb.cpus,
+                    "memory": sb.memory,
+                    "pids_limit": sb.pids_limit,
+                    "ui_verification_enabled": sb.ui_verification.enabled,
+                    "ui_verification_mode": sb.ui_verification.mode,
+                },
+                "fallback": {
+                    "enabled": fb.enabled,
+                    "provider": fb.provider,
+                    "model": fb.model,
+                    "effort": fb.effort,
+                    "trigger_after_build_retries": fb.trigger_after_build_retries,
+                    "max_attempts_per_issue": fb.max_attempts_per_issue,
+                },
+                "external_uat": {
+                    "enabled": ext_uat.enabled,
+                    "provider": ext_uat.provider,
+                    "model": ext_uat.model,
+                    "effort": ext_uat.effort,
+                    "skill": ext_uat.skill,
+                    "run_inline": ext_uat.run_inline,
+                    "run_in_daemon": ext_uat.run_in_daemon,
+                    "auto_merge": ext_uat.auto_merge,
+                    "merge_method": ext_uat.merge_method,
+                    "available_providers": default_uat_registry.list_providers(),
+                },
+                "roles": roles_summary,
+                "provenance_summary": self.audit.get_aggregate_provenance(
+                    limit=60, target_repo=self.config.target_repo
+                ),
+                "github_auth": self.get_github_auth_status(verify=False),
+                "notifications": sanitize_notifications_config(self.config.notifications),
+                "runtime": self.get_runtime_state(),
+            }
+
+    def get_runtime_state(self) -> dict[str, Any]:
+        with self._lock:
+            active_copy: dict[str, Any] | None = None
+            if self._active_run is not None:
+                tp_raw = self._active_run.get("throughput") or {}
+                active_copy = {
+                    **self._active_run,
+                    "throughput": {
+                        **tp_raw,
+                        "recent_points": list(tp_raw.get("recent_points") or []),
+                    },
+                }
+            return {
+                "worker_state": "running" if self._worker_running else "idle",
+                "active_run": active_copy,
+                "last_run": dict(self._last_run) if self._last_run is not None else None,
+                "last_error": self._last_error,
+                "daemon": dict(self._daemon_state),
+                "recent_logs": list(self._logs)[-120:],
+                "unread_notifications": self.audit.count_unread_notifications(),
+            }
+
+    def get_board(self, force_refresh: bool = False) -> dict[str, Any]:
+        now = time.monotonic()
+        with self._lock:
+            if (
+                not force_refresh
+                and self._board_cache is not None
+                and self._board_cache_ttl > 0
+                and (now - self._board_cache_at) < self._board_cache_ttl
+            ):
+                return self._board_cache
+
+        issues = self.github.list_issues(state="all")
+        open_prs = self.github.list_open_prs()
+        payload = build_board_payload(
+            issues=issues,
+            open_prs=open_prs,
+            audit=self.audit,
+            target_repo=self.config.target_repo,
+        )
+        payload["fetched_at"] = datetime.now(UTC).isoformat()
+
+        with self._lock:
+            self._board_cache = payload
+            self._board_cache_at = now
+        return payload
+
+    def get_issue_detail(self, issue_number: int) -> dict[str, Any]:
+        issue = self.github.get_issue(issue_number)
+        all_issues = self.github.list_issues(state="all")
+        open_prs = self.github.list_open_prs()
+        # Attach PR comments when fetching issue detail.
+        matching_pr = self.github.find_open_pr_for_issue(issue_number)
+        if matching_pr is not None:
+            open_prs = [matching_pr if p.number == matching_pr.number else p for p in open_prs]
+        return build_issue_detail_payload(
+            issue=issue,
+            all_issues=all_issues,
+            open_prs=open_prs,
+            audit=self.audit,
+            target_repo=self.config.target_repo,
+        )
+
+    # ------------------------------------------------------------------
+    # Multi-repository discovery, settings, and switching
+    # ------------------------------------------------------------------
+
+    def _save_ui_settings_unlocked(self) -> None:
+        if self.demo_mode:
+            return
+        self._settings_store.save(
+            {
+                "repos_dir": str(self._repos_dir) if self._repos_dir is not None else None,
+                "active_repo": self.config.target_repo,
+                "active_default_branch": self.config.default_branch,
+                "active_profile": self.config.active_profile,
+                "custom_repos": list(self._custom_repos),
+                "notifications": self.config.notifications.model_dump(mode="json"),
+            }
+        )
+
+    def switch_profile(self, profile: str) -> dict[str, Any]:
+        cleaned = profile.strip()
+        if cleaned not in self.config.profiles:
+            raise ValueError(
+                f"Unknown profile '{cleaned}'. Available: {', '.join(sorted(self.config.profiles))}"
+            )
+        daemon_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            if self._worker_running:
+                raise RuntimeError(
+                    "Cannot switch model profile while a pipeline run is actively executing."
+                )
+            self.config.active_profile = cleaned
+            self._daemon_state["profile"] = cleaned
+            if self._daemon_state["running"]:
+                daemon_snapshot = dict(self._daemon_state)
+            self._save_ui_settings_unlocked()
+
+        overview = self.get_overview()
+        self.push_log(
+            level="info",
+            logger_name="vibefab.ui",
+            message=f"Switched active model profile to '{cleaned}'.",
+        )
+        now_iso = datetime.now(UTC).isoformat()
+        if daemon_snapshot is not None:
+            self.broadcast(
+                {
+                    "type": "daemon_state",
+                    "daemon": daemon_snapshot,
+                    "timestamp": now_iso,
+                }
+            )
+        self.broadcast(
+            {
+                "type": "profile_switched",
+                "active_profile": cleaned,
+                "overview": overview,
+                "timestamp": now_iso,
+            }
+        )
+        return overview
+
+    def list_repos(self) -> dict[str, Any]:
+        with self._lock:
+            repos_dir = self._repos_dir
+            active_repo = self.config.target_repo
+            active_branch = self.config.default_branch
+            initial_repo = self._initial_target_repo
+            initial_branch = self._initial_default_branch
+            custom_repos = list(self._custom_repos)
+
+        merged: dict[str, dict[str, Any]] = {}
+
+        # 1. Local checkouts discovered under repos_dir
+        if repos_dir is not None and not self.demo_mode:
+            for item in scan_local_repos(repos_dir):
+                key = item["full_name"].lower()
+                merged[key] = item
+
+        # 2. Initial repo from factory.yml
+        if initial_repo:
+            key = initial_repo.lower()
+            if key not in merged:
+                merged[key] = {
+                    "full_name": initial_repo,
+                    "default_branch": initial_branch,
+                    "source": "config",
+                    "local_path": None,
+                    "has_factory_yml": False,
+                    "has_agents_md": False,
+                }
+
+        # 3. Saved custom/GitHub repos
+        for entry in custom_repos:
+            full_name = str(entry.get("full_name") or "").strip()
+            if not full_name:
+                continue
+            key = full_name.lower()
+            if key not in merged:
+                merged[key] = {
+                    "full_name": full_name,
+                    "default_branch": str(entry.get("default_branch") or "main"),
+                    "source": str(entry.get("source") or "custom"),
+                    "local_path": None,
+                    "has_factory_yml": False,
+                    "has_agents_md": False,
+                }
+
+        # Ensure currently active repo is always present in list
+        if active_repo and active_repo.lower() not in merged:
+            merged[active_repo.lower()] = {
+                "full_name": active_repo,
+                "default_branch": active_branch,
+                "source": "config",
+                "local_path": None,
+                "has_factory_yml": False,
+                "has_agents_md": False,
+            }
+
+        repo_list = []
+        for item in sorted(merged.values(), key=lambda r: r["full_name"].lower()):
+            is_active = item["full_name"].lower() == active_repo.lower()
+            is_custom = any(
+                str(c.get("full_name", "")).lower() == item["full_name"].lower()
+                for c in custom_repos
+            )
+            repo_list.append(
+                {
+                    **item,
+                    "active": is_active,
+                    "removable": is_custom and not is_active,
+                }
+            )
+
+        return {
+            "repos_dir": str(repos_dir) if repos_dir is not None else None,
+            "repos_dir_exists": bool(repos_dir is not None and repos_dir.expanduser().is_dir()),
+            "active_repo": active_repo,
+            "default_branch": active_branch,
+            "repos": repo_list,
+        }
+
+    def list_github_repos(self) -> list[dict[str, Any]]:
+        if self.demo_mode:
+            return [
+                {
+                    "full_name": "acme/payment-gateway",
+                    "default_branch": "main",
+                    "private": False,
+                    "description": "Demo sandbox repository",
+                    "updated_at": datetime.now(UTC).isoformat(),
+                    "html_url": "https://github.com/acme/payment-gateway",
+                    "source": "github_app",
+                }
+            ]
+        return fetch_github_user_repos(
+            api_base=self.config.github.api_base,
+            auth=self.github_auth,
+        )
+
+    def update_repos_dir(self, repos_dir: str | None) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Repository directory settings are disabled in --demo mode.")
+        cleaned = (repos_dir or "").strip()
+        resolved: Path | None = None
+        if cleaned:
+            candidate = Path(cleaned).expanduser().resolve()
+            if not candidate.is_dir():
+                raise ValueError(f"Directory does not exist: {candidate}")
+            resolved = candidate
+        with self._lock:
+            self._repos_dir = resolved
+            self.config.repos_dir = resolved
+            self._save_ui_settings_unlocked()
+        result = self.list_repos()
+        self.push_log(
+            level="info",
+            logger_name="vibefab.ui",
+            message=(
+                f"Configured repos_dir={resolved} ({len(result['repos'])} repo(s) available)."
+                if resolved
+                else "Cleared repos_dir setting."
+            ),
+        )
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def add_custom_repo(
+        self,
+        full_name: str,
+        default_branch: str = "main",
+        activate: bool = True,
+        source: str = "custom",
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Adding repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+        branch = (default_branch or "main").strip() or "main"
+        with self._lock:
+            exists = any(
+                str(c.get("full_name", "")).lower() == canonical.lower()
+                for c in self._custom_repos
+            )
+            if not exists:
+                self._custom_repos.append(
+                    {
+                        "full_name": canonical,
+                        "default_branch": branch,
+                        "source": source,
+                    }
+                )
+            self._save_ui_settings_unlocked()
+        if activate:
+            return self.switch_repo(canonical, default_branch=branch)
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def remove_custom_repo(self, full_name: str) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Removing repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+        with self._lock:
+            if canonical.lower() == self.config.target_repo.lower():
+                raise RuntimeError("Cannot remove the currently active repository.")
+            self._custom_repos = [
+                c
+                for c in self._custom_repos
+                if str(c.get("full_name", "")).lower() != canonical.lower()
+            ]
+            self._save_ui_settings_unlocked()
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repos_updated",
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return result
+
+    def switch_repo(
+        self,
+        full_name: str,
+        default_branch: str | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("Switching repositories is disabled in --demo mode.")
+        canonical = validate_repo_full_name(full_name)
+
+        # Look up known default branch from discovered/saved repos if caller omitted it.
+        known = {r["full_name"].lower(): r for r in self.list_repos()["repos"]}
+        known_entry = known.get(canonical.lower())
+        resolved_branch = (
+            (default_branch or "").strip()
+            or (str(known_entry.get("default_branch") or "main") if known_entry else "main")
+        )
+
+        daemon_was_running = False
+        with self._lock:
+            if self._worker_running:
+                raise RuntimeError(
+                    "Cannot switch repositories while a pipeline run is actively executing."
+                )
+            daemon_was_running = bool(self._daemon_state["running"])
+
+        if daemon_was_running:
+            self.stop_daemon()
+
+        with self._lock:
+            old_client = self._github_instance
+            if isinstance(old_client, RestGitHubClient):
+                with contextlib.suppress(Exception):
+                    old_client.close()
+            self._github_instance = None
+            self.config.target_repo = canonical
+            self.config.default_branch = resolved_branch
+            # Also clear single-repo clone URL override when switching to a different repo.
+            if canonical.lower() != self._initial_target_repo.lower():
+                self.config.repo_clone_url = None
+            else:
+                self.config.repo_clone_url = self._initial_clone_url
+            self._invalidate_board_cache_unlocked()
+            self._last_error = None
+            recent = self.audit.list_runs(limit=1, target_repo=canonical)
+            self._last_run = recent[0].model_dump() if recent else None
+            self._save_ui_settings_unlocked()
+
+        self.push_log(
+            level="info",
+            logger_name="vibefab.ui",
+            message=(
+                f"Switched active repository to {canonical} (branch={resolved_branch})"
+                + (" — daemon paused." if daemon_was_running else ".")
+            ),
+        )
+        result = self.list_repos()
+        self.broadcast(
+            {
+                "type": "repo_switched",
+                "target_repo": canonical,
+                "default_branch": resolved_branch,
+                "repos": result,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        return result
+
+    # ------------------------------------------------------------------
+    # Execution controls
+    # ------------------------------------------------------------------
+
+    def _build_run_config(self, profile: str | None) -> FactoryConfig:
+        cfg = self.config.model_copy(deep=True)
+        if profile:
+            if profile not in cfg.profiles:
+                raise ValueError(
+                    f"Unknown profile '{profile}'. Available: {', '.join(sorted(cfg.profiles))}"
+                )
+            cfg.active_profile = profile
+        return cfg
+
+    def _execute_sync(
+        self,
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str | None,
+    ) -> RunSummary | None:
+        cfg = self._build_run_config(profile)
+
+        def _event_wrapper(ev: dict[str, Any]) -> None:
+            if ev.get("type") == "run_started" and "profile" not in ev:
+                ev = {**ev, "profile": cfg.active_profile}
+            self.handle_pipeline_event(ev)
+
+        if self._custom_runner is not None:
+            return self._custom_runner(
+                issue_number, force_rework, cfg.active_profile, _event_wrapper
+            )
+
+        if self._orchestrator_factory is not None:
+            orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+        else:
+            orchestrator = FactoryOrchestrator(
+                config=cfg,
+                github=self.github,
+                audit=self.audit,
+                on_event=_event_wrapper,
+                auth=self.github_auth,
+                notifications=self.notifications,
+            )
+
+        if issue_number is not None:
+            return orchestrator.run_issue(issue_number, force_rework=force_rework)
+        return orchestrator.run_next()
+
+    def _launch_single_run(
+        self,
+        *,
+        issue_number: int | None,
+        force_rework: bool = False,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        # Validate profile upfront before spawning thread.
+        cfg = self._build_run_config(profile)
+        with self._lock:
+            if self._worker_running:
+                active = self._active_run
+                msg = (
+                    f"Factory worker is already running issue #{active['issue_number']}"
+                    if active
+                    else "Factory worker is currently busy"
+                )
+                raise RuntimeError(msg)
+            self._worker_running = True
+            self._last_error = None
+
+        self.broadcast(
+            {
+                "type": "worker_state",
+                "worker_state": "running",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        def _worker() -> None:
+            try:
+                summary = self._execute_sync(
+                    issue_number=issue_number,
+                    force_rework=force_rework,
+                    profile=cfg.active_profile,
+                )
+                if summary is None:
+                    self.push_log(
+                        level="info",
+                        logger_name="vibefab.ui",
+                        message="No eligible issues found in queue.",
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Factory run failed: %s", exc)
+                with self._lock:
+                    prev_active = dict(self._active_run) if self._active_run else {}
+                    self._last_error = str(exc)
+                    self._active_run = None
+                self.broadcast(
+                    {
+                        "type": "run_error",
+                        "error": str(exc),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=(
+                        prev_active.get("issue_number")
+                        if isinstance(prev_active.get("issue_number"), int)
+                        else issue_number
+                    ),
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=str(prev_active.get("run_id") or ""),
+                )
+            finally:
+                with self._lock:
+                    self._worker_running = False
+                    self._invalidate_board_cache_unlocked()
+                self.broadcast(
+                    {
+                        "type": "worker_state",
+                        "worker_state": "idle",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.broadcast(
+                    {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
+                )
+
+        thread = threading.Thread(target=_worker, name="factory-ui-worker", daemon=True)
+        self._worker_thread = thread
+        thread.start()
+        return {
+            "started": True,
+            "issue_number": issue_number,
+            "force_rework": force_rework,
+            "profile": cfg.active_profile,
+        }
+
+    def start_run_next(self, profile: str | None = None) -> dict[str, Any]:
+        return self._launch_single_run(issue_number=None, force_rework=False, profile=profile)
+
+    def start_run_issue(
+        self,
+        issue_number: int,
+        force_rework: bool = False,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        return self._launch_single_run(
+            issue_number=issue_number, force_rework=force_rework, profile=profile
+        )
+
+    def start_run_uat(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_merge: bool | None = None,
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._worker_running:
+                active = self._active_run
+                msg = (
+                    f"Factory worker is already running issue #{active['issue_number']}"
+                    if active
+                    else "Factory worker is currently busy"
+                )
+                raise RuntimeError(msg)
+            self._worker_running = True
+            self._last_error = None
+
+        self.broadcast(
+            {
+                "type": "worker_state",
+                "worker_state": "running",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        def _uat_worker() -> None:
+            try:
+                cfg = self.config.model_copy(deep=True)
+
+                def _event_wrapper(ev: dict[str, Any]) -> None:
+                    self.handle_pipeline_event(ev)
+
+                if self._custom_uat_runner is not None:
+                    self._custom_uat_runner(
+                        issue_number,
+                        provider,
+                        model,
+                        effort,
+                        skill,
+                        auto_merge,
+                        _event_wrapper,
+                    )
+                else:
+                    if self._orchestrator_factory is not None:
+                        orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                    else:
+                        orchestrator = FactoryOrchestrator(
+                            config=cfg,
+                            github=self.github,
+                            audit=self.audit,
+                            on_event=_event_wrapper,
+                            auth=self.github_auth,
+                            notifications=self.notifications,
+                        )
+                    orchestrator.run_uat(
+                        issue_number,
+                        provider=provider,
+                        model=model,
+                        effort=effort,
+                        skill=skill,
+                        auto_merge=auto_merge,
+                    )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("External UAT run failed: %s", exc)
+                with self._lock:
+                    prev_active = dict(self._active_run) if self._active_run else {}
+                    self._last_error = str(exc)
+                    self._active_run = None
+                self.broadcast(
+                    {
+                        "type": "run_error",
+                        "error": str(exc),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=issue_number,
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=str(prev_active.get("run_id") or ""),
+                )
+            finally:
+                with self._lock:
+                    self._worker_running = False
+                    self._invalidate_board_cache_unlocked()
+                self.broadcast(
+                    {
+                        "type": "worker_state",
+                        "worker_state": "idle",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.broadcast(
+                    {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
+                )
+
+        thread = threading.Thread(target=_uat_worker, name="factory-ui-uat-worker", daemon=True)
+        self._worker_thread = thread
+        thread.start()
+        return {
+            "started": True,
+            "mode": "external_uat",
+            "issue_number": issue_number,
+            "provider": provider or self.config.external_uat.provider,
+            "model": model or self.config.external_uat.model,
+            "effort": effort or self.config.external_uat.effort,
+        }
+
+    def start_daemon(
+        self,
+        interval_seconds: int | None = None,
+        profile: str | None = None,
+    ) -> dict[str, Any]:
+        cfg = self._build_run_config(profile)
+        interval = max(
+            2, interval_seconds if interval_seconds is not None else cfg.poll_interval_seconds
+        )
+        with self._lock:
+            if self._daemon_state["running"]:
+                return dict(self._daemon_state)
+            self._daemon_stop.clear()
+            self._daemon_wake.clear()
+            self._daemon_state = {
+                "running": True,
+                "interval_seconds": interval,
+                "profile": cfg.active_profile,
+                "polls": 0,
+                "completed_runs": 0,
+                "started_at": datetime.now(UTC).isoformat(),
+                "next_poll_at": None,
+            }
+            snapshot = dict(self._daemon_state)
+
+        self.push_log(
+            level="info",
+            logger_name="vibefab.daemon",
+            message=f"Daemon started (profile={cfg.active_profile}, interval={interval}s).",
+        )
+        self.broadcast(
+            {
+                "type": "daemon_state",
+                "daemon": snapshot,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        def _daemon_loop() -> None:
+            while not self._daemon_stop.is_set():
+                self._daemon_wake.clear()
+                ran_issue = False
+                with self._lock:
+                    self._daemon_state["polls"] += 1
+                    self._daemon_state["next_poll_at"] = None
+                    poll_profile = str(
+                        self._daemon_state.get("profile") or self.config.active_profile
+                    )
+                    busy = self._worker_running
+                    if not busy:
+                        self._worker_running = True
+                        self._last_error = None
+
+                if not busy:
+                    self.broadcast(
+                        {
+                            "type": "worker_state",
+                            "worker_state": "running",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    try:
+                        summary = self._execute_sync(
+                            issue_number=None,
+                            force_rework=False,
+                            profile=poll_profile,
+                        )
+                        if summary is not None:
+                            ran_issue = True
+                            with self._lock:
+                                self._daemon_state["completed_runs"] += 1
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Daemon poll error: %s", exc)
+                        with self._lock:
+                            prev_active = dict(self._active_run) if self._active_run else {}
+                            self._last_error = str(exc)
+                            self._active_run = None
+                        self.broadcast(
+                            {
+                                "type": "run_error",
+                                "error": str(exc),
+                                "timestamp": datetime.now(UTC).isoformat(),
+                            }
+                        )
+                        self.notifications.notify_run_error(
+                            str(exc),
+                            target_repo=self.config.target_repo,
+                            issue_number=(
+                                prev_active.get("issue_number")
+                                if isinstance(prev_active.get("issue_number"), int)
+                                else None
+                            ),
+                            issue_title=str(prev_active.get("issue_title") or ""),
+                            run_id=str(prev_active.get("run_id") or ""),
+                        )
+                    finally:
+                        with self._lock:
+                            self._worker_running = False
+                            self._invalidate_board_cache_unlocked()
+                        self.broadcast(
+                            {
+                                "type": "worker_state",
+                                "worker_state": "idle",
+                                "timestamp": datetime.now(UTC).isoformat(),
+                            }
+                        )
+                        self.broadcast(
+                            {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
+                        )
+
+                if self._daemon_stop.is_set():
+                    break
+
+                if ran_issue:
+                    # Immediately check for the next eligible item when work was completed.
+                    with self._lock:
+                        ds = dict(self._daemon_state)
+                    self.broadcast(
+                        {
+                            "type": "daemon_state",
+                            "daemon": ds,
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                    if self._daemon_stop.wait(1.0):
+                        break
+                    continue
+
+                next_at = (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
+                with self._lock:
+                    self._daemon_state["next_poll_at"] = next_at
+                    ds = dict(self._daemon_state)
+                self.broadcast(
+                    {
+                        "type": "daemon_state",
+                        "daemon": ds,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self._daemon_wake.wait(interval)
+                if self._daemon_stop.is_set():
+                    break
+
+            with self._lock:
+                self._daemon_state["running"] = False
+                self._daemon_state["next_poll_at"] = None
+                ds = dict(self._daemon_state)
+            self.push_log(
+                level="info",
+                logger_name="vibefab.daemon",
+                message="Daemon stopped.",
+            )
+            self.broadcast(
+                {
+                    "type": "daemon_state",
+                    "daemon": ds,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+
+        thread = threading.Thread(target=_daemon_loop, name="factory-ui-daemon", daemon=True)
+        self._daemon_thread = thread
+        thread.start()
+        return snapshot
+
+    def stop_daemon(self) -> dict[str, Any]:
+        self._daemon_stop.set()
+        self._daemon_wake.set()
+        with self._lock:
+            self._daemon_state["running"] = False
+            self._daemon_state["next_poll_at"] = None
+            snapshot = dict(self._daemon_state)
+        self.broadcast(
+            {
+                "type": "daemon_state",
+                "daemon": snapshot,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return snapshot
+
+    # ------------------------------------------------------------------
+    # GitHub App Authentication, Manifest Setup & Webhook Receiver
+    # ------------------------------------------------------------------
+
+    def get_github_auth_status(self, *, verify: bool = False) -> dict[str, Any]:
+        if self.demo_mode:
+            return {
+                "mode": "demo",
+                "configured_mode": self.config.github.auth_mode,
+                "app_configured": True,
+                "stored_in_state": False,
+                "token_available": True,
+                "app_id": "demo-app",
+                "app_slug": "vibefab-demo",
+                "app_name": "VibeFab (Demo)",
+                "app_owner": "acme",
+                "app_html_url": None,
+                "install_url": None,
+                "installation_id": 1,
+                "installation_ok": True,
+                "installations_count": 1,
+                "permissions": {
+                    "contents": "write",
+                    "issues": "write",
+                    "pull_requests": "write",
+                    "metadata": "read",
+                },
+                "source": "demo",
+                "bot_name": "vibefab-demo[bot]",
+                "bot_email": "vibefab-demo[bot]@users.noreply.github.com",
+                "webhook_configured": False,
+                "webhook_auto_run": False,
+                "webhook_endpoint": "/api/webhooks/github",
+                "target_repo": self.config.target_repo,
+                "error": None,
+            }
+
+        webhook_configured = bool(
+            resolve_webhook_secret(self.config.github, self.config.state_dir)
+        )
+        webhook_auto_run = resolve_webhook_auto_run(self.config.github, self.config.state_dir)
+        stored_in_state = self._app_store.exists()
+
+        try:
+            auth = self.github_auth
+            assert auth is not None
+            summary = auth.status_summary(repo=self.config.target_repo, verify=verify)
+        except Exception as exc:  # noqa: BLE001
+            summary = {
+                "mode": "unconfigured",
+                "app_configured": False,
+                "token_available": False,
+                "app_id": str(self.config.github.app_id) if self.config.github.app_id else None,
+                "app_slug": self.config.github.app_slug,
+                "app_name": None,
+                "app_owner": None,
+                "app_html_url": None,
+                "install_url": None,
+                "installation_id": self.config.github.installation_id,
+                "installation_ok": False,
+                "installations_count": None,
+                "permissions": {},
+                "source": "none",
+                "bot_name": "VibeFab",
+                "bot_email": "vibefab@local",
+                "target_repo": self.config.target_repo,
+                "error": str(exc),
+            }
+
+        return {
+            **summary,
+            "configured_mode": self.config.github.auth_mode,
+            "stored_in_state": stored_in_state,
+            "webhook_configured": webhook_configured,
+            "webhook_auto_run": webhook_auto_run,
+            "webhook_endpoint": "/api/webhooks/github",
+        }
+
+    def reload_github_auth(self, *, verify: bool = False) -> dict[str, Any]:
+        with self._lock:
+            old_client = self._github_instance
+            if isinstance(old_client, RestGitHubClient):
+                with contextlib.suppress(Exception):
+                    old_client.close()
+            self._github_instance = None
+            if not self._injected_auth:
+                self._auth_provider = None
+            elif self._auth_provider is not None:
+                self._auth_provider.invalidate_caches()
+            self._invalidate_board_cache_unlocked()
+
+        status = self.get_github_auth_status(verify=verify)
+        self.broadcast(
+            {
+                "type": "github_auth_updated",
+                "github_auth": status,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        return status
+
+    def start_github_app_manifest(
+        self,
+        *,
+        base_url: str,
+        app_name: str = "VibeFab",
+        org: str | None = None,
+        webhook_url: str | None = None,
+        webhook_auto_run: bool = False,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App creation is disabled in --demo mode.")
+
+        state = secrets.token_urlsafe(24)
+        now = time.time()
+        with self._lock:
+            # Prune stale manifest states (> 30 min)
+            self._manifest_states = {
+                k: v for k, v in self._manifest_states.items() if now - v["created_at"] < 1800
+            }
+            self._manifest_states[state] = {
+                "created_at": now,
+                "webhook_auto_run": bool(webhook_auto_run),
+            }
+
+        redirect_url = f"{base_url.rstrip('/')}/api/github/app/callback"
+        manifest = build_github_app_manifest(
+            redirect_url=redirect_url,
+            app_name=app_name,
+            webhook_url=webhook_url,
+        )
+        action_url = manifest_creation_url(
+            web_base=self.config.github.web_base,
+            org=org,
+            state=state,
+        )
+        return {
+            "action_url": action_url,
+            "manifest": manifest,
+            "manifest_json": json.dumps(manifest),
+            "state": state,
+            "redirect_url": redirect_url,
+        }
+
+    def complete_github_app_manifest(
+        self,
+        *,
+        code: str,
+        state: str | None = None,
+        http_client: httpx.Client | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App callback is disabled in --demo mode.")
+
+        webhook_auto_run = False
+        with self._lock:
+            if not state or state not in self._manifest_states:
+                raise ValueError("Invalid or expired GitHub App setup state token.")
+            meta = self._manifest_states.pop(state)
+            webhook_auto_run = bool(meta.get("webhook_auto_run", False))
+
+        conversion = exchange_manifest_code(
+            code,
+            api_base=self.config.github.api_base,
+            http_client=http_client,
+        )
+        saved = self._app_store.save_from_manifest_conversion(
+            conversion,
+            webhook_auto_run=webhook_auto_run,
+        )
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="vibefab.github_app",
+            message=(
+                f"Connected GitHub App '{saved.get('app_slug') or saved.get('app_id')}' "
+                f"(App ID {saved.get('app_id')}) via Manifest flow."
+            ),
+        )
+        return status
+
+    def configure_github_app(
+        self,
+        *,
+        app_id: str,
+        private_key_path: str | None = None,
+        private_key_pem: str | None = None,
+        installation_id: int | None = None,
+        app_slug: str | None = None,
+        webhook_secret: str | None = None,
+        webhook_auto_run: bool | None = None,
+    ) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App configuration is disabled in --demo mode.")
+        cleaned_id = str(app_id).strip()
+        if not cleaned_id:
+            raise ValueError("app_id is required.")
+
+        saved = self._app_store.save(
+            app_id=cleaned_id,
+            private_key_pem=private_key_pem,
+            private_key_path=private_key_path,
+            installation_id=installation_id,
+            app_slug=(app_slug or "").strip() or None,
+            webhook_secret=(webhook_secret or "").strip() if webhook_secret is not None else None,
+            webhook_auto_run=webhook_auto_run,
+        )
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="vibefab.github_app",
+            message=f"Saved GitHub App configuration (App ID {saved['app_id']}).",
+        )
+        return status
+
+    def disconnect_github_app(self) -> dict[str, Any]:
+        if self.demo_mode:
+            raise RuntimeError("GitHub App disconnect is disabled in --demo mode.")
+        self._app_store.clear()
+        status = self.reload_github_auth(verify=False)
+        self.push_log(
+            level="info",
+            logger_name="vibefab.github_app",
+            message=f"Removed saved GitHub App credentials from {self.config.state_dir}.",
+        )
+        return status
+
+    def handle_github_webhook(
+        self,
+        *,
+        event_name: str,
+        delivery_id: str,
+        raw_body: bytes,
+        signature: str | None,
+    ) -> dict[str, Any]:
+        secret = resolve_webhook_secret(self.config.github, self.config.state_dir)
+        if not secret:
+            raise RuntimeError(
+                "GitHub webhook secret is not configured. Set GITHUB_WEBHOOK_SECRET, "
+                "`github.webhook_secret`, or connect a GitHub App."
+            )
+        if not verify_github_webhook_signature(raw_body, signature, secret):
+            raise PermissionError("Invalid X-Hub-Signature-256 webhook signature.")
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Invalid webhook JSON payload: {exc}") from exc
+
+        if not isinstance(payload, dict):
+            raise ValueError("Webhook payload must be a JSON object.")
+
+        event = event_name.strip().lower()
+        action = str(payload.get("action") or "")
+
+        if event == "ping":
+            zen = str(payload.get("zen") or "")
+            self.push_log(
+                level="info",
+                logger_name="vibefab.webhook",
+                message=f"Received GitHub webhook ping (delivery={delivery_id or 'unknown'}): {zen}",
+            )
+            return {"ok": True, "event": "ping", "delivery_id": delivery_id, "zen": zen}
+
+        if event in {"installation", "installation_repositories"}:
+            with self._lock:
+                if self._auth_provider is not None:
+                    self._auth_provider.invalidate_caches()
+                self._invalidate_board_cache_unlocked()
+            self.push_log(
+                level="info",
+                logger_name="vibefab.webhook",
+                message=f"GitHub App {event} ({action}) received — refreshed repository access.",
+            )
+            self.broadcast(
+                {
+                    "type": "github_auth_updated",
+                    "github_auth": self.get_github_auth_status(verify=False),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            self.broadcast(
+                {
+                    "type": "repos_updated",
+                    "repos": self.list_repos(),
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "delivery_id": delivery_id,
+                "handled": True,
+            }
+
+        repo_full_name = str((payload.get("repository") or {}).get("full_name") or "")
+        if event not in {
+            "issues",
+            "issue_comment",
+            "pull_request",
+            "pull_request_review",
+            "pull_request_review_comment",
+        }:
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "delivery_id": delivery_id,
+                "ignored": True,
+                "reason": "unsupported_event",
+            }
+
+        if repo_full_name and repo_full_name.lower() != self.config.target_repo.lower():
+            return {
+                "ok": True,
+                "event": event,
+                "action": action,
+                "repository": repo_full_name,
+                "delivery_id": delivery_id,
+                "ignored": True,
+                "reason": "different_repo",
+            }
+
+        self.invalidate_board_cache()
+        self.push_log(
+            level="info",
+            logger_name="vibefab.webhook",
+            message=(
+                f"Webhook `{event}`"
+                + (f" ({action})" if action else "")
+                + f" for {repo_full_name or self.config.target_repo} — refreshed board."
+            ),
+        )
+        self.broadcast(
+            {
+                "type": "board_updated",
+                "source": "webhook",
+                "event": event,
+                "action": action,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+        with self._lock:
+            daemon_running = bool(self._daemon_state["running"])
+            worker_busy = self._worker_running
+
+        daemon_woken = False
+        if daemon_running:
+            self._daemon_wake.set()
+            daemon_woken = True
+
+        auto_run_started = False
+        actionable_triggers = {
+            ("issues", "labeled"),
+            ("issues", "opened"),
+            ("issues", "reopened"),
+            ("pull_request", "closed"),
+            ("pull_request_review", "submitted"),
+            ("issue_comment", "created"),
+            ("pull_request_review_comment", "created"),
+        }
+        if (
+            not daemon_running
+            and not worker_busy
+            and resolve_webhook_auto_run(self.config.github, self.config.state_dir)
+            and (event, action) in actionable_triggers
+        ):
+            try:
+                self.start_run_next()
+                auto_run_started = True
+            except RuntimeError:
+                auto_run_started = False
+
+        return {
+            "ok": True,
+            "event": event,
+            "action": action,
+            "repository": repo_full_name or self.config.target_repo,
+            "delivery_id": delivery_id,
+            "board_refreshed": True,
+            "daemon_woken": daemon_woken,
+            "auto_run_started": auto_run_started,
+        }
+
+    def demo_merge_pr(self, issue_number: int) -> dict[str, Any]:
+        if not self.demo_mode or self._demo_merge_fn is None:
+            raise RuntimeError("Simulated PR merge is only available in --demo mode.")
+        result = self._demo_merge_fn(issue_number)
+        self.invalidate_board_cache()
+        self.push_log(
+            level="info",
+            logger_name="vibefab.demo",
+            message=f"Simulated out-of-band merge for issue #{issue_number} — closed issue and refreshed DAG.",
+        )
+        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        return result
+
+    # ------------------------------------------------------------------
+    # Grooming Studio (Frontier Prep Workflow)
+    # ------------------------------------------------------------------
+
+    def _resolve_local_repo_path(self, repo_full_name: str) -> Path | None:
+        """Locate a local checkout of `repo_full_name` for read-only grooming inspection."""
+        if self._repos_dir is not None and self._repos_dir.is_dir():
+            try:
+                for entry in scan_local_repos(self._repos_dir):
+                    if str(entry.get("full_name") or "").lower() == repo_full_name.lower():
+                        lp = entry.get("local_path")
+                        if lp and Path(str(lp)).is_dir():
+                            return Path(str(lp))
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Also check cloned grooming/factory worktree bare mirror or sibling workspace folders
+        owner_repo = repo_full_name.strip("/")
+        for base in (Path.cwd(), Path.cwd().parent, Path.home()):
+            for candidate in (base / owner_repo, base / owner_repo.split("/")[-1]):
+                if (candidate / ".git").exists():
+                    return candidate
+        return None
+
+    def _broadcast_grooming_session(self, session_dict: dict[str, Any], event_name: str = "grooming_session_updated") -> None:
+        self.broadcast(
+            {
+                "type": event_name,
+                "session_id": session_dict.get("id"),
+                "stage": session_dict.get("stage"),
+                "active_stage_running": session_dict.get("active_stage_running"),
+                "session": session_dict,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def _grooming_event_cb(self, ev: dict[str, Any]) -> None:
+        self.broadcast(ev)
+
+    def _run_grooming_task(
+        self,
+        session_id: str,
+        stage_name: str,
+        fn: Callable[[], Any],
+        *,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        if not async_run:
+            session = fn()
+            payload: dict[str, Any] = session.model_dump(mode="json")
+            self._broadcast_grooming_session(payload)
+            return payload
+
+        existing = self.grooming_store.get_session(session_id)
+        if existing is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        if existing.active_stage_running:
+            raise RuntimeError(
+                f"Session '{session_id}' is already running '{existing.active_stage_running}'."
+            )
+        existing.active_stage_running = stage_name
+        existing.last_error = None
+        self.grooming_store.save_session(existing)
+        self._broadcast_grooming_session(existing.model_dump(mode="json"))
+
+        def _bg() -> None:
+            try:
+                updated = fn()
+                self._broadcast_grooming_session(updated.model_dump(mode="json"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Grooming stage '%s' failed for %s: %s", stage_name, session_id, exc)
+                latest = self.grooming_store.get_session(session_id)
+                if latest is not None:
+                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+
+        threading.Thread(target=_bg, daemon=True, name=f"sf-groom-{stage_name}").start()
+        return existing.model_dump(mode="json")
+
+    def get_grooming_context(self) -> dict[str, Any]:
+        return self.grooming_engine.inspect_repo_context(self.config.target_repo)
+
+    def list_grooming_sessions(self, limit: int = 50) -> dict[str, Any]:
+        sessions = self.grooming_store.list_sessions(
+            repo_full_name=self.config.target_repo,
+            limit=limit,
+        )
+        return {
+            "repo_full_name": self.config.target_repo,
+            "sessions": [s.model_dump(mode="json") for s in sessions],
+        }
+
+    def get_grooming_session(self, session_id: str) -> dict[str, Any]:
+        session = self.grooming_store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        turns = self.grooming_store.list_turns(session_id)
+        data = session.model_dump(mode="json")
+        data["turns"] = [t.model_dump(mode="json") for t in turns]
+        return data
+
+    def create_grooming_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session = self.grooming_engine.create_session(
+            title=str(payload.get("title") or ""),
+            raw_input=str(payload.get("raw_input") or ""),
+            mode=payload.get("mode") or "idea",
+            source_issue_number=payload.get("source_issue_number"),
+            adr_policy=payload.get("adr_policy") or "auto",
+            sanitization_enabled=bool(payload.get("sanitization_enabled", False)),
+            provider=payload.get("provider"),
+            model=payload.get("model"),
+            effort=payload.get("effort"),
+            overlay_skill=payload.get("overlay_skill"),
+            repo_full_name=self.config.target_repo,
+        )
+        out = session.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def update_grooming_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        session = self.grooming_store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        for field in (
+            "title",
+            "raw_input",
+            "mode",
+            "adr_policy",
+            "sanitization_enabled",
+            "provider",
+            "model",
+            "effort",
+            "overlay_skill",
+            "adr_mode_selected",
+        ):
+            if field in patch and patch[field] is not None:
+                setattr(session, field, patch[field])
+        if "grounding" in patch and isinstance(patch["grounding"], dict):
+            session.grounding = GroundingReport.model_validate(patch["grounding"])
+        if "refinement" in patch and isinstance(patch["refinement"], dict):
+            session.refinement = RefinementPlan.model_validate(patch["refinement"])
+        if "draft" in patch and isinstance(patch["draft"], dict):
+            session.draft = GroomingDraft.model_validate(patch["draft"])
+            # Refresh deterministic DoR immediately on manual draft edit
+            from vibefab.grooming.deterministic import (
+                run_deterministic_dor_checks,
+                toposort_draft_stories,
+            )
+
+            ordered, _ = toposort_draft_stories(session.draft.stories)
+            session.draft.stories = ordered
+            repo_path, repo_ctx = self.grooming_engine._load_repo_context(session)
+            session.dor_report = run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+        saved = self.grooming_store.save_session(session)
+        out = saved.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def delete_grooming_session(self, session_id: str) -> dict[str, Any]:
+        deleted = self.grooming_store.delete_session(session_id)
+        if not deleted:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        return {"deleted": True, "session_id": session_id}
+
+    def run_grooming_ground(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "grounding",
+            lambda: self.grooming_engine.run_grounding(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def run_grooming_clarify(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "clarifying",
+            lambda: self.grooming_engine.run_clarify(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def submit_grooming_decisions(
+        self,
+        session_id: str,
+        *,
+        selections: dict[str, str],
+        custom_answers: dict[str, str] | None = None,
+        adr_mode_selected: str | None = None,
+        adr_markdown: str | None = None,
+    ) -> dict[str, Any]:
+        session = self.grooming_engine.submit_decisions(
+            session_id,
+            selections=selections,
+            custom_answers=custom_answers,
+            adr_mode_selected=adr_mode_selected,
+            adr_markdown=adr_markdown,
+        )
+        out = session.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def run_grooming_slice(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "slicing",
+            lambda: self.grooming_engine.run_slice(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def refine_grooming_story(
+        self,
+        session_id: str,
+        story_key: str,
+        *,
+        action: str,
+        instruction: str = "",
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            f"refine:{story_key}",
+            lambda: self.grooming_engine.refine_story(
+                session_id,
+                story_key,
+                action=action,
+                instruction=instruction,
+                on_event=self._grooming_event_cb,
+            ),
+            async_run=async_run,
+        )
+
+    def run_grooming_dor_audit(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "dor_audit",
+            lambda: self.grooming_engine.run_dor_audit(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def run_grooming_auto_fix(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "auto_fix_dor",
+            lambda: self.grooming_engine.run_auto_fix_dor(
+                session_id, on_event=self._grooming_event_cb
+            ),
+            async_run=async_run,
+        )
+
+    def publish_grooming_session(
+        self,
+        session_id: str,
+        *,
+        queue_label: str | None = None,
+        adr_mode: str | None = None,
+        dry_run: bool = False,
+        allow_dor_override: bool = False,
+    ) -> dict[str, Any]:
+        session, result = self.grooming_engine.publish_session(
+            session_id,
+            queue_label=queue_label,
+            adr_mode=adr_mode,
+            dry_run=dry_run,
+            allow_dor_override=allow_dor_override,
+        )
+        if not dry_run:
+            self.invalidate_board_cache()
+            self.broadcast({"type": "board_updated", "source": "grooming_publish", "timestamp": datetime.now(UTC).isoformat()})
+            self._broadcast_grooming_session(session.model_dump(mode="json"))
+        return {
+            "session": session.model_dump(mode="json"),
+            "publish_result": result.model_dump(mode="json"),
+        }
+
+    def cancel_grooming_session(self, session_id: str) -> dict[str, Any]:
+        canceled = self.grooming_engine.cancel_session(session_id)
+        return {"canceled": canceled, "session_id": session_id}
+
+    def list_grooming_lessons(self) -> dict[str, Any]:
+        lessons = self.grooming_store.list_lessons(repo_full_name=self.config.target_repo)
+        if not lessons and self.demo_mode:
+            lessons = self.grooming_engine.harvest_lessons(self.audit, repo_full_name=self.config.target_repo)
+        return {
+            "repo_full_name": self.config.target_repo,
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+        }
+
+    def harvest_grooming_lessons(self) -> dict[str, Any]:
+        lessons = self.grooming_engine.harvest_lessons(
+            self.audit,
+            repo_full_name=self.config.target_repo,
+        )
+        return {
+            "repo_full_name": self.config.target_repo,
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+        }
+
+    def promote_grooming_lesson(self, lesson_id: str, *, open_pr: bool = True) -> dict[str, Any]:
+        updated = self.grooming_engine.promote_lesson(lesson_id, open_pr=open_pr)
+        return {"lesson": updated.model_dump(mode="json")}
+
+    def dismiss_grooming_lesson(self, lesson_id: str) -> dict[str, Any]:
+        updated = self.grooming_engine.dismiss_lesson(lesson_id)
+        return {"lesson": updated.model_dump(mode="json")}
+
+    def scaffold_grooming_overlay(self, *, open_pr: bool = False) -> dict[str, Any]:
+        return self.grooming_engine.scaffold_repo_overlay(
+            repo_full_name=self.config.target_repo,
+            open_pr=open_pr,
+        )

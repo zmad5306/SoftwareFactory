@@ -10,8 +10,8 @@ from typing import Any
 import httpx
 from fastapi.testclient import TestClient
 
-from software_factory.audit import AuditStore
-from software_factory.config import (
+from vibefab.audit import AuditStore
+from vibefab.config import (
     FactoryConfig,
     NotificationEventsConfig,
     NotificationsConfig,
@@ -19,16 +19,16 @@ from software_factory.config import (
     PushoverNotificationConfig,
     WebhookNotificationConfig,
 )
-from software_factory.models import RunSummary, StatusLabel, TokenUsage
-from software_factory.notifications import (
+from vibefab.models import RunSummary, StatusLabel, TokenUsage
+from vibefab.notifications import (
     NotificationService,
     build_click_url,
     merge_notifications_update,
     sanitize_notifications_config,
 )
-from software_factory.ui.demo import create_demo_runtime
-from software_factory.ui.runtime import FactoryRuntimeManager
-from software_factory.ui.server import create_app
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.runtime import FactoryRuntimeManager
+from vibefab.ui.server import create_app
 
 
 def _make_summary(

@@ -69,10 +69,10 @@ jobs:
 
           if [[ -n "$INPUT_VERSION" ]] && ! git rev-parse -q --verify "refs/tags/android-v${VERSION_NAME}" >/dev/null; then
             RELEASE_TAG="android-v${VERSION_NAME}"
-            APK_NAME="SoftwareFactory-v${VERSION_NAME}.apk"
+            APK_NAME="VibeFab-v${VERSION_NAME}.apk"
           else
             RELEASE_TAG="android-v${VERSION_NAME}-b${RUN_NUM}"
-            APK_NAME="SoftwareFactory-v${VERSION_NAME}-b${RUN_NUM}.apk"
+            APK_NAME="VibeFab-v${VERSION_NAME}-b${RUN_NUM}.apk"
           fi
 
           {
@@ -154,17 +154,17 @@ jobs:
           fi
 
           cat > dist/RELEASE_NOTES.md <<EOF
-          ## SoftwareFactory Android App \`${RELEASE_TAG}\`
+          ## VibeFab Android App \`${RELEASE_TAG}\`
 
-          Native Android WebView client for the SoftwareFactory control plane & live pipeline dashboard.
+          Native Android WebView client for the VibeFab control plane & live pipeline dashboard.
 
           ### Download & Install
           1. Download **\`${APK_NAME}\`** below on your Android device (Android 8.0+ / API 26+).
-          2. Start SoftwareFactory on your workstation/network:
+          2. Start VibeFab on your workstation/network:
              \`\`\`bash
-             factory ui --host 0.0.0.0 --port 8420
+             vibefab ui --host 0.0.0.0 --port 8420
              # or try with zero API keys:
-             factory ui --demo --host 0.0.0.0
+             vibefab ui --demo --host 0.0.0.0
              \`\`\`
           3. Open the app, tap **Connect to Server**, and enter your server URL (LAN IP, Tailscale IP, \`http://10.0.2.2:8420\` on an emulator, or HTTPS reverse proxy).
 
@@ -177,7 +177,7 @@ jobs:
           gh release create "$RELEASE_TAG" \
             "dist/${APK_NAME}" \
             "dist/${APK_NAME}.sha256" \
-            --title "SoftwareFactory Android ${RELEASE_TAG}" \
+            --title "VibeFab Android ${RELEASE_TAG}" \
             --notes "$(cat dist/RELEASE_NOTES.md)" \
             --generate-notes
 

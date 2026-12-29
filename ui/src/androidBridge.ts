@@ -4,7 +4,7 @@ export interface AndroidNotificationStatus {
   backgroundPolling: boolean
 }
 
-export interface SoftwareFactoryAndroidBridge {
+export interface VibeFabAndroidBridge {
   onThemeChanged?: (theme: 'light' | 'dark') => void
   openServerSettings?: () => void
   setSwipeRefreshEnabled?: (enabled: boolean) => void
@@ -22,9 +22,12 @@ export interface SoftwareFactoryAndroidBridge {
   getNotificationStatus?: () => string
 }
 
+export type SoftwareFactoryAndroidBridge = VibeFabAndroidBridge
+
 declare global {
   interface Window {
-    SoftwareFactoryAndroid?: SoftwareFactoryAndroidBridge
+    VibeFabAndroid?: VibeFabAndroidBridge
+    SoftwareFactoryAndroid?: VibeFabAndroidBridge
     __sfHandleBack?: () => boolean
     __sfOpenIssue?: (
       issueNumber: number,
@@ -34,8 +37,9 @@ declare global {
   }
 }
 
-export function getAndroidBridge(): SoftwareFactoryAndroidBridge | undefined {
-  return typeof window !== 'undefined' ? window.SoftwareFactoryAndroid : undefined
+export function getAndroidBridge(): VibeFabAndroidBridge | undefined {
+  if (typeof window === 'undefined') return undefined
+  return window.VibeFabAndroid ?? window.SoftwareFactoryAndroid
 }
 
 export function isAndroidApp(): boolean {

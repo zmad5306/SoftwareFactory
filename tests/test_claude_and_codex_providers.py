@@ -11,8 +11,8 @@ from pathlib import Path
 import pytest
 from typer.testing import CliRunner
 
-from software_factory.cli import app as cli_app
-from software_factory.config import (
+from vibefab.cli import app as cli_app
+from vibefab.config import (
     DEFAULT_CLAUDE_MODEL,
     DEFAULT_CODEX_MODEL,
     ExternalUATConfig,
@@ -22,18 +22,18 @@ from software_factory.config import (
     RescopeConfig,
     TargetRepoConfig,
 )
-from software_factory.frontier import (
+from vibefab.frontier import (
     ClaudeFrontierProvider,
     CodexFrontierProvider,
     FrontierProviderError,
     FrontierTurnRequest,
     default_frontier_registry,
 )
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.grooming import GroomingEngine, GroomingStore
-from software_factory.issue_parser import parse_issue_metadata
-from software_factory.models import GitHubIssue, PullRequestInfo
-from software_factory.rescope import (
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.grooming import GroomingEngine, GroomingStore
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.models import GitHubIssue, PullRequestInfo
+from vibefab.rescope import (
     ClaudeRescopeProvider,
     CodexRescopeProvider,
     RescopeRequest,
@@ -41,7 +41,7 @@ from software_factory.rescope import (
     create_default_rescope_registry,
     resolve_rescope_settings,
 )
-from software_factory.uat import (
+from vibefab.uat import (
     ClaudeCLIProvider,
     CodexCLIProvider,
     ExternalUATRequest,
@@ -50,7 +50,7 @@ from software_factory.uat import (
     default_uat_registry,
     resolve_uat_settings,
 )
-from software_factory.unblock import FallbackUnblockError, run_fallback_unblock
+from vibefab.unblock import FallbackUnblockError, run_fallback_unblock
 
 
 def _write_exec_script(path: Path, body: str) -> Path:
@@ -754,7 +754,7 @@ print(json.dumps({"type": "turn.completed", "usage": {"input_tokens": 950, "cach
 
 
 def test_cli_list_providers_includes_claude_and_codex() -> None:
-    from software_factory.audit import classify_role_event
+    from vibefab.audit import classify_role_event
 
     assert classify_role_event("build", "claude/opus (high)") == ("frontier", "fallback_unblock")
     assert classify_role_event("build", "codex/default (high)") == ("frontier", "fallback_unblock")

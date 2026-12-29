@@ -22,5 +22,5 @@ dependencyResolutionManagement {
     }
 }
 
-rootProject.name = "SoftwareFactory"
+rootProject.name = "VibeFab"
 include(":app")

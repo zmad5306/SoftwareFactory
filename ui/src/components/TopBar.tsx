@@ -117,7 +117,7 @@ export function TopBar({
             <Activity size={16} strokeWidth={2.4} />
           </div>
           <div>
-            <div className="brand-title">SoftwareFactory</div>
+            <div className="brand-title">VibeFab</div>
           </div>
         </div>
 
@@ -289,7 +289,7 @@ export function TopBar({
 
                 {overview.available_profiles.length <= 1 && (
                   <div className="profile-menu-footer">
-                    Add more entries under <code>profiles:</code> in <code>factory.yml</code> to
+                    Add more entries under <code>profiles:</code> in <code>vibefab.yml</code> to
                     switch profiles.
                   </div>
                 )}

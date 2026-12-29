@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from software_factory.issue_parser import branch_name_for_issue, parse_issue_metadata
-from software_factory.models import GitHubIssue, Priority
+from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
+from vibefab.models import GitHubIssue, Priority
 
 
 def test_parse_factory_meta_priority_labels_and_ac() -> None:
@@ -51,7 +51,20 @@ def test_parse_plain_markdown_dependencies_and_default_priority() -> None:
     assert meta.depends_on == [4, 7, 9]
 
 
+def test_parse_vibefab_meta_block() -> None:
+    issue = GitHubIssue(
+        number=21,
+        title="Add caching",
+        labels=["status:ready", "priority:P0"],
+        body="<!-- vibefab-meta\ndepends_on: [#3, #5]\ncomponent: cache\n-->\n",
+    )
+    meta = parse_issue_metadata(issue)
+    assert meta.priority == Priority.P0
+    assert meta.depends_on == [3, 5]
+    assert meta.extra == {"component": "cache"}
+
+
 def test_branch_name_slugification() -> None:
     assert branch_name_for_issue(42, "Add OAuth2 / PKCE Login Flow!") == (
-        "factory/issue-42-add-oauth2-pkce-login-flow"
+        "vibefab/issue-42-add-oauth2-pkce-login-flow"
     )

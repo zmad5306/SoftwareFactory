@@ -537,7 +537,7 @@ export function NotificationsModal({
                 {inAndroid ? (
                   <div className="notif-device-box">
                     <div style={{ fontSize: 13 }}>
-                      Connected to the <strong>SoftwareFactory Android app</strong>. Native
+                      Connected to the <strong>VibeFab Android app</strong>. Native
                       notifications and background checks are built in.
                     </div>
                     <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 8 }}>

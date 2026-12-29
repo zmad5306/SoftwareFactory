@@ -1,7 +1,7 @@
 # Upstream Prompt Kit
 
-Reusable prompts for any **upstream frontier model** in SoftwareFactory's two-tier workflow:
+Reusable prompts for any **upstream frontier model** in VibeFab's two-tier workflow:
 
 1. **[`issue_planner.md`](./issue_planner.md)** — Turn a product idea or feature specification into an `ARCHITECTURE.md` plus a dependency-ordered set of factory-ready GitHub Issues (`status:ready`, `priority:P0..P3`, `depends_on`, optional `merge` model/effort overrides, and testable Acceptance Criteria).
 2. **[`uat_reviewer.md`](./uat_reviewer.md)** — Manual Merge gate prompt template for reviewing a Pull Request labeled `status:ready-for-merge`.
-3. **[`uat_skill_contract.md`](./uat_skill_contract.md)** — Automated Merge Gate Skill Contract (v1.0) for wiring target repositories (`.agents/skills/factory-merge/SKILL.md` or `.factory.yml`) to Antigravity CLI (`agy`) or any extensible CLI provider.
+3. **[`uat_skill_contract.md`](./uat_skill_contract.md)** — Automated Merge Gate Skill Contract (v1.0) for wiring target repositories (`.agents/skills/vibefab-merge/SKILL.md` or `.vibefab.yml`) to Antigravity CLI (`agy`) or any extensible CLI provider.
