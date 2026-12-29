@@ -190,6 +190,7 @@ class DockerWorkspaceRunner:
         self._build_timeout_seconds = build_timeout_seconds
         self._resolved_image_tag: str | None = None
         self._preflight_done = False
+        self._podman_rootless: bool | None = None
 
     def _run_runtime(
         self,
@@ -212,8 +213,13 @@ class DockerWorkspaceRunner:
                 f"Container runtime '{self.runtime_binary}' was not found on PATH "
                 f"(required by sandbox.backend='{self.sandbox_config.backend}')."
             )
+        info_args = (
+            ["info", "--format", "{{.Version.Version}} {{.Host.Security.Rootless}}"]
+            if self.sandbox_config.backend == "podman"
+            else ["info", "--format", "{{.ServerVersion}}"]
+        )
         try:
-            info = self._run_runtime(["info", "--format", "{{.ServerVersion}}"], timeout=15)
+            info = self._run_runtime(info_args, timeout=15)
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise EnvironmentToolchainError(
                 f"Container runtime '{self.runtime_binary}' failed to respond: {exc}"
@@ -224,6 +230,10 @@ class DockerWorkspaceRunner:
                 f"Container daemon ({self.runtime_binary}) is not reachable (exit {info.returncode})"
                 + (f": {detail}" if detail else ".")
             )
+        if self.sandbox_config.backend == "podman":
+            parts = (info.stdout or "").strip().split()
+            if len(parts) >= 2 and parts[1].lower() in {"true", "false"}:
+                self._podman_rootless = parts[1].lower() == "true"
 
     def _ensure_image(self, repo_path: Path | None = None) -> tuple[str, bool, bool]:
         """Resolve, build (if custom Dockerfile), or pull the sandbox image."""
@@ -414,11 +424,25 @@ class DockerWorkspaceRunner:
             cmd.extend(["--label", f"softwarefactory.run_id={self.run_id}"])
 
         uid_gid = _host_uid_gid()
-        if uid_gid is not None:
+        if cfg.backend == "podman":
+            is_rootless = (
+                self._podman_rootless
+                if self._podman_rootless is not None
+                else (uid_gid is not None and uid_gid[0] != 0)
+            )
+            if is_rootless:
+                # Rootless Podman maps container 0:0 directly to the host user's UID:GID.
+                # Passing `--user 0:0` overrides non-root image USER directives so bind-mounted
+                # /workspace and cache volumes stay host-owned & writable without triggering
+                # `--userns=keep-id` rootfs remount-private failures under AppArmor + runc,
+                # while `--cap-drop=ALL` and `--security-opt=no-new-privileges` keep CapEff=0.
+                cmd.extend(["--user", "0:0"])
+            elif uid_gid is not None:
+                uid, gid = uid_gid
+                cmd.extend(["--user", f"{uid}:{gid}"])
+        elif uid_gid is not None:
             uid, gid = uid_gid
             cmd.extend(["--user", f"{uid}:{gid}"])
-            if cfg.backend == "podman":
-                cmd.append("--userns=keep-id")
 
         # Bind-mount ONLY the issue's worktree directory at /workspace.
         # Never mount ~/.ssh, host git config, or base clone credentials.
