@@ -71,6 +71,8 @@ def _serialize_run_brief(run: RunSummary | None) -> dict[str, Any] | None:
         "total_tokens": run.usage.total_tokens,
         "cached_tokens": run.usage.cached_tokens,
         "estimated_cost_usd": run.usage.estimated_cost_usd,
+        "avg_tokens_per_second": run.throughput.avg_tokens_per_second,
+        "max_tokens_per_second": run.throughput.max_tokens_per_second,
         "pr_number": run.pr_number,
         "pr_url": run.pr_url,
         "reason": run.reason,
@@ -97,8 +99,9 @@ def build_board_payload(
     queue_pos_map = {num: idx + 1 for idx, num in enumerate(queue_order)}
     waiting_map = {num: deps for num, deps in snapshot.waiting_on_dependencies}
 
-    # Index latest audit run per issue + aggregate spend for this repository.
+    # Index latest audit run per issue + aggregate spend & throughput for this repository.
     recent_runs = audit.list_runs(limit=100, target_repo=target_repo)
+    issue_throughput_map = audit.get_issues_throughput_map(target_repo=target_repo)
     latest_run_by_issue: dict[int, RunSummary] = {}
     for run in recent_runs:
         if run.issue_number not in latest_run_by_issue:
@@ -201,6 +204,7 @@ def build_board_payload(
                 "existing_pr": _serialize_pr(pr),
                 "reason": reason,
                 "latest_run": _serialize_run_brief(latest_run),
+                "throughput": issue_throughput_map.get(issue.number),
             }
         )
 
@@ -219,6 +223,7 @@ def build_board_payload(
 
     total_tokens = sum(r.usage.total_tokens for r in recent_runs)
     total_cost = round(sum(r.usage.estimated_cost_usd for r in recent_runs), 4)
+    recent_throughput = AuditStore.aggregate_throughput(recent_runs)
 
     return {
         "issues": enriched_issues,
@@ -233,6 +238,12 @@ def build_board_payload(
             "recent_runs": len(recent_runs),
             "total_tokens": total_tokens,
             "total_cost_usd": total_cost,
+            "avg_tokens_per_second": (
+                recent_throughput["avg_tokens_per_second"] if recent_throughput else 0.0
+            ),
+            "max_tokens_per_second": (
+                recent_throughput["max_tokens_per_second"] if recent_throughput else 0.0
+            ),
         },
     }
 
@@ -350,5 +361,6 @@ def build_issue_detail_payload(
         "comments": comments,
         "existing_pr": pr_payload,
         "latest_ui_verification": latest_ui_verification,
+        "throughput": audit.get_issue_throughput(issue.number, target_repo=target_repo),
         "runs": serialized_runs,
     }

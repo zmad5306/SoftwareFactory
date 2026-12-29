@@ -8,7 +8,7 @@ import {
   Search,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { formatTokens, formatUsd } from '../format'
+import { formatTokens, formatTps, formatUsd } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 
 interface BoardViewProps {
@@ -201,6 +201,16 @@ export function BoardView({
           <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
             {issue.acceptance_criteria_count} AC
             {issue.latest_run ? ` · ${formatUsd(issue.latest_run.estimated_cost_usd)}` : ''}
+            {issue.throughput &&
+              (issue.throughput.avg_tokens_per_second > 0 ||
+                issue.throughput.max_tokens_per_second > 0) && (
+                <span
+                  style={{ color: 'var(--tone-teal-fg)', marginLeft: 5 }}
+                  title={`Issue throughput (${issue.throughput.run_count} ${issue.throughput.run_count === 1 ? 'run' : 'runs'}) — Avg: ${formatTps(issue.throughput.avg_tokens_per_second)} tok/s · Max: ${formatTps(issue.throughput.max_tokens_per_second)} tok/s`}
+                >
+                  · {formatTps(issue.throughput.avg_tokens_per_second)}/{formatTps(issue.throughput.max_tokens_per_second)} t/s
+                </span>
+              )}
           </span>
 
           <div style={{ display: 'flex', gap: 6 }}>

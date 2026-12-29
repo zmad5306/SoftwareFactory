@@ -8,6 +8,7 @@ import {
   uncachedTokens,
 } from '../format'
 import type { ActiveRunState } from '../types'
+import { CompactTpsMeter } from './ThroughputGauge'
 
 interface ActiveRunStripProps {
   activeRun: ActiveRunState
@@ -124,7 +125,8 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
         })}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+        <CompactTpsMeter throughput={activeRun.throughput} />
         {prov && (usedFrontier || prov.local_calls > 0) && (
           <span
             className={`badge badge-${usedFrontier ? 'amber' : 'emerald'} mono`}

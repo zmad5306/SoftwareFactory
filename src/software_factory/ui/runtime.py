@@ -188,6 +188,8 @@ class FactoryRuntimeManager:
         self._active_run: dict[str, Any] | None = None
         self._in_flight_tier: str = "local"
         self._in_flight_uncached: int = 0
+        self._committed_gen_seconds: float = 0.0
+        self._committed_comp_tokens: int = 0
         self._last_run: dict[str, Any] | None = None
         self._last_error: str | None = None
 
@@ -325,6 +327,8 @@ class FactoryRuntimeManager:
     def _init_active_run_unlocked(self, event: dict[str, Any], ts: str) -> dict[str, Any]:
         self._in_flight_tier = "local"
         self._in_flight_uncached = 0
+        self._committed_gen_seconds = 0.0
+        self._committed_comp_tokens = 0
         return {
             "run_id": event.get("run_id", ""),
             "issue_number": event.get("issue_number"),
@@ -363,6 +367,17 @@ class FactoryRuntimeManager:
                 "cached_tokens": 0,
                 "completion_tokens": 0,
                 "estimated_cost_usd": 0.0,
+            },
+            "throughput": {
+                "current_tps": 0.0,
+                "last_tps": 0.0,
+                "avg_tps": 0.0,
+                "max_tps": 0.0,
+                "streaming_state": "idle",
+                "generation_seconds": 0.0,
+                "timed_completion_tokens": 0,
+                "samples": 0,
+                "recent_points": [],
             },
             "provenance": compute_run_provenance([]),
             "started_at": ts,
@@ -499,6 +514,9 @@ class FactoryRuntimeManager:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
                 if isinstance(event.get("usage"), dict):
                     self._active_run["usage"] = event["usage"]
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
                 self._recompute_active_provenance_unlocked()
 
             elif ev_type == "step_started" and self._active_run is not None:
@@ -521,6 +539,36 @@ class FactoryRuntimeManager:
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "prefill"
+                tp["current_tps"] = 0.0
+
+            elif ev_type == "token_rate" and self._active_run is not None:
+                live_tps = round(max(0.0, float(event.get("tokens_per_second") or 0.0)), 2)
+                streamed_tokens = max(0, int(event.get("streamed_tokens") or 0))
+                gen_secs = max(0.0, float(event.get("generation_seconds") or 0.0))
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "generating"
+                tp["current_tps"] = live_tps
+                if live_tps > 0:
+                    tp["last_tps"] = live_tps
+                total_comp = self._committed_comp_tokens + streamed_tokens
+                total_gen = self._committed_gen_seconds + gen_secs
+                if total_gen > 0 and total_comp > 0:
+                    tp["avg_tps"] = round(total_comp / total_gen, 2)
+                raw_tp = event.get("throughput")
+                if isinstance(raw_tp, dict):
+                    reported_max = float(raw_tp.get("max_tokens_per_second") or 0.0)
+                    if reported_max > tp["max_tps"]:
+                        tp["max_tps"] = round(reported_max, 2)
+                if streamed_tokens >= 8 and gen_secs >= 0.4 and live_tps > tp["max_tps"]:
+                    tp["max_tps"] = live_tps
+                if live_tps > 0:
+                    pts: list[float] = tp["recent_points"]
+                    pts.append(live_tps)
+                    if len(pts) > 30:
+                        del pts[:-30]
+                self._active_run["last_activity_at"] = ts
 
             elif ev_type == "step_completed" and self._active_run is not None:
                 step = int(event.get("step") or 0)
@@ -534,6 +582,53 @@ class FactoryRuntimeManager:
                 step_tokens = int(step_usage.get("prompt_tokens", 0)) + int(
                     step_usage.get("completion_tokens", 0)
                 )
+                step_comp_tokens = max(0, int(step_usage.get("completion_tokens", 0) or 0))
+                gen_secs = float(event.get("generation_seconds") or 0.0)
+                if gen_secs <= 0:
+                    gen_secs = elapsed
+                step_tps = float(event.get("tokens_per_second") or 0.0)
+                if step_tps <= 0 and step_comp_tokens > 0 and gen_secs > 0:
+                    step_tps = round(step_comp_tokens / gen_secs, 2)
+
+                tp = self._active_run["throughput"]
+                raw_tp = event.get("throughput")
+                if isinstance(raw_tp, dict) and int(raw_tp.get("samples") or 0) > 0:
+                    self._committed_gen_seconds = float(raw_tp.get("generation_seconds") or 0.0)
+                    self._committed_comp_tokens = int(
+                        raw_tp.get("timed_completion_tokens") or 0
+                    )
+                    tp["avg_tps"] = round(float(raw_tp.get("avg_tokens_per_second") or 0.0), 2)
+                    tp["max_tps"] = round(
+                        max(
+                            float(tp.get("max_tps") or 0.0),
+                            float(raw_tp.get("max_tokens_per_second") or 0.0),
+                            step_tps,
+                        ),
+                        2,
+                    )
+                    tp["generation_seconds"] = round(self._committed_gen_seconds, 2)
+                    tp["timed_completion_tokens"] = self._committed_comp_tokens
+                    tp["samples"] = int(raw_tp.get("samples") or 0)
+                elif step_comp_tokens > 0 and gen_secs > 0:
+                    self._committed_comp_tokens += step_comp_tokens
+                    self._committed_gen_seconds += gen_secs
+                    tp["samples"] = int(tp.get("samples") or 0) + 1
+                    tp["generation_seconds"] = round(self._committed_gen_seconds, 2)
+                    tp["timed_completion_tokens"] = self._committed_comp_tokens
+                    tp["avg_tps"] = round(
+                        self._committed_comp_tokens / self._committed_gen_seconds, 2
+                    )
+                    if step_tps > tp["max_tps"]:
+                        tp["max_tps"] = round(step_tps, 2)
+                tp["streaming_state"] = "idle"
+                if step_tps > 0:
+                    tp["last_tps"] = round(step_tps, 2)
+                    pts = tp["recent_points"]
+                    pts.append(round(step_tps, 2))
+                    if len(pts) > 30:
+                        del pts[:-30]
+                tp["current_tps"] = 0.0 if tc_count > 0 else round(step_tps, 2)
+
                 self._in_flight_uncached += event_uncached_tokens(step_usage)
                 if isinstance(event.get("total_usage"), dict):
                     self._active_run["usage"] = event["total_usage"]
@@ -568,6 +663,7 @@ class FactoryRuntimeManager:
                         "status": "ok",
                         "elapsed_seconds": elapsed,
                         "tokens": step_tokens,
+                        "tokens_per_second": round(step_tps, 1) if step_tps > 0 else None,
                         "timestamp": ts,
                     }
                 )
@@ -583,6 +679,9 @@ class FactoryRuntimeManager:
                 self._active_run["current_action"] = f"Running {tool_name}{preview}{suffix}"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
 
             elif ev_type == "tool_completed" and self._active_run is not None:
                 tool_name = str(event.get("tool") or "")
@@ -639,6 +738,9 @@ class FactoryRuntimeManager:
                 self._active_run["current_action"] = f"Local check {idx}/{total}: {name} ({cmd})"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
                 self._active_run["dev_commands"].append(
                     {
                         "name": name,
@@ -731,6 +833,9 @@ class FactoryRuntimeManager:
                 self._active_run["current_action"] = f"Test check {idx}/{total}: {name} ({cmd})"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
                 self._active_run["qa_commands"].append(
                     {
                         "name": name,
@@ -964,11 +1069,18 @@ class FactoryRuntimeManager:
                 self._active_run = None
                 self._in_flight_tier = "local"
                 self._in_flight_uncached = 0
+                self._committed_gen_seconds = 0.0
+                self._committed_comp_tokens = 0
                 self._invalidate_board_cache_unlocked()
 
             if self._active_run is not None:
+                tp_raw = self._active_run.get("throughput") or {}
                 active_snapshot = {
                     **self._active_run,
+                    "throughput": {
+                        **tp_raw,
+                        "recent_points": list(tp_raw.get("recent_points") or []),
+                    },
                     "provenance": dict(self._active_run.get("provenance") or {}),
                     "dev_commands": list(self._active_run["dev_commands"]),
                     "qa_commands": list(self._active_run["qa_commands"]),
@@ -1212,9 +1324,19 @@ class FactoryRuntimeManager:
 
     def get_runtime_state(self) -> dict[str, Any]:
         with self._lock:
+            active_copy: dict[str, Any] | None = None
+            if self._active_run is not None:
+                tp_raw = self._active_run.get("throughput") or {}
+                active_copy = {
+                    **self._active_run,
+                    "throughput": {
+                        **tp_raw,
+                        "recent_points": list(tp_raw.get("recent_points") or []),
+                    },
+                }
             return {
                 "worker_state": "running" if self._worker_running else "idle",
-                "active_run": dict(self._active_run) if self._active_run is not None else None,
+                "active_run": active_copy,
                 "last_run": dict(self._last_run) if self._last_run is not None else None,
                 "last_error": self._last_error,
                 "daemon": dict(self._daemon_state),

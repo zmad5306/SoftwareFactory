@@ -353,6 +353,11 @@ export function formatTokens(n: number): string {
   return n.toLocaleString()
 }
 
+export function formatTps(n?: number | null): string {
+  if (n == null || !Number.isFinite(n) || n <= 0) return '0.0'
+  return n.toFixed(1)
+}
+
 export function formatUsd(n: number): string {
   if (n === 0) return '$0.00'
   if (n < 0.01) return `$${n.toFixed(4)}`

@@ -19,12 +19,14 @@ import {
   formatStatusLabel,
   formatTierLabel,
   formatTokens,
+  formatTps,
   formatUsd,
   statusTone,
   tierTone,
   uncachedTokens,
 } from '../format'
 import type {
+  IssueThroughput,
   ProvenanceSummary,
   RoleEventArtifact,
   RunDetailPayload,
@@ -35,6 +37,7 @@ import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
 interface RunHistoryViewProps {
   runs: RunSummary[]
   provenanceSummary?: ProvenanceSummary | null
+  throughputSummary?: IssueThroughput | null
   initialRunId: string | null
   runScope: 'repo' | 'all'
   activeRepo: string
@@ -114,6 +117,7 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
 export function RunHistoryView({
   runs,
   provenanceSummary,
+  throughputSummary,
   initialRunId,
   runScope,
   activeRepo,
@@ -337,6 +341,23 @@ export function RunHistoryView({
                 frontier
               </span>
             </div>
+
+            {throughputSummary &&
+              (throughputSummary.avg_tokens_per_second > 0 ||
+                throughputSummary.max_tokens_per_second > 0) && (
+                <div className="provenance-metric">
+                  <span className="provenance-metric-label">Throughput (avg / max)</span>
+                  <span className="provenance-metric-value mono">
+                    {formatTps(throughputSummary.avg_tokens_per_second)}{' '}
+                    <span className="provenance-sep">/</span>{' '}
+                    {formatTps(throughputSummary.max_tokens_per_second)}
+                  </span>
+                  <span className="provenance-metric-sub mono">
+                    tok/s across {throughputSummary.run_count}{' '}
+                    {throughputSummary.run_count === 1 ? 'run' : 'runs'}
+                  </span>
+                </div>
+              )}
           </div>
 
           <div className="provenance-split-wrap">
@@ -398,6 +419,8 @@ export function RunHistoryView({
                       )
                     : 0
                 const provBadge = r.provenance ? formatProvenanceBadge(r.provenance.badge) : null
+                const runAvgTps = r.throughput?.avg_tokens_per_second ?? 0
+                const runMaxTps = r.throughput?.max_tokens_per_second ?? 0
                 return (
                   <div
                     key={r.run_id}
@@ -462,6 +485,15 @@ export function RunHistoryView({
                           ? `L:${formatTokens(r.provenance.local_uncached_tokens)} · F:${formatTokens(r.provenance.frontier_uncached_tokens)}`
                           : `${formatTokens(uncachedTok)} tok (${cachePct}% cached)`}{' '}
                         · {formatUsd(r.usage.estimated_cost_usd)}
+                        {(runAvgTps > 0 || runMaxTps > 0) && (
+                          <span
+                            style={{ color: 'var(--tone-teal-fg)' }}
+                            title={`Avg: ${formatTps(runAvgTps)} tok/s · Max: ${formatTps(runMaxTps)} tok/s`}
+                          >
+                            {' '}
+                            · {formatTps(runAvgTps)}/{formatTps(runMaxTps)} t/s
+                          </span>
+                        )}
                       </span>
                       <span>{formatRelativeTime(r.started_at)}</span>
                     </div>
@@ -539,6 +571,15 @@ export function RunHistoryView({
                   <div style={{ color: 'var(--text-muted)' }}>
                     {detail.run.rework_cycles} rework ·{' '}
                     {formatDuration(detail.run.started_at, detail.run.finished_at)}
+                    {detail.run.throughput &&
+                      (detail.run.throughput.avg_tokens_per_second > 0 ||
+                        detail.run.throughput.max_tokens_per_second > 0) && (
+                        <span style={{ color: 'var(--tone-teal-fg)', fontWeight: 600 }}>
+                          {' '}
+                          · avg {formatTps(detail.run.throughput.avg_tokens_per_second)} / max{' '}
+                          {formatTps(detail.run.throughput.max_tokens_per_second)} tok/s
+                        </span>
+                      )}
                   </div>
                 </div>
               </div>

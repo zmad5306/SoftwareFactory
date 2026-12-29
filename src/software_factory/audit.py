@@ -9,7 +9,13 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from software_factory.models import RoleName, RunSummary, StatusLabel, TokenUsage
+from software_factory.models import (
+    RoleName,
+    RunSummary,
+    StatusLabel,
+    ThroughputStats,
+    TokenUsage,
+)
 
 ExecutionTier = Literal["local", "frontier", "deterministic"]
 ProvenanceBadge = Literal[
@@ -319,6 +325,11 @@ class AuditStore:
                     cached_tokens INTEGER NOT NULL DEFAULT 0,
                     completion_tokens INTEGER NOT NULL DEFAULT 0,
                     estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    avg_tokens_per_second REAL NOT NULL DEFAULT 0.0,
+                    max_tokens_per_second REAL NOT NULL DEFAULT 0.0,
+                    generation_seconds REAL NOT NULL DEFAULT 0.0,
+                    timed_completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    tps_samples INTEGER NOT NULL DEFAULT 0,
                     reason TEXT NOT NULL DEFAULT '',
                     started_at TEXT NOT NULL,
                     finished_at TEXT NOT NULL DEFAULT ''
@@ -365,12 +376,18 @@ class AuditStore:
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
-            if "target_repo" not in cols:
-                conn.execute("ALTER TABLE runs ADD COLUMN target_repo TEXT NOT NULL DEFAULT ''")
-            if "sandbox_backend" not in cols:
-                conn.execute(
-                    "ALTER TABLE runs ADD COLUMN sandbox_backend TEXT NOT NULL DEFAULT 'worktree'"
-                )
+            migrations = (
+                ("target_repo", "TEXT NOT NULL DEFAULT ''"),
+                ("sandbox_backend", "TEXT NOT NULL DEFAULT 'worktree'"),
+                ("avg_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
+                ("max_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
+                ("generation_seconds", "REAL NOT NULL DEFAULT 0.0"),
+                ("timed_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
+                ("tps_samples", "INTEGER NOT NULL DEFAULT 0"),
+            )
+            for col_name, col_def in migrations:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
 
     def start_run(
         self,
@@ -480,6 +497,11 @@ class AuditStore:
                     cached_tokens = ?,
                     completion_tokens = ?,
                     estimated_cost_usd = ?,
+                    avg_tokens_per_second = ?,
+                    max_tokens_per_second = ?,
+                    generation_seconds = ?,
+                    timed_completion_tokens = ?,
+                    tps_samples = ?,
                     reason = ?,
                     sandbox_backend = ?,
                     started_at = ?,
@@ -498,6 +520,11 @@ class AuditStore:
                     summary.usage.cached_tokens,
                     summary.usage.completion_tokens,
                     summary.usage.estimated_cost_usd,
+                    summary.throughput.avg_tokens_per_second,
+                    summary.throughput.max_tokens_per_second,
+                    summary.throughput.generation_seconds,
+                    summary.throughput.timed_completion_tokens,
+                    summary.throughput.samples,
                     summary.reason,
                     summary.sandbox_backend or "worktree",
                     summary.started_at,
@@ -526,6 +553,21 @@ class AuditStore:
                 completion_tokens=row["completion_tokens"],
                 estimated_cost_usd=row["estimated_cost_usd"],
             ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=float(row["avg_tokens_per_second"])
+                if "avg_tokens_per_second" in keys
+                else 0.0,
+                max_tokens_per_second=float(row["max_tokens_per_second"])
+                if "max_tokens_per_second" in keys
+                else 0.0,
+                generation_seconds=float(row["generation_seconds"])
+                if "generation_seconds" in keys
+                else 0.0,
+                timed_completion_tokens=int(row["timed_completion_tokens"])
+                if "timed_completion_tokens" in keys
+                else 0,
+                samples=int(row["tps_samples"]) if "tps_samples" in keys else 0,
+            ),
             reason=row["reason"],
             sandbox_backend=(
                 row["sandbox_backend"] if "sandbox_backend" in keys and row["sandbox_backend"] else "worktree"
@@ -533,6 +575,83 @@ class AuditStore:
             started_at=row["started_at"],
             finished_at=row["finished_at"],
         )
+
+    @staticmethod
+    def aggregate_throughput(runs: list[RunSummary]) -> dict[str, Any] | None:
+        """Aggregate avg/max tokens/sec across a list of runs (ordered newest-first)."""
+        timed = [
+            r
+            for r in runs
+            if r.throughput.samples > 0
+            or r.throughput.avg_tokens_per_second > 0
+            or r.throughput.max_tokens_per_second > 0
+        ]
+        if not timed:
+            return None
+        total_gen = sum(max(0.0, r.throughput.generation_seconds) for r in timed)
+        total_comp = sum(max(0, r.throughput.timed_completion_tokens) for r in timed)
+        max_tps = max(r.throughput.max_tokens_per_second for r in timed)
+        if total_gen > 0 and total_comp > 0:
+            avg_tps = round(total_comp / total_gen, 2)
+        else:
+            pos_avgs = [
+                r.throughput.avg_tokens_per_second
+                for r in timed
+                if r.throughput.avg_tokens_per_second > 0
+            ]
+            avg_tps = round(sum(pos_avgs) / len(pos_avgs), 2) if pos_avgs else 0.0
+        if avg_tps > max_tps:
+            max_tps = avg_tps
+        latest = timed[0]
+        return {
+            "avg_tokens_per_second": avg_tps,
+            "max_tokens_per_second": round(max_tps, 2),
+            "latest_avg_tokens_per_second": round(latest.throughput.avg_tokens_per_second, 2),
+            "latest_max_tokens_per_second": round(latest.throughput.max_tokens_per_second, 2),
+            "generation_seconds": round(total_gen, 2),
+            "timed_completion_tokens": total_comp,
+            "samples": sum(max(0, r.throughput.samples) for r in timed),
+            "run_count": len(timed),
+        }
+
+    def get_issue_throughput(
+        self,
+        issue_number: int,
+        target_repo: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Aggregate max & average tokens/sec across all runs recorded for a single issue."""
+        runs = self.list_runs_for_issue(issue_number, limit=100, target_repo=target_repo)
+        agg = self.aggregate_throughput(runs)
+        if agg is None:
+            return None
+        return {"issue_number": issue_number, **agg}
+
+    def get_issues_throughput_map(
+        self,
+        target_repo: str | None = None,
+    ) -> dict[int, dict[str, Any]]:
+        """Batch-aggregate max & average tokens/sec per issue in a single query."""
+        with self._connect() as conn:
+            if target_repo:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE lower(target_repo) = lower(?) "
+                    "ORDER BY started_at DESC",
+                    (target_repo,),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs ORDER BY started_at DESC",
+                ).fetchall()
+        grouped: dict[int, list[RunSummary]] = {}
+        for row in rows:
+            summary = self._row_to_run_summary(row)
+            grouped.setdefault(summary.issue_number, []).append(summary)
+        result: dict[int, dict[str, Any]] = {}
+        for issue_num, issue_runs in grouped.items():
+            agg = self.aggregate_throughput(issue_runs)
+            if agg is not None:
+                result[issue_num] = {"issue_number": issue_num, **agg}
+        return result
 
     def list_runs(
         self,

@@ -1874,6 +1874,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         pr_url=final_state.get("pr_url") or "",
         rework_cycles=int(final_state.get("rework_cycles", 0)),
         usage=ctx.budget.usage,
+        throughput=ctx.budget.throughput,
         reason=reason,
         sandbox_backend=sandbox_backend,
         started_at=started_at,

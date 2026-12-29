@@ -32,6 +32,7 @@ import type {
   DaemonState,
   GitHubAuthStatus,
   GroomingSession,
+  IssueThroughput,
   LogEntry,
   NotificationItem,
   NotificationSettings,
@@ -114,6 +115,7 @@ export function App() {
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [provenanceSummary, setProvenanceSummary] = useState<ProvenanceSummary | null>(null)
+  const [throughputSummary, setThroughputSummary] = useState<IssueThroughput | null>(null)
   const [selectedProfile, setSelectedProfile] = useState<string>('local')
   const [connected, setConnected] = useState<boolean>(false)
   const [refreshing, setRefreshing] = useState<boolean>(false)
@@ -262,6 +264,7 @@ export function App() {
         setBoard(boardRes)
         setRuns(runsRes.runs)
         setProvenanceSummary(runsRes.provenance_summary ?? null)
+        setThroughputSummary(runsRes.throughput_summary ?? null)
       } catch (err) {
         setBanner({
           kind: 'error',
@@ -1054,6 +1057,7 @@ export function App() {
               <RunHistoryView
                 runs={runs}
                 provenanceSummary={provenanceSummary}
+                throughputSummary={throughputSummary}
                 initialRunId={inspectRunId}
                 runScope={runScope}
                 activeRepo={overview.target_repo}

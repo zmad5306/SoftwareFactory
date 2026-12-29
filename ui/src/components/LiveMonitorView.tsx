@@ -22,6 +22,7 @@ import {
   formatStatusLabel,
   formatTimeShort,
   formatTokens,
+  formatTps,
   formatUsd,
   resolvePipelineStageStates,
   statusTone,
@@ -29,6 +30,7 @@ import {
   uncachedTokens,
 } from '../format'
 import type { BoardPayload, OverviewPayload, RuntimeState } from '../types'
+import { ThroughputGauge } from './ThroughputGauge'
 
 interface LiveMonitorViewProps {
   overview: OverviewPayload
@@ -569,6 +571,20 @@ export function LiveMonitorView({
                   </div>
                 )}
 
+              {/* Live Tokens/sec Gauge */}
+              {(activeRun ||
+                (runtime.last_run?.throughput &&
+                  (runtime.last_run.throughput.avg_tokens_per_second > 0 ||
+                    runtime.last_run.throughput.max_tokens_per_second > 0))) && (
+                <ThroughputGauge
+                  live={activeRun?.throughput}
+                  completed={runtime.last_run?.throughput}
+                  isActive={Boolean(activeRun)}
+                  issueNumber={activeRun?.issue_number ?? runtime.last_run?.issue_number}
+                  modelName={activeRun?.active_model}
+                />
+              )}
+
               {/* Resource budgets */}
               <div className="budget-grid">
                 <div
@@ -736,6 +752,12 @@ export function LiveMonitorView({
                           )}
                         </div>
                         <div className="mono activity-right">
+                          {typeof item.tokens_per_second === 'number' &&
+                            item.tokens_per_second > 0 && (
+                              <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
+                                {formatTps(item.tokens_per_second)} t/s
+                              </span>
+                            )}
                           {typeof item.tokens === 'number' && item.tokens > 0 && (
                             <span>+{formatTokens(item.tokens)} tok</span>
                           )}

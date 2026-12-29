@@ -16,6 +16,33 @@ export interface TokenUsage {
   estimated_cost_usd: number
 }
 
+export interface ThroughputStats {
+  avg_tokens_per_second: number
+  max_tokens_per_second: number
+  generation_seconds: number
+  timed_completion_tokens: number
+  samples: number
+}
+
+export interface IssueThroughput extends ThroughputStats {
+  issue_number?: number
+  latest_avg_tokens_per_second: number
+  latest_max_tokens_per_second: number
+  run_count: number
+}
+
+export interface LiveThroughputState {
+  current_tps: number
+  last_tps: number
+  avg_tps: number
+  max_tps: number
+  streaming_state: 'idle' | 'prefill' | 'generating'
+  generation_seconds: number
+  timed_completion_tokens: number
+  samples: number
+  recent_points: number[]
+}
+
 export interface PullRequestBrief {
   number: number
   title: string
@@ -34,6 +61,8 @@ export interface RunBrief {
   total_tokens: number
   cached_tokens: number
   estimated_cost_usd: number
+  avg_tokens_per_second?: number
+  max_tokens_per_second?: number
   pr_number: number | null
   pr_url: string
   reason: string
@@ -67,6 +96,7 @@ export interface BoardIssue {
   existing_pr: PullRequestBrief | null
   reason: string
   latest_run: RunBrief | null
+  throughput?: IssueThroughput | null
 }
 
 export interface DagEdge {
@@ -88,6 +118,8 @@ export interface BoardPayload {
     recent_runs: number
     total_tokens: number
     total_cost_usd: number
+    avg_tokens_per_second?: number
+    max_tokens_per_second?: number
   }
   fetched_at?: string
 }
@@ -127,6 +159,7 @@ export interface IssueDetail {
   comments: IssueComment[]
   existing_pr: (PullRequestBrief & { body: string; comments: IssueComment[] }) | null
   latest_ui_verification?: UIVerificationReport | null
+  throughput?: IssueThroughput | null
   runs: RunSummary[]
 }
 
@@ -228,6 +261,7 @@ export interface LiveActivityItem {
   status: 'running' | 'ok' | 'warn' | 'error'
   elapsed_seconds?: number
   tokens?: number
+  tokens_per_second?: number | null
   timestamp: string
 }
 
@@ -255,6 +289,7 @@ export interface ActiveRunState {
   max_tokens: number
   max_cost_usd: number
   usage: TokenUsage
+  throughput?: LiveThroughputState
   provenance?: RunProvenance
   started_at: string
   stage_started_at?: string
@@ -308,6 +343,7 @@ export interface RunSummary {
   pr_url: string
   rework_cycles: number
   usage: TokenUsage
+  throughput?: ThroughputStats
   reason: string
   started_at: string
   finished_at: string
@@ -320,6 +356,7 @@ export interface RunSummary {
 export interface RunsListPayload {
   runs: RunSummary[]
   provenance_summary?: ProvenanceSummary
+  throughput_summary?: IssueThroughput | null
   scope?: string
   target_repo?: string
 }
