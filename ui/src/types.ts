@@ -126,6 +126,7 @@ export interface IssueDetail {
   }[]
   comments: IssueComment[]
   existing_pr: (PullRequestBrief & { body: string; comments: IssueComment[] }) | null
+  latest_ui_verification?: UIVerificationReport | null
   runs: RunSummary[]
 }
 
@@ -310,7 +311,9 @@ export interface RunSummary {
   reason: string
   started_at: string
   finished_at: string
+  sandbox_backend?: 'worktree' | 'docker' | 'podman' | string
   has_diff?: boolean
+  has_ui_verification?: boolean
   provenance?: RunProvenance
 }
 
@@ -468,6 +471,68 @@ export interface ProfileSummary {
   api_base?: string | null
 }
 
+export interface SandboxOverview {
+  backend: 'worktree' | 'docker' | 'podman' | string
+  allowed_backends: string[]
+  allow_custom_dockerfile: boolean
+  image: string
+  dockerfile: string
+  network: string
+  xvfb: boolean
+  cpus: number
+  memory: string
+  pids_limit: number
+  ui_verification_enabled: boolean
+  ui_verification_mode: 'web' | 'desktop' | string
+}
+
+export interface UIVerificationScreenshot {
+  filename: string
+  label?: string
+  route?: string
+  viewport?: string
+  width?: number | null
+  height?: number | null
+  relative_path?: string
+  url?: string
+}
+
+export interface UIRouteProbeResult {
+  route: string
+  url?: string
+  viewport?: string
+  width: number
+  height: number
+  http_status?: number | null
+  title?: string
+  console_errors: string[]
+  page_errors: string[]
+  broken_images: string[]
+  has_horizontal_overflow: boolean
+  screenshot?: string | null
+  passed: boolean
+  error?: string
+}
+
+export interface UIVerificationReport {
+  run_id?: string
+  enabled: boolean
+  executed: boolean
+  skipped_reason?: string
+  mode: 'web' | 'desktop' | string
+  backend: 'worktree' | 'docker' | 'podman' | string
+  passed: boolean
+  summary: string
+  url?: string
+  routes_checked: UIRouteProbeResult[]
+  console_errors: string[]
+  page_errors: string[]
+  failures: string[]
+  screenshots: UIVerificationScreenshot[]
+  duration_seconds: number
+  created_at?: string
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -486,6 +551,7 @@ export interface OverviewPayload {
     max_cost_usd_per_issue: number
     command_timeout_seconds: number
   }
+  sandbox?: SandboxOverview
   external_uat?: ExternalUATOverview
   fallback?: {
     enabled: boolean
@@ -561,6 +627,8 @@ export interface RunDetailPayload {
   run: RunSummary
   provenance?: RunProvenance
   has_diff: boolean
+  has_ui_verification?: boolean
+  ui_verification?: UIVerificationReport | null
   events: RoleEventSummary[]
 }
 

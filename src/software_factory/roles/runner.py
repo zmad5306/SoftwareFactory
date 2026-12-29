@@ -6,7 +6,13 @@ import json
 from pathlib import Path
 from typing import Any
 
-from software_factory.config import FactoryConfig, TargetRepoConfig
+from software_factory.audit import AuditStore
+from software_factory.config import (
+    FactoryConfig,
+    ResolvedSandboxConfig,
+    TargetRepoConfig,
+    resolve_sandbox_config,
+)
 from software_factory.github_client import STATUS_COMMENT_MARKER
 from software_factory.llm import (
     LLMGateway,
@@ -29,6 +35,7 @@ from software_factory.models import (
     RoleName,
     SpecialistReviewBundle,
     TokenUsage,
+    UIVerificationReport,
 )
 from software_factory.roles.prompts import ROLE_SYSTEM_PROMPTS
 from software_factory.safety import (
@@ -39,6 +46,10 @@ from software_factory.safety import (
     detect_environment_toolchain_error,
 )
 from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
+from software_factory.ui_verification import (
+    format_ui_verification_summary,
+    run_ui_verification,
+)
 from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
 from software_factory.workspace.git_worktree import build_command_env
 
@@ -325,17 +336,22 @@ def run_developer(
         target_config.timeouts.command_seconds,
     )
 
-    # Preflight-check required toolchain binaries before spending Developer LLM tokens.
-    missing_tools = check_toolchain_preflight(
-        target_config.commands,
-        env_path=build_command_env().get("PATH"),
-    )
-    if missing_tools:
-        raise EnvironmentToolchainError(
-            "Environment toolchain preflight failed — required executable(s) not found on PATH: "
-            + "; ".join(missing_tools)
-            + ". Install the missing toolchain or add it to PATH on the SoftwareFactory host."
+    # Preflight-check execution environment before spending Developer LLM tokens.
+    if getattr(workspace, "is_containerized", False):
+        preflight_fn = getattr(workspace, "preflight", None)
+        if callable(preflight_fn):
+            preflight_fn(repo_path=handle.worktree_path)
+    else:
+        missing_tools = check_toolchain_preflight(
+            target_config.commands,
+            env_path=build_command_env().get("PATH"),
         )
+        if missing_tools:
+            raise EnvironmentToolchainError(
+                "Environment toolchain preflight failed — required executable(s) not found on PATH: "
+                + "; ".join(missing_tools)
+                + ". Install the missing toolchain or add it to PATH on the SoftwareFactory host."
+            )
 
     toolbox = WorkspaceToolbox(
         workspace=workspace,
@@ -542,8 +558,12 @@ def run_qa_tester(
     po_output: ProductOwnerOutput | None,
     budget: CostBudgetTracker,
     on_event: ProgressCallback | None = None,
+    sandbox_config: ResolvedSandboxConfig | None = None,
+    architect_output: ArchitectOutput | None = None,
+    audit: AuditStore | None = None,
+    run_id: str | None = None,
 ) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
-    """Pre-review verification gate: runs deterministic checks first and short-circuits on failure."""
+    """Pre-review verification gate: runs deterministic checks + optional headless UI verification first."""
     role = RoleName.QA_TESTER
     timeout = min(
         config.guardrails.command_timeout_seconds,
@@ -572,6 +592,58 @@ def run_qa_tester(
         )
         return output, [], TokenUsage()
 
+    # 2. Optional headless UI verification (Playwright web or Xvfb desktop) when enabled.
+    resolved_sandbox = sandbox_config or resolve_sandbox_config(
+        config.sandbox,
+        target_config.sandbox,
+        stack=target_config.stack,
+    )
+    ui_report: UIVerificationReport | None = None
+    if resolved_sandbox.ui_verification.enabled:
+        changed_files = workspace.get_changed_files(handle)
+        risk_surfaces = list(architect_output.risk_surfaces) if architect_output is not None else []
+        _emit_progress(
+            on_event,
+            "ui_verification_started",
+            role=role.value,
+            mode=resolved_sandbox.ui_verification.mode,
+            backend=resolved_sandbox.backend,
+        )
+        ui_report = run_ui_verification(
+            workspace=workspace,
+            handle=handle,
+            sandbox_config=resolved_sandbox,
+            changed_files=changed_files,
+            risk_surfaces=risk_surfaces,
+            timeout_seconds=timeout,
+            audit=audit,
+            run_id=run_id,
+        )
+        if ui_report is not None:
+            _emit_progress(
+                on_event,
+                "ui_verification_completed",
+                role=role.value,
+                mode=ui_report.mode,
+                backend=ui_report.backend,
+                executed=ui_report.executed,
+                passed=ui_report.passed,
+                summary=ui_report.summary,
+                screenshots_count=len(ui_report.screenshots),
+            )
+            if ui_report.executed and not ui_report.passed:
+                ui_failures = list(ui_report.failures) or [ui_report.summary]
+                combined_evidence = deterministic_evidence + list(ui_report.command_evidence)
+                output = QATestOutput(
+                    decision="fail",
+                    summary=f"Headless UI verification failed: {ui_report.summary}",
+                    command_evidence=combined_evidence,
+                    ui_verification=ui_report,
+                    failures=ui_failures,
+                    notes="Short-circuited before LLM review due to headless UI verification failure.",
+                )
+                return output, [], TokenUsage()
+
     evidence_summary = (
         "\n\n".join(
             f"### `{ev.name}` (`{ev.command}`) -> exit_code={ev.exit_code} ({ev.duration_seconds}s)\n"
@@ -580,6 +652,7 @@ def run_qa_tester(
         )
         or "(no automated commands configured or auto-detected)"
     )
+    ui_summary_block = format_ui_verification_summary(ui_report)
 
     toolbox = WorkspaceToolbox(
         workspace=workspace,
@@ -593,7 +666,12 @@ def run_qa_tester(
         f"## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Deterministic Verification Results (ALL PASSED)\n{evidence_summary}\n\n"
-        "Verify coverage against the Acceptance Criteria, run any extra edge-case checks if needed, "
+        + (
+            f"## Headless UI Verification Results\n{ui_summary_block}\n\n"
+            if ui_summary_block
+            else ""
+        )
+        + "Verify coverage against the Acceptance Criteria, run any extra edge-case checks if needed, "
         "and output your QATestOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
@@ -607,7 +685,10 @@ def run_qa_tester(
         toolbox=toolbox,
         on_event=on_event,
     )
-    output.command_evidence = deterministic_evidence
+    output.command_evidence = deterministic_evidence + (
+        list(ui_report.command_evidence) if ui_report is not None else []
+    )
+    output.ui_verification = ui_report
     return output, transcript, usage
 
 
@@ -623,6 +704,7 @@ def run_specialist_reviewer(
     budget: CostBudgetTracker,
     protected_paths_hit: list[str] | None = None,
     trigger_reason: str = "",
+    ui_verification: UIVerificationReport | None = None,
     on_event: ProgressCallback | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a fresh-context specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer)."""
@@ -636,6 +718,11 @@ def run_specialist_reviewer(
     unresolved = workspace.find_unresolved_conflicts(handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     protected_list = protected_paths_hit or []
+    ui_summary_block = (
+        format_ui_verification_summary(ui_verification)
+        if ui_verification is not None and role == RoleName.UX_UI_REVIEW
+        else ""
+    )
     user_prompt = (
         f"# Independent Specialist Review ({role.value}) for Issue #{issue.number}: {issue.title}\n"
         + (f"Trigger Reason: {trigger_reason}\n" if trigger_reason else "")
@@ -644,7 +731,12 @@ def run_specialist_reviewer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
-        f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
+        + (
+            f"## Headless UI Verification Runtime Evidence\n{ui_summary_block}\n\n"
+            if ui_summary_block
+            else ""
+        )
+        + f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
         "Review the diff cold and output your CodeReviewOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
@@ -713,7 +805,7 @@ def run_internal_uat(
     )
     diff_text = workspace.get_diff(handle, against_base=True)[:16000]
     ac_list = po_output.acceptance_criteria if po_output is not None else []
-    qa_compact = {
+    qa_compact: dict[str, Any] = {
         "decision": qa_output.decision,
         "summary": qa_output.summary,
         "notes": qa_output.notes,
@@ -723,6 +815,18 @@ def run_internal_uat(
         ],
         "failures": qa_output.failures,
     }
+    ui_summary_block = format_ui_verification_summary(qa_output.ui_verification)
+    if qa_output.ui_verification is not None:
+        qa_compact["ui_verification"] = {
+            "mode": qa_output.ui_verification.mode,
+            "backend": qa_output.ui_verification.backend,
+            "executed": qa_output.ui_verification.executed,
+            "passed": qa_output.ui_verification.passed,
+            "summary": qa_output.ui_verification.summary,
+            "console_errors": qa_output.ui_verification.console_errors[:5],
+            "page_errors": qa_output.ui_verification.page_errors[:5],
+            "screenshots": [s.filename for s in qa_output.ui_verification.screenshots],
+        }
     user_prompt = (
         f"# Internal UAT Gate for Issue #{issue.number}: {issue.title}\n\n"
         f"## Original Issue Body\n{issue.body}\n\n"
@@ -731,7 +835,12 @@ def run_internal_uat(
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
         + f"\n\n## Specialist Review Summary\n{json.dumps(review_bundle.model_dump(), indent=2)}\n\n"
         f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
-        f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
+        + (
+            f"## Headless UI Verification Summary\n{ui_summary_block}\n\n"
+            if ui_summary_block
+            else ""
+        )
+        + f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
         "Verify every Acceptance Criterion strictly and output your InternalUATOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(

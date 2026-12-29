@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import logging
+import re
 from pathlib import Path
 from typing import Any, Literal
 
@@ -10,6 +12,8 @@ import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from software_factory.models import RoleName
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_UAT_PROVIDER = "antigravity"
 DEFAULT_UAT_MODEL = "gemini-4-neon"
@@ -503,6 +507,428 @@ class GitHubConfig(BaseModel):
     bot_user_id: int | None = None
 
 
+SandboxBackend = Literal["worktree", "docker", "podman"]
+SandboxNetwork = Literal["bridge", "none"]
+SandboxCacheKind = Literal["cargo", "npm", "pip"]
+
+SANDBOX_IMAGE_PRESETS: dict[str, str] = {
+    "playwright": "mcr.microsoft.com/playwright:v1.49.0-noble",
+    "rust-desktop": "rust:1.85-bookworm",
+    "node": "node:22-bookworm",
+    "python": "python:3.12-slim",
+}
+
+_STACK_DEFAULT_SANDBOX_IMAGES: dict[str, str] = {
+    "python": SANDBOX_IMAGE_PRESETS["python"],
+    "node": SANDBOX_IMAGE_PRESETS["node"],
+    "rust": SANDBOX_IMAGE_PRESETS["rust-desktop"],
+    "go": "golang:1.23-bookworm",
+}
+
+_MEMORY_SPEC_RE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*([kmgt]i?b?|b)?\s*$", re.IGNORECASE)
+_VIEWPORT_STR_RE = re.compile(r"^\s*(\d+)\s*[xX]\s*(\d+)\s*$")
+
+_BLOCKED_SANDBOX_ENV_EXACT: frozenset[str] = frozenset(
+    {
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "LOCAL_AI_API_KEY",
+        "LLM_API_KEY",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "SSH_AUTH_SOCK",
+        "SSH_AGENT_PID",
+        "SSH_CONNECTION",
+        "GITHUB_APP_PRIVATE_KEY",
+        "GITHUB_APP_PRIVATE_KEY_PATH",
+        "GITHUB_WEBHOOK_SECRET",
+        "NTFY_TOKEN",
+        "PUSHOVER_API_TOKEN",
+        "PUSHOVER_USER_KEY",
+        "AWS_ACCESS_KEY_ID",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "NPM_TOKEN",
+        "CARGO_REGISTRY_TOKEN",
+        "PYPI_API_TOKEN",
+        "DOCKER_AUTH_CONFIG",
+    }
+)
+_BLOCKED_SANDBOX_ENV_RE = re.compile(
+    r"(?:^SSH_|^GIT_CONFIG_|^AWS_SECRET|TOKEN|SECRET|PASSWORD|PASSWD|PRIVATE_KEY|API_KEY|ACCESS_KEY|AUTH_SOCK|CREDENTIAL)",
+    re.IGNORECASE,
+)
+
+
+def is_secret_env_var(name: str) -> bool:
+    """Return True if an environment variable name looks like a credential or secret."""
+    cleaned = name.strip()
+    if not cleaned:
+        return True
+    upper = cleaned.upper()
+    if upper in _BLOCKED_SANDBOX_ENV_EXACT:
+        return True
+    return bool(_BLOCKED_SANDBOX_ENV_RE.search(cleaned))
+
+
+def parse_memory_to_bytes(spec: str) -> int:
+    """Parse a Docker/Podman memory limit string (e.g. '4g', '512m', '2Gi') into bytes."""
+    match = _MEMORY_SPEC_RE.match(spec or "")
+    if not match:
+        raise ValueError(f"Invalid memory limit '{spec}' (expected e.g. '512m', '4g', '8g')")
+    amount = float(match.group(1))
+    unit = (match.group(2) or "b").lower().rstrip("b").rstrip("i")
+    multipliers = {
+        "": 1,
+        "k": 1024,
+        "m": 1024**2,
+        "g": 1024**3,
+        "t": 1024**4,
+    }
+    if unit not in multipliers:
+        raise ValueError(f"Unsupported memory unit in '{spec}'")
+    total = int(amount * multipliers[unit])
+    if total <= 0:
+        raise ValueError(f"Memory limit must be positive: '{spec}'")
+    return total
+
+
+def resolve_sandbox_image(image: str, *, stack: str = "") -> str:
+    """Resolve a sandbox preset alias or explicit image reference."""
+    cleaned = (image or "").strip()
+    if not cleaned:
+        return _STACK_DEFAULT_SANDBOX_IMAGES.get(stack.strip().lower(), "ubuntu:24.04")
+    return SANDBOX_IMAGE_PRESETS.get(cleaned.lower(), cleaned)
+
+
+def validate_relative_dockerfile(dockerfile: str) -> str:
+    """Validate that a configured Dockerfile path is strictly repo-relative with no traversal."""
+    cleaned = dockerfile.strip().replace("\\", "/")
+    if not cleaned:
+        return ""
+    if "\x00" in cleaned or cleaned.startswith("/") or cleaned.startswith("~"):
+        raise ValueError(f"Sandbox dockerfile must be a repo-relative path: '{dockerfile}'")
+    parts = [p for p in cleaned.split("/") if p]
+    if any(p == ".." for p in parts):
+        raise ValueError(f"Sandbox dockerfile must not traverse outside repository: '{dockerfile}'")
+    return "/".join(parts)
+
+
+class UIViewport(BaseModel):
+    """Viewport dimensions for headless browser verification."""
+
+    name: str = ""
+    width: int = Field(ge=100, le=7680)
+    height: int = Field(ge=100, le=4320)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _parse_viewport(cls, value: Any) -> Any:
+        if isinstance(value, str):
+            match = _VIEWPORT_STR_RE.match(value)
+            if not match:
+                raise ValueError(
+                    f"Invalid viewport '{value}' (expected 'WIDTHxHEIGHT', e.g. '1280x800')"
+                )
+            w, h = int(match.group(1)), int(match.group(2))
+            return {"name": f"{w}x{h}", "width": w, "height": h}
+        if isinstance(value, dict):
+            data = dict(value)
+            if not data.get("name") and data.get("width") and data.get("height"):
+                data["name"] = f"{data['width']}x{data['height']}"
+            return data
+        return value
+
+    @property
+    def label(self) -> str:
+        return self.name or f"{self.width}x{self.height}"
+
+
+def _default_ui_viewports() -> list[UIViewport]:
+    return [
+        UIViewport(name="desktop", width=1280, height=800),
+        UIViewport(name="mobile", width=390, height=844),
+    ]
+
+
+class UIVerificationConfig(BaseModel):
+    """Headless UI verification settings for web (Playwright) or desktop (Xvfb) apps."""
+
+    enabled: bool = False
+    mode: Literal["web", "desktop"] = "web"
+    trigger: Literal["ui_changes", "always"] = "ui_changes"
+    start_command: str = ""
+    url: str = ""
+    ready_timeout_seconds: int = Field(default=45, ge=1, le=600)
+    routes: list[str] = Field(default_factory=lambda: ["/"])
+    viewports: list[UIViewport] = Field(default_factory=_default_ui_viewports)
+    test_command: str = ""
+    fail_on_console_error: bool = True
+    fail_on_page_error: bool = True
+    capture_screenshots: bool = True
+    artifacts_dir: str = ".factory-ui-artifacts"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_aliases(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        if data.pop("always", False) is True and "trigger" not in data:
+            data["trigger"] = "always"
+        return data
+
+    @field_validator("routes")
+    @classmethod
+    def _validate_routes(cls, value: list[str]) -> list[str]:
+        cleaned: list[str] = []
+        for route in value:
+            r = route.strip()
+            if not r:
+                continue
+            if not r.startswith("/"):
+                r = "/" + r
+            cleaned.append(r)
+        return cleaned or ["/"]
+
+    @field_validator("artifacts_dir")
+    @classmethod
+    def _validate_artifacts_dir(cls, value: str) -> str:
+        cleaned = value.strip().replace("\\", "/").strip("/")
+        if not cleaned or cleaned.startswith("/") or ".." in cleaned.split("/"):
+            raise ValueError(f"ui_verification.artifacts_dir must be a safe relative path: '{value}'")
+        return cleaned
+
+
+def _default_allowed_backends() -> list[SandboxBackend]:
+    return ["worktree", "docker", "podman"]
+
+
+class SandboxConfig(BaseModel):
+    """Server-level sandbox defaults and security ceilings in `factory.yml`."""
+
+    backend: SandboxBackend = "worktree"
+    allowed_backends: list[SandboxBackend] = Field(default_factory=_default_allowed_backends)
+    allow_custom_dockerfile: bool = False
+    max_cpus: float = Field(default=4.0, gt=0.0)
+    max_memory: str = "8g"
+    max_pids_limit: int = Field(default=1024, ge=32)
+
+    image: str = ""
+    dockerfile: str = ""
+    network: SandboxNetwork = "bridge"
+    xvfb: bool = False
+    cpus: float = Field(default=2.0, gt=0.0)
+    memory: str = "4g"
+    pids_limit: int = Field(default=512, ge=32)
+    mount_caches: list[SandboxCacheKind] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    ui_verification: UIVerificationConfig = Field(default_factory=UIVerificationConfig)
+    runtime_binary: str | None = None
+    pull_policy: Literal["missing", "always", "never"] = "missing"
+
+    @field_validator("memory", "max_memory")
+    @classmethod
+    def _check_memory(cls, value: str) -> str:
+        parse_memory_to_bytes(value)
+        return value.strip()
+
+    @field_validator("dockerfile")
+    @classmethod
+    def _check_dockerfile(cls, value: str) -> str:
+        return validate_relative_dockerfile(value)
+
+
+class TargetRepoSandboxConfig(BaseModel):
+    """Per-repository sandbox overrides loaded from `.factory.yml`."""
+
+    backend: SandboxBackend | None = None
+    image: str | None = None
+    dockerfile: str | None = None
+    network: SandboxNetwork | None = None
+    xvfb: bool | None = None
+    cpus: float | None = Field(default=None, gt=0.0)
+    memory: str | None = None
+    pids_limit: int | None = Field(default=None, ge=32)
+    mount_caches: list[SandboxCacheKind] | None = None
+    env_passthrough: list[str] | None = None
+    ui_verification: UIVerificationConfig | None = None
+
+    @field_validator("memory")
+    @classmethod
+    def _check_memory(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        parse_memory_to_bytes(value)
+        return value.strip()
+
+    @field_validator("dockerfile")
+    @classmethod
+    def _check_dockerfile(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        return validate_relative_dockerfile(value)
+
+
+class ResolvedSandboxConfig(BaseModel):
+    """Effective sandbox configuration after merging repo overrides under server ceilings."""
+
+    backend: SandboxBackend = "worktree"
+    runtime_binary: str = "docker"
+    image: str = ""
+    dockerfile: str = ""
+    network: SandboxNetwork = "bridge"
+    xvfb: bool = False
+    cpus: float = 2.0
+    memory: str = "4g"
+    pids_limit: int = 512
+    mount_caches: list[SandboxCacheKind] = Field(default_factory=list)
+    env_passthrough: list[str] = Field(default_factory=list)
+    ui_verification: UIVerificationConfig = Field(default_factory=UIVerificationConfig)
+    pull_policy: Literal["missing", "always", "never"] = "missing"
+    clamped_fields: list[str] = Field(default_factory=list)
+    blocked_env_vars: list[str] = Field(default_factory=list)
+
+    @property
+    def is_containerized(self) -> bool:
+        return self.backend in {"docker", "podman"}
+
+
+def resolve_sandbox_config(
+    server: SandboxConfig,
+    repo: TargetRepoSandboxConfig | None = None,
+    *,
+    stack: str = "",
+) -> ResolvedSandboxConfig:
+    """Merge per-repo sandbox overrides onto server defaults while enforcing security ceilings."""
+    backend: SandboxBackend = (
+        repo.backend if (repo is not None and repo.backend is not None) else server.backend
+    )
+    if backend not in server.allowed_backends:
+        allowed = ", ".join(server.allowed_backends) or "(none)"
+        raise ValueError(
+            f"Sandbox backend '{backend}' is not permitted by server policy "
+            f"(sandbox.allowed_backends: [{allowed}])"
+        )
+
+    dockerfile_from_repo = repo is not None and bool((repo.dockerfile or "").strip())
+    raw_dockerfile = (
+        repo.dockerfile
+        if (repo is not None and repo.dockerfile is not None)
+        else server.dockerfile
+    )
+    dockerfile = validate_relative_dockerfile(raw_dockerfile or "")
+    if dockerfile and not server.allow_custom_dockerfile:
+        source_note = "target repository `.factory.yml`" if dockerfile_from_repo else "config"
+        raise ValueError(
+            f"Custom sandbox Dockerfile '{dockerfile}' (from {source_note}) is disallowed by "
+            "server policy (set `sandbox.allow_custom_dockerfile: true` in factory.yml to permit it)"
+        )
+
+    raw_image = (
+        repo.image if (repo is not None and repo.image is not None) else server.image
+    )
+    resolved_image = resolve_sandbox_image(raw_image, stack=stack) if not dockerfile else ""
+
+    network: SandboxNetwork = (
+        repo.network if (repo is not None and repo.network is not None) else server.network
+    )
+    xvfb = repo.xvfb if (repo is not None and repo.xvfb is not None) else server.xvfb
+
+    clamped: list[str] = []
+    req_cpus = repo.cpus if (repo is not None and repo.cpus is not None) else server.cpus
+    eff_cpus = min(req_cpus, server.max_cpus)
+    if eff_cpus < req_cpus:
+        clamped.append(f"cpus ({req_cpus} -> {eff_cpus})")
+        logger.warning(
+            "Clamping sandbox cpus from %s to server ceiling %s", req_cpus, server.max_cpus
+        )
+
+    req_mem = repo.memory if (repo is not None and repo.memory is not None) else server.memory
+    if parse_memory_to_bytes(req_mem) > parse_memory_to_bytes(server.max_memory):
+        eff_mem = server.max_memory
+        clamped.append(f"memory ({req_mem} -> {eff_mem})")
+        logger.warning(
+            "Clamping sandbox memory from %s to server ceiling %s", req_mem, server.max_memory
+        )
+    else:
+        eff_mem = req_mem
+
+    req_pids = (
+        repo.pids_limit
+        if (repo is not None and repo.pids_limit is not None)
+        else server.pids_limit
+    )
+    eff_pids = min(req_pids, server.max_pids_limit)
+    if eff_pids < req_pids:
+        clamped.append(f"pids_limit ({req_pids} -> {eff_pids})")
+        logger.warning(
+            "Clamping sandbox pids_limit from %s to server ceiling %s",
+            req_pids,
+            server.max_pids_limit,
+        )
+
+    mount_caches = list(
+        dict.fromkeys(
+            repo.mount_caches
+            if (repo is not None and repo.mount_caches is not None)
+            else server.mount_caches
+        )
+    )
+
+    raw_env_list = (
+        repo.env_passthrough
+        if (repo is not None and repo.env_passthrough is not None)
+        else server.env_passthrough
+    )
+    safe_env: list[str] = []
+    blocked_env: list[str] = []
+    for var in raw_env_list:
+        cleaned = var.strip()
+        if not cleaned:
+            continue
+        if is_secret_env_var(cleaned):
+            blocked_env.append(cleaned)
+            logger.warning(
+                "Refusing to pass secret/sensitive env var '%s' into sandbox container", cleaned
+            )
+            continue
+        if cleaned not in safe_env:
+            safe_env.append(cleaned)
+
+    ui_cfg = (
+        repo.ui_verification
+        if (repo is not None and repo.ui_verification is not None)
+        else server.ui_verification
+    )
+
+    runtime_binary = (
+        server.runtime_binary.strip()
+        if server.runtime_binary and server.runtime_binary.strip()
+        else ("podman" if backend == "podman" else "docker")
+    )
+
+    return ResolvedSandboxConfig(
+        backend=backend,
+        runtime_binary=runtime_binary,
+        image=resolved_image,
+        dockerfile=dockerfile,
+        network=network,
+        xvfb=xvfb,
+        cpus=eff_cpus,
+        memory=eff_mem,
+        pids_limit=eff_pids,
+        mount_caches=mount_caches,
+        env_passthrough=safe_env,
+        ui_verification=ui_cfg,
+        pull_policy=server.pull_policy,
+        clamped_fields=clamped,
+        blocked_env_vars=blocked_env,
+    )
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration loaded from `factory.yml`."""
 
@@ -514,6 +940,7 @@ class FactoryConfig(BaseModel):
     active_profile: str = "local"
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
@@ -719,6 +1146,7 @@ class TargetRepoConfig(BaseModel):
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     grooming: TargetRepoGroomingConfig = Field(default_factory=TargetRepoGroomingConfig)
+    sandbox: TargetRepoSandboxConfig | None = None
     source: str = "auto-detected"
 
     @model_validator(mode="before")

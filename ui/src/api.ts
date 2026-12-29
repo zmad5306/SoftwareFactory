@@ -19,6 +19,7 @@ import type {
   RunsListPayload,
   StreamEvent,
   TestNotificationResponse,
+  UIVerificationReport,
 } from './types'
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -199,6 +200,10 @@ export const api = {
     }
     return await res.text()
   },
+  getRunUiVerification: (runId: string) =>
+    requestJson<UIVerificationReport>(
+      `/api/runs/${encodeURIComponent(runId)}/ui-verification`,
+    ),
   listNotifications: (opts?: {
     limit?: number
     unreadOnly?: boolean

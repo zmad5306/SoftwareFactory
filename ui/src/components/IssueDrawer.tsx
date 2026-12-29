@@ -20,6 +20,7 @@ import {
   statusTone,
 } from '../format'
 import type { ExternalUATOverview, IssueDetail } from '../types'
+import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
 
 interface IssueDrawerProps {
   issueNumber: number
@@ -357,6 +358,14 @@ export function IssueDrawer({
                 </div>
               )}
 
+              {/* Headless UI Verification */}
+              {detail.latest_ui_verification && (
+                <div>
+                  <h3 className="drawer-section-title">UI verification</h3>
+                  <UIVerificationPanel report={detail.latest_ui_verification} compact />
+                </div>
+              )}
+
               {/* Past Runs */}
               {detail.runs.length > 0 && (
                 <div>
@@ -376,6 +385,9 @@ export function IssueDrawer({
                         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <History size={13} />
                           <span className="mono" style={{ fontSize: 12 }}>{r.run_id}</span>
+                          {r.sandbox_backend && (
+                            <SandboxBackendBadge backend={r.sandbox_backend} />
+                          )}
                         </span>
                         <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                           <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

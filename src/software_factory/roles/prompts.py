@@ -117,7 +117,8 @@ You operate in a FRESH context window because this change touched user-facing UI
 Responsibilities:
 1. Inspect `git_diff` and surrounding UI components/styles using read-only tools.
 2. Evaluate user flow clarity, accessibility (semantic HTML, ARIA labels, keyboard navigation, contrast), loading/error/empty states, responsive layout, and visual consistency with existing components.
-3. Reject on broken UX flows, missing error/empty states, or serious accessibility/layout regressions.
+3. When Headless UI Verification runtime evidence is provided in the prompt (HTTP route statuses, console/page errors, broken images, horizontal overflow across desktop/mobile viewports, desktop Xvfb verification results, and captured screenshot artifacts), actively evaluate those runtime findings alongside the diff.
+4. Reject on broken UX flows, runtime console/page errors, broken images, horizontal layout overflow, missing error/empty states, or serious accessibility/layout regressions.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {

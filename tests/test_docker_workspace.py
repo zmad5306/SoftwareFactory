@@ -1,0 +1,543 @@
+"""Unit tests for sandbox configuration ceilings and DockerWorkspaceRunner (no Docker daemon required)."""
+
+from __future__ import annotations
+
+import subprocess
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from software_factory.config import (
+    FactoryConfig,
+    ResolvedSandboxConfig,
+    SandboxConfig,
+    TargetRepoCommands,
+    TargetRepoConfig,
+    TargetRepoSandboxConfig,
+    UIVerificationConfig,
+    is_secret_env_var,
+    parse_memory_to_bytes,
+    resolve_sandbox_config,
+)
+from software_factory.models import GitHubIssue
+from software_factory.orchestrator import FactoryOrchestrator
+from software_factory.roles.runner import run_developer
+from software_factory.safety import CostBudgetTracker, EnvironmentToolchainError
+from software_factory.workspace.base import WorkspaceHandle
+from software_factory.workspace.docker_runner import (
+    MANAGED_LABEL,
+    DockerWorkspaceRunner,
+    prune_orphaned_containers,
+    should_wrap_xvfb,
+)
+from software_factory.workspace.git_worktree import GitWorktreeRunner
+
+
+def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
+    return subprocess.CompletedProcess(args=args, returncode=returncode, stdout=stdout, stderr=stderr)
+
+
+# ---------------------------------------------------------------------------
+# Sandbox config resolution & security ceilings
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_defaults_to_worktree_backward_compatible() -> None:
+    cfg = FactoryConfig(target_repo="owner/repo")
+    assert cfg.sandbox.backend == "worktree"
+    resolved = resolve_sandbox_config(cfg.sandbox, None, stack="python")
+    assert resolved.backend == "worktree"
+    assert resolved.is_containerized is False
+    assert resolved.xvfb is False
+    assert resolved.ui_verification.enabled is False
+
+
+def test_sandbox_preset_aliases_and_viewports() -> None:
+    server = SandboxConfig(backend="docker", image="playwright")
+    resolved = resolve_sandbox_config(server, None)
+    assert resolved.image == "mcr.microsoft.com/playwright:v1.49.0-noble"
+
+    ui_cfg = UIVerificationConfig.model_validate(
+        {
+            "enabled": True,
+            "mode": "web",
+            "always": True,
+            "routes": ["dashboard", "/settings"],
+            "viewports": ["1440x900", {"name": "mobile", "width": 390, "height": 844}],
+        }
+    )
+    assert ui_cfg.trigger == "always"
+    assert ui_cfg.routes == ["/dashboard", "/settings"]
+    assert [(v.width, v.height) for v in ui_cfg.viewports] == [(1440, 900), (390, 844)]
+
+
+def test_sandbox_server_security_ceilings_enforce_policy() -> None:
+    server = SandboxConfig(
+        backend="worktree",
+        allowed_backends=["worktree"],
+        allow_custom_dockerfile=False,
+        max_cpus=2.0,
+        max_memory="2g",
+        max_pids_limit=256,
+    )
+
+    # Disallowed backend is rejected
+    with pytest.raises(ValueError, match="not permitted by server policy"):
+        resolve_sandbox_config(server, TargetRepoSandboxConfig(backend="docker"))
+
+    # Disallowed custom Dockerfile is rejected
+    server_docker = SandboxConfig(
+        allowed_backends=["worktree", "docker"],
+        allow_custom_dockerfile=False,
+        max_cpus=2.0,
+        max_memory="2g",
+        max_pids_limit=256,
+    )
+    with pytest.raises(ValueError, match="allow_custom_dockerfile"):
+        resolve_sandbox_config(
+            server_docker,
+            TargetRepoSandboxConfig(backend="docker", dockerfile=".factory/Dockerfile.sandbox"),
+        )
+
+    # Path traversal in Dockerfile is rejected
+    with pytest.raises(ValueError, match="traverse outside repository"):
+        TargetRepoSandboxConfig(dockerfile="../outside/Dockerfile")
+
+    # CPU, memory, and PIDs above ceilings are clamped down
+    server_allow_df = SandboxConfig(
+        allowed_backends=["worktree", "docker"],
+        allow_custom_dockerfile=True,
+        max_cpus=2.0,
+        max_memory="2g",
+        max_pids_limit=256,
+    )
+    resolved = resolve_sandbox_config(
+        server_allow_df,
+        TargetRepoSandboxConfig(
+            backend="docker",
+            dockerfile=".factory/Dockerfile.sandbox",
+            cpus=16.0,
+            memory="32g",
+            pids_limit=4096,
+            env_passthrough=["RUST_LOG", "GITHUB_TOKEN", "LOCAL_AI_API_KEY", "SSH_AUTH_SOCK", "CI"],
+        ),
+    )
+    assert resolved.cpus == 2.0
+    assert resolved.memory == "2g"
+    assert resolved.pids_limit == 256
+    assert len(resolved.clamped_fields) == 3
+    assert resolved.env_passthrough == ["RUST_LOG", "CI"]
+    assert set(resolved.blocked_env_vars) == {"GITHUB_TOKEN", "LOCAL_AI_API_KEY", "SSH_AUTH_SOCK"}
+    assert parse_memory_to_bytes("4g") == 4 * 1024**3
+    assert is_secret_env_var("OPENAI_API_KEY") is True
+    assert is_secret_env_var("RUST_BACKTRACE") is False
+
+
+# ---------------------------------------------------------------------------
+# DockerWorkspaceRunner lifecycle, hardening, mounts, xvfb, timeouts, GC
+# ---------------------------------------------------------------------------
+
+
+def _make_git_runner_stub(worktree_path: Path) -> MagicMock:
+    git_stub = MagicMock(spec=GitWorktreeRunner)
+    handle = WorkspaceHandle(
+        issue_number=42,
+        worktree_path=worktree_path,
+        branch_name="factory/issue-42-demo",
+        base_branch="main",
+    )
+    git_stub.prepare_issue_workspace.return_value = handle
+    git_stub.prepare_review_workspace.return_value = handle
+    git_stub.get_diff.return_value = "diff --git a/a.py b/a.py"
+    git_stub.get_changed_files.return_value = ["a.py"]
+    git_stub.get_status.return_value = " M a.py"
+    git_stub.get_recent_commits.return_value = "abc1234 init"
+    git_stub.find_unresolved_conflicts.return_value = []
+    git_stub.commit_all.return_value = True
+    return git_stub
+
+
+def test_docker_runner_hardening_uid_mounts_no_secret_leak_and_cleanup(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt-42"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="python:3.12-slim",
+        network="none",
+        xvfb=False,
+        cpus=2.0,
+        memory="4g",
+        pids_limit=512,
+        mount_caches=["cargo", "pip"],
+        env_passthrough=["CI", "RUST_LOG", "GITHUB_TOKEN", "SSH_AUTH_SOCK"],
+    )
+    host_env = {
+        "CI": "true",
+        "RUST_LOG": "info",
+        "GITHUB_TOKEN": "ghp_super_secret",
+        "LOCAL_AI_API_KEY": "sk-secret",
+        "SSH_AUTH_SOCK": "/tmp/ssh-agent.sock",
+    }
+
+    run_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        run_calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["volume", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1] == "run" and "-d" in cmd:
+            return _completed(cmd, 0, stdout="cid-1234567890ab\n")
+        if cmd[1:3] == ["rm", "-f"]:
+            return _completed(cmd, 0, stdout="cid-1234567890ab\n")
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda binary: f"/usr/bin/{binary}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-42",
+        host_env=host_env,
+    )
+
+    handle = runner.prepare_issue_workspace(42, "factory/issue-42-demo")
+    assert handle.container_id == "cid-1234567890ab"
+    assert handle.sandbox_backend == "docker"
+
+    start_cmd = next(c for c in run_calls if c[1] == "run" and "-d" in c)
+    assert "--init" in start_cmd
+    assert "--cap-drop=ALL" in start_cmd
+    assert "--security-opt=no-new-privileges" in start_cmd
+    assert "--cpus" in start_cmd and "2.0" in start_cmd
+    assert "--memory" in start_cmd and "4g" in start_cmd
+    assert "--pids-limit" in start_cmd and "512" in start_cmd
+    assert "--network" in start_cmd and "none" in start_cmd
+    assert MANAGED_LABEL in start_cmd
+    assert "softwarefactory.issue=42" in start_cmd
+    assert f"{wt.resolve()}:/workspace" in start_cmd
+    assert "--user" in start_cmd
+
+    # Cache volumes mounted + env vars set
+    assert any(":/cache/cargo" in arg for arg in start_cmd)
+    assert "CARGO_HOME=/cache/cargo" in start_cmd
+    assert any(":/cache/pip" in arg for arg in start_cmd)
+    assert "PIP_CACHE_DIR=/cache/pip" in start_cmd
+
+    # Safe env vars forwarded; secrets & SSH NEVER present
+    joined = " ".join(start_cmd)
+    assert "CI=true" in start_cmd
+    assert "RUST_LOG=info" in start_cmd
+    assert "ghp_super_secret" not in joined
+    assert "GITHUB_TOKEN" not in joined
+    assert "LOCAL_AI_API_KEY" not in joined
+    assert "SSH_AUTH_SOCK" not in joined
+    assert ".ssh" not in joined
+
+    # Git operations delegate directly to host GitWorktreeRunner
+    assert runner.get_diff(handle) == "diff --git a/a.py b/a.py"
+    assert runner.get_changed_files(handle) == ["a.py"]
+    assert runner.commit_all(handle, "feat: x") is True
+    runner.push_branch(handle)
+    git_stub.push_branch.assert_called_once_with(handle)
+
+    # Cleanup stops/removes container AND cleans up host worktree
+    runner.cleanup_workspace(handle)
+    assert handle.container_id is None
+    assert any(c[:3] == ["docker", "rm", "-f"] and "cid-1234567890ab" in c for c in run_calls)
+    git_stub.cleanup_workspace.assert_called_once_with(handle)
+
+
+def test_podman_backend_adds_userns_keep_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wt = tmp_path / "wt-pod"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="podman",
+        runtime_binary="podman",
+        image="node:22-bookworm",
+    )
+    run_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        run_calls.append(cmd)
+        if cmd[1] == "run" and "-d" in cmd:
+            return _completed(cmd, 0, stdout="pod-cid-1\n")
+        return _completed(cmd, 0, stdout="ok")
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(git_runner=git_stub, sandbox_config=resolved, repo_slug="a/b")
+    handle = runner.prepare_issue_workspace(7, "factory/issue-7")
+    start_cmd = next(c for c in run_calls if c[1] == "run" and "-d" in c)
+    assert start_cmd[0] == "podman"
+    assert "--userns=keep-id" in start_cmd
+    runner.cleanup_workspace(handle)
+
+
+def test_docker_runner_xvfb_wrapping_and_timeout(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt-xvfb"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="custom:xvfb",
+        xvfb=True,
+    )
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1] == "run" and "-d" in cmd:
+            return _completed(cmd, 0, stdout="cid-xvfb\n")
+        return _completed(cmd, 0, stdout="/usr/bin/xvfb-run\n")
+
+    exec_invocations: list[list[str]] = []
+
+    class FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            exec_invocations.append(cmd)
+            self.cmd = cmd
+            self.returncode = 0
+            self._killed = False
+
+        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
+            if "sleep_forever" in self.cmd[-1] and not self._killed:
+                self._killed = True
+                raise subprocess.TimeoutExpired(cmd=self.cmd, timeout=timeout or 1)
+            return ("ok-output", "")
+
+        def terminate(self) -> None:
+            self.returncode = -15
+
+        def kill(self) -> None:
+            self.returncode = -9
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: int | None = None) -> int:
+            return self.returncode
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.Popen", FakePopen)
+
+    runner = DockerWorkspaceRunner(git_runner=git_stub, sandbox_config=resolved)
+    handle = runner.prepare_issue_workspace(42, "factory/issue-42")
+
+    # Test step -> wrapped with xvfb-run -a
+    ev_test = runner.run_command(handle, "cargo test --workspace", name="test", timeout_seconds=30)
+    assert ev_test.passed is True
+    assert "xvfb-run" in exec_invocations[-1]
+    assert "-a" in exec_invocations[-1]
+
+    # Lint step -> not wrapped with xvfb-run
+    ev_lint = runner.run_command(handle, "cargo fmt --all -- --check", name="lint", timeout_seconds=30)
+    assert ev_lint.passed is True
+    assert "xvfb-run" not in exec_invocations[-1]
+
+    # Timeout returns exit 124
+    ev_timeout = runner.run_command(handle, "echo sleep_forever", name="test", timeout_seconds=1)
+    assert ev_timeout.exit_code == 124
+    assert "timed out" in ev_timeout.stderr.lower()
+
+    assert should_wrap_xvfb("xvfb-run -a pytest", "test") is False
+    assert should_wrap_xvfb("cargo test", "shell") is True
+    assert should_wrap_xvfb("cargo fmt --check", "lint") is False
+
+
+def test_docker_preflight_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    wt = tmp_path / "wt-pf"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+
+    # 1. Missing docker binary
+    monkeypatch.setattr("shutil.which", lambda _b: None)
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=ResolvedSandboxConfig(backend="docker", image="python:3.12-slim"),
+    )
+    with pytest.raises(EnvironmentToolchainError, match="not found on PATH"):
+        runner.preflight(repo_path=wt)
+
+    # 2. Daemon unreachable
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr(
+        "subprocess.run",
+        lambda cmd, **_kw: _completed(cmd, 1, stderr="Cannot connect to the Docker daemon"),
+    )
+    with pytest.raises(EnvironmentToolchainError, match="not reachable"):
+        runner.preflight(repo_path=wt)
+
+    # 3. Missing xvfb-run inside image when xvfb=True
+    def fake_no_xvfb(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if "command -v xvfb-run" in cmd:
+            return _completed(cmd, 1, stderr="")
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("subprocess.run", fake_no_xvfb)
+    runner_xvfb = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=ResolvedSandboxConfig(
+            backend="docker", image="python:3.12-slim", xvfb=True
+        ),
+    )
+    with pytest.raises(EnvironmentToolchainError, match="xvfb-run"):
+        runner_xvfb.preflight(repo_path=wt)
+
+    # 4. Custom Dockerfile build triggered when image missing
+    df_dir = wt / ".factory"
+    df_dir.mkdir()
+    (df_dir / "Dockerfile.sandbox").write_text("FROM alpine:3.20\n", encoding="utf-8")
+    built_cmds: list[list[str]] = []
+
+    def fake_build(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        built_cmds.append(cmd)
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 1, stderr="No such image")
+        return _completed(cmd, 0, stdout="ok")
+
+    monkeypatch.setattr("subprocess.run", fake_build)
+    runner_df = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=ResolvedSandboxConfig(
+            backend="docker", dockerfile=".factory/Dockerfile.sandbox"
+        ),
+        repo_slug="zmad5306/VeilAITest",
+    )
+    info = runner_df.preflight(repo_path=wt)
+    assert info["built"] is True
+    assert info["image"].startswith("softwarefactory-sandbox-zmad5306-veilaitest:")
+    assert any(c[1] == "build" for c in built_cmds)
+
+
+def test_prune_orphaned_containers_filters_keep_ids(monkeypatch: pytest.MonkeyPatch) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "ps":
+            return _completed(cmd, 0, stdout="cid-keep-1\ncid-orphan-2\ncid-orphan-3\n")
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    removed = prune_orphaned_containers("docker", keep_container_ids={"cid-keep-1"})
+    assert removed == ["cid-orphan-2", "cid-orphan-3"]
+    assert any(
+        c[:3] == ["docker", "rm", "-f"] and "cid-orphan-2" in c and "cid-keep-1" not in c
+        for c in calls
+    )
+
+
+def test_orchestrator_selects_docker_workspace_runner(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        target_repo="owner/app",
+        state_dir=tmp_path / "state",
+        sandbox=SandboxConfig(
+            backend="worktree",
+            allowed_backends=["worktree", "docker"],
+            allow_custom_dockerfile=True,
+        ),
+    )
+    orch = FactoryOrchestrator(cfg, github=MagicMock())
+    handle = WorkspaceHandle(
+        issue_number=5,
+        worktree_path=tmp_path / "wt",
+        branch_name="factory/issue-5",
+        base_branch="main",
+    )
+
+    # Repo requests Docker -> orchestrator wraps GitWorktreeRunner in DockerWorkspaceRunner
+    repo_docker = TargetRepoConfig(
+        stack="rust",
+        sandbox=TargetRepoSandboxConfig(backend="docker", image="rust-desktop"),
+    )
+    active_ws, resolved = orch._resolve_workspace_for_run(handle, repo_docker, run_id="r1")
+    assert isinstance(active_ws, DockerWorkspaceRunner)
+    assert resolved.backend == "docker"
+    assert handle.sandbox_backend == "docker"
+
+    # Repo without sandbox override -> stays on GitWorktreeRunner
+    repo_default = TargetRepoConfig(stack="python")
+    active_ws2, resolved2 = orch._resolve_workspace_for_run(handle, repo_default, run_id="r2")
+    assert isinstance(active_ws2, GitWorktreeRunner)
+    assert resolved2.backend == "worktree"
+
+
+def test_run_developer_skips_host_preflight_when_containerized(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt-dev"
+    wt.mkdir()
+    handle = WorkspaceHandle(
+        issue_number=9,
+        worktree_path=wt,
+        branch_name="factory/issue-9",
+        base_branch="main",
+        sandbox_backend="docker",
+    )
+
+    class ContainerStub:
+        is_containerized = True
+
+        def __init__(self) -> None:
+            self.preflight_called = False
+
+        def preflight(self, repo_path: Path | None = None) -> dict[str, Any]:
+            self.preflight_called = True
+            raise EnvironmentToolchainError("Simulated container preflight failure")
+
+    # Even if a nonexistent compiler is configured, host check_toolchain_preflight must NOT run!
+    def _fail_if_host_preflight_called(*_a: Any, **_kw: Any) -> list[str]:
+        raise AssertionError("Host check_toolchain_preflight should be skipped for containers")
+
+    monkeypatch.setattr(
+        "software_factory.roles.runner.check_toolchain_preflight",
+        _fail_if_host_preflight_called,
+    )
+    stub = ContainerStub()
+    cfg = FactoryConfig(target_repo="owner/app", state_dir=tmp_path / "state")
+    target = TargetRepoConfig(
+        stack="rust",
+        commands=TargetRepoCommands(test="nonexistent-host-cargo-binary test"),
+    )
+    with pytest.raises(EnvironmentToolchainError, match="Simulated container preflight failure"):
+        run_developer(
+            gateway=MagicMock(),
+            config=cfg,
+            workspace=stub,  # type: ignore[arg-type]
+            handle=handle,
+            target_config=target,
+            issue=GitHubIssue(number=9, title="Test"),
+            po_output=None,
+            architect_output=MagicMock(model_dump=lambda: {}),
+            conflict_info=None,
+            rework_feedback="",
+            rework_cycle=0,
+            budget=CostBudgetTracker(cfg.guardrails),
+        )
+    assert stub.preflight_called is True

@@ -347,12 +347,65 @@ class SpecialistReviewBundle(BaseModel):
     summary: str = ""
 
 
+class UIVerificationScreenshot(BaseModel):
+    """Metadata for a single captured headless UI verification screenshot."""
+
+    filename: str
+    label: str = ""
+    route: str = ""
+    viewport: str = ""
+    width: int | None = None
+    height: int | None = None
+    relative_path: str = ""
+
+
+class UIRouteProbeResult(BaseModel):
+    """Per-route/viewport probe outcome in headless web UI verification."""
+
+    route: str
+    url: str = ""
+    viewport: str = ""
+    width: int = 1280
+    height: int = 800
+    http_status: int | None = None
+    title: str = ""
+    console_errors: list[str] = Field(default_factory=list)
+    page_errors: list[str] = Field(default_factory=list)
+    broken_images: list[str] = Field(default_factory=list)
+    has_horizontal_overflow: bool = False
+    screenshot: str | None = None
+    passed: bool = True
+    error: str = ""
+
+
+class UIVerificationReport(BaseModel):
+    """Structured headless UI verification report persisted alongside run artifacts."""
+
+    enabled: bool = True
+    executed: bool = True
+    skipped_reason: str = ""
+    mode: Literal["web", "desktop"] = "web"
+    backend: str = "worktree"
+    passed: bool = True
+    summary: str = ""
+    url: str = ""
+    routes_checked: list[UIRouteProbeResult] = Field(default_factory=list)
+    console_errors: list[str] = Field(default_factory=list)
+    page_errors: list[str] = Field(default_factory=list)
+    failures: list[str] = Field(default_factory=list)
+    screenshots: list[UIVerificationScreenshot] = Field(default_factory=list)
+    command_evidence: list[CommandEvidence] = Field(default_factory=list)
+    duration_seconds: float = 0.0
+    created_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
+
+
 class QATestOutput(BaseModel):
     """Structured verdict and evidence produced by the QA Tester role."""
 
     decision: Literal["pass", "fail"] = "pass"
     summary: str = ""
     command_evidence: list[CommandEvidence] = Field(default_factory=list)
+    ui_verification: UIVerificationReport | None = None
     failures: list[str] = Field(default_factory=list)
     notes: str = ""
 
@@ -389,6 +442,7 @@ class RunSummary(BaseModel):
     rework_cycles: int = 0
     usage: TokenUsage = Field(default_factory=TokenUsage)
     reason: str = ""
+    sandbox_backend: str = "worktree"
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 

@@ -389,6 +389,26 @@ def create_app(
     # Audit Run History & Artifacts
     # ------------------------------------------------------------------
 
+    def _enrich_ui_verification_payload(
+        run_id: str,
+        report: dict[str, Any] | None,
+    ) -> dict[str, Any] | None:
+        if report is None:
+            return None
+        enriched = dict(report)
+        raw_shots = report.get("screenshots") or []
+        shots_with_urls: list[dict[str, Any]] = []
+        for item in raw_shots:
+            if not isinstance(item, dict):
+                continue
+            fname = str(item.get("filename") or "").strip()
+            entry = dict(item)
+            if fname:
+                entry["url"] = f"/api/runs/{run_id}/ui-verification/screenshots/{fname}"
+            shots_with_urls.append(entry)
+        enriched["screenshots"] = shots_with_urls
+        return enriched
+
     @app.get("/api/runs")
     def api_list_runs(
         limit: int = Query(default=40, ge=1, le=200),
@@ -406,6 +426,7 @@ def create_app(
         for run in runs:
             data = run.model_dump()
             data["has_diff"] = runtime.audit.has_diff_artifact(run.run_id)
+            data["has_ui_verification"] = runtime.audit.has_ui_verification_artifact(run.run_id)
             data["provenance"] = prov_map.get(run.run_id, compute_run_provenance([]))
             items.append(data)
         provenance_summary = aggregate_provenance_summaries(
@@ -468,10 +489,15 @@ def create_app(
         provenance = compute_run_provenance(enriched_events)
         run_data = run.model_dump()
         run_data["provenance"] = provenance
+        ui_ver = _enrich_ui_verification_payload(
+            run_id, runtime.audit.get_ui_verification_artifact(run_id)
+        )
         return {
             "run": run_data,
             "provenance": provenance,
             "has_diff": runtime.audit.has_diff_artifact(run_id),
+            "has_ui_verification": ui_ver is not None,
+            "ui_verification": ui_ver,
             "events": enriched_events,
         }
 
@@ -490,6 +516,40 @@ def create_app(
         if diff is None:
             raise HTTPException(status_code=404, detail=f"No diff artifact found for '{run_id}'")
         return PlainTextResponse(content=diff, media_type="text/plain; charset=utf-8")
+
+    @app.get("/api/runs/{run_id}/ui-verification")
+    def api_get_run_ui_verification(run_id: str) -> dict[str, Any]:
+        if "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
+            raise HTTPException(status_code=400, detail="Invalid run_id")
+        report = runtime.audit.get_ui_verification_artifact(run_id)
+        if report is None:
+            raise HTTPException(
+                status_code=404, detail=f"No UI verification artifact found for '{run_id}'"
+            )
+        enriched = _enrich_ui_verification_payload(run_id, report)
+        assert enriched is not None
+        return enriched
+
+    @app.get("/api/runs/{run_id}/ui-verification/screenshots/{filename:path}")
+    def api_get_run_ui_screenshot(run_id: str, filename: str) -> FileResponse:
+        if "/" in run_id or "\\" in run_id or ".." in run_id or "\x00" in run_id:
+            raise HTTPException(status_code=400, detail="Invalid run_id")
+        if (
+            not filename
+            or "/" in filename
+            or "\\" in filename
+            or ".." in filename
+            or "\x00" in filename
+            or not filename.lower().endswith(".png")
+        ):
+            raise HTTPException(status_code=400, detail="Invalid screenshot filename")
+        shot_path = runtime.audit.get_ui_screenshot_path(run_id, filename)
+        if shot_path is None:
+            raise HTTPException(
+                status_code=404,
+                detail=f"Screenshot '{filename}' not found for run '{run_id}'",
+            )
+        return FileResponse(path=shot_path, media_type="image/png", filename=shot_path.name)
 
     # ------------------------------------------------------------------
     # Human-Needed Notifications & Push Channel Settings
