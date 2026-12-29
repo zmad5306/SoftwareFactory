@@ -151,19 +151,18 @@ export function LiveMonitorView({
   const routing = activeRun?.review_routing || null
 
   return (
-    <section aria-label="Live Pipeline Monitor">
+    <section aria-label="Live monitor">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Live Pipeline Monitor</h1>
+          <h1 className="page-title">Live monitor</h1>
           <p className="page-subtitle">
-            Real-time forward progress across Spec, Plan, Build, Test, Review, Accept, Publish, and
-            Merge phases.
+            Track the active run, resource usage, and live logs.
           </p>
         </div>
       </div>
 
       <div className="monitor-grid">
-        {/* Left: Pipeline Stepper, Active Sub-Progress Hero, Budget Gauges, Activity Feed, Logs */}
+        {/* Left: Pipeline stepper, active status, budget gauges, activity feed, logs */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="panel">
             <div className="panel-header">
@@ -184,10 +183,10 @@ export function LiveMonitorView({
                 )}
                 <h2 className="panel-title">
                   {activeRun
-                    ? `Running Issue #${activeRun.issue_number}: ${activeRun.issue_title}`
+                    ? `Running #${activeRun.issue_number}: ${activeRun.issue_title}`
                     : runtime.last_run
-                      ? `Last Completed: Issue #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
-                      : 'Pipeline Ready — Idle'}
+                      ? `Last run: #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
+                      : 'Idle'}
                 </h2>
               </div>
 
@@ -205,7 +204,7 @@ export function LiveMonitorView({
                   <span
                     className={`badge badge-${heartbeatTone} mono`}
                     id="live-heartbeat-badge"
-                    title="Time since last model turn, tool call, or stage event"
+                    title="Time since last model response, tool call, or stage event"
                   >
                     <Activity size={11} />
                     {heartbeatLabel}
@@ -224,7 +223,7 @@ export function LiveMonitorView({
                     className="btn btn-sm"
                     onClick={() => onInspectRun(runtime.last_run!.run_id)}
                   >
-                    Inspect Artifacts
+                    View run
                   </button>
                 </div>
               ) : null}
@@ -279,7 +278,7 @@ export function LiveMonitorView({
                 })}
               </div>
 
-              {/* Active Role Forward-Progress Card */}
+              {/* Active stage card */}
               {activeRun && (
                 <div className="progress-hero" id="active-progress-card">
                   <div className="progress-hero-top">
@@ -339,14 +338,14 @@ export function LiveMonitorView({
                           Step {stepNum}/{maxSteps}
                         </span>
                       )}
-                      <span>Action: {formatSecs(actionSecs)}</span>
-                      <span>Stage: {formatSecs(stageSecs)}</span>
+                      <span>Action {formatSecs(actionSecs)}</span>
+                      <span>Stage {formatSecs(stageSecs)}</span>
                     </div>
                   </div>
 
                   <div className="progress-hero-action mono">
                     <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
-                    <span>{activeRun.current_action || 'Executing pipeline stage...'}</span>
+                    <span>{activeRun.current_action || 'Running stage...'}</span>
                   </div>
 
                   {maxSteps > 0 && (
@@ -358,13 +357,13 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live Build Local Verification Pills */}
+                  {/* Live build local checks */}
                   {devCommands.length > 0 &&
                     (activeRun.current_stage === 'build' ||
                       activeRun.current_stage === 'developer') && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Local checks:
+                        Local checks
                       </span>
                       {devCommands.map((cmd, idx) => (
                         <span
@@ -394,11 +393,11 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live Deterministic Test Command Pills */}
+                  {/* Live test checks */}
                   {qaCommands.length > 0 && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Test checks:
+                        Test checks
                       </span>
                       {qaCommands.map((cmd, idx) => (
                         <span
@@ -428,11 +427,11 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live Conditional Specialist Routing Pills */}
+                  {/* Live reviewer routing pills */}
                   {routing && routing.reviewers.length > 0 && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Reviewers:
+                        Reviewers
                       </span>
                       {routing.reviewers.map((r) => {
                         const completed = activeRun.stages.find((s) => s.role === r)
@@ -466,7 +465,7 @@ export function LiveMonitorView({
                 </div>
               )}
 
-              {/* Guardrails & Budget Gauges (updates live after every model turn) */}
+              {/* Resource budgets */}
               <div className="budget-grid">
                 <div
                   className="meter-box"
@@ -477,7 +476,7 @@ export function LiveMonitorView({
                   }
                 >
                   <div className="meter-head">
-                    <span>Token Budget</span>
+                    <span>Token budget</span>
                     <span className="mono">
                       {formatTokens(activeTokens)} / {formatTokens(maxTokens)}
                     </span>
@@ -500,7 +499,7 @@ export function LiveMonitorView({
 
                 <div className="meter-box">
                   <div className="meter-head">
-                    <span>Estimated Cost</span>
+                    <span>Estimated cost</span>
                     <span className="mono">
                       {formatUsd(activeCost)} / {formatUsd(maxCost)}
                     </span>
@@ -517,7 +516,7 @@ export function LiveMonitorView({
 
                 <div className="meter-box">
                   <div className="meter-head">
-                    <span>Time Budget</span>
+                    <span>Time budget</span>
                     <span className="mono">
                       {formatSecs(totalRunSecs)} /{' '}
                       {maxWallSecs > 0 ? formatSecs(maxWallSecs) : '∞'}
@@ -535,7 +534,7 @@ export function LiveMonitorView({
 
                 <div className="meter-box">
                   <div className="meter-head">
-                    <span>{maxRework > 0 ? 'Rework Cycles' : 'Stagnation'}</span>
+                    <span>{maxRework > 0 ? 'Rework cycles' : 'Stagnation'}</span>
                     <span className="mono">
                       {maxRework > 0
                         ? `${activeRework} / ${maxRework}`
@@ -573,13 +572,13 @@ export function LiveMonitorView({
                         {rw.is_dev_retry ? (
                           <>
                             <strong>
-                              Build Fresh-Context Retry #{rw.dev_retry_cycles || idx + 1}
+                              Build retry #{rw.dev_retry_cycles || idx + 1}
                             </strong>{' '}
-                            (does not count as rework): {rw.feedback}
+                            (fresh session, not counted as rework): {rw.feedback}
                           </>
                         ) : (
                           <>
-                            <strong>Rework Cycle {rw.rework_cycles}</strong> from{' '}
+                            <strong>Rework cycle {rw.rework_cycles}</strong> from{' '}
                             <span className="mono">{formatRoleName(rw.rejecting_gate)}</span>:{' '}
                             {rw.feedback}
                           </>
@@ -590,11 +589,11 @@ export function LiveMonitorView({
                 </div>
               )}
 
-              {/* Live Step & Tool Activity Feed (newest first) */}
+              {/* Activity feed (newest first) */}
               {recentActivities.length > 0 && (
                 <div>
                   <div className="drawer-section-title">
-                    Live Forward-Progress Trail ({recentActivities.length})
+                    Activity ({recentActivities.length})
                   </div>
                   <div className="activity-feed" id="live-activity-feed">
                     {recentActivities.map((item, idx) => (
@@ -653,7 +652,7 @@ export function LiveMonitorView({
             <div className="panel-header">
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Terminal size={15} />
-                <h2 className="panel-title">Live Execution Log</h2>
+                <h2 className="panel-title">Logs</h2>
                 <span className="tab-count">{runtime.recent_logs.length}</span>
               </div>
               <label className="checkbox-row" style={{ fontSize: 12 }}>
@@ -669,8 +668,7 @@ export function LiveMonitorView({
               <div className="log-terminal" ref={logRef}>
                 {runtime.recent_logs.length === 0 ? (
                   <div style={{ color: '#7b8498' }}>
-                    Waiting for factory activity. Click &ldquo;Run Next&rdquo; or launch an issue to
-                    stream live pipeline logs.
+                    No logs yet. Select Run next or start an issue to see live output.
                   </div>
                 ) : (
                   runtime.recent_logs.map((entry, idx) => (
@@ -686,11 +684,11 @@ export function LiveMonitorView({
           </div>
         </div>
 
-        {/* Right: Execution & Daemon Controls */}
+        {/* Right: Run and daemon controls */}
         <aside style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="panel">
             <div className="panel-header">
-              <h2 className="panel-title">Start Work</h2>
+              <h2 className="panel-title">Start a run</h2>
               <span className="badge badge-slate mono">{selectedProfile}</span>
             </div>
             <div className="panel-body">
@@ -716,7 +714,7 @@ export function LiveMonitorView({
                   >
                     {uniqueModels.length === 1 ? (
                       <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Model: </span>
+                        <span style={{ color: 'var(--text-muted)' }}>Model </span>
                         {uniqueModels[0]}
                       </div>
                     ) : (
@@ -758,7 +756,7 @@ export function LiveMonitorView({
               >
                 <Play size={14} />
                 <span>
-                  Run Next Eligible
+                  Run next
                   {board.queue_order[0] ? ` (#${board.queue_order[0]})` : ''}
                 </span>
               </button>
@@ -771,7 +769,7 @@ export function LiveMonitorView({
               >
                 <div className="form-field">
                   <label className="form-label" htmlFor="monitor-issue-select">
-                    Run Specific Issue
+                    Specific issue
                   </label>
                   <select
                     id="monitor-issue-select"
@@ -794,7 +792,7 @@ export function LiveMonitorView({
                       checked={forceRework}
                       onChange={(e) => setForceRework(e.target.checked)}
                     />
-                    <span>Force rework (enter at Plan)</span>
+                    <span>Force rework (start at Plan)</span>
                   </label>
                 </div>
 
@@ -807,7 +805,7 @@ export function LiveMonitorView({
                   onClick={() => onRunIssue(targetIssue, forceRework)}
                 >
                   <Play size={14} />
-                  <span>Launch Issue #{targetIssue || '—'}</span>
+                  <span>Run #{targetIssue || '—'}</span>
                 </button>
               </div>
             </div>
@@ -815,7 +813,7 @@ export function LiveMonitorView({
 
           <div className="panel">
             <div className="panel-header">
-              <h2 className="panel-title">Polling Daemon</h2>
+              <h2 className="panel-title">Polling daemon</h2>
               <span
                 className={`badge badge-${runtime.daemon.running ? 'emerald' : 'slate'}`}
               >
@@ -825,7 +823,7 @@ export function LiveMonitorView({
             <div className="panel-body">
               <div className="form-field">
                 <label className="form-label" htmlFor="daemon-interval-input">
-                  Poll Interval (seconds)
+                  Poll interval (seconds)
                 </label>
                 <input
                   id="daemon-interval-input"
@@ -847,7 +845,7 @@ export function LiveMonitorView({
                   onClick={onStopDaemon}
                 >
                   <Square size={13} />
-                  <span>Stop Polling Daemon</span>
+                  <span>Stop daemon</span>
                 </button>
               ) : (
                 <button
@@ -857,7 +855,7 @@ export function LiveMonitorView({
                   onClick={() => onStartDaemon(pollInterval)}
                 >
                   <Radio size={14} />
-                  <span>Start Polling Daemon</span>
+                  <span>Start daemon</span>
                 </button>
               )}
 

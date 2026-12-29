@@ -84,9 +84,9 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
                   : ''
           const title =
             status === 'failed'
-              ? `${stage.label}: ${resolved.lastDecision ?? 'failed'} (rework triggered)`
+              ? `${stage.label}: ${resolved.lastDecision ?? 'failed'} (triggered rework)`
               : status === 'stale'
-                ? `${stage.label}: awaiting re-verification after rework`
+                ? `${stage.label}: needs re-run after rework`
                 : stage.label
           return (
             <span key={stage.key} className={`mini-stage ${cls}`} title={title}>

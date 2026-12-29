@@ -301,7 +301,7 @@ class FactoryRuntimeManager:
             "profile": event.get("profile") or self.config.active_profile,
             "current_stage": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
             "current_phase": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
-            "current_action": event.get("message") or "Initializing pipeline...",
+            "current_action": event.get("message") or "Starting run...",
             "current_step": 0,
             "max_steps": 0,
             "active_model": "",
@@ -382,7 +382,7 @@ class FactoryRuntimeManager:
                     # Preserve workspace_prep activities from the same run_id.
                     self._active_run["current_stage"] = "init"
                     self._active_run["current_phase"] = "starting"
-                    self._active_run["current_action"] = "Starting 6-role LangGraph pipeline..."
+                    self._active_run["current_action"] = "Starting pipeline..."
                     self._active_run["action_started_at"] = ts
                     self._active_run["last_activity_at"] = ts
                 else:
@@ -419,7 +419,7 @@ class FactoryRuntimeManager:
                 self._active_run["active_model"] = model
                 self._active_run["current_phase"] = "llm_thinking"
                 self._active_run["current_action"] = (
-                    f"Waiting on {model} (final JSON turn {step}/{max_steps})..."
+                    f"Waiting on {model} (final response {step}/{max_steps})..."
                     if is_final
                     else f"Waiting on {model} (step {step}/{max_steps})..."
                 )
@@ -442,29 +442,30 @@ class FactoryRuntimeManager:
                     self._active_run["usage"] = event["total_usage"]
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
+                call_word = "call" if tc_count == 1 else "calls"
                 if tc_count > 0:
                     self._active_run["current_phase"] = "tool_dispatch"
                     self._active_run["current_action"] = (
-                        f"Model returned {tc_count} tool call(s) in {elapsed:.1f}s"
+                        f"Running {tc_count} tool {call_word} ({elapsed:.1f}s)"
                     )
                 else:
                     self._active_run["current_phase"] = "parsing_output"
                     self._active_run["current_action"] = (
-                        f"Parsing structured output ({elapsed:.1f}s)"
+                        f"Processing response ({elapsed:.1f}s)"
                     )
                 self._append_activity_unlocked(
                     {
                         "kind": "repair" if event.get("is_json_repair") else "llm",
                         "role": str(event.get("role") or ""),
                         "label": (
-                            "JSON repair response"
+                            "Format retry response"
                             if event.get("is_json_repair")
                             else f"Model step {step}/{max_steps}"
                         ),
                         "detail": (
-                            f"{tc_count} tool call(s)"
+                            f"{tc_count} tool {call_word}"
                             if tc_count > 0
-                            else "Final structured response"
+                            else "Final response"
                         ),
                         "status": "ok",
                         "elapsed_seconds": elapsed,
@@ -499,7 +500,7 @@ class FactoryRuntimeManager:
                         "role": str(event.get("role") or ""),
                         "label": f"{tool_name}({args_preview})" if args_preview else tool_name,
                         "detail": (
-                            "Loop detector intervened"
+                            "Stopped repeated tool call"
                             if event.get("blocked_loop")
                             else str(event.get("output_preview") or "")
                         ),
@@ -514,7 +515,7 @@ class FactoryRuntimeManager:
                 max_attempts = int(event.get("max_attempts") or 1)
                 self._active_run["current_phase"] = "json_repair"
                 self._active_run["current_action"] = (
-                    f"Repairing structured JSON output (retry {attempt}/{max_attempts})..."
+                    f"Fixing response format (retry {attempt}/{max_attempts})..."
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
@@ -522,7 +523,7 @@ class FactoryRuntimeManager:
                     {
                         "kind": "repair",
                         "role": str(event.get("role") or ""),
-                        "label": f"JSON parse repair {attempt}/{max_attempts}",
+                        "label": f"Response format retry {attempt}/{max_attempts}",
                         "detail": str(event.get("error") or ""),
                         "status": "warn",
                         "timestamp": ts,
@@ -537,7 +538,7 @@ class FactoryRuntimeManager:
                 if idx == 1:
                     self._active_run["dev_commands"] = []
                 self._active_run["current_phase"] = "dev_command"
-                self._active_run["current_action"] = f"Local check {idx}/{total}: {name} (`{cmd}`)"
+                self._active_run["current_action"] = f"Local check {idx}/{total}: {name} ({cmd})"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._active_run["dev_commands"].append(
@@ -580,7 +581,7 @@ class FactoryRuntimeManager:
                     {
                         "kind": "check",
                         "role": "build",
-                        "label": f"Local `{name}` ({cmd})",
+                        "label": f"Local {name} ({cmd})",
                         "detail": f"exit {exit_code}",
                         "status": "ok" if passed else "error",
                         "elapsed_seconds": duration,
@@ -597,12 +598,12 @@ class FactoryRuntimeManager:
                 self._active_run["current_phase"] = "dev_fixing"
                 if stagnant and max_streak > 0:
                     self._active_run["current_action"] = (
-                        f"Same local failure repeated ({same_streak}/{max_streak}) — "
-                        "resetting to fresh context..."
+                        f"Same check failed {same_streak}/{max_streak} times — "
+                        "retrying fresh..."
                     )
                 else:
                     self._active_run["current_action"] = (
-                        f"Local check #{attempt} failed — Build fixing in-place..."
+                        f"Local check #{attempt} failed — fixing..."
                     )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
@@ -611,9 +612,9 @@ class FactoryRuntimeManager:
                         "kind": "check",
                         "role": "build",
                         "label": (
-                            f"Local check #{attempt} stalled ({same_streak}/{max_streak})"
+                            f"Local check #{attempt} repeated ({same_streak}/{max_streak})"
                             if stagnant and max_streak > 0
-                            else f"Local check #{attempt} failed (fixing in-place)"
+                            else f"Local check #{attempt} failed — fixing"
                         ),
                         "detail": "; ".join(str(f) for f in failures[:2]),
                         "status": "error" if stagnant else "warn",
@@ -629,7 +630,7 @@ class FactoryRuntimeManager:
                 self._active_run["current_phase"] = "qa_command"
                 self._active_run["current_step"] = idx
                 self._active_run["max_steps"] = total
-                self._active_run["current_action"] = f"Test check {idx}/{total}: {name} (`{cmd}`)"
+                self._active_run["current_action"] = f"Test check {idx}/{total}: {name} ({cmd})"
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._active_run["qa_commands"].append(
@@ -672,7 +673,7 @@ class FactoryRuntimeManager:
                     {
                         "kind": "qa",
                         "role": "test",
-                        "label": f"Test `{name}` ({cmd})",
+                        "label": f"Test {name} ({cmd})",
                         "detail": f"exit {exit_code}",
                         "status": "ok" if passed else "error",
                         "elapsed_seconds": duration,
@@ -690,15 +691,17 @@ class FactoryRuntimeManager:
                     "reasons": reasons,
                 }
                 self._active_run["last_activity_at"] = ts
+                file_count = len(event.get("touched_files") or [])
+                file_word = "file" if file_count == 1 else "files"
                 self._append_activity_unlocked(
                     {
                         "kind": "routing",
                         "role": "review",
-                        "label": "Routed reviewers: " + ", ".join(reviewers),
+                        "label": "Reviewers: " + ", ".join(reviewers),
                         "detail": (
                             f"Protected paths: {', '.join(protected)}"
                             if protected
-                            else f"{len(event.get('touched_files') or [])} file(s) changed"
+                            else f"{file_count} {file_word} changed"
                         ),
                         "status": "warn" if protected else "ok",
                         "timestamp": ts,
@@ -715,7 +718,7 @@ class FactoryRuntimeManager:
                 self._active_run["active_model"] = f"{provider}/{model} ({effort})"
                 skill_part = f" via /{skill}" if skill else ""
                 self._active_run["current_action"] = (
-                    f"Running Merge gate ({provider}/{model}, effort={effort}{skill_part})..."
+                    f"Running merge gate ({provider}/{model}, effort={effort}{skill_part})..."
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
@@ -723,8 +726,8 @@ class FactoryRuntimeManager:
                     {
                         "kind": "qa",
                         "role": "merge",
-                        "label": f"Merge Gate: {provider}/{model} ({effort})",
-                        "detail": f"Skill: {skill}" if skill else "Default Merge contract",
+                        "label": f"Merge gate: {provider}/{model} ({effort})",
+                        "detail": f"Skill: {skill}" if skill else "Default merge rules",
                         "status": "running",
                         "timestamp": ts,
                     }

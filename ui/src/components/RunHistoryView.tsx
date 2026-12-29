@@ -146,13 +146,12 @@ export function RunHistoryView({
   }
 
   return (
-    <section aria-label="Run History and Artifact Inspector">
+    <section aria-label="Run history">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Run History &amp; Artifact Inspector</h1>
+          <h1 className="page-title">Run history</h1>
           <p className="page-subtitle">
-            Local SQLite audit trail with per-phase transcripts, deterministic Test logs,
-            Review findings, Accept checklists, and final diffs.
+            Inspect past runs, stage transcripts, test output, reviews, and diffs.
           </p>
         </div>
 
@@ -164,7 +163,7 @@ export function RunHistoryView({
             onClick={() => onRunScopeChange('repo')}
             title={`Show runs for ${activeRepo}`}
           >
-            This Repo
+            This repo
           </button>
           <button
             id="btn-scope-all"
@@ -173,14 +172,14 @@ export function RunHistoryView({
             onClick={() => onRunScopeChange('all')}
             title="Show runs across all repositories"
           >
-            All Repos
+            All repos
           </button>
           <span className="scope-divider" aria-hidden="true" />
           {[
-            { key: 'ALL', label: 'All Statuses' },
-            { key: 'status:ready-for-merge', label: 'Ready for Merge' },
+            { key: 'ALL', label: 'All statuses' },
+            { key: 'status:ready-for-merge', label: 'Ready to merge' },
             { key: 'status:blocked', label: 'Blocked' },
-            { key: 'status:needs-human', label: 'Needs Human' },
+            { key: 'status:needs-human', label: 'Needs human' },
           ].map((f) => (
             <button
               key={f.key}
@@ -199,7 +198,7 @@ export function RunHistoryView({
         <div className="panel">
           <div className="panel-header">
             <h2 className="panel-title">
-              Recorded Runs {runScope === 'all' ? '(All Repos)' : ''}
+              Runs {runScope === 'all' ? '(all repos)' : ''}
             </h2>
             <span className="tab-count">{filteredRuns.length}</span>
           </div>
@@ -207,8 +206,8 @@ export function RunHistoryView({
             {filteredRuns.length === 0 ? (
               <div className="col-empty" style={{ margin: 16 }}>
                 {runScope === 'repo'
-                  ? `No factory runs recorded yet for ${activeRepo}.`
-                  : 'No factory runs recorded yet.'}
+                  ? `No runs recorded yet for ${activeRepo}.`
+                  : 'No runs recorded yet.'}
               </div>
             ) : (
               filteredRuns.map((r) => {
@@ -276,18 +275,17 @@ export function RunHistoryView({
           </div>
         </div>
 
-        {/* Right: Run Artifact Inspector */}
+        {/* Right: Run Detail */}
         <div className="panel">
           {loadingDetail && (
             <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Loading run artifacts...
+              Loading run...
             </div>
           )}
 
           {!loadingDetail && !detail && (
             <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Select a recorded run from the left to inspect its transcripts, QA command evidence,
-              specialist reviews, and unified diff.
+              Select a run to view its timeline, test output, reviews, and diff.
             </div>
           )}
 
@@ -365,7 +363,7 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'timeline' ? 'active' : ''}`}
                   onClick={() => setActiveTab('timeline')}
                 >
-                  Phase Timeline &amp; Transcripts ({detail.events.length})
+                  Timeline ({detail.events.length})
                 </button>
                 <button
                   id="tab-run-qa"
@@ -385,7 +383,7 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'reviews' ? 'active' : ''}`}
                   onClick={() => setActiveTab('reviews')}
                 >
-                  Review &amp; Accept ({reviewerEvents.length + uatEvents.length})
+                  Review and accept ({reviewerEvents.length + uatEvents.length})
                 </button>
                 <button
                   id="tab-run-diff"
@@ -395,12 +393,12 @@ export function RunHistoryView({
                   className={`inspector-tab ${activeTab === 'diff' ? 'active' : ''}`}
                   onClick={() => setActiveTab('diff')}
                 >
-                  Final Diff {detail.has_diff ? '' : '(none)'}
+                  Diff {detail.has_diff ? '' : '(none)'}
                 </button>
               </div>
 
               <div className="panel-body">
-                {/* Tab 1: Role Timeline & Transcripts */}
+                {/* Tab 1: Timeline & Transcripts */}
                 {activeTab === 'timeline' && (
                   <div>
                     {detail.events.map((ev) => {
@@ -435,7 +433,7 @@ export function RunHistoryView({
                           {isOpen && (
                             <div className="event-accordion-body">
                               <div>
-                                <div className="drawer-section-title">Structured Handoff Output</div>
+                                <div className="drawer-section-title">Stage output</div>
                                 <pre className="code-block" style={{ maxHeight: 240 }}>
                                   {JSON.stringify(ev.structured_output, null, 2)}
                                 </pre>
@@ -451,7 +449,7 @@ export function RunHistoryView({
                                   </div>
                                 ) : artifact.transcript.length === 0 ? (
                                   <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                                    Deterministic stage (0 LLM calls).
+                                    Automated check (no model calls).
                                   </div>
                                 ) : (
                                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
@@ -498,11 +496,11 @@ export function RunHistoryView({
                   </div>
                 )}
 
-                {/* Tab 2: Test Verification Evidence */}
+                {/* Tab 2: Test Verification Output */}
                 {activeTab === 'qa' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     {qaEvents.length === 0 ? (
-                      <div className="col-empty">No Test verification events recorded for this run.</div>
+                      <div className="col-empty">No test runs recorded.</div>
                     ) : (
                       qaEvents.map((ev) => {
                         const out = ev.structured_output as {
@@ -535,7 +533,7 @@ export function RunHistoryView({
                               }}
                             >
                               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                                <strong>Step #{ev.iteration} — Test Gate</strong>
+                                <strong>Step #{ev.iteration} — Test</strong>
                                 <span className={`badge badge-${statusTone(ev.decision)}`}>
                                   {ev.decision}
                                 </span>
@@ -590,7 +588,7 @@ export function RunHistoryView({
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
                     {reviewerEvents.length === 0 && uatEvents.length === 0 && (
                       <div className="col-empty">
-                        Pipeline exited before Review and Accept phases.
+                        Run stopped before Review and Accept.
                       </div>
                     )}
 
@@ -675,7 +673,7 @@ export function RunHistoryView({
                           }}
                         >
                           <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 }}>
-                            <strong>Accept Phase Verification</strong>
+                            <strong>Acceptance checks</strong>
                             <span className={`badge badge-${statusTone(ev.decision)}`}>
                               {ev.decision}
                             </span>
@@ -721,20 +719,20 @@ export function RunHistoryView({
                   </div>
                 )}
 
-                {/* Tab 4: Final Unified Diff */}
+                {/* Tab 4: Diff */}
                 {activeTab === 'diff' && (
                   <div>
                     {!diffText ? (
                       <div className="col-empty">
-                        No final diff artifact recorded for this run (runs that stop before Publish
-                        do not produce a final diff).
+                        No diff recorded for this run. Runs that stop before Publish do not produce
+                        a diff.
                       </div>
                     ) : (
                       <>
                         <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
                           <button type="button" className="btn btn-sm" onClick={copyDiff}>
                             <Copy size={12} />
-                            <span>{copiedDiff ? 'Copied!' : 'Copy Diff'}</span>
+                            <span>{copiedDiff ? 'Copied' : 'Copy diff'}</span>
                           </button>
                         </div>
                         <div className="diff-viewer">

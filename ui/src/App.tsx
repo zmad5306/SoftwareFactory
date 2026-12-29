@@ -24,6 +24,7 @@ import { NotificationsModal } from './components/NotificationsModal'
 import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
 import { TopBar } from './components/TopBar'
+import { formatStatusLabel } from './format'
 import type {
   BoardPayload,
   DaemonState,
@@ -86,7 +87,7 @@ function readInitialGitHubCallback(): {
   return { openModal: false, banner: null, initialIssue, initialRepo }
 }
 
-const DEFAULT_PAGE_TITLE = 'SoftwareFactory — Autonomous Pipeline Workbench'
+const DEFAULT_PAGE_TITLE = 'SoftwareFactory'
 
 export function App() {
   const [initialCallback] = useState(readInitialGitHubCallback)
@@ -439,7 +440,7 @@ export function App() {
           if (typeof ev.target_repo === 'string') {
             setBanner({
               kind: 'info',
-              message: `Switched active repository to ${ev.target_repo}`,
+              message: `Switched repository to ${ev.target_repo}`,
             })
           }
           void loadBoardAndRuns(true)
@@ -505,7 +506,7 @@ export function App() {
           setBanner({
             kind: notif.severity === 'urgent' ? 'urgent' : 'info',
             message: `${notif.title} — ${notif.message}`,
-            actionLabel: notif.issue_number !== null ? `Inspect #${notif.issue_number}` : 'Open Alerts',
+            actionLabel: notif.issue_number !== null ? `View #${notif.issue_number}` : 'Open alerts',
             onAction: () => {
               if (notif.issue_number !== null) {
                 void handleOpenIssueFromNotification(
@@ -587,7 +588,7 @@ export function App() {
           if (summary && summary.final_status !== 'status:needs-human') {
             setBanner({
               kind: 'info',
-              message: `Finished Issue #${summary.issue_number} -> ${summary.final_status}${
+              message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
                 summary.pr_number ? ` (PR #${summary.pr_number})` : ''
               }`,
             })
@@ -650,7 +651,7 @@ export function App() {
     } catch (err) {
       setBanner({
         kind: 'error',
-        message: err instanceof Error ? err.message : `Failed to start Merge gate for #${issueNumber}`,
+        message: err instanceof Error ? err.message : `Failed to start merge gate for #${issueNumber}`,
       })
     } finally {
       setBusyAction(false)
@@ -746,7 +747,7 @@ export function App() {
       setInspectRunId(null)
       setBanner({
         kind: 'info',
-        message: `Switched active repository to ${updated.active_repo}`,
+        message: `Switched repository to ${updated.active_repo}`,
       })
       void loadBoardAndRuns(true)
     }
@@ -770,7 +771,7 @@ export function App() {
       const primaryModel = updated.roles?.build?.model ?? updated.roles?.developer?.model
       setBanner({
         kind: 'info',
-        message: `Switched active profile to ${updated.active_profile}${
+        message: `Switched profile to ${updated.active_profile}${
           primaryModel ? ` (${primaryModel})` : ''
         }`,
       })
@@ -870,7 +871,7 @@ export function App() {
             onClick={() => setView('board')}
           >
             <KanbanSquare size={15} />
-            <span>Queue &amp; Board</span>
+            <span>Board</span>
             {board && <span className="tab-count">{board.totals.open_issues}</span>}
           </button>
 
@@ -881,7 +882,7 @@ export function App() {
             onClick={() => setView('dag')}
           >
             <GitFork size={15} />
-            <span>Dependency DAG</span>
+            <span>Dependencies</span>
             {board && board.totals.waiting_on_deps + board.totals.blocked_or_human > 0 && (
               <span className="tab-count alert">
                 {board.totals.waiting_on_deps + board.totals.blocked_or_human}
@@ -896,7 +897,7 @@ export function App() {
             onClick={() => setView('monitor')}
           >
             <Activity size={15} />
-            <span>Live Monitor</span>
+            <span>Live monitor</span>
             {runtime?.active_run && <span className="conn-dot running" />}
           </button>
 
@@ -907,7 +908,7 @@ export function App() {
             onClick={() => setView('history')}
           >
             <History size={15} />
-            <span>Run History</span>
+            <span>Run history</span>
             <span className="tab-count">{runs.length}</span>
           </button>
         </div>
@@ -915,10 +916,10 @@ export function App() {
         <div className="subnav-meta">
           {overview && (
             <span className="mono">
-              Cap:{' '}
+              Limits:{' '}
               {overview.guardrails.max_rework_cycles > 0
                 ? `${overview.guardrails.max_rework_cycles} rework`
-                : `stagnation≤${overview.guardrails.max_stagnant_cycles ?? 3}`}
+                : `stagnation ≤ ${overview.guardrails.max_stagnant_cycles ?? 3}`}
               {(overview.guardrails.max_wall_time_seconds ?? 0) > 0
                 ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
                 : ''}{' '}
@@ -970,7 +971,7 @@ export function App() {
         {!board || !overview || !runtime ? (
           <div className="panel">
             <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Connecting to SoftwareFactory control plane...
+              Connecting to SoftwareFactory...
             </div>
           </div>
         ) : (

@@ -1529,7 +1529,7 @@ body {
   border-top: 1px solid var(--border-subtle);
 }
 
-/* Live Forward-Progress Activity Feed */
+/* Live Activity Feed */
 .activity-feed {
   display: flex;
   flex-direction: column;

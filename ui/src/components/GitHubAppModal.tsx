@@ -175,11 +175,10 @@ export function GitHubAppModal({
                 fontSize: 17,
               }}
             >
-              GitHub App Integration
+              GitHub App
             </h2>
             <p style={{ margin: '3px 0 0', fontSize: 12.5, color: 'var(--text-secondary)' }}>
-              Authenticate with short-lived installation tokens, dedicated bot commit identity,
-              and optional HMAC-verified webhooks.
+              Use a GitHub App for short-lived tokens, bot commits, and optional webhooks.
             </p>
           </div>
           <button
@@ -201,7 +200,7 @@ export function GitHubAppModal({
             className={`inspector-tab ${tab === 'status' ? 'active' : ''}`}
             onClick={() => setTab('status')}
           >
-            Status &amp; One-Click Setup
+            Status and setup
           </button>
           <button
             id="gh-app-tab-manual"
@@ -211,7 +210,7 @@ export function GitHubAppModal({
             className={`inspector-tab ${tab === 'manual' ? 'active' : ''}`}
             onClick={() => setTab('manual')}
           >
-            Manual App Config
+            Manual setup
           </button>
           <button
             id="gh-app-tab-webhooks"
@@ -228,7 +227,7 @@ export function GitHubAppModal({
         <div className="modal-body">
           {demoMode && (
             <div className="alert-banner info">
-              Running in Demo Sandbox mode. Launch with{' '}
+              Running in demo mode. Launch with{' '}
               <span className="mono">factory ui --config factory.yml</span> to connect a real
               GitHub App.
             </div>
@@ -260,8 +259,8 @@ export function GitHubAppModal({
                         : status?.mode === 'demo'
                           ? 'Demo GitHub App'
                           : status?.mode === 'token'
-                            ? 'Personal Token Fallback'
-                            : 'GitHub Not Configured'}
+                            ? 'Personal token'
+                            : 'GitHub not configured'}
                     </strong>
                     <span
                       className={`badge ${
@@ -285,7 +284,7 @@ export function GitHubAppModal({
                         className="btn btn-sm btn-primary"
                       >
                         <ExternalLink size={12} />
-                        <span>Install on Repos</span>
+                        <span>Install on repos</span>
                       </a>
                     )}
                     <button
@@ -319,19 +318,19 @@ export function GitHubAppModal({
 
                 <div className="auth-meta-grid">
                   <div>
-                    <div className="form-label">Active Repo</div>
+                    <div className="form-label">Active repository</div>
                     <div className="mono" style={{ fontSize: 12.5 }}>
                       {status?.target_repo || '-'}
                     </div>
                   </div>
                   <div>
-                    <div className="form-label">Git Commit Identity</div>
+                    <div className="form-label">Commit identity</div>
                     <div className="mono" style={{ fontSize: 12.5 }}>
                       {status?.bot_name || 'SoftwareFactory'}
                     </div>
                   </div>
                   <div>
-                    <div className="form-label">Owner / Scope</div>
+                    <div className="form-label">Owner</div>
                     <div className="mono" style={{ fontSize: 12.5 }}>
                       {status?.app_owner
                         ? `${status.app_owner} (private app)`
@@ -339,7 +338,7 @@ export function GitHubAppModal({
                     </div>
                   </div>
                   <div>
-                    <div className="form-label">Installation Status</div>
+                    <div className="form-label">Installation</div>
                     <div className="mono" style={{ fontSize: 12.5 }}>
                       {status?.mode === 'app'
                         ? status.installation_ok === true
@@ -347,11 +346,11 @@ export function GitHubAppModal({
                           : status.installation_ok === false
                             ? 'Not installed on repo'
                             : status.installation_id
-                              ? `#${status.installation_id} (click Verify)`
-                              : 'Auto-discover on verify'
+                              ? `#${status.installation_id} (select Verify)`
+                              : 'Checked on verify'
                         : status?.mode === 'token'
                           ? status.token_available
-                            ? 'Using GITHUB_TOKEN / gh fallback'
+                            ? 'Using GITHUB_TOKEN or gh CLI'
                             : 'No token found'
                           : '-'}
                     </div>
@@ -373,24 +372,23 @@ export function GitHubAppModal({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7 }}>
                   <CheckCircle2 size={15} style={{ color: 'var(--tone-cobalt-fg)' }} />
                   <strong style={{ fontSize: 13.5 }}>
-                    Create Your Own Private GitHub App (One-Click Manifest)
+                    Create a private GitHub App
                   </strong>
                 </div>
                 <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
-                  Each personal account or GitHub organization creates its own{' '}
-                  <strong>private</strong> GitHub App (<span className="mono">Only on this account</span>)
-                  — never a shared multi-tenant app. Pre-configures least-privilege permissions (
-                  <span className="mono">contents:write</span>,{' '}
-                  <span className="mono">issues:write</span>,{' '}
-                  <span className="mono">pull_requests:write</span>,{' '}
-                  <span className="mono">metadata:read</span>) and saves the App ID &amp; RSA key
-                  locally in <span className="mono">.factory-state/</span> (mode 0600).
+                  Creates a private GitHub App on your account or organization with only the
+                  repository permissions SoftwareFactory needs (
+                  <span className="mono">contents</span>,{' '}
+                  <span className="mono">issues</span>,{' '}
+                  <span className="mono">pull_requests</span>,{' '}
+                  <span className="mono">metadata</span>). Credentials are saved locally in{' '}
+                  <span className="mono">.factory-state/</span>.
                 </p>
 
                 <div className="auth-meta-grid">
                   <div>
                     <label className="form-label" htmlFor="manifest-app-name">
-                      App Name
+                      App name
                     </label>
                     <input
                       id="manifest-app-name"
@@ -405,7 +403,7 @@ export function GitHubAppModal({
                   </div>
                   <div>
                     <label className="form-label" htmlFor="manifest-org-name">
-                      GitHub Organization (optional)
+                      GitHub organization (optional)
                     </label>
                     <input
                       id="manifest-org-name"
@@ -422,7 +420,7 @@ export function GitHubAppModal({
 
                 <div>
                   <label className="form-label" htmlFor="manifest-webhook-url">
-                    Public Webhook URL (optional — leave blank for polling only)
+                    Public webhook URL (optional)
                   </label>
                   <input
                     id="manifest-webhook-url"
@@ -443,7 +441,7 @@ export function GitHubAppModal({
                     disabled={demoMode || busy}
                     onChange={(e) => setManifestAutoRun(e.target.checked)}
                   />
-                  <span>Auto-trigger idle runs when verified webhooks arrive</span>
+                  <span>Start a run when an eligible webhook arrives</span>
                 </label>
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -454,7 +452,7 @@ export function GitHubAppModal({
                     disabled={demoMode || busy}
                   >
                     {busy ? <Loader2 size={14} className="spin" /> : <KeyRound size={14} />}
-                    <span>Create GitHub App on GitHub</span>
+                    <span>Create on GitHub</span>
                   </button>
                 </div>
               </form>
@@ -468,9 +466,9 @@ export function GitHubAppModal({
               style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
             >
               <p style={{ margin: 0, fontSize: 12, color: 'var(--text-secondary)' }}>
-                Connect an existing GitHub App by supplying its App ID and RSA private key (
-                <span className="mono">.pem</span> file path on the server or pasted PEM contents).
-                Saved to <span className="mono">.factory-state/github_app.json</span> (0600).
+                Connect an existing GitHub App with its App ID and private key (
+                <span className="mono">.pem</span> file path or pasted key). Saved to{' '}
+                <span className="mono">.factory-state/github_app.json</span>.
               </p>
 
               <div className="auth-meta-grid">
@@ -492,7 +490,7 @@ export function GitHubAppModal({
                 </div>
                 <div>
                   <label className="form-label" htmlFor="manual-app-slug">
-                    App Slug (optional)
+                    App slug (optional)
                   </label>
                   <input
                     id="manual-app-slug"
@@ -513,21 +511,21 @@ export function GitHubAppModal({
                   className={`btn btn-sm ${keyInputMode === 'path' ? 'btn-primary' : ''}`}
                   onClick={() => setKeyInputMode('path')}
                 >
-                  Server .pem File Path
+                  Key file path
                 </button>
                 <button
                   type="button"
                   className={`btn btn-sm ${keyInputMode === 'pem' ? 'btn-primary' : ''}`}
                   onClick={() => setKeyInputMode('pem')}
                 >
-                  Paste PEM Key
+                  Paste PEM key
                 </button>
               </div>
 
               {keyInputMode === 'path' ? (
                 <div>
                   <label className="form-label" htmlFor="manual-key-path">
-                    Private Key Path (.pem)
+                    Private key path (.pem)
                   </label>
                   <input
                     id="manual-key-path"
@@ -543,7 +541,7 @@ export function GitHubAppModal({
               ) : (
                 <div>
                   <label className="form-label" htmlFor="manual-key-pem">
-                    RSA Private Key (PEM)
+                    Private key (PEM)
                   </label>
                   <textarea
                     id="manual-key-pem"
@@ -561,7 +559,7 @@ export function GitHubAppModal({
               <div className="auth-meta-grid">
                 <div>
                   <label className="form-label" htmlFor="manual-install-id">
-                    Installation ID (optional — auto-discovered per repo)
+                    Installation ID (optional)
                   </label>
                   <input
                     id="manual-install-id"
@@ -571,12 +569,12 @@ export function GitHubAppModal({
                     value={manualInstallId}
                     disabled={demoMode || busy}
                     onChange={(e) => setManualInstallId(e.target.value)}
-                    placeholder="Leave blank for multi-repo auto-discovery"
+                    placeholder="Leave blank to detect automatically"
                   />
                 </div>
                 <div>
                   <label className="form-label" htmlFor="manual-webhook-secret">
-                    Webhook Secret (optional)
+                    Webhook secret (optional)
                   </label>
                   <input
                     id="manual-webhook-secret"
@@ -600,7 +598,7 @@ export function GitHubAppModal({
                   disabled={demoMode || busy}
                   onChange={(e) => setManualAutoRun(e.target.checked)}
                 />
-                <span>Auto-trigger idle runs on verified GitHub webhooks</span>
+                <span>Start a run when an eligible webhook arrives</span>
               </label>
 
               <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
@@ -610,7 +608,7 @@ export function GitHubAppModal({
                   className="btn btn-primary"
                   disabled={demoMode || busy || !manualAppId.trim()}
                 >
-                  Save GitHub App Credentials
+                  Save credentials
                 </button>
               </div>
             </form>
@@ -623,25 +621,23 @@ export function GitHubAppModal({
             >
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <Webhook size={16} style={{ color: 'var(--tone-cobalt-fg)' }} />
-                <strong style={{ fontSize: 13.5 }}>Optional Webhook Receiver</strong>
+                <strong style={{ fontSize: 13.5 }}>Webhook receiver</strong>
                 <span
                   className={`badge ${
                     status?.webhook_configured ? 'badge-emerald' : 'badge-slate'
                   }`}
                 >
-                  {status?.webhook_configured ? 'HMAC Secret Active' : 'Secret Not Configured'}
+                  {status?.webhook_configured ? 'Secret configured' : 'No secret configured'}
                 </span>
               </div>
 
               <p style={{ margin: 0, fontSize: 12.5, color: 'var(--text-secondary)' }}>
-                Polling works out-of-the-box with zero port forwarding. If you expose this server
-                via a tunnel (Tailscale Funnel, Cloudflare Tunnel, ngrok, or reverse proxy), point
-                your GitHub App webhook at the endpoint below for instant board refreshes and
-                immediate daemon wakeups:
+                Polling works without port forwarding. If this server is reachable over HTTPS, point
+                your GitHub App webhook here for instant updates:
               </p>
 
               <div>
-                <div className="form-label">Webhook Endpoint</div>
+                <div className="form-label">Endpoint</div>
                 <div
                   className="input mono"
                   style={{ marginTop: 4, userSelect: 'all', overflowX: 'auto' }}
@@ -652,21 +648,21 @@ export function GitHubAppModal({
 
               <div className="auth-meta-grid">
                 <div>
-                  <div className="form-label">Signature Header</div>
+                  <div className="form-label">Signature header</div>
                   <div className="mono" style={{ fontSize: 12 }}>
                     X-Hub-Signature-256 (HMAC-SHA256)
                   </div>
                 </div>
                 <div>
-                  <div className="form-label">Auto-Run on Webhook</div>
+                  <div className="form-label">Auto-run</div>
                   <div className="mono" style={{ fontSize: 12 }}>
-                    {status?.webhook_auto_run ? 'Enabled' : 'Refresh & wake daemon only'}
+                    {status?.webhook_auto_run ? 'Enabled' : 'Refresh board and wake daemon only'}
                   </div>
                 </div>
               </div>
 
               <div>
-                <div className="form-label">Subscribed Events</div>
+                <div className="form-label">Subscribed events</div>
                 <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 5 }}>
                   {[
                     'issues',
