@@ -224,6 +224,54 @@ def _normalize_tool_sig(tool_name: str, arguments: dict[str, Any] | str) -> tupl
 CompletionGate = Callable[[], str | None]
 
 
+_COMPACTED_MARKER = "[compacted "
+
+
+def _compact_older_tool_messages(
+    messages: list[dict[str, Any]],
+    *,
+    keep_recent_tool_messages: int = 8,
+    min_chars_to_compact: int = 600,
+) -> tuple[int, int]:
+    """Replace bulky older tool outputs with 1-line stubs to keep prompt size inside context limits.
+
+    Returns `(compacted_count, chars_saved)`. Leaves the most recent `keep_recent_tool_messages`
+    tool outputs intact so active debugging context is preserved.
+    """
+    tool_indices = [idx for idx, msg in enumerate(messages) if msg.get("role") == "tool"]
+    if len(tool_indices) <= keep_recent_tool_messages:
+        return 0, 0
+
+    compactable = tool_indices[:-keep_recent_tool_messages]
+    compacted = 0
+    chars_saved = 0
+    for idx in compactable:
+        msg = messages[idx]
+        content = str(msg.get("content") or "")
+        if len(content) < min_chars_to_compact or _COMPACTED_MARKER in content:
+            continue
+        first_line = content.splitlines()[0][:140] if content else ""
+        tool_name = str(msg.get("name") or "tool")
+        stub = (
+            f"{first_line}\n"
+            f"... [compacted {len(content)} chars from earlier `{tool_name}` output to preserve "
+            "context window; re-read or re-run if needed]"
+        )
+        chars_saved += max(0, len(content) - len(stub))
+        messages[idx] = {**msg, "content": stub}
+        compacted += 1
+    return compacted, chars_saved
+
+
+def _resolve_context_compaction_threshold(model_config: RoleModelConfig) -> int:
+    """Return prompt-token threshold at which older tool results should be compacted."""
+    raw_ctx = (model_config.extra_body or {}).get("num_ctx")
+    if isinstance(raw_ctx, int) and raw_ctx >= 8192:
+        return int(raw_ctx * 0.65)
+    # Default conservatively for 64k local Ollama models (65,536 * 0.65 ~= 42,500).
+    return 42_000
+
+
 def run_bounded_tool_loop(
     gateway: LLMGateway,
     role: RoleName,
@@ -248,8 +296,44 @@ def run_bounded_tool_loop(
     recent_signatures: list[tuple[tuple[str, str], ...]] = []
     consecutive_empty_turns = 0
     max_empty_turn_retries = 3
+    last_prompt_tokens = 0
+    compact_token_threshold = _resolve_context_compaction_threshold(model_config)
+    compact_char_threshold = compact_token_threshold * 4
     for step in range(max_steps):
         budget.check()
+        # Compact bulky older tool results only when approaching the context ceiling so normal
+        # turns preserve full KV-cache prefix hits while long Build loops never hit num_ctx.
+        total_msg_chars = sum(len(str(m.get("content") or "")) for m in messages)
+        if (
+            toolbox is not None
+            and (
+                last_prompt_tokens >= compact_token_threshold
+                or total_msg_chars >= compact_char_threshold
+            )
+        ):
+            compacted_count, chars_saved = _compact_older_tool_messages(messages)
+            if compacted_count > 0:
+                logger.info(
+                    "[%s] compacted %d older tool result(s) before step %d/%d "
+                    "(saved %d chars; prev_prompt_tokens=%d)",
+                    role.value,
+                    compacted_count,
+                    step + 1,
+                    max_steps,
+                    chars_saved,
+                    last_prompt_tokens,
+                )
+                _emit_progress(
+                    on_event,
+                    "context_compacted",
+                    role=role.value,
+                    step=step + 1,
+                    max_steps=max_steps,
+                    compacted_messages=compacted_count,
+                    chars_saved=chars_saved,
+                    prev_prompt_tokens=last_prompt_tokens,
+                )
+                last_prompt_tokens = 0
         # On the final allowed turn, disable tools and tell the model explicitly to emit JSON.
         is_final_turn = toolbox is not None and step == max_steps - 1
         if is_final_turn and step > 0:
@@ -283,6 +367,8 @@ def run_bounded_tool_loop(
         role_usage = role_usage.add(response.usage)
         budget.record(response.usage)
         last_content = response.content
+        if response.usage.prompt_tokens > 0:
+            last_prompt_tokens = response.usage.prompt_tokens
         _emit_progress(
             on_event,
             "step_completed",

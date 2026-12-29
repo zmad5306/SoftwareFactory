@@ -107,7 +107,32 @@ class RescopeConfig(BaseModel):
     run_in_daemon: bool = True
     timeout_seconds: int = 600
     max_child_issues: int = 8
+    # Automatic Plan-phase scope tripwire: if an initial (non-rework) Plan requires modifying
+    # more than this many files, route straight to Rescope before burning Build tokens (0 = off).
+    plan_max_files: int = 8
     on_provider_error: Literal["leave_needs_rescope", "needs_human"] = "leave_needs_rescope"
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in defaults if applicable."""
+        key = provider_name.strip().lower()
+        defaults = _default_uat_providers().get(key, {})
+        configured = self.providers.get(provider_name) or self.providers.get(key) or {}
+        return {**defaults, **configured}
+
+
+class FallbackConfig(BaseModel):
+    """Optional stronger-model/CLI fallback unblock pass before escalating to `status:needs-human`."""
+
+    enabled: bool = False
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    # Trigger fallback unblock after this many consecutive failed local Build retries (0 = only on
+    # stagnation/rework escalation).
+    trigger_after_build_retries: int = 3
+    max_attempts_per_issue: int = 1
+    timeout_seconds: int = 900
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
@@ -325,6 +350,7 @@ class FactoryConfig(BaseModel):
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
+    fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     target_repo_config_override: Path | None = None

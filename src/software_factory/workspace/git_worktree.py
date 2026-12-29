@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import base64
+import contextlib
 import logging
 import os
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import time
@@ -441,6 +443,26 @@ class GitWorktreeRunner:
             conflict_info=None,
         )
 
+    def _terminate_process_group(self, proc: subprocess.Popen[str], *, grace_seconds: float = 2.0) -> None:
+        """Terminate a spawned subprocess and its entire process group so no orphan children leak."""
+        if os.name == "posix":
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGTERM)
+            if proc.poll() is None:
+                with contextlib.suppress(subprocess.TimeoutExpired):
+                    proc.wait(timeout=grace_seconds)
+            with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                os.killpg(proc.pid, signal.SIGKILL)
+        else:
+            with contextlib.suppress(OSError):
+                proc.terminate()
+            if proc.poll() is None:
+                try:
+                    proc.wait(timeout=grace_seconds)
+                except subprocess.TimeoutExpired:
+                    with contextlib.suppress(OSError):
+                        proc.kill()
+
     def run_command(
         self,
         handle: WorkspaceHandle,
@@ -451,48 +473,69 @@ class GitWorktreeRunner:
         validate_shell_command(command, handle.worktree_path)
         started = time.monotonic()
         cmd_env = build_command_env()
+        bash_path = shutil.which("bash")
+        use_posix_pg = os.name == "posix"
+        if bash_path:
+            proc: subprocess.Popen[str] = subprocess.Popen(
+                [bash_path, "-o", "pipefail", "-c", command],
+                cwd=str(handle.worktree_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=cmd_env,
+                start_new_session=use_posix_pg,
+            )
+        else:
+            proc = subprocess.Popen(
+                command,
+                shell=True,
+                cwd=str(handle.worktree_path),
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=cmd_env,
+                start_new_session=use_posix_pg,
+            )
+
         try:
-            bash_path = shutil.which("bash")
-            if bash_path:
-                proc = subprocess.run(
-                    [bash_path, "-o", "pipefail", "-c", command],
-                    cwd=str(handle.worktree_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                    env=cmd_env,
-                )
-            else:
-                proc = subprocess.run(
-                    command,
-                    shell=True,
-                    cwd=str(handle.worktree_path),
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout_seconds,
-                    check=False,
-                    env=cmd_env,
-                )
+            stdout, stderr = proc.communicate(timeout=timeout_seconds)
             elapsed = round(time.monotonic() - started, 3)
             return CommandEvidence(
                 name=name,
                 command=command,
-                exit_code=proc.returncode,
-                stdout=proc.stdout[-12000:],
-                stderr=proc.stderr[-12000:],
+                exit_code=proc.returncode if proc.returncode is not None else 1,
+                stdout=(stdout or "")[-12000:],
+                stderr=(stderr or "")[-12000:],
                 duration_seconds=elapsed,
             )
-        except subprocess.TimeoutExpired as exc:
+        except subprocess.TimeoutExpired:
+            self._terminate_process_group(proc)
+            partial_stdout = ""
+            try:
+                out, _err = proc.communicate(timeout=2)
+                partial_stdout = out or ""
+            except (subprocess.TimeoutExpired, OSError, ValueError):
+                pass
             elapsed = round(time.monotonic() - started, 3)
             return CommandEvidence(
                 name=name,
                 command=command,
                 exit_code=124,
-                stdout=(exc.stdout or "")[-4000:] if isinstance(exc.stdout, str) else "",
+                stdout=partial_stdout[-4000:],
                 stderr=f"Command timed out after {timeout_seconds}s",
                 duration_seconds=elapsed,
             )
+        finally:
+            # Ensure no orphaned background child (e.g., a hanging `cargo test` binary holding
+            # `target/.cargo-lock`) outlives the command even if the shell itself exited.
+            if use_posix_pg:
+                with contextlib.suppress(ProcessLookupError, PermissionError, OSError):
+                    os.killpg(proc.pid, signal.SIGKILL)
+            if proc.poll() is None:
+                with contextlib.suppress(OSError):
+                    proc.kill()
+                with contextlib.suppress(OSError, subprocess.TimeoutExpired):
+                    proc.wait(timeout=2)
 
     def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
         # Compute the net diff of the current working tree against merge-base(origin/<base>, HEAD)

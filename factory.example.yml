@@ -164,6 +164,7 @@ rescope:
   run_in_daemon: true          # Also pick up waiting `status:needs-rescope` issues in daemon mode
   timeout_seconds: 600
   max_child_issues: 8          # Hard cap on child issues created from a single split
+  plan_max_files: 8            # Auto-route to rescope if initial Plan exceeds N files (0 = off)
   on_provider_error: "leave_needs_rescope"  # leave_needs_rescope | needs_human
   providers:
     antigravity:
@@ -174,6 +175,26 @@ rescope:
       extra_args: []
     # command:
     #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
+
+# Optional stronger-model/CLI fallback unblock pass before escalating a stalled Build to a human.
+# When local Build stalls or exceeds `trigger_after_build_retries`, hands the preserved worktree
+# WIP to a frontier CLI (e.g., Antigravity `agy`) for one targeted unblock pass, then verifies
+# deterministically before continuing into Test -> Review -> Accept -> Publish -> Merge.
+fallback:
+  enabled: false               # Set true to auto-unblock stalled builds before status:needs-human
+  provider: "antigravity"      # antigravity | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  trigger_after_build_retries: 3
+  max_attempts_per_issue: 1
+  timeout_seconds: 900
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
 
 # Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
 # and optional external mobile/chat push channels). Can also be configured in the Web UI.

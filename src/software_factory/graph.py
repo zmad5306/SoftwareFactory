@@ -33,6 +33,7 @@ from software_factory.models import (
 from software_factory.rescope.base import RescopeProvider, RescopeProviderRegistry
 from software_factory.rescope.executor import execute_rescope
 from software_factory.roles.runner import (
+    _run_deterministic_checks,
     format_verification_failures,
     run_architect,
     run_developer,
@@ -51,6 +52,7 @@ from software_factory.safety import (
 )
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
 from software_factory.uat.executor import execute_external_uat
+from software_factory.unblock import FallbackUnblockError, run_fallback_unblock
 from software_factory.workspace.base import (
     WIP_CHECKPOINT_COMMIT_PREFIX,
     WorkspaceHandle,
@@ -97,6 +99,10 @@ class FactoryGraphState(TypedDict, total=False):
     uat_output: dict[str, Any] | None
     external_uat_reason: str
     rescope_reason: str
+    plan_scope_issues: list[str]
+    fallback_attempts: int
+    trigger_fallback_unblock: bool
+    fallback_reason: str
     blocked_reason: str
     missing_prerequisites: list[str]
     escalation_reason: str
@@ -508,6 +514,26 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if output.decision == "blocked":
                 updates["blocked_reason"] = output.blocked_reason or "Blocked in Plan phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
+            elif (
+                not state.get("is_rework", False)
+                and ctx.config.rescope.plan_max_files > 0
+                and len(output.files_to_modify) > ctx.config.rescope.plan_max_files
+            ):
+                planned_preview = ", ".join(output.files_to_modify[:15])
+                if len(output.files_to_modify) > 15:
+                    planned_preview += f", ... (+{len(output.files_to_modify) - 15} more)"
+                scope_msg = (
+                    f"Plan requires modifying/creating {len(output.files_to_modify)} files "
+                    f"(exceeds rescope.plan_max_files={ctx.config.rescope.plan_max_files}): "
+                    f"{planned_preview}"
+                )
+                logger.warning(
+                    "Plan scope tripwire triggered for issue #%d: %s",
+                    ctx.issue.number,
+                    scope_msg,
+                )
+                updates["plan_scope_issues"] = [scope_msg]
+                updates["rescope_reason"] = scope_msg
             return updates
         except BudgetExceededError as exc:
             return {
@@ -977,6 +1003,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "last_failure_fingerprint": fail_fp,
             "seen_failure_keys": (seen_keys + [state_key])[-20:],
             "current_stage": "rework_router",
+            "trigger_fallback_unblock": False,
         }
         _emit_event(
             ctx,
@@ -1000,19 +1027,190 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             updates["escalation_reason"] = str(exc)
             return updates
 
+        stall_escalation = ""
         if max_stagnant > 0 and next_stagnant >= max_stagnant:
-            updates["escalation_reason"] = (
+            stall_escalation = (
                 f"Pipeline stalled: {next_stagnant} consecutive cycle(s) without forward "
                 f"progress at `{gate}` (rework cycles: {next_cycles}, build retries: {next_dev_retries}).\n\n"
                 f"Last feedback:\n{feedback}"
             )
         elif not is_dev_retry and max_cycles > 0 and next_cycles > max_cycles:
-            updates["escalation_reason"] = (
+            stall_escalation = (
                 f"Exceeded maximum rework cycles ({max_cycles}) after rejection from "
                 f"`{gate}`.\n\n"
                 f"Last feedback:\n{feedback}"
             )
+
+        fallback_cfg = ctx.config.fallback
+        fallback_attempts = state.get("fallback_attempts", 0)
+        can_fallback = (
+            fallback_cfg.enabled
+            and fallback_attempts < fallback_cfg.max_attempts_per_issue
+        )
+        build_retry_threshold_hit = (
+            is_dev_retry
+            and fallback_cfg.trigger_after_build_retries > 0
+            and next_dev_retries >= fallback_cfg.trigger_after_build_retries
+        )
+        if can_fallback and (build_retry_threshold_hit or bool(stall_escalation)):
+            updates["trigger_fallback_unblock"] = True
+            updates["fallback_reason"] = stall_escalation or (
+                f"Local Build failed {next_dev_retries} consecutive retry attempt(s) at `{gate}`."
+            )
+            return updates
+
+        if stall_escalation:
+            updates["escalation_reason"] = stall_escalation
         return updates
+
+    def node_fallback_unblock(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0) + 1
+        attempts = state.get("fallback_attempts", 0) + 1
+        fallback_cfg = ctx.config.fallback
+        stall_reason = (
+            state.get("fallback_reason")
+            or f"Local Build stalled at `{state.get('last_rejecting_gate', 'build')}`."
+        )
+        logger.info(
+            "=== Phase %d: Fallback Unblock (issue #%d, attempt %d/%d, provider=%s/%s) ===",
+            step,
+            ctx.issue.number,
+            attempts,
+            fallback_cfg.max_attempts_per_issue,
+            fallback_cfg.provider,
+            fallback_cfg.model,
+        )
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="fallback_unblock",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=state.get("rework_cycles", 0),
+            detail=(
+                f"Local Build stalled; running fallback unblock pass ({attempts}/"
+                f"{fallback_cfg.max_attempts_per_issue}) via "
+                f"`{fallback_cfg.provider}/{fallback_cfg.model}`..."
+            ),
+        )
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        arch_out = (
+            ArchitectOutput.model_validate(state["architect_output"])
+            if state.get("architect_output")
+            else None
+        )
+        try:
+            result = run_fallback_unblock(
+                config=fallback_cfg,
+                issue=ctx.issue,
+                po_output=po_out,
+                architect_output=arch_out,
+                target_config=ctx.target_config,
+                worktree_path=ctx.handle.worktree_path,
+                stall_reason=stall_reason,
+                rework_feedback=state.get("rework_feedback", ""),
+                repo_instructions=ctx.repo_instructions,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
+            )
+        except FallbackUnblockError as exc:
+            logger.error("Fallback unblock failed for issue #%d: %s", ctx.issue.number, exc)
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "fallback_attempts": attempts,
+                "trigger_fallback_unblock": False,
+                "escalation_reason": (
+                    f"{stall_reason}\n\n"
+                    f"Fallback unblock ({fallback_cfg.provider}/{fallback_cfg.model}) failed: {exc}"
+                ),
+            }
+
+        ctx.budget.record(result.usage)
+
+        timeout = min(
+            ctx.config.guardrails.command_timeout_seconds,
+            ctx.target_config.timeouts.command_seconds,
+        )
+        try:
+            evidence, failures, _unresolved, passed = _run_deterministic_checks(
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                target_config=ctx.target_config,
+                timeout=timeout,
+                role=RoleName.BUILD,
+                event_prefix="dev_command",
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
+            )
+        except EnvironmentToolchainError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "fallback_attempts": attempts,
+                "trigger_fallback_unblock": False,
+                "escalation_reason": str(exc),
+            }
+
+        changed_files = ctx.workspace.get_changed_files(ctx.handle)
+        dev_out = DeveloperOutput(
+            summary=f"[Fallback Unblock via {result.provider}/{result.model}] {result.summary}",
+            files_changed=changed_files,
+            conflicts_resolved=True,
+            local_checks_passed=passed,
+            command_evidence=evidence,
+            failures=failures,
+            notes=f"Unblock duration: {result.duration_seconds}s",
+        )
+        _record_role_step(
+            ctx,
+            run_id=state["run_id"],
+            role=RoleName.BUILD,
+            model=f"{result.provider}/{result.model} ({result.effort})",
+            iteration=step,
+            decision="completed" if passed else "fail",
+            usage=result.usage,
+            transcript=[],
+            structured_output=dev_out.model_dump(),
+            rework_cycles=state.get("rework_cycles", 0),
+            summary=dev_out.summary,
+        )
+
+        if passed:
+            logger.info(
+                "=== Fallback Unblock PASSED for issue #%d (%d files changed, %.1fs) ===",
+                ctx.issue.number,
+                len(changed_files),
+                result.duration_seconds,
+            )
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "fallback_attempts": attempts,
+                "trigger_fallback_unblock": False,
+                "stagnant_cycles": 0,
+                "dev_retry_cycles": 0,
+                "developer_output": dev_out.model_dump(),
+            }
+
+        failure_summary = format_verification_failures(
+            header="Fallback Unblock Verification Failed",
+            summary=(
+                f"Fallback unblock ({result.provider}/{result.model}) finished, but deterministic "
+                "verification checks still failed."
+            ),
+            failures=failures,
+            evidence=evidence,
+        )
+        return {
+            "step_counter": step,
+            "current_stage": "fallback_unblock",
+            "fallback_attempts": attempts,
+            "trigger_fallback_unblock": False,
+            "developer_output": dev_out.model_dump(),
+            "escalation_reason": f"{stall_reason}\n\n{failure_summary}",
+        }
 
     def node_publish(state: FactoryGraphState) -> FactoryGraphState:
         rework_cycles = state.get("rework_cycles", 0)
@@ -1292,7 +1490,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def node_rescope(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         po_raw = state.get("po_output") or {}
-        scope_issues = list(po_raw.get("scope_issues") or [])
+        scope_issues = list(po_raw.get("scope_issues") or []) + list(
+            state.get("plan_scope_issues") or []
+        )
         suggested_splits = list(po_raw.get("suggested_splits") or [])
         base_reason = (
             state.get("rescope_reason")
@@ -1401,6 +1601,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_node("review", node_review)
     graph.add_node("accept", node_accept)
     graph.add_node("rework_router", node_rework_router)
+    graph.add_node("fallback_unblock", node_fallback_unblock)
     graph.add_node("publish", node_publish)
     graph.add_node("merge", node_merge)
     graph.add_node("rescope", node_rescope)
@@ -1426,6 +1627,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             return "mark_needs_human"
         if (state.get("architect_output") or {}).get("decision") == "blocked":
             return "mark_blocked"
+        if state.get("plan_scope_issues"):
+            return "rescope"
         return "build"
 
     def route_after_build(state: FactoryGraphState) -> str:
@@ -1460,7 +1663,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_rework(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
+        if state.get("trigger_fallback_unblock"):
+            return "fallback_unblock"
         return "build"
+
+    def route_after_fallback_unblock(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        return "test"
 
     def route_after_publish(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
@@ -1474,7 +1684,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "spec", route_after_spec, ["plan", "rescope", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "plan", route_after_plan, ["build", "mark_blocked", "mark_needs_human"]
+        "plan", route_after_plan, ["build", "rescope", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
         "build", route_after_build, ["test", "rework_router", "mark_needs_human"]
@@ -1493,7 +1703,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "accept", route_after_accept, ["publish", "rework_router", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "rework_router", route_after_rework, ["build", "mark_needs_human"]
+        "rework_router",
+        route_after_rework,
+        ["build", "fallback_unblock", "mark_needs_human"],
+    )
+    graph.add_conditional_edges(
+        "fallback_unblock",
+        route_after_fallback_unblock,
+        ["test", "mark_needs_human"],
     )
     graph.add_conditional_edges(
         "publish", route_after_publish, ["merge", "mark_needs_human", END]
