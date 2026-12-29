@@ -18,6 +18,8 @@ class ServerSettingsBottomSheet : BottomSheetDialogFragment() {
         fun onServerSelected(server: SavedServer)
         fun onPreferencesChanged()
         fun onClearCacheRequested()
+        fun onRequestNotificationPermission()
+        fun onCheckAlertsNowRequested()
     }
 
     private var _binding: BottomSheetServerSettingsBinding? = null
@@ -54,10 +56,12 @@ class ServerSettingsBottomSheet : BottomSheetDialogFragment() {
             }
         }
 
+        binding.switchHumanAlerts.isChecked = store.notificationsEnabled
         binding.switchKeepAwake.isChecked = store.keepScreenAwake
         binding.switchPullToRefresh.isChecked = store.pullToRefreshEnabled
         binding.txtAppVersion.text =
             "SoftwareFactory Android v${BuildConfig.VERSION_NAME} (${BuildConfig.VERSION_CODE})"
+        refreshNotificationStatusUi()
 
         binding.chipPresetEmulator.setOnClickListener {
             binding.edtServerUrl.setText("http://10.0.2.2:8420")
@@ -96,6 +100,24 @@ class ServerSettingsBottomSheet : BottomSheetDialogFragment() {
             dismiss()
         }
 
+        binding.switchHumanAlerts.setOnCheckedChangeListener { _, isChecked ->
+            store.notificationsEnabled = isChecked
+            (activity as? Listener)?.onPreferencesChanged()
+            if (isChecked && !HumanAlertNotifier.hasNotificationPermission(requireContext())) {
+                (activity as? Listener)?.onRequestNotificationPermission()
+            }
+            refreshNotificationStatusUi()
+        }
+
+        binding.btnGrantNotifPermission.setOnClickListener {
+            (activity as? Listener)?.onRequestNotificationPermission()
+        }
+
+        binding.btnCheckAlertsNow.setOnClickListener {
+            (activity as? Listener)?.onCheckAlertsNowRequested()
+            dismiss()
+        }
+
         binding.switchKeepAwake.setOnCheckedChangeListener { _, isChecked ->
             store.keepScreenAwake = isChecked
             (activity as? Listener)?.onPreferencesChanged()
@@ -112,6 +134,26 @@ class ServerSettingsBottomSheet : BottomSheetDialogFragment() {
         }
 
         renderSavedServers()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (_binding != null) {
+            refreshNotificationStatusUi()
+        }
+    }
+
+    private fun refreshNotificationStatusUi() {
+        val enabled = store.notificationsEnabled
+        val granted = HumanAlertNotifier.hasNotificationPermission(requireContext())
+        binding.txtNotificationStatus.text = when {
+            !enabled -> getString(R.string.notif_status_disabled)
+            !granted -> getString(R.string.notif_status_permission_needed)
+            else -> getString(R.string.notif_status_active)
+        }
+        binding.btnGrantNotifPermission.visibility =
+            if (enabled && !granted) View.VISIBLE else View.GONE
+        binding.btnCheckAlertsNow.isEnabled = enabled && granted && !store.activeServerUrl.isNullOrBlank()
     }
 
     private fun runConnectionTest() {

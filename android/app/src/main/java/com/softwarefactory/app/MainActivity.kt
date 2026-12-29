@@ -1,5 +1,6 @@
 package com.softwarefactory.app
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.Intent
 import android.content.res.ColorStateList
@@ -7,6 +8,7 @@ import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Message
 import android.view.View
@@ -19,6 +21,7 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.browser.customtabs.CustomTabsIntent
 import androidx.core.view.ViewCompat
@@ -26,8 +29,15 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.updatePadding
 import com.softwarefactory.app.databinding.ActivityMainBinding
+import org.json.JSONObject
 
 class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
+
+    private data class PendingIssueDeepLink(
+        val issueNumber: Int,
+        val targetRepo: String?,
+        val notificationId: Long?,
+    )
 
     private lateinit var binding: ActivityMainBinding
     private lateinit var store: ServerStore
@@ -36,6 +46,15 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
     private var swipeAllowedByPage: Boolean = true
     private var bridgeReadyForCurrentPage: Boolean = false
     private var hasMainFrameError: Boolean = false
+    private var pendingDeepLink: PendingIssueDeepLink? = null
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission(),
+    ) { granted ->
+        if (granted) {
+            syncNotificationPolling()
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -45,6 +64,7 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
         setContentView(binding.root)
 
         store = ServerStore(this)
+        HumanAlertNotifier.ensureChannel(this)
         setupInsets()
         setupWebView()
         setupControls()
@@ -56,11 +76,70 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
                 Configuration.UI_MODE_NIGHT_YES
         applySystemBarAppearance(initialDark)
 
-        val savedUrl = store.activeServerUrl
+        val intentServerUrl = extractDeepLinkFromIntent(intent)
+        val savedUrl = intentServerUrl ?: store.activeServerUrl
         if (savedUrl.isNullOrBlank()) {
             showWelcomeState()
         } else {
             loadServer(savedUrl)
+            syncNotificationPolling()
+            requestNotificationPermissionIfNeeded()
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        val targetServer = extractDeepLinkFromIntent(intent)
+        if (!targetServer.isNullOrBlank() &&
+            !targetServer.equals(currentServerUrl, ignoreCase = true)
+        ) {
+            loadServer(targetServer)
+        } else if (bridgeReadyForCurrentPage) {
+            dispatchPendingDeepLink()
+        }
+    }
+
+    private fun extractDeepLinkFromIntent(intent: Intent?): String? {
+        if (intent == null) return null
+        val notifId = intent.getLongExtra(HumanAlertNotifier.EXTRA_NOTIFICATION_ID, -1L)
+        val issueNum = intent.getIntExtra(HumanAlertNotifier.EXTRA_ISSUE_NUMBER, -1)
+        val repo = intent.getStringExtra(HumanAlertNotifier.EXTRA_TARGET_REPO)
+        val serverUrl = intent.getStringExtra(HumanAlertNotifier.EXTRA_SERVER_URL)
+        if (issueNum > 0 || notifId > 0L) {
+            pendingDeepLink = PendingIssueDeepLink(
+                issueNumber = issueNum,
+                targetRepo = repo?.takeIf { it.isNotBlank() },
+                notificationId = notifId.takeIf { it > 0L },
+            )
+        }
+        return serverUrl?.takeIf { it.isNotBlank() }
+    }
+
+    private fun dispatchPendingDeepLink() {
+        val target = pendingDeepLink ?: return
+        pendingDeepLink = null
+        val repoJson = target.targetRepo?.let { JSONObject.quote(it) } ?: "null"
+        val notifArg = target.notificationId?.toString() ?: "null"
+        val js =
+            "(function(){ if (window.__sfOpenIssue) { window.__sfOpenIssue(${target.issueNumber}, $repoJson, $notifArg); } })();"
+        binding.webView.evaluateJavascript(js, null)
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (!store.notificationsEnabled) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            !HumanAlertNotifier.hasNotificationPermission(this)
+        ) {
+            notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+        }
+    }
+
+    private fun syncNotificationPolling() {
+        if (store.notificationsEnabled && !store.activeServerUrl.isNullOrBlank()) {
+            NotificationPollWorker.schedule(this)
+        } else {
+            NotificationPollWorker.cancel(this)
         }
     }
 
@@ -92,6 +171,41 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
             onBridgeReadyCallback = {
                 bridgeReadyForCurrentPage = true
                 binding.fabServerSettings.visibility = View.GONE
+                dispatchPendingDeepLink()
+            },
+            onNotifyHumanNeededCallback = { id, title, message, issueNumber, targetRepo, kind ->
+                val serverUrl = currentServerUrl ?: store.activeServerUrl
+                if (store.notificationsEnabled && !serverUrl.isNullOrBlank()) {
+                    val lastSeen = store.getLastNotifiedId(serverUrl)
+                    if (id > lastSeen || kind == "test") {
+                        val alert = HumanAlertNotification(
+                            id = id,
+                            kind = kind,
+                            severity = "urgent",
+                            targetRepo = targetRepo,
+                            issueNumber = issueNumber,
+                            title = title,
+                            message = message,
+                            acknowledged = false,
+                            createdAt = "",
+                        )
+                        if (HumanAlertNotifier.postAlert(this, alert, serverUrl) && id > lastSeen) {
+                            store.setLastNotifiedId(serverUrl, id)
+                        }
+                    }
+                }
+            },
+            onRequestNotificationPermissionCallback = {
+                requestNotificationPermissionIfNeeded()
+            },
+            getNotificationStatusProvider = {
+                val enabled = store.notificationsEnabled
+                val granted = HumanAlertNotifier.hasNotificationPermission(this)
+                JSONObject()
+                    .put("enabled", enabled)
+                    .put("permissionGranted", granted)
+                    .put("backgroundPolling", enabled && !store.activeServerUrl.isNullOrBlank())
+                    .toString()
             },
         )
 
@@ -432,15 +546,28 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
 
     override fun onServerSelected(server: SavedServer) {
         loadServer(server.url)
+        syncNotificationPolling()
+        requestNotificationPermissionIfNeeded()
     }
 
     override fun onPreferencesChanged() {
         applyUserPreferences()
+        syncNotificationPolling()
     }
 
     override fun onClearCacheRequested() {
         binding.webView.clearCache(true)
         currentServerUrl?.let { loadServer(it) }
+    }
+
+    override fun onRequestNotificationPermission() {
+        requestNotificationPermissionIfNeeded()
+    }
+
+    override fun onCheckAlertsNowRequested() {
+        if (store.notificationsEnabled && !store.activeServerUrl.isNullOrBlank()) {
+            NotificationPollWorker.triggerImmediateCheck(this)
+        }
     }
 
     override fun onResume() {
@@ -451,6 +578,11 @@ class MainActivity : AppCompatActivity(), ServerSettingsBottomSheet.Listener {
     override fun onPause() {
         binding.webView.onPause()
         super.onPause()
+    }
+
+    override fun onStop() {
+        super.onStop()
+        syncNotificationPolling()
     }
 
     override fun onDestroy() {

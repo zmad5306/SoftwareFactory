@@ -175,6 +175,36 @@ rescope:
     # command:
     #   command: ["claude", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
 
+# Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
+# and optional external mobile/chat push channels). Can also be configured in the Web UI.
+notifications:
+  enabled: true
+  # Optional dashboard URL for clickable deep-links in mobile push messages (e.g. Tailscale/LAN):
+  # dashboard_url: "http://192.168.1.50:8420"
+  events:
+    needs_human: true            # Notify whenever an issue escalates to `status:needs-human`
+    run_error: true              # Notify on unexpected pipeline/daemon worker errors
+    blocked: false               # Optional: also notify when an issue is marked `status:blocked`
+  # Zero-setup instant mobile push (iOS & Android) via ntfy (https://ntfy.sh or self-hosted):
+  ntfy:
+    enabled: false
+    server_url: "https://ntfy.sh"
+    topic: ""                    # e.g. "my-secret-software-factory-alerts"
+    token_env: "NTFY_TOKEN"      # optional auth token for private/self-hosted topics
+    priority: "high"             # min | low | default | high | urgent
+  # Optional Pushover mobile push (iOS & Android):
+  pushover:
+    enabled: false
+    user_key_env: "PUSHOVER_USER_KEY"
+    api_token_env: "PUSHOVER_API_TOKEN"
+    priority: 1                  # -2..2 (1 = high priority)
+  # Optional outgoing webhooks (Slack, Discord, or generic JSON):
+  webhooks: []
+  #  - name: "discord"
+  #    enabled: true
+  #    format: "discord"         # generic | slack | discord
+  #    url_env: "DISCORD_WEBHOOK_URL"
+
 # Optional override for target repo build/lint/test commands if the target repo
 # does not contain a `.factory.yml` file.
 # target_repo_config_override: "./target-repo.factory.yml"

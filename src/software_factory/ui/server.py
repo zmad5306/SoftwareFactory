@@ -88,6 +88,14 @@ class ConfigureGitHubAppRequest(BaseModel):
     webhook_auto_run: bool | None = None
 
 
+class AckAllNotificationsRequest(BaseModel):
+    scope: str = "all"
+
+
+class TestNotificationRequest(BaseModel):
+    issue_number: int | None = None
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -443,6 +451,59 @@ def create_app(
         if diff is None:
             raise HTTPException(status_code=404, detail=f"No diff artifact found for '{run_id}'")
         return PlainTextResponse(content=diff, media_type="text/plain; charset=utf-8")
+
+    # ------------------------------------------------------------------
+    # Human-Needed Notifications & Push Channel Settings
+    # ------------------------------------------------------------------
+
+    @app.get("/api/notifications")
+    def api_list_notifications(
+        limit: int = Query(default=50, ge=1, le=200),
+        unread_only: bool = Query(default=False),
+        since_id: int | None = Query(default=None, ge=0),
+        scope: str = Query(default="all"),
+    ) -> dict[str, Any]:
+        return runtime.list_notifications(
+            limit=limit,
+            unread_only=unread_only,
+            since_id=since_id,
+            scope=scope,
+        )
+
+    @app.post("/api/notifications/{notification_id}/ack")
+    def api_ack_notification(notification_id: int) -> dict[str, Any]:
+        try:
+            return runtime.acknowledge_notification(notification_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/notifications/ack-all")
+    def api_ack_all_notifications(
+        body: AckAllNotificationsRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or AckAllNotificationsRequest()
+        return runtime.acknowledge_all_notifications(scope=req.scope)
+
+    @app.get("/api/notifications/settings")
+    def api_get_notification_settings() -> dict[str, Any]:
+        return runtime.get_notification_settings()
+
+    @app.post("/api/notifications/settings")
+    async def api_update_notification_settings(request: Request) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        try:
+            return runtime.update_notification_settings(raw)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    @app.post("/api/notifications/test")
+    def api_send_test_notification(
+        body: TestNotificationRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or TestNotificationRequest()
+        return runtime.send_test_notification(issue_number=req.issue_number)
 
     # ------------------------------------------------------------------
     # Real-Time Server-Sent Events (SSE) Stream

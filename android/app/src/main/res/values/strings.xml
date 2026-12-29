@@ -29,4 +29,13 @@
     <string name="status_connected_demo">Connected · %1$s (Demo Sandbox)</string>
     <string name="error_invalid_url">Enter a valid http:// or https:// server URL.</string>
     <string name="content_desc_remove_server">Remove saved server</string>
+    <string name="notif_channel_name">Human Needed Alerts</string>
+    <string name="notif_channel_description">Urgent alerts when SoftwareFactory escalates an issue to status:needs-human or needs your intervention.</string>
+    <string name="notif_action_mark_read">Mark Read</string>
+    <string name="pref_human_alerts">Human-needed mobile alerts</string>
+    <string name="notif_status_active">Active · Live stream + background checks</string>
+    <string name="notif_status_permission_needed">Notification permission required — tap to grant</string>
+    <string name="notif_status_disabled">Alerts paused on this device</string>
+    <string name="action_check_alerts_now">Check for alerts now</string>
+    <string name="action_grant_notif_permission">Grant Permission</string>
 </resources>

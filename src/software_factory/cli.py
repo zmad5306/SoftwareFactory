@@ -984,5 +984,53 @@ def cmd_cleanup(
     )
 
 
+@app.command("notify-test")
+def cmd_notify_test(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    issue: Annotated[
+        int | None, typer.Option("--issue", "-i", help="Optional issue number to include in alert")
+    ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Send a test human-needed alert to verify mobile push (ntfy/Pushover) and webhook channels."""
+    from software_factory.notifications import NotificationService
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_optional_config(config)
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    service = NotificationService(audit=audit, config_provider=lambda: cfg.notifications)
+    record = service.send_test_notification(target_repo=cfg.target_repo, issue_number=issue)
+    results = record.get("delivery_results") or []
+
+    console.print(
+        f"[green]Recorded test notification #{record['id']}[/green] — {record['title']}"
+    )
+    if not results:
+        console.print(
+            "[yellow]No external push channels are enabled in config. "
+            "Configure `notifications.ntfy`, `notifications.pushover`, or `notifications.webhooks` "
+            "(or configure them in `factory ui` -> Alerts).[/yellow]"
+        )
+        return
+
+    table = Table(title="External Push Delivery Results")
+    table.add_column("Channel", style="cyan")
+    table.add_column("Status")
+    table.add_column("Details")
+    had_failure = False
+    for res in results:
+        ok = bool(res.get("ok"))
+        if not ok:
+            had_failure = True
+        status_text = f"[green]OK ({res.get('status_code', 200)})[/green]" if ok else "[red]FAILED[/red]"
+        detail = str(res.get("error") or res.get("target") or "")
+        table.add_row(str(res.get("channel") or "unknown"), status_text, detail)
+    console.print(table)
+    if had_failure:
+        raise typer.Exit(code=1)
+
+
 if __name__ == "__main__":
     app()

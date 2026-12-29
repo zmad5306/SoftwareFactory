@@ -18,7 +18,7 @@ from typing import Any
 import httpx
 
 from software_factory.audit import AuditStore
-from software_factory.config import FactoryConfig
+from software_factory.config import FactoryConfig, NotificationsConfig
 from software_factory.github_auth import (
     GitHubAppCredentialsStore,
     GitHubAuthProvider,
@@ -32,6 +32,11 @@ from software_factory.github_auth import (
 )
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
 from software_factory.models import RoleName, RunSummary
+from software_factory.notifications import (
+    NotificationService,
+    merge_notifications_update,
+    sanitize_notifications_config,
+)
 from software_factory.orchestrator import FactoryOrchestrator
 from software_factory.ui.board import build_board_payload, build_issue_detail_payload
 from software_factory.ui.repos import (
@@ -131,10 +136,23 @@ class FactoryRuntimeManager:
             saved_profile = saved.get("active_profile")
             if isinstance(saved_profile, str) and saved_profile in self.config.profiles:
                 self.config.active_profile = saved_profile
+            saved_notifications = saved.get("notifications")
+            if isinstance(saved_notifications, dict):
+                try:
+                    self.config.notifications = NotificationsConfig.model_validate(
+                        saved_notifications
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning("Ignoring invalid persisted notifications settings: %s", exc)
 
         self.audit = audit or AuditStore(
             db_path=config.audit_db_path,
             artifacts_dir=config.audit_artifacts_dir,
+        )
+        self.notifications = NotificationService(
+            audit=self.audit,
+            config_provider=lambda: self.config.notifications,
+            on_notification=self._on_notification_created,
         )
         self._injected_auth = auth is not None
         self._auth_provider: GitHubAuthProvider | None = auth
@@ -786,8 +804,133 @@ class FactoryRuntimeManager:
 
         outbound = {**event, "active_run": active_snapshot} if active_snapshot is not None else event
         self.broadcast(outbound)
+        if ev_type == "run_finished" and isinstance(event.get("summary"), dict):
+            try:
+                summary_obj = RunSummary.model_validate(event["summary"])
+                if not summary_obj.target_repo:
+                    summary_obj = summary_obj.model_copy(
+                        update={"target_repo": self.config.target_repo}
+                    )
+                self.notifications.notify_from_summary(summary_obj)
+            except Exception:  # noqa: BLE001
+                logger.debug("Failed to process run_finished notification", exc_info=True)
         if ev_type in {"run_started", "run_finished"}:
             self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+
+    # ------------------------------------------------------------------
+    # Human-Needed Notifications
+    # ------------------------------------------------------------------
+
+    def _on_notification_created(self, notification: dict[str, Any]) -> None:
+        unread = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notification",
+                "notification": notification,
+                "unread_count": unread,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def list_notifications(
+        self,
+        *,
+        limit: int = 50,
+        unread_only: bool = False,
+        since_id: int | None = None,
+        scope: str = "all",
+    ) -> dict[str, Any]:
+        repo_filter = self.config.target_repo if scope == "repo" else None
+        items = self.audit.list_notifications(
+            limit=limit,
+            unread_only=unread_only,
+            since_id=since_id,
+            target_repo=repo_filter,
+        )
+        unread_count = self.audit.count_unread_notifications(target_repo=repo_filter)
+        latest_id = self.audit.latest_notification_id(target_repo=repo_filter)
+        return {
+            "notifications": items,
+            "unread_count": unread_count,
+            "latest_id": latest_id,
+            "scope": scope,
+            "target_repo": self.config.target_repo,
+        }
+
+    def acknowledge_notification(self, notification_id: int) -> dict[str, Any]:
+        updated = self.audit.acknowledge_notification(notification_id)
+        if updated is None:
+            raise KeyError(f"Notification {notification_id} not found")
+        unread_count = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notifications_updated",
+                "unread_count": unread_count,
+                "acknowledged_id": notification_id,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "notification": updated,
+            "unread_count": unread_count,
+        }
+
+    def acknowledge_all_notifications(self, *, scope: str = "all") -> dict[str, Any]:
+        repo_filter = self.config.target_repo if scope == "repo" else None
+        cleared = self.audit.acknowledge_all_notifications(target_repo=repo_filter)
+        unread_count = self.audit.count_unread_notifications()
+        self.broadcast(
+            {
+                "type": "notifications_updated",
+                "unread_count": unread_count,
+                "acknowledged_all": True,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "acknowledged_count": cleared,
+            "unread_count": unread_count,
+        }
+
+    def get_notification_settings(self) -> dict[str, Any]:
+        with self._lock:
+            return sanitize_notifications_config(self.config.notifications)
+
+    def update_notification_settings(self, payload: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            self.config.notifications = merge_notifications_update(
+                self.config.notifications,
+                payload,
+            )
+            self._save_ui_settings_unlocked()
+            sanitized = sanitize_notifications_config(self.config.notifications)
+        self.broadcast(
+            {
+                "type": "notification_settings_updated",
+                "notifications": sanitized,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return sanitized
+
+    def send_test_notification(self, *, issue_number: int | None = None) -> dict[str, Any]:
+        issue_title = ""
+        if issue_number is not None:
+            try:
+                issue = self.github.get_issue(issue_number)
+                issue_title = issue.title
+            except Exception:  # noqa: BLE001
+                issue_title = f"Issue #{issue_number}"
+        record = self.notifications.send_test_notification(
+            target_repo=self.config.target_repo,
+            issue_number=issue_number,
+            issue_title=issue_title,
+        )
+        return {
+            "notification": record,
+            "delivery_results": list(record.get("delivery_results") or []),
+            "unread_count": self.audit.count_unread_notifications(),
+        }
 
     # ------------------------------------------------------------------
     # Queries
@@ -856,6 +999,7 @@ class FactoryRuntimeManager:
                 },
                 "roles": roles_summary,
                 "github_auth": self.get_github_auth_status(verify=False),
+                "notifications": sanitize_notifications_config(self.config.notifications),
                 "runtime": self.get_runtime_state(),
             }
 
@@ -868,6 +1012,7 @@ class FactoryRuntimeManager:
                 "last_error": self._last_error,
                 "daemon": dict(self._daemon_state),
                 "recent_logs": list(self._logs)[-120:],
+                "unread_notifications": self.audit.count_unread_notifications(),
             }
 
     def get_board(self, force_refresh: bool = False) -> dict[str, Any]:
@@ -926,6 +1071,7 @@ class FactoryRuntimeManager:
                 "active_default_branch": self.config.default_branch,
                 "active_profile": self.config.active_profile,
                 "custom_repos": list(self._custom_repos),
+                "notifications": self.config.notifications.model_dump(mode="json"),
             }
         )
 
@@ -1272,6 +1418,7 @@ class FactoryRuntimeManager:
                 audit=self.audit,
                 on_event=_event_wrapper,
                 auth=self.github_auth,
+                notifications=self.notifications,
             )
 
         if issue_number is not None:
@@ -1323,6 +1470,7 @@ class FactoryRuntimeManager:
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Factory run failed: %s", exc)
                 with self._lock:
+                    prev_active = dict(self._active_run) if self._active_run else {}
                     self._last_error = str(exc)
                     self._active_run = None
                 self.broadcast(
@@ -1331,6 +1479,17 @@ class FactoryRuntimeManager:
                         "error": str(exc),
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=(
+                        prev_active.get("issue_number")
+                        if isinstance(prev_active.get("issue_number"), int)
+                        else issue_number
+                    ),
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=str(prev_active.get("run_id") or ""),
                 )
             finally:
                 with self._lock:
@@ -1427,6 +1586,7 @@ class FactoryRuntimeManager:
                             audit=self.audit,
                             on_event=_event_wrapper,
                             auth=self.github_auth,
+                            notifications=self.notifications,
                         )
                     orchestrator.run_uat(
                         issue_number,
@@ -1439,6 +1599,7 @@ class FactoryRuntimeManager:
             except Exception as exc:  # noqa: BLE001
                 logger.exception("External UAT run failed: %s", exc)
                 with self._lock:
+                    prev_active = dict(self._active_run) if self._active_run else {}
                     self._last_error = str(exc)
                     self._active_run = None
                 self.broadcast(
@@ -1447,6 +1608,13 @@ class FactoryRuntimeManager:
                         "error": str(exc),
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=issue_number,
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=str(prev_active.get("run_id") or ""),
                 )
             finally:
                 with self._lock:
@@ -1549,6 +1717,7 @@ class FactoryRuntimeManager:
                     except Exception as exc:  # noqa: BLE001
                         logger.exception("Daemon poll error: %s", exc)
                         with self._lock:
+                            prev_active = dict(self._active_run) if self._active_run else {}
                             self._last_error = str(exc)
                             self._active_run = None
                         self.broadcast(
@@ -1557,6 +1726,17 @@ class FactoryRuntimeManager:
                                 "error": str(exc),
                                 "timestamp": datetime.now(UTC).isoformat(),
                             }
+                        )
+                        self.notifications.notify_run_error(
+                            str(exc),
+                            target_repo=self.config.target_repo,
+                            issue_number=(
+                                prev_active.get("issue_number")
+                                if isinstance(prev_active.get("issue_number"), int)
+                                else None
+                            ),
+                            issue_title=str(prev_active.get("issue_title") or ""),
+                            run_id=str(prev_active.get("run_id") or ""),
                         )
                     finally:
                         with self._lock:

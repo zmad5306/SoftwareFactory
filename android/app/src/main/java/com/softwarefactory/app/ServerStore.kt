@@ -26,6 +26,30 @@ class ServerStore(context: Context) {
             prefs.edit().putBoolean(KEY_PULL_TO_REFRESH, value).apply()
         }
 
+    var notificationsEnabled: Boolean
+        get() = prefs.getBoolean(KEY_NOTIFICATIONS_ENABLED, true)
+        set(value) {
+            prefs.edit().putBoolean(KEY_NOTIFICATIONS_ENABLED, value).apply()
+        }
+
+    fun getLastNotifiedId(serverUrl: String): Long {
+        val key = lastNotifiedKey(serverUrl)
+        return prefs.getLong(key, 0L)
+    }
+
+    fun setLastNotifiedId(serverUrl: String, id: Long) {
+        val key = lastNotifiedKey(serverUrl)
+        val current = prefs.getLong(key, 0L)
+        if (id > current) {
+            prefs.edit().putLong(key, id).apply()
+        }
+    }
+
+    private fun lastNotifiedKey(serverUrl: String): String {
+        val normalized = UrlHelper.normalizeServerUrl(serverUrl) ?: serverUrl.trim().lowercase()
+        return "${KEY_LAST_NOTIFIED_PREFIX}${normalized.lowercase()}"
+    }
+
     fun getSavedServers(): List<SavedServer> {
         return SavedServer.decodeList(prefs.getString(KEY_SAVED_SERVERS, null))
     }
@@ -77,6 +101,8 @@ class ServerStore(context: Context) {
         private const val KEY_SAVED_SERVERS = "saved_servers_json"
         private const val KEY_KEEP_AWAKE = "keep_screen_awake"
         private const val KEY_PULL_TO_REFRESH = "pull_to_refresh"
+        private const val KEY_NOTIFICATIONS_ENABLED = "notifications_enabled"
+        private const val KEY_LAST_NOTIFIED_PREFIX = "last_notified_id_"
         private const val MAX_SAVED_SERVERS = 10
     }
 }

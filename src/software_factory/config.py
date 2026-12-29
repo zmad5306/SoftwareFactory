@@ -239,6 +239,61 @@ def _default_profiles() -> dict[str, ModelProfile]:
     }
 
 
+class NotificationEventsConfig(BaseModel):
+    """Controls which lifecycle events trigger human-attention notifications."""
+
+    needs_human: bool = True
+    blocked: bool = False
+    run_error: bool = True
+
+
+class NtfyNotificationConfig(BaseModel):
+    """Mobile/desktop push notifications via ntfy (https://ntfy.sh or self-hosted)."""
+
+    enabled: bool = False
+    server_url: str = "https://ntfy.sh"
+    topic: str = ""
+    token: str | None = None
+    token_env: str = "NTFY_TOKEN"
+    priority: Literal["min", "low", "default", "high", "urgent"] = "high"
+    tags: list[str] = Field(default_factory=lambda: ["rotating_light", "robot"])
+
+
+class PushoverNotificationConfig(BaseModel):
+    """Mobile push notifications via Pushover (iOS & Android)."""
+
+    enabled: bool = False
+    user_key: str | None = None
+    user_key_env: str = "PUSHOVER_USER_KEY"
+    api_token: str | None = None
+    api_token_env: str = "PUSHOVER_API_TOKEN"
+    priority: int = Field(default=1, ge=-2, le=2)
+    sound: str | None = None
+
+
+class WebhookNotificationConfig(BaseModel):
+    """Outgoing webhook notification target (generic JSON, Slack, or Discord)."""
+
+    name: str = "webhook"
+    enabled: bool = True
+    url: str | None = None
+    url_env: str | None = None
+    format: Literal["generic", "slack", "discord"] = "generic"
+    headers: dict[str, str] = Field(default_factory=dict)
+
+
+class NotificationsConfig(BaseModel):
+    """Human-in-the-loop notification settings for in-app, mobile Android, and external push channels."""
+
+    enabled: bool = True
+    dashboard_url: str | None = None
+    events: NotificationEventsConfig = Field(default_factory=NotificationEventsConfig)
+    ntfy: NtfyNotificationConfig = Field(default_factory=NtfyNotificationConfig)
+    pushover: PushoverNotificationConfig = Field(default_factory=PushoverNotificationConfig)
+    webhooks: list[WebhookNotificationConfig] = Field(default_factory=list)
+    timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
+
+
 class GitHubConfig(BaseModel):
     """GitHub authentication & integration settings (GitHub App preferred, token fallback)."""
 
@@ -271,6 +326,7 @@ class FactoryConfig(BaseModel):
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
+    notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
 

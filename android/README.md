@@ -10,6 +10,7 @@ Native Kotlin Android client (`com.softwarefactory.app`) wrapping the SoftwareFa
 - **Gesture-Safe Pull-to-Refresh:** Pull down to refresh the dashboard; automatically yields to touch-panning/pinch-zooming on the Dependency DAG and scrolling inside drawers.
 - **External Link Handling:** GitHub issue and PR links open cleanly in Chrome Custom Tabs instead of replacing the dashboard.
 - **Keep Screen Awake:** Optional toggle in Server & App Settings for watching live pipeline runs hands-free.
+- **Human-Needed Mobile Notifications:** High-priority Android notifications whenever SoftwareFactory escalates an issue to `status:needs-human` (instant via live SSE bridge + automatic WorkManager background polling), with tap-to-open deep linking straight to the issue and a lock-screen **Mark Read** action.
 
 ## Quick Connect
 

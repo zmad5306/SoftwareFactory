@@ -158,6 +158,7 @@ class UISettingsStore:
                 "active_default_branch": None,
                 "active_profile": None,
                 "custom_repos": [],
+                "notifications": None,
             }
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
@@ -170,6 +171,7 @@ class UISettingsStore:
                 "active_default_branch": None,
                 "active_profile": None,
                 "custom_repos": [],
+                "notifications": None,
             }
         return {
             "repos_dir": data.get("repos_dir"),
@@ -177,6 +179,9 @@ class UISettingsStore:
             "active_default_branch": data.get("active_default_branch"),
             "active_profile": data.get("active_profile"),
             "custom_repos": list(data.get("custom_repos") or []),
+            "notifications": data.get("notifications")
+            if isinstance(data.get("notifications"), dict)
+            else None,
         }
 
     def save(self, settings: dict[str, Any]) -> None:

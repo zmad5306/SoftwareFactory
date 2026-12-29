@@ -1,15 +1,36 @@
+export interface AndroidNotificationStatus {
+  enabled: boolean
+  permissionGranted: boolean
+  backgroundPolling: boolean
+}
+
 export interface SoftwareFactoryAndroidBridge {
   onThemeChanged?: (theme: 'light' | 'dark') => void
   openServerSettings?: () => void
   setSwipeRefreshEnabled?: (enabled: boolean) => void
   getAppVersion?: () => string
   onBridgeReady?: () => void
+  notifyHumanNeeded?: (
+    id: number,
+    title: string,
+    message: string,
+    issueNumber: number,
+    targetRepo: string,
+    kind: string,
+  ) => void
+  requestNotificationPermission?: () => void
+  getNotificationStatus?: () => string
 }
 
 declare global {
   interface Window {
     SoftwareFactoryAndroid?: SoftwareFactoryAndroidBridge
     __sfHandleBack?: () => boolean
+    __sfOpenIssue?: (
+      issueNumber: number,
+      targetRepo?: string | null,
+      notificationId?: number | null,
+    ) => void
   }
 }
 
@@ -54,5 +75,50 @@ export function notifyAndroidBridgeReady(): void {
     getAndroidBridge()?.onBridgeReady?.()
   } catch {
     // Ignore bridge errors outside Android WebView.
+  }
+}
+
+export function notifyAndroidHumanNeeded(params: {
+  id: number
+  title: string
+  message: string
+  issueNumber: number | null
+  targetRepo: string
+  kind: string
+}): void {
+  try {
+    getAndroidBridge()?.notifyHumanNeeded?.(
+      params.id,
+      params.title,
+      params.message,
+      params.issueNumber ?? -1,
+      params.targetRepo || '',
+      params.kind || 'needs_human',
+    )
+  } catch {
+    // Ignore bridge errors outside Android WebView.
+  }
+}
+
+export function requestAndroidNotificationPermission(): void {
+  try {
+    getAndroidBridge()?.requestNotificationPermission?.()
+  } catch {
+    // Ignore bridge errors outside Android WebView.
+  }
+}
+
+export function getAndroidNotificationStatus(): AndroidNotificationStatus | null {
+  try {
+    const raw = getAndroidBridge()?.getNotificationStatus?.()
+    if (!raw) return null
+    const parsed = JSON.parse(raw) as Partial<AndroidNotificationStatus>
+    return {
+      enabled: Boolean(parsed.enabled),
+      permissionGranted: Boolean(parsed.permissionGranted),
+      backgroundPolling: Boolean(parsed.backgroundPolling),
+    }
+  } catch {
+    return null
   }
 }

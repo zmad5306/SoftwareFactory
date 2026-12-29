@@ -35,6 +35,7 @@ from software_factory.models import (
     StatusLabel,
     TokenUsage,
 )
+from software_factory.notifications import NotificationService
 from software_factory.rescope.base import RescopeProvider, RescopeProviderRegistry
 from software_factory.rescope.executor import execute_rescope
 from software_factory.safety import CostBudgetTracker
@@ -74,6 +75,7 @@ class FactoryOrchestrator:
         rescope_registry: RescopeProviderRegistry | None = None,
         rescope_provider: RescopeProvider | None = None,
         auth: GitHubAuthProvider | None = None,
+        notifications: NotificationService | None = None,
     ) -> None:
         self.config = config
         self.auth: GitHubAuthProvider | None = auth
@@ -112,6 +114,11 @@ class FactoryOrchestrator:
         self.uat_provider = uat_provider
         self.rescope_registry = rescope_registry
         self.rescope_provider = rescope_provider
+        self.notifications = notifications or NotificationService(
+            audit=self.audit,
+            config_provider=lambda: self.config.notifications,
+            on_notification=lambda notif: self._emit("notification", notification=notif),
+        )
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         if self.on_event is None:
@@ -235,7 +242,9 @@ class FactoryOrchestrator:
                 uat_effort=uat_effort,
                 uat_skill=uat_skill,
             )
-            return execute_issue_pipeline(ctx, run_id=run_id)
+            summary = execute_issue_pipeline(ctx, run_id=run_id)
+            self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
+            return summary
         finally:
             if not self.keep_worktree:
                 try:
@@ -451,6 +460,7 @@ class FactoryOrchestrator:
             )
             self.audit.finish_run(summary)
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
+            self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
         finally:
             if not self.keep_worktree:
@@ -578,6 +588,7 @@ class FactoryOrchestrator:
             )
             self.audit.finish_run(summary)
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
+            self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
         finally:
             if not self.keep_worktree:

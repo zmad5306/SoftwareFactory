@@ -65,6 +65,29 @@ class AuditStore:
                     created_at TEXT NOT NULL,
                     FOREIGN KEY (run_id) REFERENCES runs(run_id)
                 );
+
+                CREATE TABLE IF NOT EXISTS notifications (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    kind TEXT NOT NULL,
+                    severity TEXT NOT NULL DEFAULT 'urgent',
+                    target_repo TEXT NOT NULL DEFAULT '',
+                    issue_number INTEGER,
+                    issue_title TEXT NOT NULL DEFAULT '',
+                    run_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    message TEXT NOT NULL,
+                    issue_url TEXT NOT NULL DEFAULT '',
+                    pr_url TEXT NOT NULL DEFAULT '',
+                    acknowledged INTEGER NOT NULL DEFAULT 0,
+                    acknowledged_at TEXT NOT NULL DEFAULT '',
+                    delivery_results_json TEXT NOT NULL DEFAULT '[]',
+                    created_at TEXT NOT NULL
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_notifications_created
+                    ON notifications(id DESC);
+                CREATE INDEX IF NOT EXISTS idx_notifications_ack
+                    ON notifications(acknowledged, id DESC);
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -313,3 +336,207 @@ class AuditStore:
         if not diff_path.is_file():
             return None
         return diff_path.read_text(encoding="utf-8", errors="replace")
+
+    # ------------------------------------------------------------------
+    # Human-Needed Notifications
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_notification(row: sqlite3.Row) -> dict[str, Any]:
+        raw_delivery = row["delivery_results_json"] or "[]"
+        try:
+            delivery = json.loads(raw_delivery)
+            if not isinstance(delivery, list):
+                delivery = []
+        except json.JSONDecodeError:
+            delivery = []
+        return {
+            "id": int(row["id"]),
+            "kind": str(row["kind"]),
+            "severity": str(row["severity"]),
+            "target_repo": str(row["target_repo"]),
+            "issue_number": int(row["issue_number"]) if row["issue_number"] is not None else None,
+            "issue_title": str(row["issue_title"]),
+            "run_id": str(row["run_id"]),
+            "title": str(row["title"]),
+            "message": str(row["message"]),
+            "issue_url": str(row["issue_url"]),
+            "pr_url": str(row["pr_url"]),
+            "acknowledged": bool(row["acknowledged"]),
+            "acknowledged_at": str(row["acknowledged_at"]) or None,
+            "delivery_results": delivery,
+            "created_at": str(row["created_at"]),
+        }
+
+    def record_notification(
+        self,
+        *,
+        kind: str,
+        title: str,
+        message: str,
+        severity: str = "urgent",
+        target_repo: str = "",
+        issue_number: int | None = None,
+        issue_title: str = "",
+        run_id: str = "",
+        issue_url: str = "",
+        pr_url: str = "",
+        created_at: str | None = None,
+        acknowledged: bool = False,
+    ) -> dict[str, Any]:
+        ts = created_at or datetime.now(UTC).isoformat()
+        ack_at = ts if acknowledged else ""
+        with self._connect() as conn:
+            cur = conn.execute(
+                """
+                INSERT INTO notifications (
+                    kind, severity, target_repo, issue_number, issue_title, run_id,
+                    title, message, issue_url, pr_url, acknowledged, acknowledged_at,
+                    delivery_results_json, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '[]', ?)
+                """,
+                (
+                    kind,
+                    severity,
+                    target_repo,
+                    issue_number,
+                    issue_title,
+                    run_id,
+                    title,
+                    message,
+                    issue_url,
+                    pr_url,
+                    1 if acknowledged else 0,
+                    ack_at,
+                    ts,
+                ),
+            )
+            notif_id = int(cur.lastrowid or 0)
+            row = conn.execute(
+                "SELECT * FROM notifications WHERE id = ?",
+                (notif_id,),
+            ).fetchone()
+        assert row is not None
+        return self._row_to_notification(row)
+
+    def get_notification(self, notification_id: int) -> dict[str, Any] | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM notifications WHERE id = ?",
+                (notification_id,),
+            ).fetchone()
+        return self._row_to_notification(row) if row is not None else None
+
+    def has_notification_for_run(self, run_id: str, kind: str | None = None) -> bool:
+        if not run_id:
+            return False
+        with self._connect() as conn:
+            if kind:
+                row = conn.execute(
+                    "SELECT 1 FROM notifications WHERE run_id = ? AND kind = ? LIMIT 1",
+                    (run_id, kind),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT 1 FROM notifications WHERE run_id = ? LIMIT 1",
+                    (run_id,),
+                ).fetchone()
+        return row is not None
+
+    def list_notifications(
+        self,
+        *,
+        limit: int = 50,
+        unread_only: bool = False,
+        since_id: int | None = None,
+        target_repo: str | None = None,
+    ) -> list[dict[str, Any]]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        if unread_only:
+            clauses.append("acknowledged = 0")
+        if since_id is not None and since_id > 0:
+            clauses.append("id > ?")
+            params.append(since_id)
+        if target_repo:
+            clauses.append("lower(target_repo) = lower(?)")
+            params.append(target_repo)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 200)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM notifications {where_sql} ORDER BY id DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_notification(row) for row in rows]
+
+    def count_unread_notifications(self, target_repo: str | None = None) -> int:
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM notifications "
+                    "WHERE acknowledged = 0 AND lower(target_repo) = lower(?)",
+                    (target_repo,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM notifications WHERE acknowledged = 0"
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def latest_notification_id(self, target_repo: str | None = None) -> int:
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM notifications "
+                    "WHERE lower(target_repo) = lower(?)",
+                    (target_repo,),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT COALESCE(MAX(id), 0) AS max_id FROM notifications"
+                ).fetchone()
+        return int(row["max_id"]) if row is not None else 0
+
+    def acknowledge_notification(self, notification_id: int) -> dict[str, Any] | None:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE notifications SET acknowledged = 1, acknowledged_at = ? "
+                "WHERE id = ? AND acknowledged = 0",
+                (now, notification_id),
+            )
+            row = conn.execute(
+                "SELECT * FROM notifications WHERE id = ?",
+                (notification_id,),
+            ).fetchone()
+        return self._row_to_notification(row) if row is not None else None
+
+    def acknowledge_all_notifications(self, target_repo: str | None = None) -> int:
+        now = datetime.now(UTC).isoformat()
+        with self._connect() as conn:
+            if target_repo:
+                cur = conn.execute(
+                    "UPDATE notifications SET acknowledged = 1, acknowledged_at = ? "
+                    "WHERE acknowledged = 0 AND lower(target_repo) = lower(?)",
+                    (now, target_repo),
+                )
+            else:
+                cur = conn.execute(
+                    "UPDATE notifications SET acknowledged = 1, acknowledged_at = ? "
+                    "WHERE acknowledged = 0",
+                    (now,),
+                )
+        return int(cur.rowcount or 0)
+
+    def update_notification_delivery(
+        self,
+        notification_id: int,
+        delivery_results: list[dict[str, Any]],
+    ) -> None:
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE notifications SET delivery_results_json = ? WHERE id = ?",
+                (json.dumps(delivery_results), notification_id),
+            )
+
