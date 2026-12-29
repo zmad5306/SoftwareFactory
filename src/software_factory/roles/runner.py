@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 from typing import Any
 
 from software_factory.config import FactoryConfig, TargetRepoConfig
@@ -432,9 +433,39 @@ def run_developer(
         )
         return False, failure_msg
 
+    manifest_only_nudges = 0
+    _manifest_only_basenames = {
+        "Cargo.toml",
+        "Cargo.lock",
+        "package.json",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "pyproject.toml",
+        "uv.lock",
+        "poetry.lock",
+        "go.mod",
+        "go.sum",
+    }
+
     def _completion_gate() -> str | None:
         nonlocal verify_attempts, last_failure_fingerprint, same_failure_streak
+        nonlocal manifest_only_nudges
         budget.check()
+        # Guard against initial Build runs that only edited dependency manifests/lockfiles
+        # (e.g., adding crates to Cargo.toml) without writing any implementation or tests.
+        if not handle.is_rework and manifest_only_nudges < 1:
+            changed = workspace.get_changed_files(handle)
+            if changed and all(Path(p).name in _manifest_only_basenames for p in changed):
+                manifest_only_nudges += 1
+                return (
+                    "[Implementation Incomplete] You only modified dependency manifest/lock "
+                    f"files ({', '.join(changed)}) without writing any source code or tests yet. "
+                    "Implement the required functionality and tests before finishing. Tip: you "
+                    "can use `list_files`, `search_code`, and `read_file` on local read-only "
+                    "dependency caches (e.g., `~/.cargo/registry/src` after `cargo fetch`) to "
+                    "inspect third-party crate APIs directly."
+                )
         # If no edits/commands ran since the previous check, don't spin re-running identical failures.
         if last_verified_mutation is not None and last_verified_mutation == toolbox.mutation_count:
             return None

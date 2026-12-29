@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+import pytest
 from conftest import ScriptedGateway, json_response
 
 from software_factory.config import GuardrailsConfig, ModelProfile, RoleModelConfig
@@ -19,7 +20,7 @@ from software_factory.llm import (
 )
 from software_factory.models import ProductOwnerOutput, RoleName
 from software_factory.safety import CostBudgetTracker
-from software_factory.tools import READ_ONLY_TOOLS, WorkspaceToolbox
+from software_factory.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
 from software_factory.workspace.base import WorkspaceHandle
 from software_factory.workspace.git_worktree import GitWorktreeRunner
 
@@ -187,3 +188,146 @@ def test_loop_detector_and_final_turn_notice(tmp_path: Path) -> None:
     )
     assert any("[LOOP DETECTOR WARNING]" in str(m.get("content", "")) for m in transcript)
     assert any("[Final Turn Notice]" in str(m.get("content", "")) for m in transcript)
+
+
+def test_run_bounded_tool_loop_recovers_from_empty_truncated_turn(tmp_path: Path) -> None:
+    (tmp_path / "hello.txt").write_text("hi\n", encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=1, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=READ_ONLY_TOOLS)
+    events: list[dict[str, Any]] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx == 0:
+            # Simulate a thinking model hitting max_tokens inside reasoning and returning empty.
+            return LLMResponse(
+                content="",
+                tool_calls=[],
+                reasoning_content="long chain of thought...",
+                finish_reason="length",
+            )
+        if idx == 1:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="read_file",
+                        arguments={"path": "hello.txt"},
+                    )
+                ]
+            )
+        return json_response(
+            {
+                "decision": "proceed",
+                "summary": "Recovered after truncated turn",
+                "acceptance_criteria": ["AC 1"],
+                "out_of_scope": [],
+                "blocked_reason": "",
+                "missing_prerequisites": [],
+            }
+        )
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    output, transcript, _usage = run_structured_role_loop(
+        gateway=gateway,
+        role=RoleName.PRODUCT_OWNER,
+        model_config=RoleModelConfig(max_tool_steps=6),
+        system_prompt="Return JSON.",
+        user_prompt="Validate.",
+        budget=budget,
+        schema_cls=ProductOwnerOutput,
+        toolbox=toolbox,
+        on_event=events.append,
+    )
+    assert output.decision == "proceed"
+    assert output.summary == "Recovered after truncated turn"
+    assert len(gateway.calls) == 3
+    assert any(e.get("type") == "empty_turn_retry" for e in events)
+    assert any("[Empty / Truncated Turn Recovery]" in str(m.get("content", "")) for m in transcript)
+
+
+def test_json_repair_lowers_reasoning_effort_and_clear_empty_error() -> None:
+    seen_efforts: list[str | None] = []
+
+    class EffortRecordingGateway:
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            seen_efforts.append(model_config.reasoning_effort)
+            if len(seen_efforts) == 1:
+                return LLMResponse(content="not json")
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Fixed on low effort",
+                    "acceptance_criteria": ["AC"],
+                    "out_of_scope": [],
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                }
+            )
+
+    budget = CostBudgetTracker(GuardrailsConfig())
+    output, _transcript, _usage = run_structured_role_loop(
+        gateway=EffortRecordingGateway(),
+        role=RoleName.PRODUCT_OWNER,
+        model_config=RoleModelConfig(max_tool_steps=2, reasoning_effort="high"),
+        system_prompt="Return JSON.",
+        user_prompt="Validate.",
+        budget=budget,
+        schema_cls=ProductOwnerOutput,
+        max_parse_retries=1,
+    )
+    assert output.summary == "Fixed on low effort"
+    assert seen_efforts == ["high", "low"]
+
+    with pytest.raises(ValueError, match="empty response"):
+        parse_structured_output("<think>only thought</think>", ProductOwnerOutput)
+
+
+def test_toolbox_can_read_cargo_dep_cache_but_cannot_write_it(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    worktree = tmp_path / "wt"
+    worktree.mkdir()
+    cargo_home = tmp_path / "cargo"
+    crate_src = cargo_home / "registry" / "src" / "index.crates.io-test" / "ml-kem-0.3.3" / "src"
+    crate_src.mkdir(parents=True)
+    lib_rs = crate_src / "lib.rs"
+    lib_rs.write_text("pub trait Encapsulate { fn encapsulate(&self); }\n", encoding="utf-8")
+    monkeypatch.setenv("CARGO_HOME", str(cargo_home))
+
+    runner = GitWorktreeRunner(clone_url=str(worktree), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=46, worktree_path=worktree, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=WRITE_EXEC_TOOLS)
+
+    listed = toolbox.execute("list_files", {"directory": "$CARGO_HOME/registry/src"})
+    assert str(lib_rs.resolve()) in listed
+
+    searched = toolbox.execute(
+        "search_code",
+        {"pattern": "Encapsulate", "path": "$CARGO_HOME/registry/src"},
+    )
+    assert "pub trait Encapsulate" in searched
+
+    read_out = toolbox.execute("read_file", {"path": str(lib_rs)})
+    assert "pub trait Encapsulate" in read_out
+
+    write_out = toolbox.execute("write_file", {"path": str(lib_rs), "content": "hacked"})
+    assert write_out.startswith("SAFETY_ERROR:")
+
+    edit_out = toolbox.execute(
+        "edit_file",
+        {"path": str(lib_rs), "old_text": "Encapsulate", "new_text": "Hacked"},
+    )
+    assert edit_out.startswith("SAFETY_ERROR:")
