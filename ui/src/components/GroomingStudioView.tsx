@@ -31,6 +31,7 @@ import { api } from '../api'
 import type {
   ADRPolicyMode,
   DraftStory,
+  GroomingActivity,
   GroomingContextPayload,
   GroomingLesson,
   GroomingMode,
@@ -46,14 +47,15 @@ interface GroomingStudioViewProps {
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
   liveSessionUpdate?: GroomingSession | null
+  liveGroomEvent?: (GroomingActivity & { session_id?: string }) | null
 }
 
 const STAGES: { id: number; key: string; label: string; skill: string }[] = [
-  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'factory-groom' },
-  { id: 2, key: 'grounding', label: '2. Repo Grounding', skill: 'factory-repo-scout' },
-  { id: 3, key: 'clarifying', label: '3. Clarify & ADR', skill: 'factory-arch-refiner' },
-  { id: 4, key: 'slicing', label: '4. Slice & Draft', skill: 'factory-story-slicer' },
-  { id: 5, key: 'dor_audit', label: '5. 10-Point DoR', skill: 'factory-dor-auditor' },
+  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'vibefab-groom' },
+  { id: 2, key: 'grounding', label: '2. Repo Grounding', skill: 'vibefab-repo-scout' },
+  { id: 3, key: 'clarifying', label: '3. Clarify & ADR', skill: 'vibefab-arch-refiner' },
+  { id: 4, key: 'slicing', label: '4. Slice & Draft', skill: 'vibefab-story-slicer' },
+  { id: 5, key: 'dor_audit', label: '5. 10-Point DoR', skill: 'vibefab-dor-auditor' },
   { id: 6, key: 'publish', label: '6. GitHub Publish', skill: 'deterministic-publisher' },
 ]
 
@@ -147,6 +149,7 @@ export function GroomingStudioView({
   onNavigateBoard,
   onRunIssue,
   liveSessionUpdate,
+  liveGroomEvent,
 }: GroomingStudioViewProps) {
   const [context, setContext] = useState<GroomingContextPayload | null>(null)
   const [sessions, setSessions] = useState<GroomingSession[]>([])
@@ -154,6 +157,8 @@ export function GroomingStudioView({
   const [activeStep, setActiveStep] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(true)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
+  const [liveActivities, setLiveActivities] = useState<GroomingActivity[]>([])
+  const [busyElapsedSec, setBusyElapsedSec] = useState<number>(0)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
   const [infoMsg, setInfoMsg] = useState<string | null>(null)
 
@@ -296,6 +301,30 @@ export function GroomingStudioView({
       syncFromSession(liveSessionUpdate)
     }
   }, [liveSessionUpdate, activeSession, syncFromSession])
+
+  // Stream live frontier tool calls & status updates during active grooming stages
+  useEffect(() => {
+    if (!liveGroomEvent) return
+    if (activeSession && liveGroomEvent.session_id && liveGroomEvent.session_id !== activeSession.id) {
+      return
+    }
+    setLiveActivities((prev) => [...prev.slice(-19), liveGroomEvent])
+  }, [liveGroomEvent, activeSession])
+
+  // Track elapsed wall-clock seconds while a grooming stage is running
+  useEffect(() => {
+    if (!busyLabel) {
+      setBusyElapsedSec(0)
+      setLiveActivities([])
+      return
+    }
+    const startedAt = Date.now()
+    setBusyElapsedSec(0)
+    const id = window.setInterval(() => {
+      setBusyElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+    }, 1000)
+    return () => window.clearInterval(id)
+  }, [busyLabel])
 
   // Automatically fetch dry-run publish manifest when entering Stage 6
   useEffect(() => {
@@ -774,19 +803,56 @@ export function GroomingStudioView({
 
       {/* Banners */}
       {busyLabel && (
-        <div className="alert-banner info" role="status">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Loader2 size={14} className="spin" />
-            <span>{busyLabel}</span>
-          </span>
-          {activeSession && (
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => void api.cancelGroomingSession(activeSession.id)}
+        <div
+          className="alert-banner info"
+          role="status"
+          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+        >
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <Loader2 size={14} className="spin" />
+              <span>{busyLabel}</span>
+              <span className="mono" style={{ opacity: 0.75, fontSize: 11 }}>
+                ({busyElapsedSec}s)
+              </span>
+            </span>
+            {activeSession && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => void api.cancelGroomingSession(activeSession.id)}
+              >
+                Cancel
+              </button>
+            )}
+          </div>
+          {liveActivities.length > 0 && (
+            <div
+              className="mono"
+              style={{
+                fontSize: 11,
+                lineHeight: 1.5,
+                opacity: 0.9,
+                borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+                paddingTop: 6,
+                display: 'flex',
+                flexDirection: 'column',
+                gap: 2,
+              }}
             >
-              Cancel
-            </button>
+              {liveActivities.slice(-5).map((act, i) => (
+                <div
+                  key={`${act.timestamp}-${i}`}
+                  style={{
+                    overflow: 'hidden',
+                    textOverflow: 'ellipsis',
+                    whiteSpace: 'nowrap',
+                  }}
+                >
+                  <span style={{ opacity: 0.65 }}>[{act.kind}]</span> {act.label}
+                </div>
+              ))}
+            </div>
           )}
         </div>
       )}

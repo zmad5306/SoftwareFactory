@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 from fastapi.testclient import TestClient
 
@@ -373,3 +374,212 @@ def test_grooming_store_persistence_roundtrip(tmp_path: Path) -> None:
     assert loaded.title == "Persist Me"
     assert store.delete_session(sess.id) is True
     assert store.get_session(sess.id) is None
+
+
+def test_antigravity_stream_json_nested_events_and_interrupted_error(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    import io
+    import json
+
+    import pytest
+
+    from vibefab.frontier.antigravity import _summarize_stream_event
+    from vibefab.frontier.base import FrontierProviderError
+
+    # 1. Nested agy 1.6+ stream events summarize into live tool & status telemetry
+    init_sum = _summarize_stream_event(
+        {"event": "init", "conversation_id": "conv-1", "init": {"model": "gemini-4-neon"}}
+    )
+    assert init_sum is not None
+    assert "gemini-4-neon" in init_sum["label"]
+
+    tool_active = _summarize_stream_event(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_command",
+                "tool_info": {"name": "run_command", "parameters": {"CommandLine": "ls -la"}},
+            },
+        }
+    )
+    assert tool_active is not None
+    assert tool_active["kind"] == "tool"
+    assert tool_active["status"] == "running"
+    assert "ls -la" in tool_active["label"]
+
+    tool_done = _summarize_stream_event(
+        {
+            "event": "step_update",
+            "step_update": {
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "view_file",
+                "duration_seconds": 0.4,
+                "tool_info": {
+                    "name": "view_file",
+                    "parameters": {"AbsolutePath": "/repo/crates/veil-storage/src/lib.rs"},
+                },
+            },
+        }
+    )
+    assert tool_done is not None
+    assert tool_done["status"] == "ok"
+    assert "view_file" in tool_done["label"]
+
+    # 2. Successful nested `result` event extracts structured_output, conversation_id, and usage
+    success_lines = [
+        json.dumps({"event": "init", "conversation_id": "conv-ok", "init": {"model": "gemini-4-neon"}})
+        + "\n",
+        json.dumps(
+            {
+                "event": "step_update",
+                "step_update": {
+                    "conversation_id": "conv-ok",
+                    "step_type": "tool",
+                    "state": "DONE",
+                    "tool_name": "list_dir",
+                    "tool_info": {"parameters": {"DirectoryPath": "."}},
+                },
+            }
+        )
+        + "\n",
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-ok",
+                    "status": "SUCCESS",
+                    "structured_output": {"candidate_modules": [], "summary": "grounded"},
+                    "json_schema": {"type": "object", "title": "GroundingReport"},
+                    "usage": {"input_tokens": 1200, "output_tokens": 300, "cache_read_tokens": 400},
+                },
+            }
+        )
+        + "\n",
+    ]
+
+    class _FakeProc:
+        def __init__(self, lines: list[str], rc: int = 0) -> None:
+            self.stdout = io.StringIO("".join(lines))
+            self.stderr = io.StringIO("")
+            self.returncode = rc
+            self._done = False
+
+        def poll(self) -> int | None:
+            return self.returncode if self._done else None
+
+        def wait(self) -> int:
+            self._done = True
+            return self.returncode
+
+        def terminate(self) -> None:
+            self._done = True
+
+        def kill(self) -> None:
+            self._done = True
+
+    monkeypatch.setattr("shutil.which", lambda _b: "/usr/local/bin/agy")
+    monkeypatch.setattr("subprocess.Popen", lambda *_a, **_k: _FakeProc(success_lines, 0))
+
+    provider = AntigravityFrontierProvider({"stream_json": True})
+    seen_events: list[dict[str, Any]] = []
+    res = provider.run_turn(
+        FrontierTurnRequest(
+            prompt="Ground repo",
+            worktree_path=tmp_path,
+            required_keys=("candidate_modules",),
+            stage="grounding",
+        ),
+        on_event=seen_events.append,
+    )
+    assert res.conversation_id == "conv-ok"
+    assert res.payload == {"candidate_modules": [], "summary": "grounded"}
+    assert res.usage.completion_tokens == 300
+    assert any(e.get("tool") == "list_dir" for e in seen_events)
+
+    # 3. Interrupted `result` raises a clean error (does NOT dump json_schema tail)
+    interrupted_lines = [
+        json.dumps(
+            {
+                "event": "result",
+                "result": {
+                    "conversation_id": "conv-int",
+                    "json_schema": {"type": "object", "title": "GroundingReport"},
+                    "usage": {"input_tokens": 5000, "output_tokens": 100},
+                    "finished_reason": "interrupted",
+                },
+            }
+        )
+        + "\n",
+    ]
+    monkeypatch.setattr("subprocess.Popen", lambda *_a, **_k: _FakeProc(interrupted_lines, 0))
+    with pytest.raises(FrontierProviderError) as exc_info:
+        provider.run_turn(
+            FrontierTurnRequest(
+                prompt="Ground repo",
+                worktree_path=tmp_path,
+                required_keys=("candidate_modules",),
+                stage="grounding",
+            )
+        )
+    assert "interrupted" in str(exc_info.value).lower()
+    assert "GroundingReport" not in str(exc_info.value)
+
+
+def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(tmp_path: Path) -> None:
+    import subprocess
+
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    # Create a bare origin repo with commit 1, clone it into workspaces/owner_demo/repo,
+    # then push commit 2 (adding AGENTS.md, .vibefab.yml, and vibefab_role overlay) to origin
+    # while leaving the base clone checkout behind on commit 1.
+    origin = tmp_path / "origin.git"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(origin)], check=True, capture_output=True)
+
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "clone", str(origin), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.email", "t@t.local"], check=True)
+    subprocess.run(["git", "-C", str(seed), "config", "user.name", "Test"], check=True)
+    (seed / "README.md").write_text("# demo\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
+
+    state_dir = tmp_path / "state"
+    managed_clone = state_dir / "workspaces" / "owner_demo" / "repo"
+    managed_clone.parent.mkdir(parents=True)
+    subprocess.run(["git", "clone", str(origin), str(managed_clone)], check=True, capture_output=True)
+
+    # Push commit 2 to origin while managed_clone stays behind on commit 1
+    (seed / "AGENTS.md").write_text("# Agent Rules\nAlways test.\n", encoding="utf-8")
+    (seed / ".vibefab.yml").write_text("stack: rust\n", encoding="utf-8")
+    ov = seed / ".agents" / "skills" / "demo-groom" / "SKILL.md"
+    ov.parent.mkdir(parents=True)
+    ov.write_text("---\nname: demo-groom\nvibefab_role: grooming\n---\n# Rules\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
+    subprocess.run(["git", "-C", str(seed), "commit", "-m", "add agents and overlay"], check=True, capture_output=True)
+    subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
+
+    cfg = FactoryConfig(target_repo="owner/demo", default_branch="main", state_dir=state_dir)
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, demo_mode=False)
+    try:
+        resolved = runtime._resolve_local_repo_path("owner/demo")
+        assert resolved is not None
+        assert (resolved / "AGENTS.md").is_file()
+        assert (resolved / ".vibefab.yml").is_file()
+
+        ctx_payload = runtime.get_grooming_context()
+        assert ctx_payload["local_repo_found"] is True
+        assert ctx_payload["detected_stack"] == "rust"
+        assert ctx_payload["factory_yml_found"] is True
+        assert "AGENTS.md" in ctx_payload["agent_files"]
+        assert ctx_payload["overlay_skill"] is not None
+        assert ctx_payload["overlay_skill"]["name"] == "demo-groom"
+    finally:
+        runtime.close()

@@ -560,7 +560,9 @@ class GroomingEngine:
             "base_sha": base_sha or ("demo-sha" if self.demo_mode else ""),
             "local_repo_found": repo_path is not None,
             "detected_stack": ctx.target_config.stack if ctx else ("python" if self.demo_mode else "generic"),
-            "factory_yml_found": bool(ctx and ctx.target_config.source.startswith(".factory")),
+            "factory_yml_found": bool(
+                ctx and ctx.target_config.source.startswith((".vibefab", ".factory"))
+            ),
             "agent_files": [af.path for af in ctx.agent_files] if ctx else (["AGENTS.md"] if self.demo_mode else []),
             "overlay_skill": (
                 {
