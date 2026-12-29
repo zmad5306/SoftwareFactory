@@ -2,6 +2,7 @@ import {
   CheckCircle2,
   Circle,
   ExternalLink,
+  Gauge,
   GitMerge,
   GitPullRequest,
   History,
@@ -16,6 +17,7 @@ import {
   formatRelativeTime,
   formatStatusLabel,
   formatTokens,
+  formatTps,
   formatUsd,
   statusTone,
 } from '../format'
@@ -357,37 +359,92 @@ export function IssueDrawer({
                 </div>
               )}
 
+              {/* Issue Throughput (Avg & Max tok/s across runs) */}
+              {detail.throughput &&
+                (detail.throughput.avg_tokens_per_second > 0 ||
+                  detail.throughput.max_tokens_per_second > 0) && (
+                  <div id="issue-drawer-throughput">
+                    <h3 className="drawer-section-title">Inference throughput</h3>
+                    <div className="issue-throughput-strip">
+                      <div className="issue-throughput-cell">
+                        <span className="issue-throughput-label">
+                          <Gauge size={12} color="var(--tone-teal-fg)" />
+                          <span>Issue average</span>
+                        </span>
+                        <span className="issue-throughput-val mono">
+                          {formatTps(detail.throughput.avg_tokens_per_second)}{' '}
+                          <span className="tps-stat-unit">tok/s</span>
+                        </span>
+                      </div>
+                      <div className="issue-throughput-cell">
+                        <span className="issue-throughput-label">
+                          <i className="tps-legend-dot peak" />
+                          <span>Issue max (peak)</span>
+                        </span>
+                        <span className="issue-throughput-val mono">
+                          {formatTps(detail.throughput.max_tokens_per_second)}{' '}
+                          <span className="tps-stat-unit">tok/s</span>
+                        </span>
+                      </div>
+                      <div className="issue-throughput-meta mono">
+                        <span>
+                          {detail.throughput.run_count}{' '}
+                          {detail.throughput.run_count === 1 ? 'run' : 'runs'}
+                        </span>
+                        {detail.throughput.timed_completion_tokens > 0 && (
+                          <span>
+                            {formatTokens(detail.throughput.timed_completion_tokens)} out ·{' '}
+                            {detail.throughput.generation_seconds.toFixed(1)}s
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )}
+
               {/* Past Runs */}
               {detail.runs.length > 0 && (
                 <div>
                   <h3 className="drawer-section-title">Past runs ({detail.runs.length})</h3>
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {detail.runs.map((r) => (
-                      <button
-                        key={r.run_id}
-                        type="button"
-                        className="btn"
-                        style={{ justifyContent: 'space-between', width: '100%' }}
-                        onClick={() => {
-                          onClose()
-                          onInspectRun(r.run_id)
-                        }}
-                      >
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <History size={13} />
-                          <span className="mono" style={{ fontSize: 12 }}>{r.run_id}</span>
-                        </span>
-                        <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                            {formatTokens(r.usage.prompt_tokens + r.usage.completion_tokens)} ·{' '}
-                            {formatUsd(r.usage.estimated_cost_usd)}
+                    {detail.runs.map((r) => {
+                      const runAvg = r.throughput?.avg_tokens_per_second ?? 0
+                      const runMax = r.throughput?.max_tokens_per_second ?? 0
+                      return (
+                        <button
+                          key={r.run_id}
+                          type="button"
+                          className="btn"
+                          style={{ justifyContent: 'space-between', width: '100%' }}
+                          onClick={() => {
+                            onClose()
+                            onInspectRun(r.run_id)
+                          }}
+                        >
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            <History size={13} />
+                            <span className="mono" style={{ fontSize: 12 }}>{r.run_id}</span>
                           </span>
-                          <span className={`badge badge-${statusTone(r.final_status)}`}>
-                            {formatStatusLabel(r.final_status)}
+                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                            {(runAvg > 0 || runMax > 0) && (
+                              <span
+                                className="badge badge-teal mono"
+                                title={`Run avg: ${formatTps(runAvg)} tok/s · Run max: ${formatTps(runMax)} tok/s`}
+                              >
+                                {formatTps(runAvg)} / {formatTps(runMax)} t/s
+                              </span>
+                            )}
+                            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              {formatTokens(r.usage.prompt_tokens + r.usage.completion_tokens)} ·{' '}
+                              {formatUsd(r.usage.estimated_cost_usd)}
+                            </span>
+                            <span className={`badge badge-${statusTone(r.final_status)}`}>
+                              {formatStatusLabel(r.final_status)}
+                            </span>
                           </span>
-                        </span>
-                      </button>
-                    ))}
+                        </button>
+                      )
+                    })}
                   </div>
                 </div>
               )}
