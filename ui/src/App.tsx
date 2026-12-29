@@ -3,6 +3,7 @@ import {
   GitFork,
   History,
   KanbanSquare,
+  Sparkles,
   X,
 } from 'lucide-react'
 import { useCallback, useEffect, useRef, useState } from 'react'
@@ -18,6 +19,7 @@ import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
 import { GitHubAppModal } from './components/GitHubAppModal'
+import { GroomingStudioView } from './components/GroomingStudioView'
 import { IssueDrawer } from './components/IssueDrawer'
 import { LiveMonitorView } from './components/LiveMonitorView'
 import { NotificationsModal } from './components/NotificationsModal'
@@ -29,6 +31,7 @@ import type {
   BoardPayload,
   DaemonState,
   GitHubAuthStatus,
+  GroomingSession,
   LogEntry,
   NotificationItem,
   NotificationSettings,
@@ -39,7 +42,7 @@ import type {
   StreamEvent,
 } from './types'
 
-type ActiveView = 'board' | 'dag' | 'monitor' | 'history'
+type ActiveView = 'groom' | 'board' | 'dag' | 'monitor' | 'history'
 
 interface BannerState {
   kind: 'error' | 'info' | 'urgent'
@@ -114,6 +117,8 @@ export function App() {
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
+  const [groomIssueNumber, setGroomIssueNumber] = useState<number | null>(null)
+  const [liveGroomSession, setLiveGroomSession] = useState<GroomingSession | null>(null)
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -384,6 +389,11 @@ export function App() {
           if (typeof rt.unread_notifications === 'number') {
             setUnreadNotifications(rt.unread_notifications)
           }
+          return
+        }
+
+        if (type === 'grooming_session_updated' && ev.session) {
+          setLiveGroomSession(ev.session as GroomingSession)
           return
         }
 
@@ -865,6 +875,16 @@ export function App() {
       <nav className="subnav" aria-label="Dashboard views">
         <div className="nav-tabs">
           <button
+            id="nav-tab-groom"
+            type="button"
+            className={`nav-tab ${view === 'groom' ? 'active' : ''}`}
+            onClick={() => setView('groom')}
+          >
+            <Sparkles size={15} />
+            <span>Groom</span>
+          </button>
+
+          <button
             id="nav-tab-board"
             type="button"
             className={`nav-tab ${view === 'board' ? 'active' : ''}`}
@@ -976,6 +996,21 @@ export function App() {
           </div>
         ) : (
           <>
+            {view === 'groom' && (
+              <GroomingStudioView
+                activeRepo={overview.target_repo}
+                demoMode={overview.demo_mode}
+                initialIssueNumber={groomIssueNumber}
+                onClearInitialIssue={() => setGroomIssueNumber(null)}
+                onNavigateBoard={() => {
+                  void loadBoardAndRuns(true)
+                  setView('board')
+                }}
+                onRunIssue={(issueNum, rework) => void handleRunIssue(issueNum, Boolean(rework))}
+                liveSessionUpdate={liveGroomSession}
+              />
+            )}
+
             {view === 'board' && (
               <BoardView
                 board={board}
@@ -1038,6 +1073,10 @@ export function App() {
           onRunUat={handleRunUat}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}
+          onGroomIssue={(issueNum) => {
+            setGroomIssueNumber(issueNum)
+            setView('groom')
+          }}
         />
       )}
 

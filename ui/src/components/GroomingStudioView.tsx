@@ -1,0 +1,2160 @@
+import {
+  AlertTriangle,
+  ArrowRight,
+  BookOpen,
+  Check,
+  CheckCircle2,
+  ChevronRight,
+  Code2,
+  Cpu,
+  FileCode2,
+  GitBranch,
+  GitPullRequest,
+  Layers,
+  Loader2,
+  Lock,
+  Play,
+  Plus,
+  RefreshCw,
+  Scissors,
+  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Sparkles,
+  Trash2,
+  Wand2,
+  X,
+  Zap,
+} from 'lucide-react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { api } from '../api'
+import type {
+  ADRPolicyMode,
+  DraftStory,
+  GroomingContextPayload,
+  GroomingLesson,
+  GroomingMode,
+  GroomingSession,
+  PublishResult,
+} from '../types'
+
+interface GroomingStudioViewProps {
+  activeRepo: string
+  demoMode: boolean
+  initialIssueNumber?: number | null
+  onClearInitialIssue?: () => void
+  onNavigateBoard: () => void
+  onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
+  liveSessionUpdate?: GroomingSession | null
+}
+
+const STAGES: { id: number; key: string; label: string; skill: string }[] = [
+  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'factory-groom' },
+  { id: 2, key: 'grounding', label: '2. Repo Grounding', skill: 'factory-repo-scout' },
+  { id: 3, key: 'clarifying', label: '3. Clarify & ADR', skill: 'factory-arch-refiner' },
+  { id: 4, key: 'slicing', label: '4. Slice & Draft', skill: 'factory-story-slicer' },
+  { id: 5, key: 'dor_audit', label: '5. 10-Point DoR', skill: 'factory-dor-auditor' },
+  { id: 6, key: 'publish', label: '6. GitHub Publish', skill: 'deterministic-publisher' },
+]
+
+const DOR_GATES: { id: number; short: string; title: string }[] = [
+  { id: 1, short: 'PR Size', title: '1. Single PR sized?' },
+  { id: 2, short: 'DAG Deps', title: '2. Dependencies explicit & acyclic?' },
+  { id: 3, short: 'No Ambiguity', title: '3. Zero architectural ambiguity?' },
+  { id: 4, short: 'Real Paths', title: '4. Exact target modules named?' },
+  { id: 5, short: 'Frozen', title: '5. Frozen boundaries stated?' },
+  { id: 6, short: 'Adversarial', title: '6. Negative / adversarial cases listed?' },
+  { id: 7, short: 'Objective AC', title: '7. Objective Acceptance Criteria?' },
+  { id: 8, short: 'PR Collisions', title: '8. No hidden collision with open PRs?' },
+  { id: 9, short: 'Verify Cmds', title: '9. Verification commands stated?' },
+  { id: 10, short: 'Meta/Sanitize', title: '10. Labels, Milestone, Epic & sanitization?' },
+]
+
+const INTAKE_MODES: { value: GroomingMode; label: string }[] = [
+  { value: 'idea', label: 'New Feature / Epic' },
+  { value: 'bug', label: 'Bug Report' },
+  { value: 'security', label: 'Security Finding' },
+  { value: 'existing_issue', label: 'Groom Existing Issue' },
+  { value: 'refactor', label: 'Architecture Refactor' },
+]
+
+function stageToStepNumber(stage: GroomingSession['stage']): number {
+  switch (stage) {
+    case 'intake':
+      return 1
+    case 'grounding':
+      return 2
+    case 'clarifying':
+      return 3
+    case 'slicing':
+      return 4
+    case 'dor_audit':
+      return 5
+    case 'ready_to_publish':
+    case 'published':
+      return 6
+  }
+}
+
+function renderStoryPreviewMarkdown(story: DraftStory, epicTitle: string): string {
+  const deps = [
+    ...story.depends_on_keys.map((k) => `#<${k}>`),
+    ...story.depends_on_issues.map((n) => `#${n}`),
+  ]
+  const depText = deps.length > 0 ? deps.join(', ') : 'None'
+  const metaLines = ['<!-- factory-meta', `depends_on: [${deps.join(', ')}]`]
+  if (story.merge_model || story.merge_effort) {
+    metaLines.push('merge:')
+    if (story.merge_model) metaLines.push(`  model: ${story.merge_model}`)
+    if (story.merge_effort) metaLines.push(`  effort: ${story.merge_effort}`)
+  }
+  metaLines.push('-->')
+
+  return [
+    ...metaLines,
+    '',
+    `Parent Epic: #<epic> (${epicTitle || 'Epic'})  Depends on: ${depText}`,
+    '',
+    '## Problem / Goal',
+    story.problem_goal || story.title,
+    '',
+    '## Architecture & Technical Specification',
+    `- **Target Modules:** ${story.target_modules.map((m) => `\`${m}\``).join(', ') || '(none)'}`,
+    story.reserved_sequence ? `- **Reserved Sequence:** \`${story.reserved_sequence}\`` : '',
+    `- **Schema / API / Wire Contract:** ${story.contract_spec || '(none)'}`,
+    '- **Concurrency, State & Security Invariants:**',
+    ...story.invariants.map((inv) => `  - ${inv}`),
+    '',
+    '## Non-Goals & Frozen Boundaries',
+    ...story.non_goals.map((ng) => `- **Out of Scope:** ${ng}`),
+    `- **Frozen Boundaries (DO NOT MODIFY):** ${story.frozen_boundaries.map((f) => `\`${f}\``).join(', ') || '(none)'}`,
+    '',
+    '## Adversarial Edge Cases to Cover',
+    ...story.adversarial_edge_cases.map((c) => `- ${c}`),
+    '',
+    '## Acceptance Criteria',
+    ...story.acceptance_criteria.map((ac) => `- [ ] ${ac}`),
+  ]
+    .filter((line) => line !== undefined)
+    .join('\n')
+}
+
+export function GroomingStudioView({
+  activeRepo,
+  demoMode,
+  initialIssueNumber,
+  onClearInitialIssue,
+  onNavigateBoard,
+  onRunIssue,
+  liveSessionUpdate,
+}: GroomingStudioViewProps) {
+  const [context, setContext] = useState<GroomingContextPayload | null>(null)
+  const [sessions, setSessions] = useState<GroomingSession[]>([])
+  const [activeSession, setActiveSession] = useState<GroomingSession | null>(null)
+  const [activeStep, setActiveStep] = useState<number>(1)
+  const [loading, setLoading] = useState<boolean>(true)
+  const [busyLabel, setBusyLabel] = useState<string | null>(null)
+  const [errorMsg, setErrorMsg] = useState<string | null>(null)
+  const [infoMsg, setInfoMsg] = useState<string | null>(null)
+
+  // Intake composer state (used for brand-new session or editing Stage 1)
+  const [intakeTitle, setIntakeTitle] = useState<string>('')
+  const [intakeBody, setIntakeBody] = useState<string>('')
+  const [intakeMode, setIntakeMode] = useState<GroomingMode>('idea')
+  const [intakeIssueNum, setIntakeIssueNum] = useState<string>('')
+  const [adrPolicy, setAdrPolicy] = useState<ADRPolicyMode>('auto')
+  const [sanitizationEnabled, setSanitizationEnabled] = useState<boolean>(false)
+  const [provider, setProvider] = useState<string>('antigravity')
+  const [model, setModel] = useState<string>('gemini-4-neon')
+  const [effort, setEffort] = useState<string>('high')
+
+  // Stage 3 local decision state
+  const [decisionSelections, setDecisionSelections] = useState<Record<string, string>>({})
+  const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({})
+  const [adrMode, setAdrMode] = useState<'adr_pr_first' | 'inline_with_stories'>('adr_pr_first')
+  const [adrMarkdown, setAdrMarkdown] = useState<string>('')
+
+  // Stage 4 Story Workbench state
+  const [selectedStoryKey, setSelectedStoryKey] = useState<string>('')
+  const [storyViewMode, setStoryViewMode] = useState<'structured' | 'markdown'>('structured')
+  const [customRefinePrompt, setCustomRefinePrompt] = useState<string>('')
+  const [newEdgeCaseText, setNewEdgeCaseText] = useState<string>('')
+
+  // Stage 5 DoR Matrix inspector
+  const [selectedDorCell, setSelectedDorCell] = useState<{ storyKey: string; gateId: number }>({
+    storyKey: '',
+    gateId: 1,
+  })
+
+  // Stage 6 Publish state
+  const [queueLabel, setQueueLabel] = useState<'status:ready' | 'status:backlog'>('status:ready')
+  const [dryRunPlan, setDryRunPlan] = useState<PublishResult | null>(null)
+
+  // Lessons modal & Overlay scaffold preview
+  const [lessonsOpen, setLessonsOpen] = useState<boolean>(false)
+  const [lessons, setLessons] = useState<GroomingLesson[]>([])
+  const [scaffoldPreview, setScaffoldPreview] = useState<{
+    path: string
+    content: string
+    pr_url: string
+  } | null>(null)
+
+  const syncFromSession = useCallback((sess: GroomingSession) => {
+    setActiveSession(sess)
+    setIntakeTitle(sess.title)
+    setIntakeBody(sess.raw_input)
+    setIntakeMode(sess.mode)
+    setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
+    setAdrPolicy(sess.adr_policy)
+    setSanitizationEnabled(sess.sanitization_enabled)
+    setProvider(sess.provider)
+    setModel(sess.model)
+    setEffort(sess.effort)
+    setAdrMode(sess.adr_mode_selected)
+
+    if (sess.refinement) {
+      const sel: Record<string, string> = {}
+      const cust: Record<string, string> = {}
+      for (const card of sess.refinement.decision_cards) {
+        if (card.selected_option_id) sel[card.id] = card.selected_option_id
+        else if (card.options.length > 0) {
+          const rec = card.options.find((o) => o.recommended) ?? card.options[0]
+          sel[card.id] = rec.id
+        }
+        if (card.custom_answer) cust[card.id] = card.custom_answer
+      }
+      setDecisionSelections(sel)
+      setCustomAnswers(cust)
+      setAdrMarkdown(sess.refinement.adr_proposal.markdown || '')
+    }
+
+    if (sess.draft && sess.draft.stories.length > 0) {
+      setSelectedStoryKey((prev) =>
+        sess.draft?.stories.some((s) => s.key === prev) ? prev : sess.draft!.stories[0].key,
+      )
+      setSelectedDorCell((prev) =>
+        sess.draft?.stories.some((s) => s.key === prev.storyKey)
+          ? prev
+          : { storyKey: sess.draft!.stories[0].key, gateId: 1 },
+      )
+    }
+  }, [])
+
+  const loadAll = useCallback(async () => {
+    setLoading(true)
+    setErrorMsg(null)
+    try {
+      const [ctx, sessRes, lesRes] = await Promise.all([
+        api.getGroomingContext(),
+        api.listGroomingSessions(50),
+        api.listGroomingLessons(),
+      ])
+      setContext(ctx)
+      setSessions(sessRes.sessions)
+      setLessons(lesRes.lessons)
+      setProvider(ctx.default_provider)
+      setModel(ctx.default_model)
+      setEffort(ctx.default_effort)
+      setAdrMode(ctx.adr_default_mode)
+      setQueueLabel(ctx.default_queue_label)
+
+      if (initialIssueNumber) {
+        setActiveSession(null)
+        setIntakeMode('existing_issue')
+        setIntakeIssueNum(String(initialIssueNumber))
+        setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
+        setIntakeBody('')
+        setActiveStep(1)
+        onClearInitialIssue?.()
+      } else if (sessRes.sessions.length > 0) {
+        syncFromSession(sessRes.sessions[0])
+        setActiveStep(stageToStepNumber(sessRes.sessions[0].stage))
+      } else {
+        setActiveSession(null)
+        setActiveStep(1)
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to load Grooming Studio context')
+    } finally {
+      setLoading(false)
+    }
+  }, [initialIssueNumber, onClearInitialIssue, syncFromSession])
+
+  useEffect(() => {
+    void loadAll()
+  }, [activeRepo, loadAll])
+
+  // Apply live SSE session updates seamlessly
+  useEffect(() => {
+    if (!liveSessionUpdate) return
+    setSessions((prev) => {
+      const exists = prev.some((s) => s.id === liveSessionUpdate.id)
+      if (!exists) return [liveSessionUpdate, ...prev]
+      return prev.map((s) => (s.id === liveSessionUpdate.id ? liveSessionUpdate : s))
+    })
+    if (activeSession && liveSessionUpdate.id === activeSession.id) {
+      syncFromSession(liveSessionUpdate)
+    }
+  }, [liveSessionUpdate, activeSession, syncFromSession])
+
+  // Automatically fetch dry-run publish manifest when entering Stage 6
+  useEffect(() => {
+    if (activeStep !== 6 || !activeSession?.draft || activeSession.publish_result) return
+    let canceled = false
+    void api
+      .publishGroomingSession(activeSession.id, {
+        queue_label: queueLabel,
+        adr_mode: adrMode,
+        dry_run: true,
+      })
+      .then((res) => {
+        if (!canceled) setDryRunPlan(res.publish_result)
+      })
+      .catch(() => {
+        if (!canceled) setDryRunPlan(null)
+      })
+    return () => {
+      canceled = true
+    }
+  }, [activeStep, activeSession?.id, activeSession?.draft, activeSession?.publish_result, queueLabel, adrMode])
+
+  const upsertSessionList = useCallback(
+    (updated: GroomingSession) => {
+      setSessions((prev) => {
+        const exists = prev.some((s) => s.id === updated.id)
+        if (!exists) return [updated, ...prev]
+        return prev.map((s) => (s.id === updated.id ? updated : s))
+      })
+      syncFromSession(updated)
+    },
+    [syncFromSession],
+  )
+
+  const handleNewDraft = () => {
+    setActiveSession(null)
+    setActiveStep(1)
+    setIntakeTitle('')
+    setIntakeBody('')
+    setIntakeMode('idea')
+    setIntakeIssueNum('')
+    setDryRunPlan(null)
+    setErrorMsg(null)
+    setInfoMsg(null)
+  }
+
+  const handleStartGrounding = async () => {
+    setErrorMsg(null)
+    setInfoMsg(null)
+    setBusyLabel('Running Stage 2: Live Repo Grounding & Collision Radar...')
+    try {
+      const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
+      let sess = activeSession
+      if (!sess) {
+        sess = await api.createGroomingSession({
+          title: intakeTitle.trim() || (parsedIssue ? `Groom Issue #${parsedIssue}` : 'New Initiative'),
+          raw_input: intakeBody,
+          mode: intakeMode,
+          source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
+          adr_policy: adrPolicy,
+          sanitization_enabled: sanitizationEnabled,
+          provider,
+          model,
+          effort,
+        })
+      } else {
+        sess = await api.updateGroomingSession(sess.id, {
+          title: intakeTitle.trim() || sess.title,
+          raw_input: intakeBody,
+          mode: intakeMode,
+          adr_policy: adrPolicy,
+          sanitization_enabled: sanitizationEnabled,
+          provider,
+          model,
+          effort,
+        })
+      }
+      const grounded = await api.groundGroomingSession(sess.id, false)
+      upsertSessionList(grounded)
+      setActiveStep(2)
+      setInfoMsg('Grounded initiative against live repository & open PRs.')
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Repo grounding failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleToggleCollisionPin = async (prNumber: number) => {
+    if (!activeSession?.grounding) return
+    const updatedCollisions = activeSession.grounding.open_pr_collisions.map((c) =>
+      c.pr_number === prNumber ? { ...c, pinned_dependency: !c.pinned_dependency } : c,
+    )
+    try {
+      const updated = await api.updateGroomingSession(activeSession.id, {
+        grounding: { ...activeSession.grounding, open_pr_collisions: updatedCollisions },
+      })
+      upsertSessionList(updated)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to update collision pin')
+    }
+  }
+
+  const handleRunClarify = async () => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setBusyLabel('Running Stage 3: Identifying architectural forks & ADR gate...')
+    try {
+      const updated = await api.clarifyGroomingSession(activeSession.id, false)
+      upsertSessionList(updated)
+      setActiveStep(3)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Clarification stage failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleLockDecisionsAndSlice = async () => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setBusyLabel('Locking decisions & slicing into atomic Stories + DAG...')
+    try {
+      await api.submitGroomingDecisions(activeSession.id, {
+        selections: decisionSelections,
+        custom_answers: customAnswers,
+        adr_mode_selected: adrMode,
+        adr_markdown: adrMarkdown,
+      })
+      const sliced = await api.sliceGroomingSession(activeSession.id, false)
+      upsertSessionList(sliced)
+      setActiveStep(4)
+      setInfoMsg(`Sliced into ${sliced.draft?.stories.length ?? 0} atomic stories with acyclic DAG.`)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Story slicing failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleSurgicalRefine = async (action: string, instruction = '') => {
+    if (!activeSession || !selectedStoryKey) return
+    setErrorMsg(null)
+    setBusyLabel(`Refining ${selectedStoryKey} (${action})...`)
+    try {
+      const updated = await api.refineGroomingStory(
+        activeSession.id,
+        selectedStoryKey,
+        action,
+        instruction,
+        false,
+      )
+      upsertSessionList(updated)
+      setCustomRefinePrompt('')
+      setInfoMsg(`Updated ${selectedStoryKey} via ${action}.`)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Story refinement failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleAddEdgeCaseInline = async () => {
+    if (!activeSession?.draft || !selectedStoryKey || !newEdgeCaseText.trim()) return
+    const updatedStories = activeSession.draft.stories.map((st) =>
+      st.key === selectedStoryKey
+        ? { ...st, adversarial_edge_cases: [...st.adversarial_edge_cases, newEdgeCaseText.trim()] }
+        : st,
+    )
+    try {
+      const updated = await api.updateGroomingSession(activeSession.id, {
+        draft: { ...activeSession.draft, stories: updatedStories },
+      })
+      upsertSessionList(updated)
+      setNewEdgeCaseText('')
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to save adversarial edge case')
+    }
+  }
+
+  const handleRunDorAudit = async () => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setBusyLabel('Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...')
+    try {
+      const updated = await api.dorAuditGroomingSession(activeSession.id, false)
+      upsertSessionList(updated)
+      setActiveStep(5)
+      if (updated.dor_report) {
+        const firstFail = updated.dor_report.stories
+          .flatMap((s) => s.gates.map((g) => ({ storyKey: s.story_key, g })))
+          .find((item) => item.g.status === 'fail')
+        if (firstFail) {
+          setSelectedDorCell({ storyKey: firstFail.storyKey, gateId: firstFail.g.gate_id })
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'DoR audit failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleAutoFixDor = async () => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setBusyLabel('Auto-fixing failing DoR gates & re-running cold auditor...')
+    try {
+      const updated = await api.autoFixGroomingSession(activeSession.id, false)
+      upsertSessionList(updated)
+      setInfoMsg(
+        updated.dor_report?.overall_passed
+          ? 'All 10 DoR gates passed across every story! Ready to publish.'
+          : 'Auto-fix completed; review remaining warnings or findings.',
+      )
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Auto-fix failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handlePublish = async () => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setBusyLabel(`Publishing Epic & Stories to ${activeSession.repo_full_name}...`)
+    try {
+      const res = await api.publishGroomingSession(activeSession.id, {
+        queue_label: queueLabel,
+        adr_mode: adrMode,
+        dry_run: false,
+      })
+      upsertSessionList(res.session)
+      setDryRunPlan(res.publish_result)
+      setInfoMsg(
+        `Published ${res.publish_result.story_issues.length} stories` +
+          (res.publish_result.epic_issue ? ` under Epic #${res.publish_result.epic_issue.number}` : '') +
+          '!',
+      )
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Publish failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handleDeleteSession = async (sessionId: string) => {
+    try {
+      await api.deleteGroomingSession(sessionId)
+      const next = sessions.filter((s) => s.id !== sessionId)
+      setSessions(next)
+      if (activeSession?.id === sessionId) {
+        if (next.length > 0) {
+          syncFromSession(next[0])
+          setActiveStep(stageToStepNumber(next[0].stage))
+        } else {
+          handleNewDraft()
+        }
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete session')
+    }
+  }
+
+  const handleHarvestLessons = async () => {
+    setBusyLabel('Scanning recent runs with factory-lesson-harvester...')
+    try {
+      const res = await api.harvestGroomingLessons()
+      setLessons(res.lessons)
+      setInfoMsg(`Scanned runs — ${res.lessons.length} total lesson(s) tracked.`)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Lesson harvest failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const handlePromoteLesson = async (lessonId: string) => {
+    try {
+      const res = await api.promoteGroomingLesson(lessonId, true)
+      setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
+      setInfoMsg(`Promoted "${res.lesson.title}" into repository invariants.`)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to promote lesson')
+    }
+  }
+
+  const handleDismissLesson = async (lessonId: string) => {
+    try {
+      const res = await api.dismissGroomingLesson(lessonId)
+      setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Failed to dismiss lesson')
+    }
+  }
+
+  const handleScaffoldOverlay = async (openPr = false) => {
+    setBusyLabel(openPr ? 'Opening Repo Overlay PR...' : 'Scaffolding starter repo overlay...')
+    try {
+      const res = await api.scaffoldGroomingOverlay(openPr)
+      setScaffoldPreview({ path: res.path, content: res.content, pr_url: res.pr_url })
+      if (res.pr_url) {
+        setInfoMsg(`Opened Repo Overlay PR: ${res.pr_url}`)
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Overlay scaffold failed')
+    } finally {
+      setBusyLabel(null)
+    }
+  }
+
+  const pendingLessonsCount = useMemo(
+    () => lessons.filter((l) => l.status === 'pending').length,
+    [lessons],
+  )
+
+  const dorFails = activeSession?.dor_report?.failing_gate_count ?? 0
+  const selectedStory: DraftStory | null = useMemo(() => {
+    if (!activeSession?.draft || activeSession.draft.stories.length === 0) return null
+    return (
+      activeSession.draft.stories.find((s) => s.key === selectedStoryKey) ??
+      activeSession.draft.stories[0]
+    )
+  }, [activeSession?.draft, selectedStoryKey])
+
+  // Compute interactive SVG DAG layout for Stage 4
+  const dagLayout = useMemo(() => {
+    const stories = activeSession?.draft?.stories ?? []
+    const waves = new Map<number, DraftStory[]>()
+    for (const s of stories) {
+      const w = s.wave || 1
+      const bucket = waves.get(w) ?? []
+      bucket.push(s)
+      waves.set(w, bucket)
+    }
+    const waveNums = Array.from(waves.keys()).sort((a, b) => a - b)
+    const colW = 216
+    const rowH = 92
+    const nodePos = new Map<string, { x: number; y: number; w: number; h: number }>()
+    let maxRows = 1
+    waveNums.forEach((w, cIdx) => {
+      const list = waves.get(w) ?? []
+      if (list.length > maxRows) maxRows = list.length
+      list.forEach((s, rIdx) => {
+        nodePos.set(s.key, { x: 20 + cIdx * colW, y: 34 + rIdx * rowH, w: 180, h: 68 })
+      })
+    })
+    return {
+      stories,
+      waves,
+      waveNums,
+      nodePos,
+      svgW: Math.max(520, waveNums.length * colW + 24),
+      svgH: Math.max(150, maxRows * rowH + 48),
+      colW,
+    }
+  }, [activeSession?.draft?.stories])
+
+  if (loading) {
+    return (
+      <div className="panel">
+        <div className="panel-body" style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8 }}>
+          <Loader2 size={15} className="spin" />
+          <span>Loading Grooming Studio context for {activeRepo}...</span>
+        </div>
+      </div>
+    )
+  }
+
+  return (
+    <div className="groom-root">
+      {/* Top Auto-Discovered Context Ribbon */}
+      <div className="groom-context-ribbon">
+        <div className="groom-context-pills">
+          <span className="groom-context-label">Repo Context:</span>
+          <span className="groom-pill">
+            <span className={`groom-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
+            <span className="mono">
+              {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
+            </span>
+          </span>
+          <span className="groom-pill">
+            <span className={`groom-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
+            <span className="mono">
+              .factory.yml ({context?.detected_stack ?? 'generic'})
+            </span>
+          </span>
+          <span className="groom-pill">
+            <span className={`groom-dot ${context?.overlay_skill ? 'ok' : 'warn'}`} />
+            <span className="mono">
+              {context?.overlay_skill
+                ? `Overlay: ${context.overlay_skill.name}`
+                : 'No repo overlay (Core skills)'}
+            </span>
+          </span>
+          {!context?.overlay_skill && (
+            <button
+              type="button"
+              className="btn btn-sm"
+              onClick={() => void handleScaffoldOverlay(false)}
+              disabled={busyLabel !== null}
+            >
+              <Wand2 size={12} />
+              <span>Scaffold Overlay</span>
+            </button>
+          )}
+        </div>
+
+        <div className="groom-context-actions">
+          <span className="mono groom-meta-text">
+            {context?.default_branch}@{context?.base_sha || 'HEAD'} · {context?.open_pr_count ?? 0}{' '}
+            open PRs
+          </span>
+          {activeSession && (
+            <span className="mono groom-meta-text">
+              {(activeSession.total_usage.prompt_tokens + activeSession.total_usage.completion_tokens).toLocaleString()}{' '}
+              tok · ${activeSession.total_usage.estimated_cost_usd.toFixed(2)}
+            </span>
+          )}
+          <button
+            type="button"
+            id="btn-groom-lessons"
+            className="btn btn-sm"
+            onClick={() => setLessonsOpen(true)}
+          >
+            <BookOpen size={13} />
+            <span>Lessons</span>
+            {pendingLessonsCount > 0 && (
+              <span className="groom-badge warn">{pendingLessonsCount}</span>
+            )}
+          </button>
+        </div>
+      </div>
+
+      {/* 6-Stage Pipeline Stepper */}
+      <nav className="groom-stepper" aria-label="Grooming stages">
+        {STAGES.map((st, idx) => {
+          const isCurrent = activeStep === st.id
+          const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
+          const isDone =
+            Boolean(activeSession) &&
+            (st.id < currentStageNum || activeSession?.stage === 'published')
+          const canJump =
+            st.id === 1 ||
+            (st.id === 2 && Boolean(activeSession?.grounding)) ||
+            (st.id === 3 && Boolean(activeSession?.refinement)) ||
+            (st.id === 4 && Boolean(activeSession?.draft)) ||
+            (st.id === 5 && Boolean(activeSession?.dor_report || activeSession?.draft)) ||
+            (st.id === 6 && Boolean(activeSession?.draft))
+
+          return (
+            <div key={st.id} className="groom-step-item">
+              <button
+                type="button"
+                id={`groom-step-${st.id}`}
+                disabled={!canJump}
+                className={`groom-step-btn ${isCurrent ? 'active' : ''} ${isDone ? 'done' : ''}`}
+                onClick={() => setActiveStep(st.id)}
+              >
+                <span className="groom-step-num">{isDone && !isCurrent ? '✓' : st.id}</span>
+                <span className="groom-step-copy">
+                  <span className="groom-step-title">
+                    {st.label}
+                    {st.id === 5 && dorFails > 0 && (
+                      <span className="groom-badge error">{dorFails}</span>
+                    )}
+                  </span>
+                  <span className="groom-step-skill mono">{st.skill}</span>
+                </span>
+              </button>
+              {idx < STAGES.length - 1 && <div className="groom-step-line" />}
+            </div>
+          )
+        })}
+      </nav>
+
+      {/* Banners */}
+      {busyLabel && (
+        <div className="alert-banner info" role="status">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Loader2 size={14} className="spin" />
+            <span>{busyLabel}</span>
+          </span>
+          {activeSession && (
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => void api.cancelGroomingSession(activeSession.id)}
+            >
+              Cancel
+            </button>
+          )}
+        </div>
+      )}
+      {errorMsg && (
+        <div className="alert-banner error" role="alert">
+          <span>{errorMsg}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setErrorMsg(null)}
+            aria-label="Dismiss error"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+      {infoMsg && (
+        <div className="alert-banner info" role="status">
+          <span>{infoMsg}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() => setInfoMsg(null)}
+            aria-label="Dismiss notice"
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+
+      {/* Main Split Grid: Session Rail + Stage Workspace */}
+      <div className="groom-grid">
+        {/* Left Session Rail */}
+        <aside className="groom-rail panel">
+          <div className="panel-header" style={{ padding: '12px 14px' }}>
+            <span className="panel-title">Sessions ({sessions.length})</span>
+            <button
+              type="button"
+              id="btn-new-groom-session"
+              className="btn btn-sm btn-primary"
+              onClick={handleNewDraft}
+            >
+              <Plus size={13} />
+              <span>New</span>
+            </button>
+          </div>
+          <div className="groom-rail-list">
+            {sessions.length === 0 ? (
+              <div className="groom-empty-rail">
+                No saved sessions for this repo yet. Start an idea on the right!
+              </div>
+            ) : (
+              sessions.map((sess) => {
+                const isSel = activeSession?.id === sess.id
+                return (
+                  <div
+                    key={sess.id}
+                    className={`groom-session-card ${isSel ? 'active' : ''}`}
+                    onClick={() => {
+                      syncFromSession(sess)
+                      setActiveStep(stageToStepNumber(sess.stage))
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        syncFromSession(sess)
+                        setActiveStep(stageToStepNumber(sess.stage))
+                      }
+                    }}
+                  >
+                    <div className="groom-session-top">
+                      <span className="groom-session-title">{sess.title}</span>
+                      <button
+                        type="button"
+                        className="groom-icon-btn"
+                        title="Delete session"
+                        onClick={(e) => {
+                          e.stopPropagation()
+                          void handleDeleteSession(sess.id)
+                        }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </div>
+                    <div className="groom-session-meta mono">
+                      <span>{sess.stage}</span>
+                      <span>
+                        {sess.draft ? `${sess.draft.stories.length} stories` : sess.mode}
+                      </span>
+                    </div>
+                  </div>
+                )
+              })
+            )}
+          </div>
+
+          {/* 3-Layer Skill Composition Inspector */}
+          <div className="groom-skill-stack">
+            <div className="groom-stack-heading">Active 3-Layer Skill Stack</div>
+            <div className="groom-stack-layer">
+              <span className="groom-stack-k">Layer 1 · Core Skill</span>
+              <span className="mono groom-stack-v">
+                {STAGES.find((s) => s.id === activeStep)?.skill}
+              </span>
+            </div>
+            <div className="groom-stack-layer">
+              <span className="groom-stack-k">Layer 2 · Repo Agents &amp; Contract</span>
+              <span className="mono groom-stack-v">
+                {context?.agent_files[0] ?? 'Auto-detected'} + .factory.yml
+              </span>
+            </div>
+            <div className="groom-stack-layer">
+              <span className="groom-stack-k">Layer 3 · Repo Overlay</span>
+              <span className="mono groom-stack-v">
+                {context?.overlay_skill?.path ?? 'Not configured'}
+              </span>
+            </div>
+          </div>
+        </aside>
+
+        {/* Right Active Stage Workspace */}
+        <div className="groom-workspace">
+          {/* STAGE 1: IDEA INTAKE */}
+          {activeStep === 1 && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Stage 1 · Idea Intake &amp; Frontier Settings</h2>
+                  <p className="groom-subtitle">
+                    Capture raw requirements, bug reports, security findings, or an existing GitHub
+                    issue to ground against live <code>origin/{context?.default_branch ?? 'main'}</code>.
+                  </p>
+                </div>
+                {demoMode && <span className="demo-tag">Mock Frontier Active</span>}
+              </div>
+              <div className="panel-body groom-form">
+                <div className="groom-mode-row">
+                  {INTAKE_MODES.map((m) => (
+                    <button
+                      key={m.value}
+                      type="button"
+                      className={`btn btn-sm ${intakeMode === m.value ? 'btn-primary' : ''}`}
+                      onClick={() => setIntakeMode(m.value)}
+                    >
+                      {m.label}
+                    </button>
+                  ))}
+                </div>
+
+                {intakeMode === 'existing_issue' && (
+                  <div className="groom-field">
+                    <label htmlFor="groom-issue-num">GitHub Issue Number</label>
+                    <input
+                      id="groom-issue-num"
+                      type="number"
+                      className="groom-input mono"
+                      placeholder="e.g. 42"
+                      value={intakeIssueNum}
+                      onChange={(e) => setIntakeIssueNum(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <div className="groom-field">
+                  <label htmlFor="groom-title">Initiative Title</label>
+                  <input
+                    id="groom-title"
+                    type="text"
+                    className="groom-input"
+                    placeholder="e.g. WKEK Epoch Rotation & Stale-Epoch Upload Recovery"
+                    value={intakeTitle}
+                    onChange={(e) => setIntakeTitle(e.target.value)}
+                  />
+                </div>
+
+                <div className="groom-field">
+                  <label htmlFor="groom-body">Raw Requirements, Context, or Security Advisory</label>
+                  <textarea
+                    id="groom-body"
+                    rows={5}
+                    className="groom-textarea"
+                    placeholder="Describe the goal, constraints, failure modes, or paste a bug report / architecture idea..."
+                    value={intakeBody}
+                    onChange={(e) => setIntakeBody(e.target.value)}
+                  />
+                </div>
+
+                <div className="groom-options-grid">
+                  <div className="groom-field">
+                    <label htmlFor="groom-provider">Frontier Provider</label>
+                    <select
+                      id="groom-provider"
+                      className="groom-select mono"
+                      value={provider}
+                      onChange={(e) => {
+                        setProvider(e.target.value)
+                        const found = context?.providers.find((p) => p.name === e.target.value)
+                        if (found) setModel(found.default_model)
+                      }}
+                    >
+                      {(context?.providers ?? []).map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} {p.available ? '✓' : '(unavailable)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="groom-field">
+                    <label htmlFor="groom-model">Model &amp; Effort</label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        id="groom-model"
+                        type="text"
+                        className="groom-input mono"
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                      />
+                      <select
+                        aria-label="Reasoning effort"
+                        className="groom-select mono"
+                        style={{ width: 96 }}
+                        value={effort}
+                        onChange={(e) => setEffort(e.target.value)}
+                      >
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="groom-field">
+                    <label htmlFor="groom-adr-policy">ADR-First Gate Policy</label>
+                    <select
+                      id="groom-adr-policy"
+                      className="groom-select"
+                      value={adrPolicy}
+                      onChange={(e) => setAdrPolicy(e.target.value as ADRPolicyMode)}
+                    >
+                      <option value="auto">Auto (Trigger on cross-cutting / schema / trust)</option>
+                      <option value="adr_pr_first">Always Draft Design ADR First</option>
+                      <option value="inline_with_stories">Inline Decisions Only</option>
+                    </select>
+                  </div>
+                </div>
+
+                <label className="groom-checkbox-row">
+                  <input
+                    type="checkbox"
+                    checked={sanitizationEnabled}
+                    onChange={(e) => setSanitizationEnabled(e.target.checked)}
+                  />
+                  <span>Enable Clean-Room Sanitization Regex Scan (zero external repo / stale PR leaks)</span>
+                </label>
+
+                <div className="groom-footer-bar">
+                  <span className="groom-hint">
+                    Next: <code>factory-repo-scout</code> inspects live <code>main</code> &amp; open
+                    PRs before drafting.
+                  </span>
+                  <button
+                    type="button"
+                    id="btn-start-grounding"
+                    className="btn btn-primary"
+                    disabled={busyLabel !== null || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                    onClick={() => void handleStartGrounding()}
+                  >
+                    <Sparkles size={14} />
+                    <span>Run Live Repo Grounding</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STAGE 2: LIVE REPO GROUNDING & COLLISION RADAR */}
+          {activeStep === 2 && activeSession?.grounding && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Stage 2 · Live Repo Grounding &amp; Collision Radar</h2>
+                  <p className="groom-subtitle">{activeSession.grounding.summary}</p>
+                </div>
+                <span className="groom-pill">
+                  <span className="groom-dot ok" />
+                  <span className="mono">
+                    {activeSession.base_branch}@{activeSession.grounding.base_sha || 'HEAD'}
+                  </span>
+                </span>
+              </div>
+              <div className="panel-body groom-stage-body">
+                <div className="groom-two-col">
+                  {/* Candidate Modules & Sequence Counters */}
+                  <div className="groom-subcard">
+                    <div className="groom-subcard-title">
+                      <FileCode2 size={14} />
+                      <span>Grounded Modules &amp; Sequence Counters</span>
+                    </div>
+                    <div className="groom-list">
+                      {activeSession.grounding.candidate_modules.map((m) => (
+                        <div key={m.path} className="groom-list-row">
+                          <div className="mono groom-path">{m.path}</div>
+                          <div className="groom-muted">{m.role || m.pattern_notes}</div>
+                        </div>
+                      ))}
+                    </div>
+                    {activeSession.grounding.sequence_counters.length > 0 && (
+                      <div className="groom-seq-box">
+                        {activeSession.grounding.sequence_counters.map((sc) => (
+                          <div key={sc.name} className="groom-seq-row mono">
+                            <span>{sc.location || sc.name}</span>
+                            <span>
+                              max {sc.current_max} → next <strong>{sc.next_available}</strong>
+                            </span>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Open PR Collision Radar */}
+                  <div className="groom-subcard">
+                    <div className="groom-subcard-title">
+                      <GitPullRequest size={14} />
+                      <span>Open PR Collision Radar</span>
+                    </div>
+                    {activeSession.grounding.open_pr_collisions.length === 0 ? (
+                      <div className="groom-muted">No open PR collisions detected.</div>
+                    ) : (
+                      <div className="groom-list">
+                        {activeSession.grounding.open_pr_collisions.map((c) => (
+                          <div key={c.pr_number} className={`groom-collision-card sev-${c.severity}`}>
+                            <div className="groom-collision-head">
+                              <span className="mono" style={{ fontWeight: 600 }}>
+                                PR #{c.pr_number}
+                                {c.issue_number ? ` (#${c.issue_number})` : ''}
+                              </span>
+                              <span className={`groom-sev-pill sev-${c.severity}`}>
+                                {c.severity}
+                              </span>
+                            </div>
+                            <div className="mono groom-collision-paths">
+                              {c.overlapping_paths.join(' · ')}
+                            </div>
+                            <div className="groom-muted">{c.recommendation}</div>
+                            {c.severity !== 'clear' && c.issue_number && (
+                              <button
+                                type="button"
+                                className={`btn btn-sm ${c.pinned_dependency ? 'btn-primary' : ''}`}
+                                onClick={() => void handleToggleCollisionPin(c.pr_number)}
+                              >
+                                {c.pinned_dependency
+                                  ? `Pinned: Depends on #${c.issue_number}`
+                                  : `Pin Depends on #${c.issue_number}`}
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                <div className="groom-two-col">
+                  {/* Frozen Boundaries */}
+                  <div className="groom-subcard">
+                    <div className="groom-subcard-title">
+                      <Lock size={14} />
+                      <span>Cataloged Frozen Boundaries</span>
+                    </div>
+                    <div className="groom-chip-wrap">
+                      {activeSession.grounding.frozen_boundaries.map((fb) => (
+                        <span key={fb.path} className="groom-frozen-chip mono" title={fb.reason}>
+                          <ShieldAlert size={11} />
+                          {fb.path}
+                        </span>
+                      ))}
+                    </div>
+                  </div>
+
+                  {/* ADR Trigger & Verification Suite */}
+                  <div className="groom-subcard">
+                    <div className="groom-subcard-title">
+                      <Cpu size={14} />
+                      <span>ADR Gate &amp; Verification Suite</span>
+                    </div>
+                    <div className="groom-adr-callout">
+                      <strong>
+                        ADR Gate:{' '}
+                        {activeSession.grounding.adr_assessment.recommended
+                          ? 'Design ADR Recommended'
+                          : 'Inline Technical Decisions Sufficient'}
+                      </strong>
+                      <div className="groom-muted">
+                        {activeSession.grounding.adr_assessment.reasons.join(' · ') ||
+                          'Scoped to single subsystem.'}
+                      </div>
+                    </div>
+                    <div className="groom-cmd-box mono">
+                      {Object.entries(activeSession.grounding.verification_commands).map(([k, v]) => (
+                        <div key={k}>
+                          <span className="groom-muted">{k}:</span> {v}
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="groom-footer-bar">
+                  <button type="button" className="btn" onClick={() => setActiveStep(1)}>
+                    ← Back to Intake
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-run-clarify"
+                    className="btn btn-primary"
+                    disabled={busyLabel !== null}
+                    onClick={() => void handleRunClarify()}
+                  >
+                    <span>Resolve Architectural Forks</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STAGE 3: INTERACTIVE DECISION DECK & ADR GATE */}
+          {activeStep === 3 && activeSession?.refinement && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Stage 3 · Interactive Decision Deck &amp; ADR Gate</h2>
+                  <p className="groom-subtitle">
+                    Lock every design fork before slicing so autonomous workers spend tokens
+                    engineering, not guessing.
+                  </p>
+                </div>
+                <span className="groom-pill mono">
+                  {activeSession.refinement.decision_cards.length} Decision Card(s)
+                </span>
+              </div>
+              <div className="panel-body groom-stage-body">
+                {activeSession.refinement.decision_cards.map((card, idx) => (
+                  <div key={card.id} className="groom-decision-card">
+                    <div className="groom-decision-head">
+                      <strong>
+                        {idx + 1}. {card.title}
+                      </strong>
+                      <span className="groom-pill mono">{card.category}</span>
+                    </div>
+                    <p className="groom-decision-q">{card.question}</p>
+                    {card.why_it_matters && (
+                      <p className="groom-muted">
+                        <strong>Why it matters:</strong> {card.why_it_matters}
+                      </p>
+                    )}
+                    <div className="groom-options-two">
+                      {card.options.map((opt) => {
+                        const chosen = decisionSelections[card.id] === opt.id
+                        return (
+                          <button
+                            key={opt.id}
+                            type="button"
+                            className={`groom-option-btn ${chosen ? 'selected' : ''}`}
+                            onClick={() =>
+                              setDecisionSelections((prev) => ({ ...prev, [card.id]: opt.id }))
+                            }
+                          >
+                            <div className="groom-option-top">
+                              <span>
+                                {opt.recommended ? '★ ' : ''}
+                                {opt.label}
+                              </span>
+                              {chosen && <Check size={14} />}
+                            </div>
+                            {opt.pros.length > 0 && (
+                              <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
+                            )}
+                            {opt.cons.length > 0 && (
+                              <div className="groom-cons">− {opt.cons.join(' · ')}</div>
+                            )}
+                          </button>
+                        )
+                      })}
+                    </div>
+                    <input
+                      type="text"
+                      className="groom-input"
+                      placeholder="Optional custom note / override for this decision..."
+                      value={customAnswers[card.id] ?? ''}
+                      onChange={(e) =>
+                        setCustomAnswers((prev) => ({ ...prev, [card.id]: e.target.value }))
+                      }
+                    />
+                  </div>
+                ))}
+
+                {/* ADR Gate Editor */}
+                {activeSession.refinement.adr_proposal.required && (
+                  <div className="groom-subcard">
+                    <div className="groom-collision-head">
+                      <div>
+                        <div className="groom-subcard-title">
+                          <AlertTriangle size={14} />
+                          <span>Design-Only ADR Gate Triggered</span>
+                        </div>
+                        <div className="mono groom-muted">
+                          {activeSession.refinement.adr_proposal.path}
+                        </div>
+                      </div>
+                      <div style={{ display: 'flex', gap: 6 }}>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
+                          onClick={() => setAdrMode('adr_pr_first')}
+                        >
+                          Design-Only ADR PR First
+                        </button>
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
+                          onClick={() => setAdrMode('inline_with_stories')}
+                        >
+                          Draft ADR + Stories Together
+                        </button>
+                      </div>
+                    </div>
+                    <textarea
+                      rows={6}
+                      className="groom-textarea mono"
+                      value={adrMarkdown}
+                      onChange={(e) => setAdrMarkdown(e.target.value)}
+                    />
+                  </div>
+                )}
+
+                <div className="groom-footer-bar">
+                  <button type="button" className="btn" onClick={() => setActiveStep(2)}>
+                    ← Back to Grounding
+                  </button>
+                  <button
+                    type="button"
+                    id="btn-lock-and-slice"
+                    className="btn btn-primary"
+                    disabled={busyLabel !== null}
+                    onClick={() => void handleLockDecisionsAndSlice()}
+                  >
+                    <Layers size={14} />
+                    <span>Lock Decisions &amp; Slice Stories</span>
+                    <ArrowRight size={14} />
+                  </button>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STAGE 4: STORY WORKBENCH & LIVE SVG DAG */}
+          {activeStep === 4 && activeSession?.draft && (
+            <div className="groom-stage-body">
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <h2 className="panel-title">Stage 4 · Story Workbench &amp; Live Dependency DAG</h2>
+                    <p className="groom-subtitle">
+                      {activeSession.draft.epic.title} — Click any node to inspect or surgically
+                      refine its canonical card.
+                    </p>
+                  </div>
+                  <span className="groom-pill mono">
+                    {activeSession.draft.stories.length} Stories · Acyclic DAG ✓
+                  </span>
+                </div>
+                <div className="panel-body">
+                  <div className="groom-dag-wrap">
+                    <svg
+                      viewBox={`0 0 ${dagLayout.svgW} ${dagLayout.svgH}`}
+                      className="groom-dag-svg"
+                      role="img"
+                      aria-label="Draft Story Dependency DAG"
+                    >
+                      <defs>
+                        <marker
+                          id="groom-arrow"
+                          viewBox="0 0 10 10"
+                          refX="9"
+                          refY="5"
+                          markerWidth="6"
+                          markerHeight="6"
+                          orient="auto-start-reverse"
+                        >
+                          <path d="M 0 1 L 10 5 L 0 9 z" fill="var(--text-muted)" />
+                        </marker>
+                      </defs>
+                      {dagLayout.waveNums.map((w, idx) => (
+                        <text
+                          key={w}
+                          x={20 + idx * dagLayout.colW}
+                          y={18}
+                          fontSize="12"
+                          fontWeight="600"
+                          fill="var(--text-muted)"
+                        >
+                          Wave {w}
+                          {(dagLayout.waves.get(w)?.length ?? 0) > 1 ? ' (Parallel)' : ''}
+                        </text>
+                      ))}
+                      {dagLayout.stories.flatMap((st) =>
+                        st.depends_on_keys.map((dk) => {
+                          const from = dagLayout.nodePos.get(dk)
+                          const to = dagLayout.nodePos.get(st.key)
+                          if (!from || !to) return null
+                          const x1 = from.x + from.w
+                          const y1 = from.y + from.h / 2
+                          const x2 = to.x
+                          const y2 = to.y + to.h / 2
+                          const cx = (x1 + x2) / 2
+                          return (
+                            <path
+                              key={`${dk}-${st.key}`}
+                              d={`M ${x1} ${y1} C ${cx} ${y1}, ${cx} ${y2}, ${x2} ${y2}`}
+                              fill="none"
+                              stroke="var(--text-muted)"
+                              strokeWidth="1.6"
+                              markerEnd="url(#groom-arrow)"
+                            />
+                          )
+                        }),
+                      )}
+                      {dagLayout.stories.map((st) => {
+                        const pos = dagLayout.nodePos.get(st.key)
+                        if (!pos) return null
+                        const isSel = selectedStory?.key === st.key
+                        const dorItem = activeSession.dor_report?.stories.find(
+                          (x) => x.story_key === st.key,
+                        )
+                        const dotFill =
+                          dorItem && !dorItem.passed
+                            ? 'var(--tone-crimson-fg)'
+                            : 'var(--tone-emerald-fg)'
+                        const shortTitle = st.title
+                          .replace(/^\[Story\]\s*/i, '')
+                          .slice(0, 22)
+                        return (
+                          <g
+                            key={st.key}
+                            className="groom-dag-node"
+                            onClick={() => setSelectedStoryKey(st.key)}
+                          >
+                            <rect
+                              x={pos.x}
+                              y={pos.y}
+                              width={pos.w}
+                              height={pos.h}
+                              rx="9"
+                              fill="var(--bg-surface)"
+                              stroke={isSel ? 'var(--border-focus)' : 'var(--border-strong)'}
+                              strokeWidth={isSel ? '2.2' : '1.2'}
+                            />
+                            <circle cx={pos.x + 14} cy={pos.y + 18} r="4.5" fill={dotFill} />
+                            <text
+                              x={pos.x + 25}
+                              y={pos.y + 22}
+                              fontSize="12"
+                              fontWeight="700"
+                              fill="var(--text-primary)"
+                            >
+                              {st.key} · {st.priority}
+                            </text>
+                            <text
+                              x={pos.x + pos.w - 10}
+                              y={pos.y + 22}
+                              fontSize="11"
+                              textAnchor="end"
+                              fill="var(--text-muted)"
+                            >
+                              {st.reserved_sequence}
+                            </text>
+                            <text
+                              x={pos.x + 12}
+                              y={pos.y + 42}
+                              fontSize="12"
+                              fill="var(--text-primary)"
+                            >
+                              {shortTitle}
+                            </text>
+                            <text
+                              x={pos.x + 12}
+                              y={pos.y + 58}
+                              fontSize="11"
+                              fill="var(--text-muted)"
+                            >
+                              {st.layer}
+                            </text>
+                          </g>
+                        )
+                      })}
+                    </svg>
+                  </div>
+                </div>
+              </section>
+
+              {selectedStory && (
+                <section className="panel">
+                  <div className="panel-header">
+                    <div>
+                      <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
+                        <span className="groom-pill mono strong">{selectedStory.key}</span>
+                        <span className="groom-pill mono">{selectedStory.priority}</span>
+                        {selectedStory.estimated_scope && (
+                          <span className="groom-pill mono">{selectedStory.estimated_scope}</span>
+                        )}
+                        {selectedStory.merge_effort && (
+                          <span className="groom-pill mono">
+                            Merge: {selectedStory.merge_effort}
+                          </span>
+                        )}
+                      </div>
+                      <h3 className="panel-title">{selectedStory.title}</h3>
+                    </div>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${storyViewMode === 'structured' ? 'btn-primary' : ''}`}
+                        onClick={() => setStoryViewMode('structured')}
+                      >
+                        Structured
+                      </button>
+                      <button
+                        type="button"
+                        className={`btn btn-sm ${storyViewMode === 'markdown' ? 'btn-primary' : ''}`}
+                        onClick={() => setStoryViewMode('markdown')}
+                      >
+                        <Code2 size={13} />
+                        <span>GitHub Markdown</span>
+                      </button>
+                    </div>
+                  </div>
+                  <div className="panel-body groom-stage-body">
+                    {/* Surgical Per-Story AI Actions */}
+                    <div className="groom-action-strip">
+                      <span className="groom-muted" style={{ fontWeight: 600 }}>
+                        Surgical AI Actions:
+                      </span>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleSurgicalRefine('tighten_edge_cases')}
+                      >
+                        <ShieldCheck size={12} />
+                        <span>Tighten Edge Cases</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleSurgicalRefine('split')}
+                      >
+                        <Scissors size={12} />
+                        <span>Split Story</span>
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleSurgicalRefine('check_collisions')}
+                      >
+                        <Zap size={12} />
+                        <span>Check PR Collisions</span>
+                      </button>
+                      <div className="groom-inline-prompt">
+                        <input
+                          type="text"
+                          className="groom-input"
+                          placeholder="Custom refine instruction..."
+                          value={customRefinePrompt}
+                          onChange={(e) => setCustomRefinePrompt(e.target.value)}
+                        />
+                        <button
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={busyLabel !== null || !customRefinePrompt.trim()}
+                          onClick={() => void handleSurgicalRefine('custom', customRefinePrompt)}
+                        >
+                          Apply
+                        </button>
+                      </div>
+                    </div>
+
+                    {storyViewMode === 'markdown' ? (
+                      <pre className="groom-code-block mono">
+                        {renderStoryPreviewMarkdown(selectedStory, activeSession.draft.epic.title)}
+                      </pre>
+                    ) : (
+                      <div className="groom-two-col">
+                        <div className="groom-stage-body">
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title">Problem / Goal</div>
+                            <p style={{ margin: 0, fontSize: 13 }}>{selectedStory.problem_goal}</p>
+                          </div>
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title">Target Modules</div>
+                            <div className="groom-chip-wrap">
+                              {selectedStory.target_modules.map((m) => (
+                                <span key={m} className="groom-pill mono">
+                                  {m}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title">Schema / API / Wire Contract</div>
+                            <p className="mono" style={{ margin: 0, fontSize: 12 }}>
+                              {selectedStory.contract_spec}
+                            </p>
+                          </div>
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title">
+                              Concurrency, State &amp; Security Invariants
+                            </div>
+                            <ul className="groom-ul">
+                              {selectedStory.invariants.map((inv, i) => (
+                                <li key={i}>{inv}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+
+                        <div className="groom-stage-body">
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title" style={{ color: 'var(--tone-crimson-fg)' }}>
+                              <Lock size={13} />
+                              <span>Non-Goals &amp; Frozen Boundaries</span>
+                            </div>
+                            <div className="groom-muted" style={{ fontSize: 12 }}>
+                              Out of scope: {selectedStory.non_goals.join(' · ') || 'None specified'}
+                            </div>
+                            <div className="groom-chip-wrap">
+                              {selectedStory.frozen_boundaries.map((fb) => (
+                                <span key={fb} className="groom-frozen-chip mono">
+                                  <ShieldAlert size={11} />
+                                  {fb}
+                                </span>
+                              ))}
+                            </div>
+                          </div>
+
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title" style={{ color: 'var(--tone-amber-fg)' }}>
+                              Adversarial Edge Cases ({selectedStory.adversarial_edge_cases.length})
+                            </div>
+                            <ul className="groom-ul">
+                              {selectedStory.adversarial_edge_cases.map((c, i) => (
+                                <li key={i}>{c}</li>
+                              ))}
+                            </ul>
+                            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                              <input
+                                type="text"
+                                className="groom-input"
+                                placeholder="Add negative / adversarial edge case..."
+                                value={newEdgeCaseText}
+                                onChange={(e) => setNewEdgeCaseText(e.target.value)}
+                              />
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                disabled={!newEdgeCaseText.trim()}
+                                onClick={() => void handleAddEdgeCaseInline()}
+                              >
+                                Add
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="groom-subcard">
+                            <div className="groom-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
+                              Acceptance Criteria &amp; Verification
+                            </div>
+                            <ul className="groom-ul">
+                              {selectedStory.acceptance_criteria.map((ac, i) => (
+                                <li key={i}>{ac}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="groom-footer-bar">
+                      <button type="button" className="btn" onClick={() => setActiveStep(3)}>
+                        ← Back to Decisions
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-run-dor"
+                        className="btn btn-primary"
+                        disabled={busyLabel !== null}
+                        onClick={() => void handleRunDorAudit()}
+                      >
+                        <ShieldCheck size={14} />
+                        <span>Run Cold-Context 10-Point DoR Audit</span>
+                        <ArrowRight size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {/* STAGE 5: 10-POINT DEFINITION-OF-READY MATRIX */}
+          {activeStep === 5 && activeSession?.dor_report && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
+                  <p className="groom-subtitle">
+                    Hybrid gate: deterministic validator + cold-context{' '}
+                    <code>{activeSession.dor_report.auditor_model || 'factory-dor-auditor'}</code>.
+                  </p>
+                </div>
+                {dorFails > 0 ? (
+                  <button
+                    type="button"
+                    id="btn-auto-fix-dor"
+                    className="btn btn-primary"
+                    disabled={busyLabel !== null}
+                    onClick={() => void handleAutoFixDor()}
+                  >
+                    <Wand2 size={14} />
+                    <span>Auto-Fix {dorFails} Failing Gate(s)</span>
+                  </button>
+                ) : (
+                  <span className="groom-pill ok mono">
+                    <CheckCircle2 size={13} />
+                    <span>10/10 All Stories Ready</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="panel-body groom-stage-body">
+                {/* Sanitization Status */}
+                <div className="groom-sanitize-strip">
+                  <span>
+                    <strong>Clean-Room Sanitization:</strong>{' '}
+                    {activeSession.dor_report.sanitization.passed
+                      ? '0 leaked repo or stale PR references detected.'
+                      : `${activeSession.dor_report.sanitization.findings.length} forbidden pattern match(es) detected.`}
+                  </span>
+                  <span
+                    className={`mono ${activeSession.dor_report.sanitization.passed ? 'tone-ok' : 'tone-err'}`}
+                  >
+                    {activeSession.dor_report.sanitization.passed ? 'PASS' : 'FAIL'}
+                  </span>
+                </div>
+
+                {/* Stories x 10 Gates Matrix */}
+                <div className="groom-matrix-wrap">
+                  <table className="groom-matrix">
+                    <thead>
+                      <tr>
+                        <th>Story</th>
+                        {DOR_GATES.map((g) => (
+                          <th key={g.id} title={g.title}>
+                            <div className="mono">{g.id}</div>
+                            <div className="groom-th-sub">{g.short}</div>
+                          </th>
+                        ))}
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {activeSession.dor_report.stories.map((sr) => (
+                        <tr key={sr.story_key}>
+                          <td className="mono" style={{ fontWeight: 600 }}>
+                            {sr.story_key}
+                          </td>
+                          {DOR_GATES.map((g) => {
+                            const cell = sr.gates.find((x) => x.gate_id === g.id)
+                            const st = cell?.status ?? 'pass'
+                            const isSel =
+                              selectedDorCell.storyKey === sr.story_key &&
+                              selectedDorCell.gateId === g.id
+                            return (
+                              <td key={g.id} style={{ textAlign: 'center' }}>
+                                <button
+                                  type="button"
+                                  className={`groom-dor-cell st-${st} ${isSel ? 'selected' : ''}`}
+                                  onClick={() =>
+                                    setSelectedDorCell({ storyKey: sr.story_key, gateId: g.id })
+                                  }
+                                >
+                                  {st === 'pass' ? '✓' : st === 'warn' ? '!' : '✕'}
+                                </button>
+                              </td>
+                            )
+                          })}
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                {/* Selected Gate Evidence Panel */}
+                {(() => {
+                  const sRep =
+                    activeSession.dor_report.stories.find(
+                      (x) => x.story_key === selectedDorCell.storyKey,
+                    ) ?? activeSession.dor_report.stories[0]
+                  const gRep = sRep?.gates.find((x) => x.gate_id === selectedDorCell.gateId)
+                  const gDef = DOR_GATES.find((x) => x.id === selectedDorCell.gateId)
+                  if (!sRep || !gRep || !gDef) return null
+                  return (
+                    <div className="groom-subcard">
+                      <div className="groom-collision-head">
+                        <strong>
+                          {sRep.story_key} · {gDef.title}
+                        </strong>
+                        <span className={`groom-sev-pill st-${gRep.status}`}>{gRep.status}</span>
+                      </div>
+                      <p style={{ margin: 0, fontSize: 13 }}>{gRep.evidence}</p>
+                      {gRep.fix_hint && (
+                        <p className="groom-muted" style={{ margin: 0, fontSize: 12 }}>
+                          <strong>Fix Hint:</strong> {gRep.fix_hint}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })()}
+
+                <div className="groom-footer-bar">
+                  <button type="button" className="btn" onClick={() => setActiveStep(4)}>
+                    ← Back to Story Workbench
+                  </button>
+                  <div style={{ display: 'flex', gap: 8 }}>
+                    <button
+                      type="button"
+                      className="btn"
+                      disabled={busyLabel !== null}
+                      onClick={() => void handleRunDorAudit()}
+                    >
+                      <RefreshCw size={13} />
+                      <span>Re-Audit</span>
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-goto-publish"
+                      className="btn btn-primary"
+                      onClick={() => setActiveStep(6)}
+                    >
+                      <span>Proceed to GitHub Publish</span>
+                      <ArrowRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STAGE 6: ATOMIC GITHUB PUBLISH & HANDOFF */}
+          {activeStep === 6 && activeSession?.draft && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">Stage 6 · Atomic GitHub Publish &amp; Factory Handoff</h2>
+                  <p className="groom-subtitle">
+                    Creates the Epic and Stories in topological order, wires real{' '}
+                    <code>depends_on: [#N]</code> + native Sub-issues, and queues work for
+                    SoftwareFactory.
+                  </p>
+                </div>
+                {activeSession.publish_result && (
+                  <span className="groom-pill ok mono">
+                    <CheckCircle2 size={13} />
+                    <span>Published</span>
+                  </span>
+                )}
+              </div>
+
+              <div className="panel-body groom-stage-body">
+                {dorFails > 0 && !activeSession.publish_result && (
+                  <div className="alert-banner urgent">
+                    <span>
+                      <strong>DoR Gate Blocked:</strong> {dorFails} failing gate(s) prevent
+                      publishing directly to <code>status:ready</code>. Auto-fix in Stage 5 or park
+                      in <code>status:backlog</code>.
+                    </span>
+                    <button type="button" className="btn btn-sm" onClick={() => setActiveStep(5)}>
+                      Back to Stage 5
+                    </button>
+                  </div>
+                )}
+
+                {!activeSession.publish_result ? (
+                  <>
+                    <div className="groom-subcard">
+                      <div className="groom-collision-head">
+                        <div>
+                          <strong>Initial Factory Queue Label</strong>
+                          <div className="groom-muted">
+                            <code>status:ready</code> makes Wave 1 immediately eligible for{' '}
+                            <code>factory daemon</code>.
+                          </div>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className={`btn btn-sm mono ${queueLabel === 'status:ready' ? 'btn-primary' : ''}`}
+                            onClick={() => setQueueLabel('status:ready')}
+                          >
+                            status:ready
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm mono ${queueLabel === 'status:backlog' ? 'btn-primary' : ''}`}
+                            onClick={() => setQueueLabel('status:backlog')}
+                          >
+                            status:backlog
+                          </button>
+                        </div>
+                      </div>
+                    </div>
+
+                    {dryRunPlan && (
+                      <div className="groom-subcard">
+                        <div className="groom-subcard-title">
+                          <GitBranch size={14} />
+                          <span>Ordered Topological Mutation Plan (Dry-Run Preview)</span>
+                        </div>
+                        <ol className="groom-mutation-list mono">
+                          {dryRunPlan.mutations.map((m) => (
+                            <li key={m.order}>
+                              <strong>{m.label}</strong>
+                              {m.detail ? <span className="groom-muted"> — {m.detail}</span> : null}
+                            </li>
+                          ))}
+                        </ol>
+                      </div>
+                    )}
+
+                    <div className="groom-footer-bar">
+                      <button type="button" className="btn" onClick={() => setActiveStep(5)}>
+                        ← Back to DoR Matrix
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-publish-github"
+                        className="btn btn-primary"
+                        disabled={
+                          busyLabel !== null || (dorFails > 0 && queueLabel === 'status:ready')
+                        }
+                        onClick={() => void handlePublish()}
+                      >
+                        <Send size={14} />
+                        <span>
+                          Publish {activeSession.draft.stories.length + (activeSession.draft.epic.create_epic ? 1 : 0)}{' '}
+                          Issues to GitHub
+                        </span>
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <div className="groom-stage-body">
+                    <div className="groom-subcard">
+                      <div className="groom-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
+                        <CheckCircle2 size={15} />
+                        <span>Published to {activeSession.repo_full_name}</span>
+                      </div>
+                      {activeSession.publish_result.adr_pr_url && (
+                        <div className="mono" style={{ fontSize: 12 }}>
+                          Design ADR PR:{' '}
+                          <a
+                            href={activeSession.publish_result.adr_pr_url}
+                            target="_blank"
+                            rel="noreferrer"
+                          >
+                            PR #{activeSession.publish_result.adr_pr_number}
+                          </a>
+                        </div>
+                      )}
+                      {activeSession.publish_result.epic_issue && (
+                        <div className="mono" style={{ fontSize: 13 }}>
+                          <strong>Epic #{activeSession.publish_result.epic_issue.number}:</strong>{' '}
+                          {activeSession.publish_result.epic_issue.title} (
+                          {activeSession.publish_result.sub_issues_linked} native sub-issue(s)
+                          linked)
+                        </div>
+                      )}
+                      <div className="groom-list">
+                        {activeSession.publish_result.story_issues.map((si) => (
+                          <div key={si.number} className="groom-collision-head">
+                            <span className="mono" style={{ fontSize: 12 }}>
+                              <strong>#{si.number}</strong> [{si.key}] {si.title}
+                            </span>
+                            {onRunIssue && (
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => onRunIssue(si.number, false)}
+                              >
+                                <Play size={11} />
+                                <span>Run Now</span>
+                              </button>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="groom-footer-bar">
+                      <button type="button" className="btn" onClick={handleNewDraft}>
+                        <Plus size={13} />
+                        <span>Groom Another Idea</span>
+                      </button>
+                      <button type="button" className="btn btn-primary" onClick={onNavigateBoard}>
+                        <span>Open Board</span>
+                        <ChevronRight size={14} />
+                      </button>
+                    </div>
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+        </div>
+      </div>
+
+      {/* Lessons Harvester Modal */}
+      {lessonsOpen && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Continuous Grooming Lessons"
+          onClick={() => setLessonsOpen(false)}
+        >
+          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Continuous Grooming Loop · Harvested Lessons</h3>
+                <p className="groom-subtitle">
+                  Promote recurring Merge gate &amp; review findings into standing repository
+                  invariants.
+                </p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setLessonsOpen(false)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body groom-stage-body">
+              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={busyLabel !== null}
+                  onClick={() => void handleHarvestLessons()}
+                >
+                  <RefreshCw size={12} />
+                  <span>Scan Recent Runs</span>
+                </button>
+              </div>
+              {lessons.length === 0 ? (
+                <div className="groom-muted">No recurring defect lessons detected yet.</div>
+              ) : (
+                lessons.map((les) => (
+                  <div key={les.id} className="groom-subcard">
+                    <div className="groom-collision-head">
+                      <strong>{les.title}</strong>
+                      <span className="groom-pill mono">
+                        {les.occurrences}× · {les.status}
+                      </span>
+                    </div>
+                    <div className="groom-muted" style={{ fontSize: 12 }}>
+                      {les.evidence_summary}
+                    </div>
+                    <p style={{ margin: 0, fontSize: 13 }}>{les.rule_text}</p>
+                    <div className="groom-collision-head">
+                      <span className="mono groom-muted" style={{ fontSize: 11 }}>
+                        Target: {les.promoted_target}
+                      </span>
+                      {les.status === 'pending' ? (
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => void handleDismissLesson(les.id)}
+                          >
+                            Dismiss
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            onClick={() => void handlePromoteLesson(les.id)}
+                          >
+                            Promote to Repo Invariants
+                          </button>
+                        </div>
+                      ) : les.promoted_pr_url ? (
+                        <a
+                          href={les.promoted_pr_url}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="mono"
+                          style={{ fontSize: 12 }}
+                        >
+                          View PR ↗
+                        </a>
+                      ) : null}
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Overlay Scaffold Modal */}
+      {scaffoldPreview && (
+        <div
+          className="modal-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Scaffold Repo Grooming Overlay"
+          onClick={() => setScaffoldPreview(null)}
+        >
+          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+            <div className="modal-header">
+              <div>
+                <h3 className="modal-title">Starter Repo Grooming Overlay</h3>
+                <p className="groom-subtitle mono">{scaffoldPreview.path}</p>
+              </div>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setScaffoldPreview(null)}
+              >
+                <X size={14} />
+              </button>
+            </div>
+            <div className="modal-body groom-stage-body">
+              <pre className="groom-code-block mono">{scaffoldPreview.content}</pre>
+              <div className="groom-footer-bar">
+                <button type="button" className="btn" onClick={() => setScaffoldPreview(null)}>
+                  Close
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-primary"
+                  disabled={busyLabel !== null}
+                  onClick={() => void handleScaffoldOverlay(true)}
+                >
+                  Open PR in {activeRepo}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}

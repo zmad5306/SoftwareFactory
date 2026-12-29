@@ -481,3 +481,295 @@ export type StreamEvent = {
   timestamp?: string
   [key: string]: unknown
 }
+
+// ------------------------------------------------------------------
+// Grooming Studio Types
+// ------------------------------------------------------------------
+
+export type GroomingStage =
+  | 'intake'
+  | 'grounding'
+  | 'clarifying'
+  | 'slicing'
+  | 'dor_audit'
+  | 'ready_to_publish'
+  | 'published'
+
+export type GroomingMode = 'idea' | 'bug' | 'security' | 'existing_issue' | 'refactor'
+export type ADRPolicyMode = 'auto' | 'adr_pr_first' | 'inline_with_stories'
+export type GateStatus = 'pass' | 'warn' | 'fail'
+
+export interface FrontierProviderInfo {
+  name: string
+  default_model: string
+  default_effort: string
+  available: boolean
+  detail: string
+  capabilities: {
+    supports_session_resume: boolean
+    supports_json_schema: boolean
+    supports_stream_events: boolean
+    supports_native_skills: boolean
+    supports_workspace_tools: boolean
+  }
+}
+
+export interface GroomingContextPayload {
+  repo_full_name: string
+  default_branch: string
+  base_sha: string
+  local_repo_found: boolean
+  detected_stack: string
+  factory_yml_found: boolean
+  agent_files: string[]
+  overlay_skill: {
+    name: string
+    path: string
+    source: string
+    has_learned_invariants: boolean
+  } | null
+  frozen_boundaries: string[]
+  standing_invariants: string[]
+  sequence_counters: SequenceCounter[]
+  open_pr_count: number
+  pending_lessons_count: number
+  default_provider: string
+  default_model: string
+  default_effort: string
+  adr_default_mode: 'adr_pr_first' | 'inline_with_stories'
+  default_queue_label: 'status:ready' | 'status:backlog'
+  providers: FrontierProviderInfo[]
+}
+
+export interface CandidateModule {
+  path: string
+  role: string
+  pattern_notes: string
+  exists_on_main: boolean
+}
+
+export interface SequenceCounter {
+  name: string
+  current_max: string
+  next_available: string
+  location: string
+}
+
+export interface OpenPRCollision {
+  pr_number: number
+  issue_number: number | null
+  pr_title: string
+  severity: 'direct' | 'soft' | 'clear'
+  overlapping_paths: string[]
+  recommendation: string
+  pinned_dependency: boolean
+}
+
+export interface FrozenBoundaryItem {
+  path: string
+  source: string
+  reason: string
+}
+
+export interface GroundingReport {
+  base_sha: string
+  detected_stack: string
+  discovered_agent_files: string[]
+  overlay_skill: string | null
+  factory_yml_found: boolean
+  candidate_modules: CandidateModule[]
+  sequence_counters: SequenceCounter[]
+  open_pr_collisions: OpenPRCollision[]
+  frozen_boundaries: FrozenBoundaryItem[]
+  verification_commands: Record<string, string>
+  adr_assessment: {
+    recommended: boolean
+    reasons: string[]
+    suggested_adr_path: string
+  }
+  summary: string
+}
+
+export interface DecisionOption {
+  id: string
+  label: string
+  pros: string[]
+  cons: string[]
+  recommended: boolean
+}
+
+export interface DecisionCard {
+  id: string
+  title: string
+  category: string
+  question: string
+  why_it_matters: string
+  options: DecisionOption[]
+  selected_option_id: string | null
+  custom_answer: string
+}
+
+export interface RefinementPlan {
+  needs_human_input: boolean
+  decision_cards: DecisionCard[]
+  inline_technical_decisions: string[]
+  adr_proposal: {
+    required: boolean
+    path: string
+    title: string
+    markdown: string
+  }
+}
+
+export interface DraftStory {
+  key: string
+  title: string
+  layer: string
+  wave: number
+  parallel_lane: string
+  depends_on_keys: string[]
+  depends_on_issues: number[]
+  reserved_sequence: string
+  priority: 'P0' | 'P1' | 'P2' | 'P3'
+  labels: string[]
+  merge_model: string | null
+  merge_effort: string | null
+  estimated_scope: string
+  problem_goal: string
+  target_modules: string[]
+  contract_spec: string
+  invariants: string[]
+  non_goals: string[]
+  frozen_boundaries: string[]
+  adversarial_edge_cases: string[]
+  acceptance_criteria: string[]
+  verification_commands: string[]
+}
+
+export interface DraftEpic {
+  create_epic: boolean
+  title: string
+  summary: string
+  milestone: string
+  labels: string[]
+  adr_reference: string
+}
+
+export interface GroomingDraft {
+  epic: DraftEpic
+  stories: DraftStory[]
+  rationale: string
+}
+
+export interface DoRGateResult {
+  gate_id: number
+  status: GateStatus
+  source: 'deterministic' | 'auditor' | 'hybrid'
+  evidence: string
+  fix_hint: string
+}
+
+export interface StoryDoRReport {
+  story_key: string
+  passed: boolean
+  gates: DoRGateResult[]
+}
+
+export interface DoRAuditReport {
+  overall_passed: boolean
+  failing_gate_count: number
+  warning_gate_count: number
+  stories: StoryDoRReport[]
+  sanitization: {
+    passed: boolean
+    findings: { story_key: string; pattern: string; matched_text: string }[]
+  }
+  summary: string
+  auditor_model: string
+}
+
+export interface PublishMutationItem {
+  order: number
+  kind: string
+  label: string
+  detail: string
+  story_key: string | null
+}
+
+export interface CreatedIssueRef {
+  key: string
+  number: number
+  title: string
+  html_url: string
+  is_epic: boolean
+}
+
+export interface PublishResult {
+  dry_run: boolean
+  queue_label: string
+  adr_mode: string
+  mutations: PublishMutationItem[]
+  epic_issue: CreatedIssueRef | null
+  story_issues: CreatedIssueRef[]
+  adr_pr_number: number | null
+  adr_pr_url: string
+  sub_issues_linked: number
+  milestone_number: number | null
+  labels_created: string[]
+}
+
+export interface GroomingActivity {
+  stage: string
+  kind: string
+  label: string
+  status: string
+  timestamp: string
+}
+
+export interface GroomingSession {
+  id: string
+  repo_full_name: string
+  base_branch: string
+  base_sha: string
+  title: string
+  mode: GroomingMode
+  raw_input: string
+  source_issue_number: number | null
+  adr_policy: ADRPolicyMode
+  sanitization_enabled: boolean
+  stage: GroomingStage
+  active_stage_running: string | null
+  last_error: string | null
+  provider: string
+  model: string
+  effort: string
+  overlay_skill: string | null
+  frontier_conversation_id: string
+  grounding: GroundingReport | null
+  refinement: RefinementPlan | null
+  adr_mode_selected: 'adr_pr_first' | 'inline_with_stories'
+  draft: GroomingDraft | null
+  dor_report: DoRAuditReport | null
+  publish_result: PublishResult | null
+  activities: GroomingActivity[]
+  total_usage: TokenUsage
+  created_at: string
+  updated_at: string
+}
+
+export interface GroomingLesson {
+  id: string
+  repo_full_name: string
+  title: string
+  rule_text: string
+  applies_to_globs: string[]
+  adversarial_test_template: string
+  evidence_run_ids: string[]
+  evidence_summary: string
+  occurrences: number
+  status: 'pending' | 'promoted' | 'dismissed'
+  promoted_target: string
+  promoted_pr_url: string
+  created_at: string
+}
+

@@ -31,6 +31,13 @@ from software_factory.github_auth import (
     verify_github_webhook_signature,
 )
 from software_factory.github_client import GitHubControlPlane, RestGitHubClient
+from software_factory.grooming import (
+    GroomingDraft,
+    GroomingEngine,
+    GroomingStore,
+    GroundingReport,
+    RefinementPlan,
+)
 from software_factory.models import RoleName, RunSummary
 from software_factory.notifications import (
     NotificationService,
@@ -153,6 +160,14 @@ class FactoryRuntimeManager:
             audit=self.audit,
             config_provider=lambda: self.config.notifications,
             on_notification=self._on_notification_created,
+        )
+        self.grooming_store = GroomingStore(db_path=self.audit.db_path)
+        self.grooming_engine = GroomingEngine(
+            config=self.config,
+            store=self.grooming_store,
+            github_provider=lambda: self.github,
+            repo_path_resolver=self._resolve_local_repo_path,
+            demo_mode=self.demo_mode,
         )
         self._injected_auth = auth is not None
         self._auth_provider: GitHubAuthProvider | None = auth
@@ -2226,3 +2241,318 @@ class FactoryRuntimeManager:
         )
         self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
         return result
+
+    # ------------------------------------------------------------------
+    # Grooming Studio (Frontier Prep Workflow)
+    # ------------------------------------------------------------------
+
+    def _resolve_local_repo_path(self, repo_full_name: str) -> Path | None:
+        """Locate a local checkout of `repo_full_name` for read-only grooming inspection."""
+        if self._repos_dir is not None and self._repos_dir.is_dir():
+            try:
+                for entry in scan_local_repos(self._repos_dir):
+                    if str(entry.get("full_name") or "").lower() == repo_full_name.lower():
+                        lp = entry.get("local_path")
+                        if lp and Path(str(lp)).is_dir():
+                            return Path(str(lp))
+            except Exception:  # noqa: BLE001
+                pass
+
+        # Also check cloned grooming/factory worktree bare mirror or sibling workspace folders
+        owner_repo = repo_full_name.strip("/")
+        for base in (Path.cwd(), Path.cwd().parent, Path.home()):
+            for candidate in (base / owner_repo, base / owner_repo.split("/")[-1]):
+                if (candidate / ".git").exists():
+                    return candidate
+        return None
+
+    def _broadcast_grooming_session(self, session_dict: dict[str, Any], event_name: str = "grooming_session_updated") -> None:
+        self.broadcast(
+            {
+                "type": event_name,
+                "session_id": session_dict.get("id"),
+                "stage": session_dict.get("stage"),
+                "active_stage_running": session_dict.get("active_stage_running"),
+                "session": session_dict,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def _grooming_event_cb(self, ev: dict[str, Any]) -> None:
+        self.broadcast(ev)
+
+    def _run_grooming_task(
+        self,
+        session_id: str,
+        stage_name: str,
+        fn: Callable[[], Any],
+        *,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        if not async_run:
+            session = fn()
+            payload: dict[str, Any] = session.model_dump(mode="json")
+            self._broadcast_grooming_session(payload)
+            return payload
+
+        existing = self.grooming_store.get_session(session_id)
+        if existing is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        if existing.active_stage_running:
+            raise RuntimeError(
+                f"Session '{session_id}' is already running '{existing.active_stage_running}'."
+            )
+        existing.active_stage_running = stage_name
+        existing.last_error = None
+        self.grooming_store.save_session(existing)
+        self._broadcast_grooming_session(existing.model_dump(mode="json"))
+
+        def _bg() -> None:
+            try:
+                updated = fn()
+                self._broadcast_grooming_session(updated.model_dump(mode="json"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Grooming stage '%s' failed for %s: %s", stage_name, session_id, exc)
+                latest = self.grooming_store.get_session(session_id)
+                if latest is not None:
+                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+
+        threading.Thread(target=_bg, daemon=True, name=f"sf-groom-{stage_name}").start()
+        return existing.model_dump(mode="json")
+
+    def get_grooming_context(self) -> dict[str, Any]:
+        return self.grooming_engine.inspect_repo_context(self.config.target_repo)
+
+    def list_grooming_sessions(self, limit: int = 50) -> dict[str, Any]:
+        sessions = self.grooming_store.list_sessions(
+            repo_full_name=self.config.target_repo,
+            limit=limit,
+        )
+        return {
+            "repo_full_name": self.config.target_repo,
+            "sessions": [s.model_dump(mode="json") for s in sessions],
+        }
+
+    def get_grooming_session(self, session_id: str) -> dict[str, Any]:
+        session = self.grooming_store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        turns = self.grooming_store.list_turns(session_id)
+        data = session.model_dump(mode="json")
+        data["turns"] = [t.model_dump(mode="json") for t in turns]
+        return data
+
+    def create_grooming_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        session = self.grooming_engine.create_session(
+            title=str(payload.get("title") or ""),
+            raw_input=str(payload.get("raw_input") or ""),
+            mode=payload.get("mode") or "idea",
+            source_issue_number=payload.get("source_issue_number"),
+            adr_policy=payload.get("adr_policy") or "auto",
+            sanitization_enabled=bool(payload.get("sanitization_enabled", False)),
+            provider=payload.get("provider"),
+            model=payload.get("model"),
+            effort=payload.get("effort"),
+            overlay_skill=payload.get("overlay_skill"),
+            repo_full_name=self.config.target_repo,
+        )
+        out = session.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def update_grooming_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        session = self.grooming_store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        for field in (
+            "title",
+            "raw_input",
+            "mode",
+            "adr_policy",
+            "sanitization_enabled",
+            "provider",
+            "model",
+            "effort",
+            "overlay_skill",
+            "adr_mode_selected",
+        ):
+            if field in patch and patch[field] is not None:
+                setattr(session, field, patch[field])
+        if "grounding" in patch and isinstance(patch["grounding"], dict):
+            session.grounding = GroundingReport.model_validate(patch["grounding"])
+        if "refinement" in patch and isinstance(patch["refinement"], dict):
+            session.refinement = RefinementPlan.model_validate(patch["refinement"])
+        if "draft" in patch and isinstance(patch["draft"], dict):
+            session.draft = GroomingDraft.model_validate(patch["draft"])
+            # Refresh deterministic DoR immediately on manual draft edit
+            from software_factory.grooming.deterministic import (
+                run_deterministic_dor_checks,
+                toposort_draft_stories,
+            )
+
+            ordered, _ = toposort_draft_stories(session.draft.stories)
+            session.draft.stories = ordered
+            repo_path, repo_ctx = self.grooming_engine._load_repo_context(session)
+            session.dor_report = run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+        saved = self.grooming_store.save_session(session)
+        out = saved.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def delete_grooming_session(self, session_id: str) -> dict[str, Any]:
+        deleted = self.grooming_store.delete_session(session_id)
+        if not deleted:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        return {"deleted": True, "session_id": session_id}
+
+    def run_grooming_ground(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "grounding",
+            lambda: self.grooming_engine.run_grounding(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def run_grooming_clarify(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "clarifying",
+            lambda: self.grooming_engine.run_clarify(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def submit_grooming_decisions(
+        self,
+        session_id: str,
+        *,
+        selections: dict[str, str],
+        custom_answers: dict[str, str] | None = None,
+        adr_mode_selected: str | None = None,
+        adr_markdown: str | None = None,
+    ) -> dict[str, Any]:
+        session = self.grooming_engine.submit_decisions(
+            session_id,
+            selections=selections,
+            custom_answers=custom_answers,
+            adr_mode_selected=adr_mode_selected,
+            adr_markdown=adr_markdown,
+        )
+        out = session.model_dump(mode="json")
+        self._broadcast_grooming_session(out)
+        return out
+
+    def run_grooming_slice(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "slicing",
+            lambda: self.grooming_engine.run_slice(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def refine_grooming_story(
+        self,
+        session_id: str,
+        story_key: str,
+        *,
+        action: str,
+        instruction: str = "",
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            f"refine:{story_key}",
+            lambda: self.grooming_engine.refine_story(
+                session_id,
+                story_key,
+                action=action,
+                instruction=instruction,
+                on_event=self._grooming_event_cb,
+            ),
+            async_run=async_run,
+        )
+
+    def run_grooming_dor_audit(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "dor_audit",
+            lambda: self.grooming_engine.run_dor_audit(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def run_grooming_auto_fix(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "auto_fix_dor",
+            lambda: self.grooming_engine.run_auto_fix_dor(
+                session_id, on_event=self._grooming_event_cb
+            ),
+            async_run=async_run,
+        )
+
+    def publish_grooming_session(
+        self,
+        session_id: str,
+        *,
+        queue_label: str | None = None,
+        adr_mode: str | None = None,
+        dry_run: bool = False,
+        allow_dor_override: bool = False,
+    ) -> dict[str, Any]:
+        session, result = self.grooming_engine.publish_session(
+            session_id,
+            queue_label=queue_label,
+            adr_mode=adr_mode,
+            dry_run=dry_run,
+            allow_dor_override=allow_dor_override,
+        )
+        if not dry_run:
+            self.invalidate_board_cache()
+            self.broadcast({"type": "board_updated", "source": "grooming_publish", "timestamp": datetime.now(UTC).isoformat()})
+            self._broadcast_grooming_session(session.model_dump(mode="json"))
+        return {
+            "session": session.model_dump(mode="json"),
+            "publish_result": result.model_dump(mode="json"),
+        }
+
+    def cancel_grooming_session(self, session_id: str) -> dict[str, Any]:
+        canceled = self.grooming_engine.cancel_session(session_id)
+        return {"canceled": canceled, "session_id": session_id}
+
+    def list_grooming_lessons(self) -> dict[str, Any]:
+        lessons = self.grooming_store.list_lessons(repo_full_name=self.config.target_repo)
+        if not lessons and self.demo_mode:
+            lessons = self.grooming_engine.harvest_lessons(self.audit, repo_full_name=self.config.target_repo)
+        return {
+            "repo_full_name": self.config.target_repo,
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+        }
+
+    def harvest_grooming_lessons(self) -> dict[str, Any]:
+        lessons = self.grooming_engine.harvest_lessons(
+            self.audit,
+            repo_full_name=self.config.target_repo,
+        )
+        return {
+            "repo_full_name": self.config.target_repo,
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+        }
+
+    def promote_grooming_lesson(self, lesson_id: str, *, open_pr: bool = True) -> dict[str, Any]:
+        updated = self.grooming_engine.promote_lesson(lesson_id, open_pr=open_pr)
+        return {"lesson": updated.model_dump(mode="json")}
+
+    def dismiss_grooming_lesson(self, lesson_id: str) -> dict[str, Any]:
+        updated = self.grooming_engine.dismiss_lesson(lesson_id)
+        return {"lesson": updated.model_dump(mode="json")}
+
+    def scaffold_grooming_overlay(self, *, open_pr: bool = False) -> dict[str, Any]:
+        return self.grooming_engine.scaffold_repo_overlay(
+            repo_full_name=self.config.target_repo,
+            open_pr=open_pr,
+        )

@@ -3,12 +3,16 @@ import type {
   DaemonState,
   GitHubAuthStatus,
   GitHubRepoEntry,
+  GroomingContextPayload,
+  GroomingLesson,
+  GroomingSession,
   IssueDetail,
   ManifestStartResponse,
   NotificationItem,
   NotificationSettings,
   NotificationsPayload,
   OverviewPayload,
+  PublishResult,
   ReposPayload,
   RoleEventArtifact,
   RunDetailPayload,
@@ -233,6 +237,145 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ issue_number: issueNumber ?? null }),
     }),
+
+  // Grooming Studio API
+  getGroomingContext: () => requestJson<GroomingContextPayload>('/api/grooming/context'),
+  listGroomingSessions: (limit = 50) =>
+    requestJson<{ repo_full_name: string; sessions: GroomingSession[] }>(
+      `/api/grooming/sessions?limit=${limit}`,
+    ),
+  getGroomingSession: (sessionId: string) =>
+    requestJson<GroomingSession>(`/api/grooming/sessions/${encodeURIComponent(sessionId)}`),
+  createGroomingSession: (payload: {
+    title: string
+    raw_input: string
+    mode?: string
+    source_issue_number?: number | null
+    adr_policy?: string
+    sanitization_enabled?: boolean
+    provider?: string | null
+    model?: string | null
+    effort?: string | null
+    overlay_skill?: string | null
+  }) =>
+    requestJson<GroomingSession>('/api/grooming/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  updateGroomingSession: (sessionId: string, patch: Record<string, unknown>) =>
+    requestJson<GroomingSession>(`/api/grooming/sessions/${encodeURIComponent(sessionId)}`, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+  deleteGroomingSession: (sessionId: string) =>
+    requestJson<{ deleted: boolean; session_id: string }>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}`,
+      { method: 'DELETE' },
+    ),
+  groundGroomingSession: (sessionId: string, asyncRun = false) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/ground${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
+    ),
+  clarifyGroomingSession: (sessionId: string, asyncRun = false) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/clarify${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
+    ),
+  submitGroomingDecisions: (
+    sessionId: string,
+    payload: {
+      selections: Record<string, string>
+      custom_answers?: Record<string, string>
+      adr_mode_selected?: string
+      adr_markdown?: string
+    },
+  ) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/decisions`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
+    ),
+  sliceGroomingSession: (sessionId: string, asyncRun = false) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/slice${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
+    ),
+  refineGroomingStory: (
+    sessionId: string,
+    storyKey: string,
+    action: string,
+    instruction = '',
+    asyncRun = false,
+  ) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/stories/${encodeURIComponent(storyKey)}/refine${asyncRun ? '?async_run=true' : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ action, instruction }),
+      },
+    ),
+  dorAuditGroomingSession: (sessionId: string, asyncRun = false) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/dor-audit${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
+    ),
+  autoFixGroomingSession: (sessionId: string, asyncRun = false) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/auto-fix${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
+    ),
+  publishGroomingSession: (
+    sessionId: string,
+    opts?: {
+      queue_label?: string
+      adr_mode?: string
+      dry_run?: boolean
+      allow_dor_override?: boolean
+    },
+  ) =>
+    requestJson<{ session: GroomingSession; publish_result: PublishResult }>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/publish`,
+      {
+        method: 'POST',
+        body: JSON.stringify(opts ?? {}),
+      },
+    ),
+  cancelGroomingSession: (sessionId: string) =>
+    requestJson<{ canceled: boolean; session_id: string }>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      { method: 'POST' },
+    ),
+  listGroomingLessons: () =>
+    requestJson<{ repo_full_name: string; lessons: GroomingLesson[] }>('/api/grooming/lessons'),
+  harvestGroomingLessons: () =>
+    requestJson<{ repo_full_name: string; lessons: GroomingLesson[] }>(
+      '/api/grooming/lessons/harvest',
+      { method: 'POST' },
+    ),
+  promoteGroomingLesson: (lessonId: string, openPr = true) =>
+    requestJson<{ lesson: GroomingLesson }>(
+      `/api/grooming/lessons/${encodeURIComponent(lessonId)}/promote`,
+      {
+        method: 'POST',
+        body: JSON.stringify({ open_pr: openPr }),
+      },
+    ),
+  dismissGroomingLesson: (lessonId: string) =>
+    requestJson<{ lesson: GroomingLesson }>(
+      `/api/grooming/lessons/${encodeURIComponent(lessonId)}/dismiss`,
+      { method: 'POST' },
+    ),
+  scaffoldGroomingOverlay: (openPr = false) =>
+    requestJson<{ repo_full_name: string; path: string; content: string; pr_url: string }>(
+      '/api/grooming/scaffold-overlay',
+      {
+        method: 'POST',
+        body: JSON.stringify({ open_pr: openPr }),
+      },
+    ),
 }
 
 export function subscribeEvents(
