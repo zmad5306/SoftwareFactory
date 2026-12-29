@@ -226,14 +226,21 @@ class FactoryRuntimeManager:
             last_dict["provenance"] = self.audit.get_run_provenance(recent[0].run_id)
             self._last_run = last_dict
 
-        # Reclaim any orphaned worktrees left behind by prior crashes/restarts.
+        # Reclaim any orphaned worktrees and sandbox containers left behind by prior crashes/restarts.
         if not demo_mode:
+            from software_factory.workspace.docker_runner import prune_orphaned_containers
             from software_factory.workspace.git_worktree import prune_orphaned_worktrees
 
             try:
                 prune_orphaned_worktrees(self.config.workspaces_dir)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Startup orphaned worktree cleanup failed: %s", exc)
+            for backend in ("docker", "podman"):
+                if backend in self.config.sandbox.allowed_backends:
+                    try:
+                        prune_orphaned_containers(runtime_binary=backend)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Startup orphaned %s container cleanup failed: %s", backend, exc)
 
     @property
     def github_auth(self) -> GitHubAuthProvider | None:
@@ -1261,6 +1268,7 @@ class FactoryRuntimeManager:
                 }
             ext_uat = self.config.external_uat
             fb = self.config.fallback
+            sb = self.config.sandbox
             return {
                 "target_repo": self.config.target_repo,
                 "default_branch": self.config.default_branch,
@@ -1271,6 +1279,20 @@ class FactoryRuntimeManager:
                 "profiles": profiles_summary,
                 "poll_interval_seconds": self.config.poll_interval_seconds,
                 "guardrails": self.config.guardrails.model_dump(),
+                "sandbox": {
+                    "backend": sb.backend,
+                    "allowed_backends": list(sb.allowed_backends),
+                    "allow_custom_dockerfile": sb.allow_custom_dockerfile,
+                    "image": sb.image,
+                    "dockerfile": sb.dockerfile,
+                    "network": sb.network,
+                    "xvfb": sb.xvfb,
+                    "cpus": sb.cpus,
+                    "memory": sb.memory,
+                    "pids_limit": sb.pids_limit,
+                    "ui_verification_enabled": sb.ui_verification.enabled,
+                    "ui_verification_mode": sb.ui_verification.mode,
+                },
                 "fallback": {
                     "enabled": fb.enabled,
                     "provider": fb.provider,

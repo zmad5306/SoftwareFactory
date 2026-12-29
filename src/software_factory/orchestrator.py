@@ -13,8 +13,10 @@ from typing import Any
 from software_factory.audit import AuditStore
 from software_factory.config import (
     FactoryConfig,
+    ResolvedSandboxConfig,
     TargetRepoConfig,
     load_repo_agent_instructions,
+    resolve_sandbox_config,
 )
 from software_factory.github_auth import (
     GitHubAuthProvider,
@@ -42,7 +44,11 @@ from software_factory.safety import CostBudgetTracker
 from software_factory.scheduler import QueueSnapshot, build_queue_snapshot
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
 from software_factory.uat.executor import execute_external_uat
-from software_factory.workspace.base import WorkspaceRunner
+from software_factory.workspace.base import WorkspaceHandle, WorkspaceRunner
+from software_factory.workspace.docker_runner import (
+    DockerWorkspaceRunner,
+    prune_orphaned_containers,
+)
 from software_factory.workspace.git_worktree import (
     GitWorktreeRunner,
     prune_orphaned_worktrees,
@@ -96,6 +102,7 @@ class FactoryOrchestrator:
             git_token_provider = lambda: app_auth.get_token(repo=target_repo)  # noqa: E731
             git_author_provider = app_auth.get_git_author
 
+        self._injected_workspace = workspace is not None
         self.workspace: WorkspaceRunner = workspace or GitWorktreeRunner(
             clone_url=_default_clone_url(config),
             workspaces_dir=config.workspaces_dir,
@@ -119,6 +126,40 @@ class FactoryOrchestrator:
             config_provider=lambda: self.config.notifications,
             on_notification=lambda notif: self._emit("notification", notification=notif),
         )
+
+    def _resolve_workspace_for_run(
+        self,
+        handle: WorkspaceHandle,
+        target_config: TargetRepoConfig,
+        *,
+        run_id: str,
+    ) -> tuple[WorkspaceRunner, ResolvedSandboxConfig]:
+        """Select DockerWorkspaceRunner vs GitWorktreeRunner from resolved sandbox configuration."""
+        sandbox_cfg = resolve_sandbox_config(
+            self.config.sandbox,
+            target_config.sandbox,
+            stack=target_config.stack,
+        )
+        if self._injected_workspace:
+            handle.sandbox_backend = (
+                getattr(self.workspace, "sandbox_config", sandbox_cfg).backend
+                if getattr(self.workspace, "is_containerized", False)
+                else sandbox_cfg.backend
+            )
+            return self.workspace, sandbox_cfg
+
+        if sandbox_cfg.is_containerized and isinstance(self.workspace, GitWorktreeRunner):
+            docker_runner = DockerWorkspaceRunner(
+                git_runner=self.workspace,
+                sandbox_config=sandbox_cfg,
+                repo_slug=self.config.target_repo,
+                run_id=run_id,
+            )
+            handle.sandbox_backend = sandbox_cfg.backend
+            return docker_runner, sandbox_cfg
+
+        handle.sandbox_backend = "worktree"
+        return self.workspace, sandbox_cfg
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         if self.on_event is None:
@@ -190,10 +231,16 @@ class FactoryOrchestrator:
             is_rework=is_rework,
         )
 
+        active_workspace: WorkspaceRunner = self.workspace
         try:
             target_config = TargetRepoConfig.load_or_detect(
                 handle.worktree_path,
                 override_path=self.config.target_repo_config_override,
+            )
+            active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
+                handle,
+                target_config,
+                run_id=run_id,
             )
             instructions_source, instructions_text = load_repo_agent_instructions(
                 handle.worktree_path
@@ -205,9 +252,10 @@ class FactoryOrchestrator:
                 issue_title=issue.title,
                 branch_name=branch_name,
                 is_rework=is_rework,
+                sandbox_backend=sandbox_cfg.backend,
                 phase="workspace_ready",
                 message=(
-                    f"Worktree ready (stack={target_config.stack}"
+                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}"
                     + (
                         f", instructions={instructions_source}"
                         if instructions_source
@@ -221,7 +269,7 @@ class FactoryOrchestrator:
                 config=self.config,
                 target_config=target_config,
                 github=self.github,
-                workspace=self.workspace,
+                workspace=active_workspace,
                 handle=handle,
                 gateway=self.gateway,
                 audit=self.audit,
@@ -241,6 +289,7 @@ class FactoryOrchestrator:
                 uat_model=uat_model,
                 uat_effort=uat_effort,
                 uat_skill=uat_skill,
+                sandbox_config=sandbox_cfg,
             )
             summary = execute_issue_pipeline(ctx, run_id=run_id)
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
@@ -248,10 +297,17 @@ class FactoryOrchestrator:
         finally:
             if not self.keep_worktree:
                 try:
-                    self.workspace.cleanup_workspace(handle)
+                    active_workspace.cleanup_workspace(handle)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Failed to clean up worktree %s: %s", handle.worktree_path, exc
+                    )
+            elif isinstance(active_workspace, DockerWorkspaceRunner):
+                try:
+                    active_workspace.stop_container(handle)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to stop sandbox container for issue #%d: %s", issue.number, exc
                     )
 
     def run_issue(
@@ -659,6 +715,24 @@ class FactoryOrchestrator:
                 prune_orphaned_worktrees(self.config.workspaces_dir)
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Daemon startup orphaned worktree cleanup failed: %s", exc)
+            for backend in ("docker", "podman"):
+                if backend in self.config.sandbox.allowed_backends:
+                    runtime_bin = (
+                        self.config.sandbox.runtime_binary
+                        if (
+                            self.config.sandbox.runtime_binary
+                            and self.config.sandbox.backend == backend
+                        )
+                        else backend
+                    )
+                    try:
+                        prune_orphaned_containers(runtime_binary=runtime_bin)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "Daemon startup orphaned %s container cleanup failed: %s",
+                            runtime_bin,
+                            exc,
+                        )
 
         completed: list[RunSummary] = []
         polls = 0

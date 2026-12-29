@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
@@ -377,6 +378,7 @@ class AuditStore:
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
             migrations = (
                 ("target_repo", "TEXT NOT NULL DEFAULT ''"),
+                ("sandbox_backend", "TEXT NOT NULL DEFAULT 'worktree'"),
                 ("avg_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
                 ("max_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
                 ("generation_seconds", "REAL NOT NULL DEFAULT 0.0"),
@@ -395,6 +397,7 @@ class AuditStore:
         is_rework: bool,
         branch_name: str,
         target_repo: str = "",
+        sandbox_backend: str = "worktree",
     ) -> None:
         now = datetime.now(UTC).isoformat()
         with self._connect() as conn:
@@ -402,8 +405,8 @@ class AuditStore:
                 """
                 INSERT OR REPLACE INTO runs (
                     run_id, target_repo, issue_number, issue_title, is_rework, branch_name,
-                    final_status, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, '')
+                    final_status, sandbox_backend, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')
                 """,
                 (
                     run_id,
@@ -413,6 +416,7 @@ class AuditStore:
                     1 if is_rework else 0,
                     branch_name,
                     StatusLabel.IN_PROGRESS.value,
+                    sandbox_backend or "worktree",
                     now,
                 ),
             )
@@ -499,6 +503,7 @@ class AuditStore:
                     timed_completion_tokens = ?,
                     tps_samples = ?,
                     reason = ?,
+                    sandbox_backend = ?,
                     started_at = ?,
                     finished_at = ?
                 WHERE run_id = ?
@@ -521,6 +526,7 @@ class AuditStore:
                     summary.throughput.timed_completion_tokens,
                     summary.throughput.samples,
                     summary.reason,
+                    summary.sandbox_backend or "worktree",
                     summary.started_at,
                     summary.finished_at,
                     summary.run_id,
@@ -563,6 +569,9 @@ class AuditStore:
                 samples=int(row["tps_samples"]) if "tps_samples" in keys else 0,
             ),
             reason=row["reason"],
+            sandbox_backend=(
+                row["sandbox_backend"] if "sandbox_backend" in keys and row["sandbox_backend"] else "worktree"
+            ),
             started_at=row["started_at"],
             finished_at=row["finished_at"],
         )
@@ -787,6 +796,91 @@ class AuditStore:
         if not diff_path.is_file():
             return None
         return diff_path.read_text(encoding="utf-8", errors="replace")
+
+    def _safe_run_artifact_dir(self, run_id: str) -> Path | None:
+        cleaned = (run_id or "").strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+            return None
+        root = self.artifacts_dir.resolve()
+        candidate = (root / cleaned).resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError:
+            return None
+        return candidate
+
+    def save_ui_verification_artifact(
+        self,
+        run_id: str,
+        report: dict[str, Any],
+        screenshots: list[tuple[Path, str]] | None = None,
+    ) -> Path:
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            raise ValueError(f"Invalid run_id for UI verification artifact: '{run_id}'")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        if screenshots:
+            shots_dir = run_dir / "ui_verification"
+            shots_dir.mkdir(parents=True, exist_ok=True)
+            for src_path, filename in screenshots:
+                safe_name = Path(filename).name
+                if (
+                    not safe_name
+                    or "/" in safe_name
+                    or "\\" in safe_name
+                    or ".." in safe_name
+                    or not safe_name.lower().endswith(".png")
+                ):
+                    continue
+                if src_path.is_file():
+                    shutil.copy2(src_path, shots_dir / safe_name)
+        report_path = run_dir / "ui_verification.json"
+        report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+        return report_path
+
+    def has_ui_verification_artifact(self, run_id: str) -> bool:
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            return False
+        return (run_dir / "ui_verification.json").is_file()
+
+    def get_ui_verification_artifact(self, run_id: str) -> dict[str, Any] | None:
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            return None
+        report_path = run_dir / "ui_verification.json"
+        if not report_path.is_file():
+            return None
+        try:
+            loaded = json.loads(report_path.read_text(encoding="utf-8"))
+            return loaded if isinstance(loaded, dict) else None
+        except (OSError, json.JSONDecodeError):
+            return None
+
+    def get_ui_screenshot_path(self, run_id: str, filename: str) -> Path | None:
+        """Resolve a UI verification PNG screenshot strictly inside the run's ui_verification dir."""
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            return None
+        cleaned = (filename or "").strip()
+        if (
+            not cleaned
+            or "/" in cleaned
+            or "\\" in cleaned
+            or ".." in cleaned
+            or "\x00" in cleaned
+            or not cleaned.lower().endswith(".png")
+        ):
+            return None
+        shots_root = (run_dir / "ui_verification").resolve()
+        candidate = (shots_root / cleaned).resolve()
+        try:
+            candidate.relative_to(shots_root)
+        except ValueError:
+            return None
+        if not candidate.is_file():
+            return None
+        return candidate
 
     # ------------------------------------------------------------------
     # Human-Needed Notifications

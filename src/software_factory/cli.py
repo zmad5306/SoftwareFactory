@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 from rich.console import Console
@@ -1262,6 +1262,346 @@ def cmd_harvest_lessons(
     console.print(f"[green]Harvested {len(lessons)} lesson(s) for {cfg.target_repo}.[/green]")
     for les in lessons:
         console.print(f"- [{les.status}] {les.title}: {les.rule_text}")
+
+
+# ---------------------------------------------------------------------------
+# Testing Sandbox CLI Subcommands (`factory sandbox check | smoke`)
+# ---------------------------------------------------------------------------
+
+sandbox_cli = typer.Typer(
+    help="Inspect, preflight, and smoke-test the isolated Testing Sandbox (Docker/Podman + Xvfb/Playwright).",
+    no_args_is_help=True,
+)
+app.add_typer(sandbox_cli, name="sandbox")
+
+
+def _make_sandbox_git_runner(
+    cfg: FactoryConfig,
+    repo_path: Path | None = None,
+) -> tuple[Any, str]:
+    from software_factory.github_auth import create_github_auth_provider
+    from software_factory.orchestrator import _default_clone_url
+    from software_factory.workspace.git_worktree import GitWorktreeRunner
+
+    if repo_path is not None:
+        resolved_path = repo_path.resolve()
+        if not resolved_path.is_dir():
+            console.print(f"[red]Repository path not found:[/red] {resolved_path}")
+            raise typer.Exit(code=1)
+        clone_url = str(resolved_path)
+        git_runner = GitWorktreeRunner(
+            clone_url=clone_url,
+            workspaces_dir=cfg.workspaces_dir,
+            repo_slug=cfg.target_repo,
+        )
+        return git_runner, clone_url
+
+    auth = create_github_auth_provider(cfg)
+    git_token_provider = None
+    git_author_provider = None
+    if auth is not None and auth.mode == "app":
+        target_repo = cfg.target_repo
+        git_token_provider = lambda: auth.get_token(repo=target_repo)  # noqa: E731
+        git_author_provider = auth.get_git_author
+    clone_url = _default_clone_url(cfg)
+    git_runner = GitWorktreeRunner(
+        clone_url=clone_url,
+        workspaces_dir=cfg.workspaces_dir,
+        repo_slug=cfg.target_repo,
+        git_token_provider=git_token_provider,
+        git_author_provider=git_author_provider,
+    )
+    return git_runner, clone_url
+
+
+@sandbox_cli.command("check")
+def cmd_sandbox_check(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    repo_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--repo-path",
+            help="Optional local path to target repository to load `.factory.yml` and Dockerfile directly",
+        ),
+    ] = None,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Verify Docker/Podman availability, resolve sandbox config, and validate/build the sandbox image."""
+    from software_factory.config import TargetRepoConfig, resolve_sandbox_config
+    from software_factory.safety import EnvironmentToolchainError, check_toolchain_preflight
+    from software_factory.workspace.docker_runner import DockerWorkspaceRunner
+    from software_factory.workspace.git_worktree import build_command_env
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    git_runner, _clone_url = _make_sandbox_git_runner(cfg, repo_path=repo_path)
+
+    inspect_repo_path: Path | None = None
+    if repo_path is not None:
+        inspect_repo_path = repo_path.resolve()
+    elif (git_runner.base_clone_path / ".git").exists():
+        inspect_repo_path = git_runner.base_clone_path
+
+    if inspect_repo_path is not None:
+        target_cfg = TargetRepoConfig.load_or_detect(
+            inspect_repo_path,
+            override_path=cfg.target_repo_config_override,
+        )
+    elif cfg.target_repo_config_override is not None and cfg.target_repo_config_override.is_file():
+        target_cfg = TargetRepoConfig.load_or_detect(
+            Path.cwd(),
+            override_path=cfg.target_repo_config_override,
+        )
+    else:
+        target_cfg = TargetRepoConfig()
+
+    try:
+        resolved = resolve_sandbox_config(
+            cfg.sandbox,
+            target_cfg.sandbox,
+            stack=target_cfg.stack,
+        )
+    except ValueError as exc:
+        console.print(f"[red]Sandbox policy error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Testing Sandbox Configuration — {cfg.target_repo}")
+    table.add_column("Setting", style="cyan")
+    table.add_column("Value")
+    table.add_row("Backend", resolved.backend)
+    table.add_row("Runtime CLI", resolved.runtime_binary if resolved.is_containerized else "host")
+    table.add_row("Target Config", f"{target_cfg.source} (stack={target_cfg.stack})")
+    if resolved.dockerfile:
+        table.add_row("Dockerfile", resolved.dockerfile)
+    else:
+        table.add_row("Image", resolved.image or "(none)")
+    table.add_row("Network", resolved.network)
+    table.add_row("Xvfb", "enabled" if resolved.xvfb else "disabled")
+    table.add_row(
+        "Limits",
+        f"cpus={resolved.cpus}, memory={resolved.memory}, pids_limit={resolved.pids_limit}",
+    )
+    table.add_row("Caches", ", ".join(resolved.mount_caches) or "(none)")
+    table.add_row(
+        "UI Verification",
+        (
+            f"enabled (mode={resolved.ui_verification.mode}, trigger={resolved.ui_verification.trigger})"
+            if resolved.ui_verification.enabled
+            else "disabled"
+        ),
+    )
+    if resolved.clamped_fields:
+        table.add_row("Server Ceilings Applied", "; ".join(resolved.clamped_fields))
+    if resolved.blocked_env_vars:
+        table.add_row("Blocked Secret Envs", ", ".join(resolved.blocked_env_vars))
+    console.print(table)
+
+    if resolved.is_containerized:
+        runner = DockerWorkspaceRunner(
+            git_runner=git_runner,
+            sandbox_config=resolved,
+            repo_slug=cfg.target_repo,
+        )
+        try:
+            preflight_info = runner.preflight(repo_path=inspect_repo_path)
+        except EnvironmentToolchainError as exc:
+            console.print(f"[red]Sandbox preflight FAILED:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        status_bits = [f"image={preflight_info['image']}"]
+        if preflight_info.get("built"):
+            status_bits.append("built=yes")
+        if preflight_info.get("pulled"):
+            status_bits.append("pulled=yes")
+        if preflight_info.get("xvfb_verified"):
+            status_bits.append("xvfb-run=ok")
+        console.print(
+            f"[green]Sandbox preflight PASSED[/green] ({resolved.backend}: {', '.join(status_bits)})"
+        )
+        return
+
+    missing = check_toolchain_preflight(
+        target_cfg.commands,
+        env_path=build_command_env().get("PATH"),
+    )
+    if missing:
+        console.print("[red]Host toolchain preflight FAILED:[/red] " + "; ".join(missing))
+        raise typer.Exit(code=1)
+    console.print("[green]Worktree host preflight PASSED.[/green]")
+
+
+@sandbox_cli.command("smoke")
+def cmd_sandbox_smoke(
+    config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
+        "factory.yml"
+    ),
+    repo_path: Annotated[
+        Path | None,
+        typer.Option(
+            "--repo-path",
+            help="Optional local git repository path to exercise without cloning from GitHub",
+        ),
+    ] = None,
+    branch: Annotated[
+        str | None,
+        typer.Option("--branch", help="Base branch to check out (defaults to config.default_branch)"),
+    ] = None,
+    skip_ui: Annotated[
+        bool,
+        typer.Option("--skip-ui", help="Skip headless UI verification even if enabled"),
+    ] = False,
+    artifacts_dir: Annotated[
+        Path | None,
+        typer.Option("--artifacts-dir", help="Directory to save UI verification report & screenshots"),
+    ] = None,
+    keep_worktree: Annotated[
+        bool,
+        typer.Option("--keep-worktree", help="Preserve temporary git worktree after smoke run"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Boot a temporary worktree & sandbox container, run build/test + UI verification, and clean up."""
+    import uuid
+    from datetime import UTC, datetime
+
+    from software_factory.config import TargetRepoConfig, resolve_sandbox_config
+    from software_factory.models import RoleName
+    from software_factory.roles.runner import _run_deterministic_checks
+    from software_factory.safety import EnvironmentToolchainError
+    from software_factory.ui_verification import (
+        format_ui_verification_summary,
+        run_ui_verification,
+    )
+    from software_factory.workspace.base import WorkspaceRunner
+    from software_factory.workspace.docker_runner import DockerWorkspaceRunner
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    effective_branch = (branch or cfg.default_branch or "main").strip()
+    git_runner, _clone_url = _make_sandbox_git_runner(cfg, repo_path=repo_path)
+
+    smoke_id = f"smoke-{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-{uuid.uuid4().hex[:6]}"
+    out_dir = (
+        artifacts_dir.resolve()
+        if artifacts_dir is not None
+        else (cfg.state_dir / "sandbox-smoke" / smoke_id).resolve()
+    )
+
+    console.print(
+        f"[cyan]Preparing temporary worktree[/cyan] for [bold]{cfg.target_repo}[/bold] "
+        f"(branch={effective_branch})..."
+    )
+    handle = git_runner.prepare_issue_workspace(
+        issue_number=0,
+        branch_name=f"factory/{smoke_id}",
+        base_branch=effective_branch,
+        is_rework=False,
+    )
+
+    active_runner: WorkspaceRunner = git_runner
+    try:
+        target_cfg = TargetRepoConfig.load_or_detect(
+            handle.worktree_path,
+            override_path=cfg.target_repo_config_override,
+        )
+        try:
+            resolved = resolve_sandbox_config(
+                cfg.sandbox,
+                target_cfg.sandbox,
+                stack=target_cfg.stack,
+            )
+        except ValueError as exc:
+            console.print(f"[red]Sandbox policy error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        if resolved.is_containerized:
+            docker_runner = DockerWorkspaceRunner(
+                git_runner=git_runner,
+                sandbox_config=resolved,
+                repo_slug=cfg.target_repo,
+                run_id=smoke_id,
+            )
+            try:
+                preflight_info = docker_runner.preflight(repo_path=handle.worktree_path)
+                docker_runner.ensure_container(handle)
+            except EnvironmentToolchainError as exc:
+                console.print(f"[red]Sandbox startup FAILED:[/red] {exc}")
+                raise typer.Exit(code=1) from exc
+            active_runner = docker_runner
+            console.print(
+                f"[green]Sandbox container ready[/green] "
+                f"(backend={resolved.backend}, image={preflight_info['image']}, "
+                f"xvfb={'on' if resolved.xvfb else 'off'})"
+            )
+        else:
+            console.print(
+                f"[cyan]Running smoke checks on worktree backend[/cyan] (stack={target_cfg.stack})"
+            )
+
+        timeout = max(cfg.guardrails.command_timeout_seconds, target_cfg.timeouts.command_seconds)
+        try:
+            evidence, failures, _unresolved, cmds_passed = _run_deterministic_checks(
+                workspace=active_runner,
+                handle=handle,
+                target_config=target_cfg,
+                timeout=timeout,
+                role=RoleName.TEST,
+                event_prefix="smoke_command",
+            )
+        except EnvironmentToolchainError as exc:
+            console.print(f"[red]Toolchain error during smoke checks:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
+
+        cmd_table = Table(title=f"Sandbox Smoke Commands ({resolved.backend})")
+        cmd_table.add_column("Step", style="cyan")
+        cmd_table.add_column("Command")
+        cmd_table.add_column("Status")
+        cmd_table.add_column("Duration", justify="right")
+        for ev in evidence:
+            badge = "[green]PASS[/green]" if ev.passed else f"[red]FAIL (exit {ev.exit_code})[/red]"
+            cmd_table.add_row(ev.name, ev.command, badge, f"{ev.duration_seconds}s")
+        console.print(cmd_table)
+
+        if not cmds_passed:
+            for ev in evidence:
+                if not ev.passed:
+                    detail = (ev.stderr or ev.stdout).strip()[-1000:]
+                    if detail:
+                        console.print(f"[red]--- {ev.name} output ---[/red]\n{detail}")
+
+        ui_passed = True
+        ui_report = None
+        if resolved.ui_verification.enabled and not skip_ui:
+            console.print(
+                f"[cyan]Running headless UI verification[/cyan] (mode={resolved.ui_verification.mode})..."
+            )
+            ui_report = run_ui_verification(
+                workspace=active_runner,
+                handle=handle,
+                sandbox_config=resolved,
+                timeout_seconds=timeout,
+                output_dir=out_dir,
+                force=True,
+            )
+            if ui_report is not None:
+                ui_passed = ui_report.passed
+                console.print(format_ui_verification_summary(ui_report))
+                console.print(f"[dim]Saved UI verification artifacts to:[/dim] {out_dir}")
+
+        if cmds_passed and ui_passed:
+            console.print("[green]Sandbox smoke PASSED.[/green]")
+        else:
+            if failures:
+                console.print("[red]Failures:[/red] " + "; ".join(failures))
+            console.print("[red]Sandbox smoke FAILED.[/red]")
+            raise typer.Exit(code=1)
+    finally:
+        if not keep_worktree:
+            active_runner.cleanup_workspace(handle)
+        elif isinstance(active_runner, DockerWorkspaceRunner):
+            active_runner.stop_container(handle)
 
 
 if __name__ == "__main__":

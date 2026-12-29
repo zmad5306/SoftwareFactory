@@ -19,6 +19,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
 import type { OverviewPayload, RuntimeState } from '../types'
+import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface TopBarProps {
   overview: OverviewPayload | null
@@ -156,6 +157,15 @@ export function TopBar({
                     : 'Connect GitHub App'}
             </span>
           </button>
+        )}
+
+        {overview?.sandbox && (
+          <SandboxBackendBadge
+            backend={overview.sandbox.backend}
+            title={`Sandbox backend: ${overview.sandbox.backend}${
+              overview.sandbox.xvfb ? ' (Xvfb)' : ''
+            }`}
+          />
         )}
 
         {overview?.demo_mode && (

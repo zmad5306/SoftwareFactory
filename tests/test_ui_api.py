@@ -807,4 +807,138 @@ def test_profile_select_api_and_persistence(
         runtime2.close()
 
 
+def test_ui_verification_endpoints_and_path_traversal_rejection(
+    factory_config: FactoryConfig,
+    tmp_path: Any,
+) -> None:
+    from pathlib import Path
+
+    from software_factory.models import RunSummary, StatusLabel
+    from software_factory.ui.runtime import FactoryRuntimeManager
+
+    tiny_png = (
+        b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"
+        b"\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\nIDATx\x9cc`\x00\x00"
+        b"\x00\x02\x00\x01\xe2!\xbc3\x00\x00\x00\x00IEND\xaeB`\x82"
+    )
+
+    cfg = factory_config.model_copy(deep=True)
+    cfg.state_dir = Path(tmp_path) / "state"
+    cfg.sandbox.backend = "docker"
+    cfg.sandbox.xvfb = True
+    gh = InMemoryGitHubControlPlane(repo=cfg.target_repo)
+    gh.create_issue(number=7, title="Desktop UI polish", labels=["status:ready"])
+
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, demo_mode=False)
+    try:
+        run_id = "issue-7-ui-test"
+        runtime.audit.start_run(
+            run_id=run_id,
+            issue_number=7,
+            issue_title="Desktop UI polish",
+            is_rework=False,
+            branch_name="factory/issue-7",
+            target_repo=cfg.target_repo,
+            sandbox_backend="docker",
+        )
+        runtime.audit.finish_run(
+            RunSummary(
+                run_id=run_id,
+                target_repo=cfg.target_repo,
+                issue_number=7,
+                issue_title="Desktop UI polish",
+                is_rework=False,
+                final_status=StatusLabel.READY_FOR_MERGE,
+                branch_name="factory/issue-7",
+                sandbox_backend="docker",
+            )
+        )
+        src_shot = Path(tmp_path) / "shot.png"
+        src_shot.write_bytes(tiny_png)
+        # Also place a decoy secret file outside ui_verification/ to verify traversal cannot read it
+        secret_file = runtime.audit.artifacts_dir / "secret.png"
+        secret_file.write_bytes(b"SECRET_DO_NOT_LEAK")
+
+        runtime.audit.save_ui_verification_artifact(
+            run_id=run_id,
+            report={
+                "enabled": True,
+                "executed": True,
+                "mode": "desktop",
+                "backend": "docker",
+                "passed": True,
+                "summary": "Desktop UI passed",
+                "routes_checked": [],
+                "console_errors": [],
+                "page_errors": [],
+                "failures": [],
+                "screenshots": [
+                    {
+                        "filename": "veil-desktop-xvfb.png",
+                        "label": "veil desktop xvfb",
+                        "viewport": "desktop",
+                        "relative_path": "ui_verification/veil-desktop-xvfb.png",
+                    }
+                ],
+                "duration_seconds": 1.2,
+            },
+            screenshots=[(src_shot, "veil-desktop-xvfb.png")],
+        )
+
+        client = TestClient(create_app(runtime))
+
+        # Overview includes sandbox summary
+        ov = client.get("/api/overview").json()
+        assert ov["sandbox"]["backend"] == "docker"
+        assert ov["sandbox"]["xvfb"] is True
+
+        # Run list and run detail expose sandbox_backend & ui_verification
+        runs_payload = client.get("/api/runs").json()
+        assert runs_payload["runs"][0]["sandbox_backend"] == "docker"
+        assert runs_payload["runs"][0]["has_ui_verification"] is True
+
+        detail = client.get(f"/api/runs/{run_id}").json()
+        assert detail["has_ui_verification"] is True
+        assert detail["ui_verification"]["passed"] is True
+        shot_url = detail["ui_verification"]["screenshots"][0]["url"]
+        assert shot_url == f"/api/runs/{run_id}/ui-verification/screenshots/veil-desktop-xvfb.png"
+
+        # Issue detail exposes latest_ui_verification
+        issue_detail = client.get("/api/issues/7").json()
+        assert issue_detail["latest_ui_verification"]["passed"] is True
+        assert issue_detail["runs"][0]["sandbox_backend"] == "docker"
+
+        # Direct UI verification report endpoint
+        rep_resp = client.get(f"/api/runs/{run_id}/ui-verification")
+        assert rep_resp.status_code == 200
+        assert rep_resp.json()["mode"] == "desktop"
+        assert client.get("/api/runs/missing-run/ui-verification").status_code == 404
+
+        # Valid PNG screenshot endpoint
+        shot_resp = client.get(shot_url)
+        assert shot_resp.status_code == 200
+        assert shot_resp.headers["content-type"] == "image/png"
+        assert shot_resp.content == tiny_png
+
+        # Strict path-traversal and non-PNG rejections
+        for bad_path in (
+            f"/api/runs/{run_id}/ui-verification/screenshots/..%2F..%2Fsecret.png",
+            f"/api/runs/{run_id}/ui-verification/screenshots/subdir/veil-desktop-xvfb.png",
+            f"/api/runs/{run_id}/ui-verification/screenshots/ui_verification.json",
+            f"/api/runs/{run_id}/ui-verification/screenshots/..%5Csecret.png",
+        ):
+            bad_resp = client.get(bad_path)
+            assert bad_resp.status_code in {400, 404}, f"Unexpected {bad_resp.status_code} for {bad_path}"
+            assert b"SECRET_DO_NOT_LEAK" not in bad_resp.content
+
+        # Missing screenshot returns 404
+        assert (
+            client.get(f"/api/runs/{run_id}/ui-verification/screenshots/does-not-exist.png").status_code
+            == 404
+        )
+    finally:
+        runtime.close()
+
+
+
 

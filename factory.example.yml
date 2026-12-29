@@ -118,6 +118,57 @@ guardrails:
   command_timeout_seconds: 120
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
 
+# Isolated Testing Sandbox (ephemeral Docker/Podman containers + headless Xvfb / Playwright UI verification).
+# Defaults to `worktree` (host execution) when omitted so existing setups keep working with zero changes.
+# Server-level settings act as security ceilings for per-repo `.factory.yml` `sandbox:` overrides.
+sandbox:
+  backend: "worktree"                 # worktree (default) | docker | podman
+  allowed_backends:                   # Security ceiling: backends target repos may request
+    - "worktree"
+    - "docker"
+    - "podman"
+  allow_custom_dockerfile: false      # Security ceiling: set true for trusted repos using repo-local Dockerfiles
+  max_cpus: 4                         # Hard CPU ceiling applied to repo overrides
+  max_memory: "8g"                    # Hard memory ceiling applied to repo overrides
+  max_pids_limit: 1024                # Hard PID ceiling applied to repo overrides
+  # Default container settings (can be overridden in target repo `.factory.yml` within ceilings above):
+  # image: "playwright"               # Preset aliases: playwright | rust-desktop | node | python | or any image tag
+  # dockerfile: ".factory/Dockerfile.sandbox"  # Repo-relative Dockerfile (requires allow_custom_dockerfile: true)
+  network: "bridge"                   # bridge (default) | none (offline test isolation)
+  xvfb: false                         # true wraps GUI/desktop tests with `xvfb-run -a` inside container
+  cpus: 2
+  memory: "4g"
+  pids_limit: 512
+  mount_caches: []                    # Opt-in named container volumes: ["cargo", "npm", "pip"]
+  env_passthrough: []                 # Non-secret env var allowlist only (tokens/keys/SSH are always stripped)
+  # Example 1 — Headless Web UI Verification (Playwright inside Docker):
+  # ui_verification:
+  #   enabled: true
+  #   mode: "web"
+  #   trigger: "ui_changes"           # ui_changes | always
+  #   start_command: "npm run preview -- --host 127.0.0.1 --port 4173"
+  #   url: "http://127.0.0.1:4173"
+  #   ready_timeout_seconds: 45
+  #   routes: ["/", "/settings"]
+  #   viewports:
+  #     - { name: "desktop", width: 1280, height: 800 }
+  #     - { name: "mobile", width: 390, height: 844 }
+  #   test_command: "npx playwright test"
+  #   fail_on_console_error: true
+  #   fail_on_page_error: true
+  #   capture_screenshots: true
+  #
+  # Example 2 — Rust + Desktop App Verification (Docker + Xvfb on a headless server):
+  #   backend: "docker"
+  #   dockerfile: ".factory/Dockerfile.sandbox"
+  #   xvfb: true
+  #   mount_caches: ["cargo"]
+  #   ui_verification:
+  #     enabled: true
+  #     mode: "desktop"
+  #     test_command: "bash scripts/verify-ui-sandbox.sh"
+  #     capture_screenshots: true
+
 # Automated Merge gate (final acceptance review & merge via an installed CLI agent).
 # Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
 # Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.

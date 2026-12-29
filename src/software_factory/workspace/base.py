@@ -25,6 +25,10 @@ class WorkspaceHandle:
     is_rework: bool = False
     conflict_info: MergeConflictInfo | None = None
     preserve_branch: bool = False
+    sandbox_backend: str = "worktree"
+    container_id: str | None = None
+    container_name: str | None = None
+    sandbox_image: str = ""
 
 
 class WorkspaceRunner(Protocol):

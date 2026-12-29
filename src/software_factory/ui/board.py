@@ -321,6 +321,30 @@ def build_issue_detail_payload(
             ],
         }
 
+    serialized_runs: list[dict[str, Any]] = []
+    latest_ui_verification: dict[str, Any] | None = None
+    for run in runs:
+        run_dict = run.model_dump()
+        has_ui = audit.has_ui_verification_artifact(run.run_id)
+        run_dict["has_ui_verification"] = has_ui
+        serialized_runs.append(run_dict)
+        if has_ui and latest_ui_verification is None:
+            report = audit.get_ui_verification_artifact(run.run_id)
+            if report is not None:
+                enriched = dict(report)
+                enriched["run_id"] = run.run_id
+                shots: list[dict[str, Any]] = []
+                for item in report.get("screenshots") or []:
+                    if not isinstance(item, dict):
+                        continue
+                    fname = str(item.get("filename") or "").strip()
+                    s_entry = dict(item)
+                    if fname:
+                        s_entry["url"] = f"/api/runs/{run.run_id}/ui-verification/screenshots/{fname}"
+                    shots.append(s_entry)
+                enriched["screenshots"] = shots
+                latest_ui_verification = enriched
+
     return {
         "number": issue.number,
         "title": issue.title,
@@ -336,6 +360,7 @@ def build_issue_detail_payload(
         "dependents": dependents_detail,
         "comments": comments,
         "existing_pr": pr_payload,
+        "latest_ui_verification": latest_ui_verification,
         "throughput": audit.get_issue_throughput(issue.number, target_repo=target_repo),
-        "runs": [r.model_dump() for r in runs],
+        "runs": serialized_runs,
     }

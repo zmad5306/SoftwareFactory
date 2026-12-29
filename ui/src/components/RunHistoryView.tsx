@@ -32,6 +32,7 @@ import type {
   RunDetailPayload,
   RunSummary,
 } from '../types'
+import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
 
 interface RunHistoryViewProps {
   runs: RunSummary[]
@@ -444,6 +445,9 @@ export function RunHistoryView({
                             {provBadge.label}
                           </span>
                         )}
+                        {r.sandbox_backend && (
+                          <SandboxBackendBadge backend={r.sandbox_backend} />
+                        )}
                         {r.is_rework && <span className="badge badge-amber">Rework</span>}
                         {r.has_diff && (
                           <FileDiff size={13} color="var(--text-muted)" aria-label="Has diff" />
@@ -548,6 +552,7 @@ export function RunHistoryView({
                         PR #{detail.run.pr_number}
                       </span>
                     )}
+                    <SandboxBackendBadge backend={detail.run.sandbox_backend || 'worktree'} />
                     <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                       {detail.run.run_id}
                     </span>
@@ -793,7 +798,10 @@ export function RunHistoryView({
                 {/* Tab 2: Test Verification Output */}
                 {activeTab === 'qa' && (
                   <div style={{ display: 'flex', flexDirection: 'column', gap: 14 }}>
-                    {qaEvents.length === 0 ? (
+                    {detail.ui_verification && (
+                      <UIVerificationPanel report={detail.ui_verification} />
+                    )}
+                    {qaEvents.length === 0 && !detail.ui_verification ? (
                       <div className="col-empty">No test runs recorded.</div>
                     ) : (
                       qaEvents.map((ev) => {

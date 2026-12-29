@@ -232,6 +232,58 @@ timeouts:
 - If `.factory.yml` is absent, SoftwareFactory auto-detects common stacks (`pyproject.toml` / `pytest`, `package.json` / `npm test`, `Cargo.toml` / `cargo test`, `go.mod` / `go test ./...`) and applies sensible default `protected_paths` (CI workflows, auth, security, migrations, billing, deploy/Dockerfiles).
 - If the target repo contains an **`AGENTS.md`** (or `CLAUDE.md` fallback), SoftwareFactory automatically injects those repo-specific conventions into **Architect** and **Developer**.
 
+### 7.1 Testing Sandbox & Headless UI Verification (`.factory.yml` & `factory.yml`)
+
+SoftwareFactory supports running target-repository builds, tests, and headless UI verification inside ephemeral **Docker** or **Podman** containers behind the `WorkspaceRunner` protocol (`DockerWorkspaceRunner`), while keeping `backend: "worktree"` as the zero-config default.
+
+- **Host owns git & credentials:** `DockerWorkspaceRunner` composes `GitWorktreeRunner` for all git operations (`prepare_*`, `diff`, `commit_all`, `push_branch`). Only the issue's worktree directory is bind-mounted at `/workspace` (matching host UID/GID). Host SSH keys, git credentials, `GITHUB_TOKEN`, and LLM API keys are never mounted or forwarded into the container.
+- **Container hardening & ceilings:** Containers start with `--init --cap-drop=ALL --security-opt=no-new-privileges`, CPU/memory/PID limits, and `softwarefactory.managed=true` labels for deterministic teardown and orphan GC. Server-level `FactoryConfig.sandbox` enforces `allowed_backends`, `allow_custom_dockerfile`, and max CPU/memory/PID caps.
+- **Headless Web (Playwright) & Desktop (`Xvfb`) verification:** When `sandbox.ui_verification.enabled` is true (and UI/desktop files changed or `trigger: "always"`), the `Test` phase runs either a live Playwright probe across `routes × viewports` (checking HTTP status, `console.error`, `pageerror`, broken images, horizontal overflow, and full-page PNG screenshots) or a desktop `xvfb-run` verification command, persisting `ui_verification.json` and PNG screenshots into `AuditStore` for `UX_UI_REVIEW`, `Accept`, PR summaries, and the Web UI.
+- **Operator CLI exercise tools:** Run `factory sandbox check` (verifies container daemon, policy ceilings, image build/pull, and `xvfb-run`) and `factory sandbox smoke` (creates a temporary worktree on the default branch, boots the sandbox container, runs all checks + UI verification, saves screenshots/report, and cleans up).
+
+```yaml
+# Example A: Headless Web App (Playwright in Docker)
+sandbox:
+  backend: "docker"
+  image: "playwright" # preset -> mcr.microsoft.com/playwright:v1.49.0-noble
+  network: "bridge"
+  cpus: 2
+  memory: "4g"
+  pids_limit: 512
+  mount_caches: ["npm"]
+  ui_verification:
+    enabled: true
+    mode: "web"
+    start_command: "npm run preview -- --host 127.0.0.1 --port 4173"
+    url: "http://127.0.0.1:4173"
+    ready_timeout_seconds: 45
+    routes: ["/", "/dashboard"]
+    viewports:
+      - { name: "desktop", width: 1280, height: 800 }
+      - { name: "mobile", width: 390, height: 844 }
+    fail_on_console_error: true
+    fail_on_page_error: true
+    capture_screenshots: true
+```
+
+```yaml
+# Example B: Rust + Desktop App on a Headless Server (Docker + Xvfb)
+sandbox:
+  backend: "docker"
+  dockerfile: ".factory/Dockerfile.sandbox" # requires sandbox.allow_custom_dockerfile: true in factory.yml
+  network: "bridge"
+  xvfb: true
+  cpus: 2
+  memory: "4g"
+  pids_limit: 512
+  mount_caches: ["cargo"]
+  ui_verification:
+    enabled: true
+    mode: "desktop"
+    test_command: "bash scripts/verify-ui-sandbox.sh"
+    capture_screenshots: true
+```
+
 ---
 
 ## 8. Observability & Safety Guardrails
@@ -241,30 +293,32 @@ timeouts:
 - **On the Pull Request:** Structured PR description containing:
   - `Closes #<issue>` link + prominent `⚠️ Protected Path Modified` warning banner whenever any `protected_paths` glob matched
   - Summary & Architect plan summary
-  - Pre-review QA verification commands run + pass/fail evidence
+  - Pre-review QA verification commands run + pass/fail evidence (and headless UI verification summary when executed)
   - Specialist review verdicts & findings (`code_reviewer`, plus `security_reviewer` / `ux_ui_reviewer` when triggered)
   - Internal UAT Acceptance Criteria checklist
-- **Local Audit Store (SQLite + JSON artifacts):** Every run persists LangGraph checkpoints, full per-role transcripts, diffs, tool invocations, token counts (prompt/cached/completion), and estimated USD cost per role and per issue.
+- **Local Audit Store (SQLite + JSON artifacts):** Every run persists LangGraph checkpoints, full per-role transcripts, diffs, headless UI verification reports + PNG screenshots, tool invocations, token counts (prompt/cached/completion), and estimated USD cost per role and per issue.
 
 ### 8.2 Guardrails (Enabled by Default)
 - **Per-Issue Uncached Token, Cost & Wall-Clock Caps:** Hard configurable ceilings (`max_tokens_per_issue`, `max_cost_usd_per_issue`, `max_wall_time_seconds`); breaches halt cleanly, checkpoint WIP (`wip: checkpoint before escalation` preserved across orphan cleanup), notify configured human-needed channels, and label `status:needs-human`.
 - **Max Tool Steps per Role & Loop Detection:** Prevents infinite agent tool loops, with automatic duplicate-call detection and blocking.
 - **Command Timeouts & POSIX Process-Group Cleanup (`killpg`):** Every `run_command` executes in its own POSIX session (`start_new_session=True`). On timeout or completion, the entire process group is terminated (`SIGTERM` → `SIGKILL`) so hanging test binaries never leak orphans or hold build locks (such as `target/.cargo-lock`).
-- **Toolchain Preflight & Worktree-Scoped Shell Safety Checks:** Preflights required host compilers/linkers before burning LLM tokens, locks `cwd` and all file writes/shell mutations strictly inside the issue's git worktree, and blocks destructive escape patterns (`rm -rf /`, force-pushing `main`, credential exfiltration, host package/toolchain mutations). *(Full OS/network isolation upgrades to Docker in v2 via the `WorkspaceRunner` interface.)*
+- **Toolchain Preflight & Worktree-Scoped Shell Safety Checks:** Preflights required host compilers/linkers (or container daemon/image/`xvfb-run` when containerized) before burning LLM tokens, locks `cwd` and all file writes/shell mutations strictly inside the issue's git worktree, and blocks destructive escape patterns (`rm -rf /`, force-pushing `main`, credential exfiltration, host package/toolchain mutations).
 
 ---
 
 ## 9. Delivered Capabilities & Roadmap
 
-### Shipped (v1)
+### Shipped
 1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `factory.example.yml`):**
    - `Spec → Plan → Build → Test → Review → Accept → Publish → Merge` with SQLite checkpoints, local audit logging, and private GitHub App authentication.
    - Four extensible frontier CLI touchpoints (`antigravity` / `agy`, `claude`, `codex`, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
-2. **Harness Resilience & Local-Model Ergonomics:**
+2. **Testing Sandbox (`DockerWorkspaceRunner`) & Headless UI Verification:**
+   - Ephemeral hardened Docker/Podman containers behind `WorkspaceRunner` with host-owned git/credentials, server-level security ceilings, named build cache volumes, `Xvfb` desktop support, Playwright web probes, screenshot artifact persistence, and `factory sandbox check` / `smoke` CLI tools.
+3. **Harness Resilience & Local-Model Ergonomics:**
    - Rolling tool-output compaction, empty/truncated thinking-turn recovery, low-effort JSON repair, read-only dependency cache inspection, POSIX `killpg` timeout cleanup, toolchain preflight, and WIP branch preservation on escalation.
-3. **Web Dashboard (`factory ui`), Android App (`android/`) & Human-Needed Notifications:**
-   - Live SSE Monitor, Kanban Board, Dependency DAG, Run History, Grooming Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
+4. **Web Dashboard (`factory ui`), Android App (`android/`) & Human-Needed Notifications:**
+   - Live SSE Monitor, Kanban Board, Dependency DAG, Run History (including sandbox badges & UI verification screenshots), Grooming Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ### Future (v2+)
-- `DockerWorkspaceRunner` (drop-in container isolation per target repo).
+- Optional microVM isolation backends (QEMU/Firecracker) behind `WorkspaceRunner`.
 - Optional parallel worktree workers for disjoint modules and multi-repo fleet scheduling.
