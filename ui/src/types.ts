@@ -305,6 +305,13 @@ export interface ManifestStartResponse {
   redirect_url: string
 }
 
+export interface ProfileSummary {
+  default_model: string
+  build_model: string
+  models: string[]
+  api_base?: string | null
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -312,6 +319,7 @@ export interface OverviewPayload {
   demo_mode: boolean
   active_profile: string
   available_profiles: string[]
+  profiles?: Record<string, ProfileSummary>
   poll_interval_seconds: number
   guardrails: {
     max_rework_cycles: number

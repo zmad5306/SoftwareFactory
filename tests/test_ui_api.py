@@ -767,6 +767,9 @@ def test_profile_select_api_and_persistence(
         ov0 = client.get("/api/overview").json()
         assert ov0["active_profile"] == "fast-local"
         assert ov0["roles"]["build"]["model"] == "openai/qwen-fast"
+        assert ov0["profiles"]["fast-local"]["build_model"] == "openai/qwen-fast"
+        assert ov0["profiles"]["big-local"]["build_model"] == "openai/qwen-big"
+        assert "openai/qwen-big" in ov0["profiles"]["big-local"]["models"]
 
         # Unknown profile returns 400
         assert client.post("/api/profile/select", json={"profile": "nope"}).status_code == 400

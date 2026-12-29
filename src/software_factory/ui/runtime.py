@@ -815,6 +815,22 @@ class FactoryRuntimeManager:
                 for role in RoleName
                 if role != RoleName.EXTERNAL_UAT
             }
+            profiles_summary: dict[str, dict[str, Any]] = {}
+            for profile_name in sorted(self.config.profiles.keys()):
+                prof = self.config.profiles[profile_name]
+                unique_models: list[str] = []
+                for role in RoleName:
+                    if role == RoleName.EXTERNAL_UAT:
+                        continue
+                    model_name = prof.resolve_role(role).model
+                    if model_name and model_name not in unique_models:
+                        unique_models.append(model_name)
+                profiles_summary[profile_name] = {
+                    "default_model": prof.default.model,
+                    "build_model": prof.resolve_role(RoleName.BUILD).model,
+                    "models": unique_models,
+                    "api_base": prof.default.api_base,
+                }
             ext_uat = self.config.external_uat
             return {
                 "target_repo": self.config.target_repo,
@@ -823,6 +839,7 @@ class FactoryRuntimeManager:
                 "demo_mode": self.demo_mode,
                 "active_profile": self.config.active_profile,
                 "available_profiles": sorted(self.config.profiles.keys()),
+                "profiles": profiles_summary,
                 "poll_interval_seconds": self.config.poll_interval_seconds,
                 "guardrails": self.config.guardrails.model_dump(),
                 "external_uat": {
