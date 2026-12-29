@@ -145,6 +145,8 @@ def test_classify_role_event_and_legacy_fallback_compat(tmp_path: Path) -> None:
 
     # Deterministic gate
     assert classify_role_event("test", "deterministic-gate") == ("deterministic", "test")
+    assert classify_role_event("publish", "") == ("deterministic", "publish")
+    assert classify_role_event("publish", "deterministic-publish") == ("deterministic", "publish")
 
     # Canonical frontier roles
     assert classify_role_event("fallback_unblock", "antigravity/gemini-4-neon (high)") == (

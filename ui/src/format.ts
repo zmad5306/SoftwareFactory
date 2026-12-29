@@ -203,6 +203,11 @@ export function resolvePipelineStageStates(
       continue
     }
 
+    if (stage.key === 'publish' && !lastDecision && currentIdx > idx) {
+      result[stage.key] = { status: 'done', lastDecision: 'published' }
+      continue
+    }
+
     result[stage.key] = { status: 'pending', lastDecision: null }
   }
 

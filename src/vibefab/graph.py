@@ -1275,14 +1275,41 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     def node_publish(state: FactoryGraphState) -> FactoryGraphState:
         rework_cycles = state.get("rework_cycles", 0)
+        step = state.get("step_counter", 0) + 1
+        _emit_event(
+            ctx,
+            "stage_started",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            stage="publish",
+            rework_cycles=rework_cycles,
+            usage=ctx.budget.usage.model_dump(),
+        )
         unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
         if unresolved:
+            conflict_reason = (
+                f"Refusing to publish PR: unresolved merge conflict markers remain in "
+                f"{', '.join(unresolved)}"
+            )
+            _emit_event(
+                ctx,
+                "stage_completed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                role="publish",
+                stage="publish",
+                model="deterministic-publish",
+                iteration=step,
+                decision="fail",
+                rework_cycles=rework_cycles,
+                usage={},
+                total_usage=ctx.budget.usage.model_dump(),
+                summary=conflict_reason,
+            )
             return {
+                "step_counter": step,
                 "current_stage": "publish",
-                "escalation_reason": (
-                    f"Refusing to publish PR: unresolved merge conflict markers remain in "
-                    f"{', '.join(unresolved)}"
-                ),
+                "escalation_reason": conflict_reason,
             }
 
         try:
@@ -1352,16 +1379,51 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 pr_url=pr.html_url,
                 detail="Test, Review, and Accept phases all passed. PR published and ready for Merge.",
             )
+            _emit_event(
+                ctx,
+                "stage_completed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                role="publish",
+                stage="publish",
+                model="deterministic-publish",
+                iteration=step,
+                decision="published",
+                rework_cycles=rework_cycles,
+                usage={},
+                total_usage=ctx.budget.usage.model_dump(),
+                summary=f"Published PR #{pr.number}: {pr.html_url}",
+                pr_number=pr.number,
+                pr_url=pr.html_url,
+            )
             return {
+                "step_counter": step,
                 "current_stage": "publish",
                 "final_status": StatusLabel.READY_FOR_MERGE.value,
                 "pr_number": pr.number,
                 "pr_url": pr.html_url,
             }
         except Exception as exc:  # noqa: BLE001
+            fail_reason = f"Failed to publish PR: {exc}"
+            _emit_event(
+                ctx,
+                "stage_completed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                role="publish",
+                stage="publish",
+                model="deterministic-publish",
+                iteration=step,
+                decision="fail",
+                rework_cycles=rework_cycles,
+                usage={},
+                total_usage=ctx.budget.usage.model_dump(),
+                summary=fail_reason,
+            )
             return {
+                "step_counter": step,
                 "current_stage": "publish",
-                "escalation_reason": f"Failed to publish PR: {exc}",
+                "escalation_reason": fail_reason,
             }
 
     def node_mark_blocked(state: FactoryGraphState) -> FactoryGraphState:
