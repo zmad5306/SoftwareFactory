@@ -1,10 +1,11 @@
-import { ArrowRight, Check, Loader2, RotateCcw, X } from 'lucide-react'
+import { ArrowRight, Check, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
   formatTokens,
   formatUsd,
   resolvePipelineStageStates,
+  uncachedTokens,
 } from '../format'
 import type { ActiveRunState } from '../types'
 
@@ -29,20 +30,42 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
   }, [])
 
   const stageStates = resolvePipelineStageStates(activeRun)
-  const totalTokens =
-    (activeRun.usage?.prompt_tokens ?? 0) + (activeRun.usage?.completion_tokens ?? 0)
+  const activeUncached = uncachedTokens(activeRun.usage)
   const actionSecs = secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
   const stepLabel =
     activeRun.current_step && activeRun.max_steps
       ? `Step ${activeRun.current_step}/${activeRun.max_steps}`
       : null
+  const isFallbackActive = activeRun.current_stage === 'fallback_unblock'
+  const prov = activeRun.provenance
+  const usedFrontier = Boolean(
+    isFallbackActive ||
+      activeRun.active_tier === 'frontier' ||
+      (prov && (prov.frontier_calls > 0 || prov.used_fallback_unblock)),
+  )
 
   return (
-    <div className="active-strip" role="status" aria-live="polite">
+    <div
+      className={`active-strip ${isFallbackActive ? 'is-fallback' : ''}`}
+      role="status"
+      aria-live="polite"
+    >
       <div className="active-strip-info">
         <Loader2 size={16} className="spin" />
         <span className="badge badge-cobalt mono">#{activeRun.issue_number}</span>
         <span className="active-strip-title">{activeRun.issue_title}</span>
+        {isFallbackActive && (
+          <span
+            className="badge badge-amber"
+            title={
+              activeRun.fallback_reason ||
+              'Frontier model stepped in to unblock a stalled local build'
+            }
+          >
+            <Sparkles size={11} />
+            Fallback unblock
+          </span>
+        )}
         {stepLabel && <span className="badge badge-slate mono">{stepLabel}</span>}
         {activeRun.current_action && (
           <span
@@ -74,33 +97,46 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
         {PIPELINE_STAGES.map((stage) => {
           const resolved = stageStates[stage.key]
           const status = resolved?.status ?? 'pending'
-          const cls =
-            status === 'active'
+          const isBuildFallback = stage.key === 'build' && isFallbackActive
+          const cls = isBuildFallback
+            ? 'fallback'
+            : status === 'active'
               ? 'active'
               : status === 'failed'
                 ? 'failed'
                 : status === 'done'
                   ? 'done'
                   : ''
-          const title =
-            status === 'failed'
+          const title = isBuildFallback
+            ? 'Build — Frontier fallback unblock active'
+            : status === 'failed'
               ? `${stage.label}: ${resolved.lastDecision ?? 'failed'} (triggered rework)`
               : status === 'stale'
                 ? `${stage.label}: needs re-run after rework`
                 : stage.label
           return (
             <span key={stage.key} className={`mini-stage ${cls}`} title={title}>
-              {status === 'done' && <Check size={11} />}
-              {status === 'failed' && <X size={11} />}
-              {stage.short}
+              {status === 'done' && !isBuildFallback && <Check size={11} />}
+              {status === 'failed' && !isBuildFallback && <X size={11} />}
+              {isBuildFallback ? 'Unblock' : stage.short}
             </span>
           )
         })}
       </div>
 
-      <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+        {prov && (usedFrontier || prov.local_calls > 0) && (
+          <span
+            className={`badge badge-${usedFrontier ? 'amber' : 'emerald'} mono`}
+            title={`Local: ${prov.local_calls} calls (${formatTokens(prov.local_uncached_tokens)} uncached) · Frontier: ${prov.frontier_calls} calls (${formatTokens(prov.frontier_uncached_tokens)} uncached)`}
+          >
+            {usedFrontier
+              ? `L:${formatTokens(prov.local_uncached_tokens)} / F:${formatTokens(prov.frontier_uncached_tokens)}`
+              : 'Local'}
+          </span>
+        )}
         <span className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
-          {formatTokens(totalTokens)} tok · {formatUsd(activeRun.usage?.estimated_cost_usd ?? 0)}
+          {formatTokens(activeUncached)} tok · {formatUsd(activeRun.usage?.estimated_cost_usd ?? 0)}
         </span>
         <button
           id="btn-open-live-monitor"

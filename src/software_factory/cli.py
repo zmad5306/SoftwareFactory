@@ -477,6 +477,32 @@ def cmd_status(
     console.print(table)
 
 
+def _fmt_compact_tokens(n: int) -> str:
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.2f}M"
+    if n >= 10_000:
+        return f"{n / 1_000:.1f}k"
+    return f"{n:,}"
+
+
+def _fmt_provenance_badge(badge: str) -> str:
+    labels = {
+        "local_only": "[green]Local Only[/green]",
+        "frontier_unblocked": "[yellow]Frontier Unblocked[/yellow]",
+        "frontier_merged": "[cyan]Frontier Merged[/cyan]",
+        "frontier_rescoped": "[blue]Rescoped[/blue]",
+    }
+    return labels.get(badge, badge)
+
+
+def _fmt_tier_tag(tier: str) -> str:
+    if tier == "frontier":
+        return "[yellow]frontier[/yellow]"
+    if tier == "deterministic":
+        return "[dim]check[/dim]"
+    return "[green]local[/green]"
+
+
 @app.command("audit")
 def cmd_audit(
     config: Annotated[Path, typer.Option("--config", "-c", help="Path to factory.yml")] = Path(
@@ -487,7 +513,14 @@ def cmd_audit(
         str | None, typer.Option("--run-id", help="Show per-role events for a specific run")
     ] = None,
 ) -> None:
-    """Display local SQLite audit logs, token usage, and estimated USD costs."""
+    """Display local SQLite audit logs, Local vs. Frontier provenance, token usage, and estimated USD costs."""
+    from rich.panel import Panel
+
+    from software_factory.audit import (
+        aggregate_provenance_summaries,
+        compute_run_provenance,
+    )
+
     cfg = _load_config(config)
     store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
 
@@ -496,26 +529,44 @@ def cmd_audit(
         if not events:
             console.print(f"[yellow]No role events found for run_id={run_id}[/yellow]")
             return
+        prov = compute_run_provenance(events)
         table = Table(title=f"Role Audit Trail — {run_id}")
         table.add_column("#", justify="right")
+        table.add_column("Tier")
         table.add_column("Role", style="cyan")
         table.add_column("Model")
         table.add_column("Decision")
-        table.add_column("Tokens", justify="right")
+        table.add_column("Uncached", justify="right")
+        table.add_column("Total", justify="right")
         table.add_column("Cached", justify="right")
         table.add_column("Cost ($)", justify="right")
         for ev in events:
-            total = ev["prompt_tokens"] + ev["completion_tokens"]
+            total = int(ev["prompt_tokens"]) + int(ev["completion_tokens"])
+            uncached = int(ev.get("uncached_tokens") or 0)
+            eff_role = str(ev.get("effective_role") or ev["role"])
+            tier = str(ev.get("tier") or "local")
             table.add_row(
                 str(ev["iteration"]),
-                ev["role"],
-                ev["model"],
-                ev["decision"],
+                _fmt_tier_tag(tier),
+                eff_role,
+                str(ev["model"]),
+                str(ev["decision"]),
+                f"{uncached:,}",
                 f"{total:,}",
-                f"{ev['cached_tokens']:,}",
-                f"{ev['estimated_cost_usd']:.4f}",
+                f"{int(ev['cached_tokens']):,}",
+                f"{float(ev['estimated_cost_usd']):.4f}",
             )
         console.print(table)
+        unblock_note = " | Fallback Unblock: [yellow]YES[/yellow]" if prov["used_fallback_unblock"] else ""
+        console.print(
+            Panel(
+                f"Provenance: {_fmt_provenance_badge(str(prov['badge']))}{unblock_note}\n"
+                f"Local: {prov['local_calls']} calls · {prov['local_uncached_tokens']:,} uncached tokens ({prov['local_share_pct']:.1f}%)   "
+                f"Frontier: {prov['frontier_calls']} calls · {prov['frontier_uncached_tokens']:,} uncached tokens ({prov['frontier_share_pct']:.1f}%)",
+                title="Run Provenance",
+                border_style="cyan",
+            )
+        )
         return
 
     runs = store.list_runs(limit=limit)
@@ -523,25 +574,56 @@ def cmd_audit(
         console.print("[yellow]No factory runs recorded yet.[/yellow]")
         return
 
+    prov_map = store.get_runs_provenance_map([r.run_id for r in runs])
+    agg = aggregate_provenance_summaries([prov_map[r.run_id] for r in runs])
+
     table = Table(title="SoftwareFactory Recent Runs")
     table.add_column("Run ID", style="cyan")
     table.add_column("Issue")
     table.add_column("Status")
+    table.add_column("Tier / Provenance")
     table.add_column("Rework", justify="right")
-    table.add_column("Tokens", justify="right")
+    table.add_column("Uncached (L / F)", justify="right")
     table.add_column("Cost ($)", justify="right")
     table.add_column("PR")
     for r in runs:
+        prov = prov_map.get(r.run_id) or compute_run_provenance([])
+        badge_str = _fmt_provenance_badge(str(prov["badge"]))
+        calls_str = f"L:{prov['local_calls']}"
+        if prov["frontier_calls"] > 0:
+            calls_str += f" F:{prov['frontier_calls']}"
+        if prov["used_fallback_unblock"]:
+            calls_str += " [yellow][Unblock][/yellow]"
+        tok_split = (
+            f"{_fmt_compact_tokens(int(prov['local_uncached_tokens']))} / "
+            f"{_fmt_compact_tokens(int(prov['frontier_uncached_tokens']))}"
+        )
         table.add_row(
             r.run_id,
             f"#{r.issue_number}",
             r.final_status.value,
+            f"{badge_str} ({calls_str})",
             str(r.rework_cycles),
-            f"{r.usage.total_tokens:,}",
+            tok_split,
             f"{r.usage.estimated_cost_usd:.4f}",
             f"#{r.pr_number}" if r.pr_number else "-",
         )
     console.print(table)
+    console.print(
+        Panel(
+            f"Runs: {agg['total_runs']} total · [green]{agg['local_only_runs']} local-only[/green] "
+            f"({agg['local_only_pct']:.1f}%) · [yellow]{agg['fallback_unblocked_runs']} fallback-unblocked[/yellow] · "
+            f"[cyan]{agg['frontier_merged_runs']} frontier-merged[/cyan]\n"
+            f"Calls: Local {agg['local_calls']} vs Frontier {agg['frontier_calls']} "
+            f"(unblock={agg['frontier_calls_by_purpose']['fallback_unblock']}, "
+            f"merge={agg['frontier_calls_by_purpose']['merge']}, "
+            f"rescope={agg['frontier_calls_by_purpose']['rescope']})\n"
+            f"Uncached Tokens: Local {agg['local_uncached_tokens']:,} ({agg['local_share_pct']:.1f}%) vs "
+            f"Frontier {agg['frontier_uncached_tokens']:,} ({agg['frontier_share_pct']:.1f}%)",
+            title="Local vs. Frontier Audit Summary",
+            border_style="cyan",
+        )
+    )
 
 
 @app.command("init-labels")

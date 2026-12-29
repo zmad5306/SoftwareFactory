@@ -6,23 +6,34 @@ import {
   FileDiff,
   GitPullRequest,
   ShieldAlert,
+  Sparkles,
   XCircle,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
 import { api } from '../api'
 import {
   formatDuration,
+  formatProvenanceBadge,
   formatRelativeTime,
   formatRoleName,
   formatStatusLabel,
+  formatTierLabel,
   formatTokens,
   formatUsd,
   statusTone,
+  tierTone,
+  uncachedTokens,
 } from '../format'
-import type { RoleEventArtifact, RunDetailPayload, RunSummary } from '../types'
+import type {
+  ProvenanceSummary,
+  RoleEventArtifact,
+  RunDetailPayload,
+  RunSummary,
+} from '../types'
 
 interface RunHistoryViewProps {
   runs: RunSummary[]
+  provenanceSummary?: ProvenanceSummary | null
   initialRunId: string | null
   runScope: 'repo' | 'all'
   activeRepo: string
@@ -32,8 +43,76 @@ interface RunHistoryViewProps {
 
 type InspectorTab = 'timeline' | 'qa' | 'reviews' | 'diff'
 
+function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
+  let localOnlyRuns = 0
+  let fallbackUnblockedRuns = 0
+  let frontierMergedRuns = 0
+  let frontierRescopedRuns = 0
+  let localCalls = 0
+  let frontierCalls = 0
+  let fallbackCalls = 0
+  let mergeCalls = 0
+  let rescopeCalls = 0
+  let localUncached = 0
+  let frontierUncached = 0
+
+  for (const r of runs) {
+    const p = r.provenance
+    if (!p) {
+      localOnlyRuns += 1
+      localUncached += uncachedTokens(r.usage)
+      continue
+    }
+    if (p.badge === 'local_only') localOnlyRuns += 1
+    if (p.used_fallback_unblock) fallbackUnblockedRuns += 1
+    if (p.used_frontier_merge) frontierMergedRuns += 1
+    if (p.used_frontier_rescope) frontierRescopedRuns += 1
+    localCalls += p.local_calls
+    frontierCalls += p.frontier_calls
+    fallbackCalls += p.frontier_calls_by_purpose?.fallback_unblock ?? 0
+    mergeCalls += p.frontier_calls_by_purpose?.merge ?? 0
+    rescopeCalls += p.frontier_calls_by_purpose?.rescope ?? 0
+    localUncached += p.local_uncached_tokens
+    frontierUncached += p.frontier_uncached_tokens
+  }
+
+  const totalRuns = runs.length
+  const totalUncached = localUncached + frontierUncached
+  const totalCalls = localCalls + frontierCalls
+  let frontierShare = 0
+  let localShare = 0
+  if (totalUncached > 0) {
+    frontierShare = Math.round((frontierUncached / totalUncached) * 1000) / 10
+    localShare = Math.round((100 - frontierShare) * 10) / 10
+  } else if (totalCalls > 0) {
+    frontierShare = Math.round((frontierCalls / totalCalls) * 1000) / 10
+    localShare = Math.round((100 - frontierShare) * 10) / 10
+  }
+
+  return {
+    total_runs: totalRuns,
+    local_only_runs: localOnlyRuns,
+    fallback_unblocked_runs: fallbackUnblockedRuns,
+    frontier_merged_runs: frontierMergedRuns,
+    frontier_rescoped_runs: frontierRescopedRuns,
+    local_calls: localCalls,
+    frontier_calls: frontierCalls,
+    frontier_calls_by_purpose: {
+      fallback_unblock: fallbackCalls,
+      merge: mergeCalls,
+      rescope: rescopeCalls,
+    },
+    local_uncached_tokens: localUncached,
+    frontier_uncached_tokens: frontierUncached,
+    local_share_pct: localShare,
+    frontier_share_pct: frontierShare,
+    local_only_pct: totalRuns > 0 ? Math.round((localOnlyRuns / totalRuns) * 1000) / 10 : 0,
+  }
+}
+
 export function RunHistoryView({
   runs,
+  provenanceSummary,
   initialRunId,
   runScope,
   activeRepo,
@@ -117,8 +196,11 @@ export function RunHistoryView({
       (statusFilter === 'status:ready-for-merge' && r.final_status === 'status:ready-for-uat'),
   )
 
+  const summary = provenanceSummary ?? deriveProvenanceSummary(runs)
+  const detailProvenance = detail?.provenance ?? detail?.run.provenance ?? null
+
   const qaEvents = (detail?.events || []).filter((e) =>
-    ['test', 'qa_tester', 'qa_gate'].includes(e.role),
+    ['test', 'qa_tester', 'qa_gate'].includes(e.effective_role || e.role),
   )
   const reviewerEvents = (detail?.events || []).filter((e) =>
     [
@@ -128,10 +210,10 @@ export function RunHistoryView({
       'code_reviewer',
       'security_reviewer',
       'ux_ui_reviewer',
-    ].includes(e.role),
+    ].includes(e.effective_role || e.role),
   )
   const uatEvents = (detail?.events || []).filter((e) =>
-    ['accept', 'internal_uat'].includes(e.role),
+    ['accept', 'internal_uat'].includes(e.effective_role || e.role),
   )
 
   const copyDiff = async () => {
@@ -151,7 +233,8 @@ export function RunHistoryView({
         <div>
           <h1 className="page-title">Run history</h1>
           <p className="page-subtitle">
-            Inspect past runs, stage transcripts, test output, reviews, and diffs.
+            Inspect past runs, local vs. frontier model usage, stage transcripts, test output,
+            reviews, and diffs.
           </p>
         </div>
 
@@ -193,6 +276,100 @@ export function RunHistoryView({
         </div>
       </div>
 
+      {/* Compact Local vs. Frontier Audit Summary Strip */}
+      {summary.total_runs > 0 && (
+        <div
+          className="provenance-summary-strip"
+          id="provenance-summary-strip"
+          aria-label="Local vs frontier audit summary"
+        >
+          <div className="provenance-summary-metrics">
+            <div className="provenance-metric">
+              <span className="provenance-metric-label">Runs</span>
+              <span className="provenance-metric-value mono">{summary.total_runs}</span>
+              <span className="provenance-metric-sub">
+                <span className="badge badge-emerald mono">
+                  {summary.local_only_runs} local only ({summary.local_only_pct.toFixed(0)}%)
+                </span>
+                {summary.fallback_unblocked_runs > 0 && (
+                  <span className="badge badge-amber mono">
+                    <Sparkles size={10} />
+                    {summary.fallback_unblocked_runs} unblocked
+                  </span>
+                )}
+                {summary.frontier_merged_runs > 0 && (
+                  <span className="badge badge-cobalt mono">
+                    {summary.frontier_merged_runs} frontier merged
+                  </span>
+                )}
+                {(summary.frontier_rescoped_runs ?? 0) > 0 && (
+                  <span className="badge badge-teal mono">
+                    {summary.frontier_rescoped_runs} rescoped
+                  </span>
+                )}
+              </span>
+            </div>
+
+            <div className="provenance-metric">
+              <span className="provenance-metric-label">Model calls</span>
+              <span className="provenance-metric-value mono">
+                {summary.local_calls} <span className="provenance-sep">/</span>{' '}
+                {summary.frontier_calls}
+              </span>
+              <span className="provenance-metric-sub mono">
+                Local vs. Frontier
+                {summary.frontier_calls > 0
+                  ? ` (unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
+                  : ''}
+              </span>
+            </div>
+
+            <div className="provenance-metric">
+              <span className="provenance-metric-label">Uncached tokens</span>
+              <span className="provenance-metric-value mono">
+                {formatTokens(summary.local_uncached_tokens)}{' '}
+                <span className="provenance-sep">/</span>{' '}
+                {formatTokens(summary.frontier_uncached_tokens)}
+              </span>
+              <span className="provenance-metric-sub mono">
+                {summary.local_share_pct.toFixed(1)}% local · {summary.frontier_share_pct.toFixed(1)}%
+                frontier
+              </span>
+            </div>
+          </div>
+
+          <div className="provenance-split-wrap">
+            <div
+              className="provenance-bar"
+              role="img"
+              aria-label={`${summary.local_share_pct.toFixed(1)}% local tokens, ${summary.frontier_share_pct.toFixed(1)}% frontier tokens`}
+            >
+              <div
+                className="provenance-bar-local"
+                style={{ width: `${summary.local_share_pct}%` }}
+                title={`Local: ${formatTokens(summary.local_uncached_tokens)} uncached tokens (${summary.local_share_pct.toFixed(1)}%)`}
+              />
+              {summary.frontier_share_pct > 0 && (
+                <div
+                  className="provenance-bar-frontier"
+                  style={{ width: `${summary.frontier_share_pct}%` }}
+                  title={`Frontier: ${formatTokens(summary.frontier_uncached_tokens)} uncached tokens (${summary.frontier_share_pct.toFixed(1)}%)`}
+                />
+              )}
+            </div>
+            <div className="provenance-legend mono">
+              <span>
+                <i className="provenance-dot local" /> Local {summary.local_share_pct.toFixed(1)}%
+              </span>
+              <span>
+                <i className="provenance-dot frontier" /> Frontier{' '}
+                {summary.frontier_share_pct.toFixed(1)}%
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
       <div className="history-layout">
         {/* Left: Runs List */}
         <div className="panel">
@@ -211,11 +388,15 @@ export function RunHistoryView({
               </div>
             ) : (
               filteredRuns.map((r) => {
-                const totalTok = r.usage.prompt_tokens + r.usage.completion_tokens
+                const uncachedTok = uncachedTokens(r.usage)
                 const cachePct =
                   r.usage.prompt_tokens > 0
-                    ? Math.round((r.usage.cached_tokens / r.usage.prompt_tokens) * 100)
+                    ? Math.min(
+                        100,
+                        Math.round((r.usage.cached_tokens / r.usage.prompt_tokens) * 100),
+                      )
                     : 0
+                const provBadge = r.provenance ? formatProvenanceBadge(r.provenance.badge) : null
                 return (
                   <div
                     key={r.run_id}
@@ -230,6 +411,15 @@ export function RunHistoryView({
                         </span>
                         {runScope === 'all' && r.target_repo && (
                           <span className="badge badge-slate mono">{r.target_repo}</span>
+                        )}
+                        {provBadge && (
+                          <span
+                            className={`badge badge-${provBadge.tone}`}
+                            title={provBadge.description}
+                          >
+                            {r.provenance?.used_fallback_unblock && <Sparkles size={10} />}
+                            {provBadge.label}
+                          </span>
                         )}
                         {r.is_rework && <span className="badge badge-amber">Rework</span>}
                         {r.has_diff && (
@@ -260,11 +450,14 @@ export function RunHistoryView({
                         justifyContent: 'space-between',
                         fontSize: 11.5,
                         color: 'var(--text-muted)',
+                        gap: 8,
                       }}
                     >
                       <span>
-                        {formatTokens(totalTok)} tok ({cachePct}% cached) ·{' '}
-                        {formatUsd(r.usage.estimated_cost_usd)}
+                        {r.provenance && r.provenance.frontier_calls > 0
+                          ? `L:${formatTokens(r.provenance.local_uncached_tokens)} · F:${formatTokens(r.provenance.frontier_uncached_tokens)}`
+                          : `${formatTokens(uncachedTok)} tok (${cachePct}% cached)`}{' '}
+                        · {formatUsd(r.usage.estimated_cost_usd)}
                       </span>
                       <span>{formatRelativeTime(r.started_at)}</span>
                     </div>
@@ -308,6 +501,15 @@ export function RunHistoryView({
                     <span className={`badge badge-${statusTone(detail.run.final_status)}`}>
                       {formatStatusLabel(detail.run.final_status)}
                     </span>
+                    {detailProvenance && (() => {
+                      const b = formatProvenanceBadge(detailProvenance.badge)
+                      return (
+                        <span className={`badge badge-${b.tone}`} title={b.description}>
+                          {detailProvenance.used_fallback_unblock && <Sparkles size={11} />}
+                          {b.label}
+                        </span>
+                      )
+                    })()}
                     {detail.run.pr_number && (
                       <span className="badge badge-teal mono">
                         <GitPullRequest size={11} />
@@ -326,10 +528,8 @@ export function RunHistoryView({
                   style={{ fontSize: 12, color: 'var(--text-secondary)', textAlign: 'right' }}
                 >
                   <div>
-                    {formatTokens(
-                      detail.run.usage.prompt_tokens + detail.run.usage.completion_tokens,
-                    )}{' '}
-                    tokens · {formatUsd(detail.run.usage.estimated_cost_usd)}
+                    {formatTokens(uncachedTokens(detail.run.usage))} uncached ·{' '}
+                    {formatUsd(detail.run.usage.estimated_cost_usd)}
                   </div>
                   <div style={{ color: 'var(--text-muted)' }}>
                     {detail.run.rework_cycles} rework ·{' '}
@@ -337,6 +537,40 @@ export function RunHistoryView({
                   </div>
                 </div>
               </div>
+
+              {/* Compact per-run Local vs. Frontier provenance breakdown */}
+              {detailProvenance && (
+                <div className="run-detail-provenance mono" id="run-detail-provenance">
+                  <div className="run-detail-provenance-row">
+                    <span>
+                      <strong style={{ color: 'var(--tone-emerald-fg)' }}>Local</strong>{' '}
+                      {detailProvenance.local_calls} calls ·{' '}
+                      {formatTokens(detailProvenance.local_uncached_tokens)} uncached (
+                      {detailProvenance.local_share_pct.toFixed(1)}%)
+                    </span>
+                    <span style={{ color: 'var(--border-strong)' }}>|</span>
+                    <span>
+                      <strong
+                        style={{
+                          color: detailProvenance.used_fallback_unblock
+                            ? 'var(--tone-amber-fg)'
+                            : 'var(--tone-cobalt-fg)',
+                        }}
+                      >
+                        Frontier
+                      </strong>{' '}
+                      {detailProvenance.frontier_calls} calls ·{' '}
+                      {formatTokens(detailProvenance.frontier_uncached_tokens)} uncached (
+                      {detailProvenance.frontier_share_pct.toFixed(1)}%)
+                    </span>
+                    {detailProvenance.frontier_models.length > 0 && (
+                      <span style={{ color: 'var(--text-muted)' }}>
+                        · {detailProvenance.frontier_models.join(', ')}
+                      </span>
+                    )}
+                  </div>
+                </div>
+              )}
 
               {detail.run.reason && (
                 <div style={{ padding: '10px 16px 0' }}>
@@ -404,19 +638,38 @@ export function RunHistoryView({
                     {detail.events.map((ev) => {
                       const isOpen = Boolean(expandedEventIds[ev.id])
                       const artifact = loadedArtifacts[ev.id]
+                      const displayRole = ev.effective_role || ev.role
+                      const isFallback = displayRole === 'fallback_unblock'
+                      const isFrontier = ev.tier === 'frontier'
+                      const evUncached =
+                        ev.uncached_tokens ??
+                        Math.max(0, ev.prompt_tokens - ev.cached_tokens) + ev.completion_tokens
                       return (
-                        <div key={ev.id} className="event-accordion">
+                        <div
+                          key={ev.id}
+                          className={`event-accordion ${
+                            isFallback
+                              ? 'event-fallback'
+                              : isFrontier
+                                ? 'event-frontier'
+                                : ''
+                          }`}
+                        >
                           <button
                             type="button"
                             className="event-accordion-head"
                             onClick={() => toggleEvent(ev.id)}
                           >
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 9 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                               {isOpen ? <ChevronDown size={15} /> : <ChevronRight size={15} />}
                               <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                                 #{ev.iteration}
                               </span>
-                              <strong>{formatRoleName(ev.role)}</strong>
+                              <span className={`badge badge-${tierTone(ev.tier, displayRole)}`}>
+                                {isFallback && <Sparkles size={10} />}
+                                {formatTierLabel(ev.tier)}
+                              </span>
+                              <strong>{formatRoleName(displayRole)}</strong>
                               <span className={`badge badge-${statusTone(ev.decision)}`}>
                                 {ev.decision}
                               </span>
@@ -425,8 +678,8 @@ export function RunHistoryView({
                               </span>
                             </div>
 
-                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                              {formatTokens(ev.total_tokens)} tok · {formatUsd(ev.estimated_cost_usd)}
+                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)', flexShrink: 0 }}>
+                              {formatTokens(evUncached)} tok · {formatUsd(ev.estimated_cost_usd)}
                             </div>
                           </button>
 

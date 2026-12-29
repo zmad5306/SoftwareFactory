@@ -6,9 +6,280 @@ import json
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from software_factory.models import RoleName, RunSummary, StatusLabel, TokenUsage
+
+ExecutionTier = Literal["local", "frontier", "deterministic"]
+ProvenanceBadge = Literal[
+    "local_only",
+    "frontier_merged",
+    "frontier_unblocked",
+    "frontier_rescoped",
+]
+
+FRONTIER_ROLES: frozenset[str] = frozenset(
+    {
+        "fallback_unblock",
+        "merge",
+        "external_uat",
+        "rescope",
+        "rescoper",
+        "grooming",
+    }
+)
+
+FRONTIER_MODEL_PREFIXES: tuple[str, ...] = (
+    "antigravity/",
+    "agy/",
+    "command/",
+    "mock/",
+    "gemini-",
+    "claude-",
+)
+
+DETERMINISTIC_MODEL_PREFIXES: tuple[str, ...] = (
+    "deterministic-gate",
+    "deterministic",
+)
+
+
+def _peek_fallback_summary(transcript_path: str) -> str:
+    """Fast check for legacy `[Fallback Unblock` summary in a role event artifact."""
+    if not transcript_path:
+        return ""
+    path = Path(transcript_path)
+    if not path.is_file():
+        return ""
+    try:
+        with path.open("r", encoding="utf-8", errors="replace") as fh:
+            head = fh.read(8192)
+    except OSError:
+        return ""
+    if "[Fallback Unblock" in head:
+        return "[Fallback Unblock"
+    return ""
+
+
+def classify_role_event(
+    role: str,
+    model: str,
+    *,
+    summary: str = "",
+    transcript_path: str = "",
+) -> tuple[ExecutionTier, str]:
+    """Classify a role event into `(tier, effective_role)` with legacy fallback compatibility."""
+    role_lower = (role or "").strip().lower()
+    model_lower = (model or "").strip().lower()
+
+    if model_lower.startswith(DETERMINISTIC_MODEL_PREFIXES):
+        return "deterministic", role_lower
+
+    # Backward compatibility: older SQLite rows recorded Fallback Unblock under `role="build"`
+    # with frontier provider model prefixes or `[Fallback Unblock ...]` summaries.
+    if role_lower in {"build", "developer"}:
+        is_frontier_model = model_lower.startswith(FRONTIER_MODEL_PREFIXES)
+        eff_summary = summary
+        if not is_frontier_model and not eff_summary and transcript_path:
+            eff_summary = _peek_fallback_summary(transcript_path)
+        if is_frontier_model or eff_summary.strip().startswith("[Fallback Unblock"):
+            return "frontier", RoleName.FALLBACK_UNBLOCK.value
+
+    if role_lower in FRONTIER_ROLES or model_lower.startswith(FRONTIER_MODEL_PREFIXES):
+        if role_lower in {"merge", "external_uat"}:
+            return "frontier", RoleName.MERGE.value
+        if role_lower in {"rescope", "rescoper"}:
+            return "frontier", RoleName.RESCOPER.value
+        return "frontier", role_lower
+
+    return "local", role_lower
+
+
+def event_uncached_tokens(event: dict[str, Any]) -> int:
+    """Compute non-negative uncached tokens for a single role event record."""
+    prompt = max(0, int(event.get("prompt_tokens") or 0))
+    cached = max(0, int(event.get("cached_tokens") or 0))
+    completion = max(0, int(event.get("completion_tokens") or 0))
+    return max(0, prompt - cached) + completion
+
+
+def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
+    """Compute per-run Local vs. Frontier provenance metrics and badge from role events."""
+    local_calls = 0
+    frontier_calls = 0
+    deterministic_calls = 0
+    frontier_by_purpose: dict[str, int] = {
+        "fallback_unblock": 0,
+        "merge": 0,
+        "rescope": 0,
+    }
+    local_uncached_tokens = 0
+    frontier_uncached_tokens = 0
+    local_total_tokens = 0
+    frontier_total_tokens = 0
+    local_cost_usd = 0.0
+    frontier_cost_usd = 0.0
+    local_models: list[str] = []
+    frontier_models: list[str] = []
+
+    for ev in events:
+        model = str(ev.get("model") or "").strip()
+        role = str(ev.get("role") or "").strip()
+        structured = ev.get("structured_output")
+        summary = str(
+            ev.get("summary")
+            or (structured.get("summary") if isinstance(structured, dict) else "")
+            or ""
+        )
+        tier, effective_role = classify_role_event(
+            role,
+            model,
+            summary=summary,
+            transcript_path=str(ev.get("transcript_path") or ""),
+        )
+        uncached = event_uncached_tokens(ev)
+        total = max(0, int(ev.get("prompt_tokens") or 0)) + max(
+            0, int(ev.get("completion_tokens") or 0)
+        )
+        cost = max(0.0, float(ev.get("estimated_cost_usd") or 0.0))
+
+        if tier == "deterministic":
+            deterministic_calls += 1
+        elif tier == "frontier":
+            frontier_calls += 1
+            frontier_uncached_tokens += uncached
+            frontier_total_tokens += total
+            frontier_cost_usd += cost
+            if model and model not in frontier_models:
+                frontier_models.append(model)
+            if effective_role == RoleName.FALLBACK_UNBLOCK.value:
+                frontier_by_purpose["fallback_unblock"] += 1
+            elif effective_role in {RoleName.MERGE.value, "external_uat"}:
+                frontier_by_purpose["merge"] += 1
+            elif effective_role in {RoleName.RESCOPER.value, "rescope"}:
+                frontier_by_purpose["rescope"] += 1
+        else:
+            local_calls += 1
+            local_uncached_tokens += uncached
+            local_total_tokens += total
+            local_cost_usd += cost
+            if model and model not in local_models:
+                local_models.append(model)
+
+    total_uncached = local_uncached_tokens + frontier_uncached_tokens
+    total_llm_calls = local_calls + frontier_calls
+    if total_uncached > 0:
+        frontier_share_pct = round((frontier_uncached_tokens / total_uncached) * 100.0, 1)
+        local_share_pct = round(100.0 - frontier_share_pct, 1)
+    elif total_llm_calls > 0:
+        frontier_share_pct = round((frontier_calls / total_llm_calls) * 100.0, 1)
+        local_share_pct = round(100.0 - frontier_share_pct, 1)
+    else:
+        frontier_share_pct = 0.0
+        local_share_pct = 0.0
+
+    used_fallback_unblock = frontier_by_purpose["fallback_unblock"] > 0
+    used_frontier_merge = frontier_by_purpose["merge"] > 0
+    used_frontier_rescope = frontier_by_purpose["rescope"] > 0
+
+    if used_fallback_unblock:
+        badge: ProvenanceBadge = "frontier_unblocked"
+    elif used_frontier_rescope:
+        badge = "frontier_rescoped"
+    elif used_frontier_merge or frontier_calls > 0:
+        badge = "frontier_merged"
+    else:
+        badge = "local_only"
+
+    return {
+        "local_calls": local_calls,
+        "frontier_calls": frontier_calls,
+        "deterministic_calls": deterministic_calls,
+        "frontier_calls_by_purpose": frontier_by_purpose,
+        "local_uncached_tokens": local_uncached_tokens,
+        "frontier_uncached_tokens": frontier_uncached_tokens,
+        "local_total_tokens": local_total_tokens,
+        "frontier_total_tokens": frontier_total_tokens,
+        "local_cost_usd": round(local_cost_usd, 6),
+        "frontier_cost_usd": round(frontier_cost_usd, 6),
+        "local_share_pct": local_share_pct,
+        "frontier_share_pct": frontier_share_pct,
+        "used_fallback_unblock": used_fallback_unblock,
+        "used_frontier_merge": used_frontier_merge,
+        "used_frontier_rescope": used_frontier_rescope,
+        "local_models": local_models,
+        "frontier_models": frontier_models,
+        "badge": badge,
+    }
+
+
+def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-run provenance payloads into a repo/window audit summary."""
+    total_runs = len(provenances)
+    local_only_runs = 0
+    fallback_unblocked_runs = 0
+    frontier_merged_runs = 0
+    frontier_rescoped_runs = 0
+    local_calls = 0
+    frontier_calls = 0
+    deterministic_calls = 0
+    frontier_by_purpose: dict[str, int] = {
+        "fallback_unblock": 0,
+        "merge": 0,
+        "rescope": 0,
+    }
+    local_uncached_tokens = 0
+    frontier_uncached_tokens = 0
+
+    for prov in provenances:
+        if prov.get("badge") == "local_only":
+            local_only_runs += 1
+        if prov.get("used_fallback_unblock"):
+            fallback_unblocked_runs += 1
+        if prov.get("used_frontier_merge"):
+            frontier_merged_runs += 1
+        if prov.get("used_frontier_rescope"):
+            frontier_rescoped_runs += 1
+
+        local_calls += int(prov.get("local_calls") or 0)
+        frontier_calls += int(prov.get("frontier_calls") or 0)
+        deterministic_calls += int(prov.get("deterministic_calls") or 0)
+        by_purpose = prov.get("frontier_calls_by_purpose") or {}
+        for key in ("fallback_unblock", "merge", "rescope"):
+            frontier_by_purpose[key] += int(by_purpose.get(key) or 0)
+        local_uncached_tokens += int(prov.get("local_uncached_tokens") or 0)
+        frontier_uncached_tokens += int(prov.get("frontier_uncached_tokens") or 0)
+
+    total_uncached = local_uncached_tokens + frontier_uncached_tokens
+    total_llm_calls = local_calls + frontier_calls
+    if total_uncached > 0:
+        frontier_share_pct = round((frontier_uncached_tokens / total_uncached) * 100.0, 1)
+        local_share_pct = round(100.0 - frontier_share_pct, 1)
+    elif total_llm_calls > 0:
+        frontier_share_pct = round((frontier_calls / total_llm_calls) * 100.0, 1)
+        local_share_pct = round(100.0 - frontier_share_pct, 1)
+    else:
+        frontier_share_pct = 0.0
+        local_share_pct = 0.0
+
+    local_only_pct = round((local_only_runs / total_runs) * 100.0, 1) if total_runs > 0 else 0.0
+
+    return {
+        "total_runs": total_runs,
+        "local_only_runs": local_only_runs,
+        "fallback_unblocked_runs": fallback_unblocked_runs,
+        "frontier_merged_runs": frontier_merged_runs,
+        "frontier_rescoped_runs": frontier_rescoped_runs,
+        "local_calls": local_calls,
+        "frontier_calls": frontier_calls,
+        "deterministic_calls": deterministic_calls,
+        "frontier_calls_by_purpose": frontier_by_purpose,
+        "local_uncached_tokens": local_uncached_tokens,
+        "frontier_uncached_tokens": frontier_uncached_tokens,
+        "local_share_pct": local_share_pct,
+        "frontier_share_pct": frontier_share_pct,
+        "local_only_pct": local_only_pct,
+    }
 
 
 class AuditStore:
@@ -296,13 +567,62 @@ class AuditStore:
                 ).fetchall()
         return [self._row_to_run_summary(row) for row in rows]
 
+    @staticmethod
+    def _enrich_role_event(record: dict[str, Any], summary: str = "") -> dict[str, Any]:
+        tier, effective_role = classify_role_event(
+            str(record.get("role") or ""),
+            str(record.get("model") or ""),
+            summary=summary,
+            transcript_path=str(record.get("transcript_path") or ""),
+        )
+        return {
+            **record,
+            "tier": tier,
+            "effective_role": effective_role,
+            "uncached_tokens": event_uncached_tokens(record),
+        }
+
     def get_role_events(self, run_id: str) -> list[dict[str, Any]]:
         with self._connect() as conn:
             rows = conn.execute(
                 "SELECT * FROM role_events WHERE run_id = ? ORDER BY id ASC",
                 (run_id,),
             ).fetchall()
-        return [dict(row) for row in rows]
+        return [self._enrich_role_event(dict(row)) for row in rows]
+
+    def get_run_provenance(self, run_id: str) -> dict[str, Any]:
+        """Compute Local vs. Frontier provenance metrics for a single run."""
+        return compute_run_provenance(self.get_role_events(run_id))
+
+    def get_runs_provenance_map(self, run_ids: list[str]) -> dict[str, dict[str, Any]]:
+        """Batch-compute Local vs. Frontier provenance for a list of run IDs in one query."""
+        unique_ids = list(dict.fromkeys(r for r in run_ids if r))
+        if not unique_ids:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM role_events WHERE run_id IN ({placeholders}) ORDER BY id ASC",
+                unique_ids,
+            ).fetchall()
+        for row in rows:
+            rec = dict(row)
+            rid = str(rec.get("run_id") or "")
+            if rid in grouped:
+                grouped[rid].append(rec)
+        return {rid: compute_run_provenance(evs) for rid, evs in grouped.items()}
+
+    def get_aggregate_provenance(
+        self,
+        *,
+        limit: int = 100,
+        target_repo: str | None = None,
+    ) -> dict[str, Any]:
+        """Compute aggregate Local vs. Frontier provenance across recent runs."""
+        runs = self.list_runs(limit=limit, target_repo=target_repo)
+        prov_map = self.get_runs_provenance_map([r.run_id for r in runs])
+        return aggregate_provenance_summaries([prov_map[r.run_id] for r in runs])
 
     def get_role_event_artifact(self, run_id: str, event_id: int) -> dict[str, Any] | None:
         with self._connect() as conn:
@@ -322,9 +642,16 @@ class AuditStore:
                     artifact = loaded
             except (OSError, json.JSONDecodeError):
                 artifact = {}
+        structured_output = artifact.get("structured_output", {})
+        summary = (
+            str(structured_output.get("summary") or "")
+            if isinstance(structured_output, dict)
+            else ""
+        )
+        enriched = self._enrich_role_event(record, summary=summary)
         return {
-            **record,
-            "structured_output": artifact.get("structured_output", {}),
+            **enriched,
+            "structured_output": structured_output,
             "transcript": artifact.get("transcript", []),
         }
 

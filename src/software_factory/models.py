@@ -84,6 +84,7 @@ class RoleName(StrEnum):
     SPEC = "spec"
     PLAN = "plan"
     BUILD = "build"
+    FALLBACK_UNBLOCK = "fallback_unblock"
     TEST = "test"
     CODE_REVIEW = "code_review"
     SECURITY_REVIEW = "security_review"
@@ -118,6 +119,8 @@ LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
     "product_owner": RoleName.SPEC,
     "architect": RoleName.PLAN,
     "developer": RoleName.BUILD,
+    "fallback": RoleName.FALLBACK_UNBLOCK,
+    "unblock": RoleName.FALLBACK_UNBLOCK,
     "qa_tester": RoleName.TEST,
     "qa_gate": RoleName.TEST,
     "code_reviewer": RoleName.CODE_REVIEW,
@@ -125,6 +128,7 @@ LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
     "ux_ui_reviewer": RoleName.UX_UI_REVIEW,
     "internal_uat": RoleName.ACCEPT,
     "external_uat": RoleName.MERGE,
+    "rescope": RoleName.RESCOPER,
 }
 
 

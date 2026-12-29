@@ -394,17 +394,34 @@ def create_app(
         limit: int = Query(default=40, ge=1, le=200),
         scope: str = Query(default="repo"),
     ) -> dict[str, Any]:
+        from software_factory.audit import (
+            aggregate_provenance_summaries,
+            compute_run_provenance,
+        )
+
         target_repo = runtime.config.target_repo if scope == "repo" else None
         runs = runtime.audit.list_runs(limit=limit, target_repo=target_repo)
+        prov_map = runtime.audit.get_runs_provenance_map([r.run_id for r in runs])
         items = []
         for run in runs:
             data = run.model_dump()
             data["has_diff"] = runtime.audit.has_diff_artifact(run.run_id)
+            data["provenance"] = prov_map.get(run.run_id, compute_run_provenance([]))
             items.append(data)
-        return {"runs": items, "scope": scope, "target_repo": runtime.config.target_repo}
+        provenance_summary = aggregate_provenance_summaries(
+            [item["provenance"] for item in items]
+        )
+        return {
+            "runs": items,
+            "provenance_summary": provenance_summary,
+            "scope": scope,
+            "target_repo": runtime.config.target_repo,
+        }
 
     @app.get("/api/runs/{run_id}")
     def api_get_run(run_id: str) -> dict[str, Any]:
+        from software_factory.audit import classify_role_event, compute_run_provenance
+
         run = runtime.audit.get_run(run_id)
         if run is None:
             raise HTTPException(status_code=404, detail=f"Run '{run_id}' not found")
@@ -412,26 +429,48 @@ def create_app(
         enriched_events: list[dict[str, Any]] = []
         for ev in raw_events:
             detail = runtime.audit.get_role_event_artifact(run_id, int(ev["id"]))
+            structured_output = (detail or {}).get("structured_output", {})
+            summary = (
+                str(structured_output.get("summary") or "")
+                if isinstance(structured_output, dict)
+                else ""
+            )
+            tier, effective_role = classify_role_event(
+                str(ev["role"]),
+                str(ev["model"]),
+                summary=summary,
+                transcript_path=str(ev.get("transcript_path") or ""),
+            )
+            prompt_tokens = max(0, int(ev["prompt_tokens"]))
+            cached_tokens = max(0, int(ev["cached_tokens"]))
+            completion_tokens = max(0, int(ev["completion_tokens"]))
             enriched_events.append(
                 {
                     "id": ev["id"],
                     "run_id": ev["run_id"],
                     "role": ev["role"],
+                    "effective_role": effective_role,
+                    "tier": tier,
                     "model": ev["model"],
                     "iteration": ev["iteration"],
                     "decision": ev["decision"],
-                    "prompt_tokens": ev["prompt_tokens"],
-                    "cached_tokens": ev["cached_tokens"],
-                    "completion_tokens": ev["completion_tokens"],
-                    "total_tokens": ev["prompt_tokens"] + ev["completion_tokens"],
+                    "prompt_tokens": prompt_tokens,
+                    "cached_tokens": cached_tokens,
+                    "completion_tokens": completion_tokens,
+                    "total_tokens": prompt_tokens + completion_tokens,
+                    "uncached_tokens": max(0, prompt_tokens - cached_tokens) + completion_tokens,
                     "estimated_cost_usd": ev["estimated_cost_usd"],
                     "created_at": ev["created_at"],
-                    "structured_output": (detail or {}).get("structured_output", {}),
+                    "structured_output": structured_output,
                     "transcript_length": len((detail or {}).get("transcript", [])),
                 }
             )
+        provenance = compute_run_provenance(enriched_events)
+        run_data = run.model_dump()
+        run_data["provenance"] = provenance
         return {
-            "run": run.model_dump(),
+            "run": run_data,
+            "provenance": provenance,
             "has_diff": runtime.audit.has_diff_artifact(run_id),
             "events": enriched_events,
         }

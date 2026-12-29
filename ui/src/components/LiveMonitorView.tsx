@@ -8,6 +8,7 @@ import {
   Radio,
   RotateCcw,
   ShieldAlert,
+  Sparkles,
   Square,
   Terminal,
   Wrench,
@@ -16,6 +17,7 @@ import {
 import { useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
+  formatProvenanceBadge,
   formatRoleName,
   formatStatusLabel,
   formatTimeShort,
@@ -117,6 +119,8 @@ export function LiveMonitorView({
         : 0
 
   const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run)
+  const isFallbackActive = activeRun?.current_stage === 'fallback_unblock'
+  const liveProvenance = activeRun ? activeRun.provenance : runtime.last_run?.provenance
 
   // Heartbeat & forward-progress timers
   const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, nowMs) : 0
@@ -156,7 +160,7 @@ export function LiveMonitorView({
         <div>
           <h1 className="page-title">Live monitor</h1>
           <p className="page-subtitle">
-            Track the active run, resource usage, and live logs.
+            Track the active run, local vs. frontier usage, resource limits, and live logs.
           </p>
         </div>
       </div>
@@ -171,7 +175,7 @@ export function LiveMonitorView({
                   <Loader2
                     size={16}
                     className="spin"
-                    color="var(--tone-cobalt-fg)"
+                    color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
                     style={{ flexShrink: 0 }}
                   />
                 ) : (
@@ -200,6 +204,12 @@ export function LiveMonitorView({
                     flexWrap: 'wrap',
                   }}
                 >
+                  {isFallbackActive && (
+                    <span className="badge badge-amber" id="live-fallback-badge">
+                      <Sparkles size={11} />
+                      Fallback unblock
+                    </span>
+                  )}
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
                   <span
                     className={`badge badge-${heartbeatTone} mono`}
@@ -215,6 +225,17 @@ export function LiveMonitorView({
                 </div>
               ) : runtime.last_run ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {runtime.last_run.provenance && (() => {
+                    const b = formatProvenanceBadge(runtime.last_run.provenance.badge)
+                    return (
+                      <span className={`badge badge-${b.tone}`} title={b.description}>
+                        {runtime.last_run.provenance.used_fallback_unblock && (
+                          <Sparkles size={11} />
+                        )}
+                        {b.label}
+                      </span>
+                    )
+                  })()}
                   <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
                     {formatStatusLabel(runtime.last_run.final_status)}
                   </span>
@@ -239,8 +260,10 @@ export function LiveMonitorView({
                   const resolved = stageStates[stage.key]
                   const status = resolved?.status ?? 'pending'
                   const lastDecision = resolved?.lastDecision
-                  const nodeClass =
-                    status === 'active'
+                  const isBuildFallback = stage.key === 'build' && isFallbackActive
+                  const nodeClass = isBuildFallback
+                    ? 'fallback'
+                    : status === 'active'
                       ? 'active'
                       : status === 'failed'
                         ? 'rejected'
@@ -252,35 +275,62 @@ export function LiveMonitorView({
                     <div
                       key={stage.key}
                       className={`stage-node ${nodeClass}`}
-                      title={stage.label}
+                      title={
+                        isBuildFallback
+                          ? 'Fallback unblock — frontier model rescuing stalled local build'
+                          : stage.label
+                      }
                     >
                       <span className="stage-node-index">
                         {String(idx + 1).padStart(2, '0')}
                       </span>
-                      <span className="stage-node-name">{stage.short}</span>
+                      <span className="stage-node-name">
+                        {isBuildFallback ? 'Unblock' : stage.short}
+                      </span>
                       <span className="stage-node-status">
-                        {status === 'active'
-                          ? maxSteps > 0
-                            ? `step ${stepNum}/${maxSteps}`
-                            : formatSecs(stageSecs)
-                          : status === 'skipped'
-                            ? 'skipped'
-                            : status === 'stale'
-                              ? 're-run'
-                              : lastDecision
-                                ? lastDecision
-                                : status === 'done'
-                                  ? 'done'
-                                  : 'pending'}
+                        {isBuildFallback
+                          ? formatSecs(stageSecs)
+                          : status === 'active'
+                            ? maxSteps > 0
+                              ? `step ${stepNum}/${maxSteps}`
+                              : formatSecs(stageSecs)
+                            : status === 'skipped'
+                              ? 'skipped'
+                              : status === 'stale'
+                                ? 're-run'
+                                : lastDecision
+                                  ? lastDecision
+                                  : status === 'done'
+                                    ? 'done'
+                                    : 'pending'}
                       </span>
                     </div>
                   )
                 })}
               </div>
 
+              {/* Dedicated Fallback Unblock Banner when active */}
+              {activeRun && isFallbackActive && (
+                <div className="fallback-banner" id="fallback-unblock-banner" role="status">
+                  <div className="fallback-banner-head">
+                    <Sparkles size={15} />
+                    <strong>Fallback unblock active — Frontier model stepping in</strong>
+                    {activeRun.active_model && (
+                      <span className="badge badge-amber mono">{activeRun.active_model}</span>
+                    )}
+                  </div>
+                  {activeRun.fallback_reason && (
+                    <div className="fallback-banner-detail">{activeRun.fallback_reason}</div>
+                  )}
+                </div>
+              )}
+
               {/* Active stage card */}
               {activeRun && (
-                <div className="progress-hero" id="active-progress-card">
+                <div
+                  className={`progress-hero ${isFallbackActive ? 'is-fallback' : ''}`}
+                  id="active-progress-card"
+                >
                   <div className="progress-hero-top">
                     <div
                       style={{
@@ -291,7 +341,13 @@ export function LiveMonitorView({
                         flexWrap: 'wrap',
                       }}
                     >
-                      {activeRun.current_phase === 'tool_running' ? (
+                      {isFallbackActive ? (
+                        <Sparkles
+                          size={15}
+                          color="var(--tone-amber-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
+                      ) : activeRun.current_phase === 'tool_running' ? (
                         <Wrench size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
                       ) : activeRun.current_phase === 'qa_command' ||
                         activeRun.current_phase === 'dev_command' ? (
@@ -309,6 +365,19 @@ export function LiveMonitorView({
                       <strong style={{ fontSize: 13.5 }}>
                         {formatRoleName(activeRun.current_stage)}
                       </strong>
+                      {activeRun.active_tier && (
+                        <span
+                          className={`badge badge-${
+                            activeRun.active_tier === 'frontier'
+                              ? isFallbackActive
+                                ? 'amber'
+                                : 'cobalt'
+                              : 'emerald'
+                          }`}
+                        >
+                          {activeRun.active_tier === 'frontier' ? 'Frontier' : 'Local'}
+                        </span>
+                      )}
                       {activeRun.active_model && (
                         <span
                           className="mono"
@@ -357,13 +426,14 @@ export function LiveMonitorView({
                     </div>
                   )}
 
-                  {/* Live build local checks */}
+                  {/* Live build / post-unblock local checks */}
                   {devCommands.length > 0 &&
                     (activeRun.current_stage === 'build' ||
-                      activeRun.current_stage === 'developer') && (
+                      activeRun.current_stage === 'developer' ||
+                      activeRun.current_stage === 'fallback_unblock') && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Local checks
+                        {isFallbackActive ? 'Unblock checks' : 'Local checks'}
                       </span>
                       {devCommands.map((cmd, idx) => (
                         <span
@@ -464,6 +534,40 @@ export function LiveMonitorView({
                   )}
                 </div>
               )}
+
+              {/* Live Local vs. Frontier Split Strip */}
+              {liveProvenance &&
+                (liveProvenance.local_calls > 0 ||
+                  liveProvenance.frontier_calls > 0 ||
+                  liveProvenance.local_uncached_tokens > 0 ||
+                  liveProvenance.frontier_uncached_tokens > 0 ||
+                  liveProvenance.used_fallback_unblock) && (
+                  <div className="live-provenance-row" id="live-provenance-split">
+                    <div className="live-provenance-head">
+                      <span style={{ fontWeight: 600, fontSize: 12 }}>
+                        Local vs. Frontier split
+                      </span>
+                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
+                        Local {liveProvenance.local_calls} calls (
+                        {formatTokens(liveProvenance.local_uncached_tokens)} tok) · Frontier{' '}
+                        {liveProvenance.frontier_calls} calls (
+                        {formatTokens(liveProvenance.frontier_uncached_tokens)} tok)
+                      </span>
+                    </div>
+                    <div className="provenance-bar">
+                      <div
+                        className="provenance-bar-local"
+                        style={{ width: `${liveProvenance.local_share_pct}%` }}
+                      />
+                      {liveProvenance.frontier_share_pct > 0 && (
+                        <div
+                          className="provenance-bar-frontier"
+                          style={{ width: `${liveProvenance.frontier_share_pct}%` }}
+                        />
+                      )}
+                    </div>
+                  </div>
+                )}
 
               {/* Resource budgets */}
               <div className="budget-grid">
@@ -606,7 +710,7 @@ export function LiveMonitorView({
                             className={`badge badge-${
                               item.status === 'error'
                                 ? 'crimson'
-                                : item.status === 'warn'
+                                : item.kind === 'frontier' || item.status === 'warn'
                                   ? 'amber'
                                   : item.kind === 'tool'
                                     ? 'slate'

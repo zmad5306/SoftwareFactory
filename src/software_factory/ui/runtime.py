@@ -17,7 +17,12 @@ from typing import Any
 
 import httpx
 
-from software_factory.audit import AuditStore
+from software_factory.audit import (
+    AuditStore,
+    classify_role_event,
+    compute_run_provenance,
+    event_uncached_tokens,
+)
 from software_factory.config import FactoryConfig, NotificationsConfig
 from software_factory.github_auth import (
     GitHubAppCredentialsStore,
@@ -181,6 +186,8 @@ class FactoryRuntimeManager:
         self._worker_running = False
         self._worker_thread: threading.Thread | None = None
         self._active_run: dict[str, Any] | None = None
+        self._in_flight_tier: str = "local"
+        self._in_flight_uncached: int = 0
         self._last_run: dict[str, Any] | None = None
         self._last_error: str | None = None
 
@@ -213,7 +220,9 @@ class FactoryRuntimeManager:
         # Hydrate last_run from AuditStore for active repo if available.
         recent = self.audit.list_runs(limit=1, target_repo=self.config.target_repo)
         if recent:
-            self._last_run = recent[0].model_dump()
+            last_dict = recent[0].model_dump()
+            last_dict["provenance"] = self.audit.get_run_provenance(recent[0].run_id)
+            self._last_run = last_dict
 
         # Reclaim any orphaned worktrees left behind by prior crashes/restarts.
         if not demo_mode:
@@ -307,6 +316,8 @@ class FactoryRuntimeManager:
     # ------------------------------------------------------------------
 
     def _init_active_run_unlocked(self, event: dict[str, Any], ts: str) -> dict[str, Any]:
+        self._in_flight_tier = "local"
+        self._in_flight_uncached = 0
         return {
             "run_id": event.get("run_id", ""),
             "issue_number": event.get("issue_number"),
@@ -320,6 +331,8 @@ class FactoryRuntimeManager:
             "current_step": 0,
             "max_steps": 0,
             "active_model": "",
+            "active_tier": "local",
+            "fallback_reason": "",
             "rework_cycles": 0,
             "dev_retry_cycles": 0,
             "stagnant_cycles": 0,
@@ -344,6 +357,7 @@ class FactoryRuntimeManager:
                 "completion_tokens": 0,
                 "estimated_cost_usd": 0.0,
             },
+            "provenance": compute_run_provenance([]),
             "started_at": ts,
             "stage_started_at": ts,
             "action_started_at": ts,
@@ -355,6 +369,49 @@ class FactoryRuntimeManager:
             "stages": [],
             "rework_events": [],
         }
+
+    def _recompute_active_provenance_unlocked(self) -> None:
+        if self._active_run is None:
+            return
+        stage_events: list[dict[str, Any]] = []
+        for s in self._active_run.get("stages") or []:
+            u = s.get("usage") if isinstance(s.get("usage"), dict) else {}
+            stage_events.append(
+                {
+                    "role": s.get("role") or s.get("stage") or "",
+                    "model": s.get("model") or "",
+                    "prompt_tokens": u.get("prompt_tokens", 0),
+                    "cached_tokens": u.get("cached_tokens", 0),
+                    "completion_tokens": u.get("completion_tokens", 0),
+                    "estimated_cost_usd": u.get("estimated_cost_usd", 0.0),
+                    "summary": s.get("summary") or "",
+                }
+            )
+        prov = compute_run_provenance(stage_events)
+        if self._in_flight_uncached > 0:
+            if self._in_flight_tier == "frontier":
+                prov["frontier_uncached_tokens"] += self._in_flight_uncached
+            elif self._in_flight_tier == "local":
+                prov["local_uncached_tokens"] += self._in_flight_uncached
+            total_u = prov["local_uncached_tokens"] + prov["frontier_uncached_tokens"]
+            if total_u > 0:
+                prov["frontier_share_pct"] = round(
+                    (prov["frontier_uncached_tokens"] / total_u) * 100.0, 1
+                )
+                prov["local_share_pct"] = round(100.0 - prov["frontier_share_pct"], 1)
+        if self._active_run.get("current_stage") == "fallback_unblock" or self._active_run.get(
+            "fallback_reason"
+        ):
+            prov["used_fallback_unblock"] = True
+            prov["badge"] = "frontier_unblocked"
+            active_model = str(self._active_run.get("active_model") or "").strip()
+            if (
+                self._active_run.get("active_tier") == "frontier"
+                and active_model
+                and active_model not in prov["frontier_models"]
+            ):
+                prov["frontier_models"].append(active_model)
+        self._active_run["provenance"] = prov
 
     def _append_activity_unlocked(self, item: dict[str, Any]) -> None:
         if self._active_run is None:
@@ -406,15 +463,27 @@ class FactoryRuntimeManager:
 
             elif ev_type == "stage_started" and self._active_run is not None:
                 stage = str(event.get("stage") or "init")
+                self._in_flight_uncached = 0
+                stage_tier, _ = classify_role_event(stage, "")
+                self._in_flight_tier = stage_tier
                 self._active_run["current_stage"] = stage
-                self._active_run["current_phase"] = "stage_starting"
-                self._active_run["current_action"] = f"Starting {stage.replace('_', ' ')}..."
+                self._active_run["active_tier"] = stage_tier
+                self._active_run["current_phase"] = (
+                    "fallback_unblock_running"
+                    if stage == "fallback_unblock"
+                    else "stage_starting"
+                )
+                self._active_run["current_action"] = (
+                    "Starting fallback unblock..."
+                    if stage == "fallback_unblock"
+                    else f"Starting {stage.replace('_', ' ')}..."
+                )
                 self._active_run["current_step"] = 0
                 self._active_run["max_steps"] = 0
                 self._active_run["stage_started_at"] = ts
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
-                if stage in {"build", "developer"}:
+                if stage in {"build", "developer", "fallback_unblock"}:
                     self._active_run["dev_commands"] = []
                     self._active_run["qa_commands"] = []
                 elif stage in {"test", "qa_gate", "qa_tester"}:
@@ -423,15 +492,20 @@ class FactoryRuntimeManager:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
                 if isinstance(event.get("usage"), dict):
                     self._active_run["usage"] = event["usage"]
+                self._recompute_active_provenance_unlocked()
 
             elif ev_type == "step_started" and self._active_run is not None:
                 step = int(event.get("step") or 0)
                 max_steps = int(event.get("max_steps") or 0)
                 model = str(event.get("model") or "")
+                role = str(event.get("role") or self._active_run.get("current_stage") or "")
+                step_tier, _ = classify_role_event(role, model)
+                self._in_flight_tier = step_tier
                 is_final = bool(event.get("is_final_turn"))
                 self._active_run["current_step"] = step
                 self._active_run["max_steps"] = max_steps
                 self._active_run["active_model"] = model
+                self._active_run["active_tier"] = step_tier
                 self._active_run["current_phase"] = "llm_thinking"
                 self._active_run["current_action"] = (
                     f"Waiting on {model} (final response {step}/{max_steps})..."
@@ -453,8 +527,10 @@ class FactoryRuntimeManager:
                 step_tokens = int(step_usage.get("prompt_tokens", 0)) + int(
                     step_usage.get("completion_tokens", 0)
                 )
+                self._in_flight_uncached += event_uncached_tokens(step_usage)
                 if isinstance(event.get("total_usage"), dict):
                     self._active_run["usage"] = event["total_usage"]
+                self._recompute_active_provenance_unlocked()
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
                 call_word = "call" if tc_count == 1 else "calls"
@@ -595,7 +671,7 @@ class FactoryRuntimeManager:
                 self._append_activity_unlocked(
                     {
                         "kind": "check",
-                        "role": "build",
+                        "role": str(event.get("role") or self._active_run.get("current_stage") or "build"),
                         "label": f"Local {name} ({cmd})",
                         "detail": f"exit {exit_code}",
                         "status": "ok" if passed else "error",
@@ -723,13 +799,76 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "fallback_unblock_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                reason = str(event.get("reason") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "fallback_unblock"
+                self._active_run["current_phase"] = "fallback_unblock_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["fallback_reason"] = reason
+                self._active_run["current_action"] = (
+                    f"Fallback unblock running via {model_label}..."
+                )
+                self._active_run["dev_commands"] = []
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._recompute_active_provenance_unlocked()
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "fallback_unblock",
+                        "label": f"Fallback unblock: {model_label}",
+                        "detail": reason or "Frontier model stepping in after local stall",
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "rescope_cli_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "rescope"
+                self._active_run["current_phase"] = "rescope_cli_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["current_action"] = f"Rescoping issue via {model_label}..."
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "rescoper",
+                        "label": f"Rescope: {model_label}",
+                        "detail": "Splitting oversized issue into atomic stories",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "uat_cli_started" and self._active_run is not None:
                 provider = str(event.get("provider") or "")
                 model = str(event.get("model") or "")
                 effort = str(event.get("effort") or "")
                 skill = str(event.get("skill") or "")
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
                 self._active_run["current_stage"] = "merge"
                 self._active_run["current_phase"] = "uat_cli_running"
+                self._active_run["active_tier"] = "frontier"
                 self._active_run["active_model"] = f"{provider}/{model} ({effort})"
                 skill_part = f" via /{skill}" if skill else ""
                 self._active_run["current_action"] = (
@@ -739,7 +878,7 @@ class FactoryRuntimeManager:
                 self._active_run["last_activity_at"] = ts
                 self._append_activity_unlocked(
                     {
-                        "kind": "qa",
+                        "kind": "frontier",
                         "role": "merge",
                         "label": f"Merge gate: {provider}/{model} ({effort})",
                         "detail": f"Skill: {skill}" if skill else "Default merge rules",
@@ -749,6 +888,7 @@ class FactoryRuntimeManager:
                 )
 
             elif ev_type == "stage_completed" and self._active_run is not None:
+                self._in_flight_uncached = 0
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
                 self._active_run["stages"].append(
@@ -766,6 +906,7 @@ class FactoryRuntimeManager:
                 )
                 if isinstance(event.get("total_usage"), dict):
                     self._active_run["usage"] = event["total_usage"]
+                self._recompute_active_provenance_unlocked()
                 self._append_activity_unlocked(
                     {
                         "kind": "stage",
@@ -806,13 +947,22 @@ class FactoryRuntimeManager:
 
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
-                    self._last_run = event["summary"]
+                    last_dict = dict(event["summary"])
+                    rid = str(last_dict.get("run_id") or "")
+                    if rid:
+                        last_dict["provenance"] = self.audit.get_run_provenance(rid)
+                    elif self._active_run and isinstance(self._active_run.get("provenance"), dict):
+                        last_dict["provenance"] = dict(self._active_run["provenance"])
+                    self._last_run = last_dict
                 self._active_run = None
+                self._in_flight_tier = "local"
+                self._in_flight_uncached = 0
                 self._invalidate_board_cache_unlocked()
 
             if self._active_run is not None:
                 active_snapshot = {
                     **self._active_run,
+                    "provenance": dict(self._active_run.get("provenance") or {}),
                     "dev_commands": list(self._active_run["dev_commands"]),
                     "qa_commands": list(self._active_run["qa_commands"]),
                     "activities": list(self._active_run["activities"]),
@@ -966,6 +1116,11 @@ class FactoryRuntimeManager:
         from software_factory.uat.executor import default_uat_registry
 
         with self._lock:
+            non_local_roles = {
+                RoleName.EXTERNAL_UAT,
+                RoleName.FALLBACK_UNBLOCK,
+                RoleName.RESCOPER,
+            }
             active_profile = self.config.get_active_profile()
             roles_summary = {
                 role.value: {
@@ -974,14 +1129,14 @@ class FactoryRuntimeManager:
                     "max_tokens": active_profile.resolve_role(role).max_tokens,
                 }
                 for role in RoleName
-                if role != RoleName.EXTERNAL_UAT
+                if role not in non_local_roles
             }
             profiles_summary: dict[str, dict[str, Any]] = {}
             for profile_name in sorted(self.config.profiles.keys()):
                 prof = self.config.profiles[profile_name]
                 unique_models: list[str] = []
                 for role in RoleName:
-                    if role == RoleName.EXTERNAL_UAT:
+                    if role in non_local_roles:
                         continue
                     model_name = prof.resolve_role(role).model
                     if model_name and model_name not in unique_models:
@@ -993,6 +1148,7 @@ class FactoryRuntimeManager:
                     "api_base": prof.default.api_base,
                 }
             ext_uat = self.config.external_uat
+            fb = self.config.fallback
             return {
                 "target_repo": self.config.target_repo,
                 "default_branch": self.config.default_branch,
@@ -1003,6 +1159,14 @@ class FactoryRuntimeManager:
                 "profiles": profiles_summary,
                 "poll_interval_seconds": self.config.poll_interval_seconds,
                 "guardrails": self.config.guardrails.model_dump(),
+                "fallback": {
+                    "enabled": fb.enabled,
+                    "provider": fb.provider,
+                    "model": fb.model,
+                    "effort": fb.effort,
+                    "trigger_after_build_retries": fb.trigger_after_build_retries,
+                    "max_attempts_per_issue": fb.max_attempts_per_issue,
+                },
                 "external_uat": {
                     "enabled": ext_uat.enabled,
                     "provider": ext_uat.provider,
@@ -1016,6 +1180,9 @@ class FactoryRuntimeManager:
                     "available_providers": default_uat_registry.list_providers(),
                 },
                 "roles": roles_summary,
+                "provenance_summary": self.audit.get_aggregate_provenance(
+                    limit=60, target_repo=self.config.target_repo
+                ),
                 "github_auth": self.get_github_auth_status(verify=False),
                 "notifications": sanitize_notifications_config(self.config.notifications),
                 "runtime": self.get_runtime_state(),

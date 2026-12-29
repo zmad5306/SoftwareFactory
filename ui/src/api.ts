@@ -16,7 +16,7 @@ import type {
   ReposPayload,
   RoleEventArtifact,
   RunDetailPayload,
-  RunSummary,
+  RunsListPayload,
   StreamEvent,
   TestNotificationResponse,
 } from './types'
@@ -185,7 +185,7 @@ export const api = {
       { method: 'POST' },
     ),
   listRuns: (limit = 50, scope: 'repo' | 'all' = 'repo') =>
-    requestJson<{ runs: RunSummary[] }>(`/api/runs?limit=${limit}&scope=${scope}`),
+    requestJson<RunsListPayload>(`/api/runs?limit=${limit}&scope=${scope}`),
   getRunDetail: (runId: string) =>
     requestJson<RunDetailPayload>(`/api/runs/${encodeURIComponent(runId)}`),
   getRunEvent: (runId: string, eventId: number) =>

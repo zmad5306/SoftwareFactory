@@ -36,6 +36,7 @@ import type {
   NotificationItem,
   NotificationSettings,
   OverviewPayload,
+  ProvenanceSummary,
   ReposPayload,
   RunSummary,
   RuntimeState,
@@ -112,6 +113,7 @@ export function App() {
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
   const [runs, setRuns] = useState<RunSummary[]>([])
+  const [provenanceSummary, setProvenanceSummary] = useState<ProvenanceSummary | null>(null)
   const [selectedProfile, setSelectedProfile] = useState<string>('local')
   const [connected, setConnected] = useState<boolean>(false)
   const [refreshing, setRefreshing] = useState<boolean>(false)
@@ -259,6 +261,7 @@ export function App() {
         ])
         setBoard(boardRes)
         setRuns(runsRes.runs)
+        setProvenanceSummary(runsRes.provenance_summary ?? null)
       } catch (err) {
         setBanner({
           kind: 'error',
@@ -1050,6 +1053,7 @@ export function App() {
             {view === 'history' && (
               <RunHistoryView
                 runs={runs}
+                provenanceSummary={provenanceSummary}
                 initialRunId={inspectRunId}
                 runScope={runScope}
                 activeRepo={overview.target_repo}
