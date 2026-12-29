@@ -97,9 +97,18 @@ def resolve_rescope_settings(
     cli_auto_apply: bool | None = None,
 ) -> ResolvedRescopeSettings:
     """Resolve effective rescoper settings from config + CLI overrides."""
+    from software_factory.config import canonical_provider_name, default_model_for_provider
+
     rc = config.rescope
     provider = (cli_provider or rc.provider or "antigravity").strip().lower()
-    model = (cli_model or rc.model).strip()
+    if cli_model and cli_model.strip():
+        model = cli_model.strip()
+    elif cli_provider and canonical_provider_name(cli_provider) != canonical_provider_name(
+        rc.provider
+    ):
+        model = default_model_for_provider(provider)
+    else:
+        model = rc.model.strip()
     effort = (cli_effort or rc.effort).strip().lower()
     skill = discover_issue_planner_skill(worktree_path, configured_skill=cli_skill or rc.skill)
     auto_apply = rc.auto_apply if cli_auto_apply is None else cli_auto_apply

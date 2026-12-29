@@ -621,7 +621,19 @@ class GroomingEngine:
         base_sha = _git_head_sha(repo_path) if repo_path else ("demo-sha" if self.demo_mode else "")
 
         eff_provider = self._effective_provider_name(provider)
-        eff_model = (model or ("mock-frontier" if self.demo_mode else self.config.grooming.model)).strip()
+        if model and model.strip():
+            eff_model = model.strip()
+        elif self.demo_mode:
+            eff_model = "mock-frontier"
+        elif self.registry.resolve_name(eff_provider) != self.registry.resolve_name(
+            self.config.grooming.provider
+        ):
+            eff_model = self.registry.create(
+                eff_provider,
+                self.config.grooming.provider_options(eff_provider),
+            ).default_model
+        else:
+            eff_model = self.config.grooming.model.strip()
         eff_effort = (effort or self.config.grooming.effort).strip().lower()
 
         session = GroomingSession(

@@ -985,7 +985,10 @@ export function GroomingStudioView({
                       onChange={(e) => {
                         setProvider(e.target.value)
                         const found = context?.providers.find((p) => p.name === e.target.value)
-                        if (found) setModel(found.default_model)
+                        if (found) {
+                          setModel(found.default_model)
+                          if (found.default_effort) setEffort(found.default_effort)
+                        }
                       }}
                     >
                       {(context?.providers ?? []).map((p) => (
@@ -1003,6 +1006,7 @@ export function GroomingStudioView({
                         id="groom-model"
                         type="text"
                         className="groom-input mono"
+                        placeholder="default"
                         value={model}
                         onChange={(e) => setModel(e.target.value)}
                       />
@@ -1017,6 +1021,7 @@ export function GroomingStudioView({
                         <option value="medium">medium</option>
                         <option value="high">high</option>
                         <option value="xhigh">xhigh</option>
+                        <option value="max">max</option>
                       </select>
                     </div>
                   </div>

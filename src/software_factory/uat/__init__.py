@@ -11,6 +11,8 @@ from software_factory.uat.base import (
     extract_verdict_from_payload,
     extract_verdict_from_text,
 )
+from software_factory.uat.claude import ClaudeCLIProvider
+from software_factory.uat.codex import CodexCLIProvider
 from software_factory.uat.custom_command import CustomCommandUATProvider, MockExternalUATProvider
 from software_factory.uat.executor import (
     ExternalUATExecutionOutcome,
@@ -51,6 +53,8 @@ __all__ = [
     "UAT_CONTRACT_VERSION",
     "UAT_REJECTION_MARKER",
     "AntigravityCLIProvider",
+    "ClaudeCLIProvider",
+    "CodexCLIProvider",
     "CustomCommandUATProvider",
     "ExternalUATExecutionOutcome",
     "ExternalUATProvider",

@@ -6,7 +6,7 @@ Hand it structured GitHub Issues (planned by a frontier model or human), and Sof
 
 ## Key Highlights
 
-- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`** running **Gemini Neon** `gemini-4-neon` at `high` effort by default, or any custom CLI) handles four high-leverage touchpoints: **Grooming Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
+- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles four high-leverage touchpoints: **Grooming Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
 - **Two-Layer Scope Guard + Automated Rescoping:** Oversized stories are caught both in **Spec** (Scope Check) and in **Plan** (`rescope.plan_max_files`, default `8`) and automatically routed to the Rescoper to split into atomic, DAG-chained child stories *before* Build burns tokens.
 - **Fallback Unblock Before Human Escalation:** When local **Build** stalls or hits `fallback.trigger_after_build_retries` (default `3`), SoftwareFactory hands the live worktree WIP and failure logs to the frontier CLI for **one** targeted unblock pass, re-verifies deterministically, and resumes directly into `Test → Review → Accept → Publish → Merge`—escalating to `status:needs-human` (with WIP checkpointed) only if the unblock pass also fails.
 - **Test Gate Before Review + Conditional Specialists:** Runs deterministic `.factory.yml` build/lint/test checks in the **Test** phase *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Review** plus conditional **Security Review** and **UX/UI Review** based on touched files, `protected_paths`, and Plan risk flags.
@@ -132,9 +132,16 @@ factory ui --config factory.yml
 factory ui --demo
 ```
 
-## Hybrid Local + Frontier Delegation (`agy` + Extensible CLI Providers)
+## Hybrid Local + Frontier Delegation (`agy`, `claude`, `codex` + Extensible CLI Providers)
 
-SoftwareFactory keeps everyday coding, testing, and internal review on your **local AI server** (`$0.00`), while letting you plug a **frontier CLI agent** (default: **Antigravity CLI `agy`** running **Gemini Neon** `gemini-4-neon` at **`high`** effort, or any local CLI via `provider: "command"`) into four targeted decision/recovery points in `factory.yml`:
+SoftwareFactory keeps everyday coding, testing, and internal review on your **local AI server** (`$0.00`), while letting you plug any first-class **frontier CLI agent** into four targeted decision/recovery points in `factory.yml`:
+
+| Provider | CLI Binary | Default Model | Highlights |
+|---|---|---|---|
+| `antigravity` *(default)* | `agy` | `gemini-4-neon` | Native `--resume`, `--json-schema`, `stream-json` telemetry, `.agents/skills/` |
+| `claude` (`claude-code`) | `claude` | `opus` | Native `-p`, `--resume`, inline `--json-schema`, `stream-json --verbose`, `total_cost_usd` & cache token tracking, `CLAUDE.md` |
+| `codex` (`codex-cli`) | `codex` | `default` *(CLI config)* | Native `codex exec` / `exec resume`, `--output-schema`, `-o`, `--json` JSONL telemetry, `-c model_reasoning_effort=...`, `--sandbox` |
+| `command` | *(any CLI)* | `default` | Config-driven command template (`{prompt}`, `{schema_file}`, `{session_id}`, etc.) |
 
 | Touchpoint | Config Key | When It Runs | What It Does |
 |---|---|---|---|
@@ -142,6 +149,24 @@ SoftwareFactory keeps everyday coding, testing, and internal review on your **lo
 | **Automated Rescoper** | `rescope:` | Spec Scope Check returns `needs_rescope`, **or** initial Plan exceeds `rescope.plan_max_files` (default `8`) | Splits an oversized issue into 2–8 atomic child issues, wires `depends_on` DAG links (including rewiring downstream dependents), and closes the parent before Build burns tokens. |
 | **Fallback Unblock** | `fallback:` | Local Build fails `trigger_after_build_retries` (default `3`) consecutive retries or stalls on stagnation (capped at `max_attempts_per_issue: 1`) | Hands the live worktree WIP + exact error/review logs to the frontier CLI for one targeted unblock pass, then runs deterministic `.factory.yml` checks. If green, resumes straight into `Test → Review → Accept → Publish → Merge`; if still failing, escalates to `status:needs-human` with WIP checkpointed. |
 | **Automated Merge Gate** | `merge:` | After Publish opens/updates a PR (`status:ready-for-merge`) | Runs the target repo's `.agents/skills/factory-merge/SKILL.md` (or legacy `factory-uat`) audit. On `approve`, merges the PR and closes the issue (`status:done`, unblocking dependents); on `request_changes`, posts findings and sets `status:changes-requested` for autonomous local rework starting at **Plan**. |
+
+### Switching Between `antigravity`, `claude`, and `codex`
+
+Set `provider: "claude"` or `provider: "codex"` under any of `merge:`, `rescope:`, `fallback:`, or `grooming:` (or pass `--provider claude` / `--provider codex` on the CLI). When `model` is omitted, each provider automatically uses its own default (`gemini-4-neon`, `opus`, or Codex's configured default):
+
+```yaml
+merge:
+  enabled: true
+  provider: "claude"       # or "codex" or "antigravity"
+  effort: "high"
+
+fallback:
+  enabled: true
+  provider: "codex"
+  effort: "high"
+```
+
+Run `factory merge --list-providers`, `factory rescope --list-providers`, or `factory groom --list-providers` to inspect installed CLI availability on your host.
 
 ### Headless Linux / `systemd` Setup for Antigravity CLI (`agy`)
 
@@ -171,7 +196,7 @@ Verify the server's `systemd` unit includes `~/.local/bin` (where `agy` lives) i
 
 Enable `merge.enabled: true` in `factory.yml` (or `merge.enabled: true` in a target repo's `.factory.yml`; legacy `external_uat:` / `uat:` keys remain supported):
 
-- **Extensible CLI Provider Framework:** Ships with **Antigravity CLI (`agy`)** out of the box (default: `gemini-4-neon` at `high` effort), plus a config-driven `command` provider for plugging in any local CLI tool and a Python `UATProviderRegistry` for custom integrations.
+- **Built-in & Extensible CLI Providers:** Ships with **Antigravity CLI (`agy`)**, **Claude Code CLI (`claude`)**, and **OpenAI Codex CLI (`codex`)** out of the box, plus a config-driven `command` provider for plugging in any other local CLI tool and a Python `UATProviderRegistry` for custom integrations.
 - **Convention or Config Repo Skills:** Target repositories define their Merge gate skill at `.agents/skills/factory-merge/SKILL.md` (or legacy `.agents/skills/factory-uat/SKILL.md`, auto-discovered by convention) or configure `merge.skill` in `.factory.yml`. See [`prompts/upstream/uat_skill_contract.md`](./prompts/upstream/uat_skill_contract.md).
 - **Per-Issue Model & Effort Overrides:** Specify `merge: { provider, model, effort, skill }` inside `<!-- factory-meta ... -->` or via `merge-model:*` / `merge-effort:*` GitHub labels (legacy `uat-*` labels remain supported).
 

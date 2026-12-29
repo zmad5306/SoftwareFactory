@@ -9,7 +9,7 @@
 
 SoftwareFactory separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 
-1. **Frontier Agent Layer (Human / Antigravity CLI `agy` or Custom CLI):**
+1. **Frontier Agent Layer (Human / Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, or Custom CLI):**
    - **Grooming Studio (`grooming:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
    - **Automated Rescoper (`rescope:`):** Decomposes oversized issues rejected by **Spec** Scope Check or the **Plan** `plan_max_files` tripwire into atomic DAG-chained child stories *before* Build runs.
    - **Fallback Unblock (`fallback:`):** When local **Build** stalls or exceeds `trigger_after_build_retries`, performs a single targeted unblock pass inside the live worktree (preserving local WIP), verified deterministically before handing back to the local pipeline.
@@ -187,7 +187,7 @@ All models are configurable per phase in YAML (`factory.yml`), targeting a singl
   - Repeating stagnant cycles (`guardrails.max_stagnant_cycles`, default `3`) or exceeding `max_rework_cycles` triggers escalation.
 - **Optional Fallback Unblock (`fallback:`):**
   - Before escalating to `status:needs-human`, if `fallback.enabled: true` and `fallback_attempts < fallback.max_attempts_per_issue` (default `1`), `rework_router` routes to `fallback_unblock` whenever local Build hits `fallback.trigger_after_build_retries` (default `3`) or stagnates (never on budget or missing-toolchain errors).
-  - `node_fallback_unblock` runs the configured frontier CLI (`antigravity`, `command`, or `mock`) directly inside the live worktree with all existing WIP, then runs deterministic `.factory.yml` checks (`_run_deterministic_checks`).
+  - `node_fallback_unblock` runs the configured frontier CLI (`antigravity`, `claude`, `codex`, `command`, or `mock`) directly inside the live worktree with all existing WIP, then runs deterministic `.factory.yml` checks (`_run_deterministic_checks`).
   - If deterministic checks pass, the pipeline resets stagnation/retry counters and resumes seamlessly at **Test → Review → Accept → Publish → Merge**. If checks still fail (or the provider errors), the run escalates to `status:needs-human` with WIP checkpointed (`wip: checkpoint before escalation`) and protected from orphan worktree GC.
 - **Out-of-Band Feedback (`status:changes-requested`):** Syncs `origin/main` (capturing any conflicts for autonomous resolution) and re-enters at **Plan** on the existing PR branch before **Build → Test → Review → Accept → Publish → Merge**.
 
@@ -259,7 +259,7 @@ timeouts:
 ### Shipped (v1)
 1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `factory.example.yml`):**
    - `Spec → Plan → Build → Test → Review → Accept → Publish → Merge` with SQLite checkpoints, local audit logging, and private GitHub App authentication.
-   - Four extensible frontier CLI touchpoints (`agy` default, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
+   - Four extensible frontier CLI touchpoints (`antigravity` / `agy`, `claude`, `codex`, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
 2. **Harness Resilience & Local-Model Ergonomics:**
    - Rolling tool-output compaction, empty/truncated thinking-turn recovery, low-effort JSON repair, read-only dependency cache inspection, POSIX `killpg` timeout cleanup, toolchain preflight, and WIP branch preservation on escalation.
 3. **Web Dashboard (`factory ui`), Android App (`android/`) & Human-Needed Notifications:**

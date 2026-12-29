@@ -1,4 +1,4 @@
-"""Shared extensible frontier agent provider package (Antigravity, Custom CLI, Mock)."""
+"""Shared extensible frontier agent provider package (Antigravity, Claude, Codex, Custom CLI, Mock)."""
 
 from __future__ import annotations
 
@@ -12,6 +12,16 @@ from software_factory.frontier.base import (
     ProviderCapabilities,
     extract_json_object_from_payload,
     extract_json_object_from_text,
+)
+from software_factory.frontier.claude import (
+    CLAUDE_EFFORT_ALIASES,
+    CLAUDE_MODEL_ALIASES,
+    ClaudeFrontierProvider,
+)
+from software_factory.frontier.codex import (
+    CODEX_EFFORT_ALIASES,
+    CODEX_MODEL_ALIASES,
+    CodexFrontierProvider,
 )
 from software_factory.frontier.context import (
     DiscoveredAgentFile,
@@ -35,9 +45,19 @@ default_frontier_registry.register(
     aliases=("agy", "gemini-agy", "antigravity-cli"),
 )
 default_frontier_registry.register(
+    "claude",
+    ClaudeFrontierProvider,
+    aliases=("claude-code", "claude-cli"),
+)
+default_frontier_registry.register(
+    "codex",
+    CodexFrontierProvider,
+    aliases=("codex-cli", "openai-codex"),
+)
+default_frontier_registry.register(
     "command",
     CustomCommandFrontierProvider,
-    aliases=("custom", "cli", "claude", "codex", "gemini-cli"),
+    aliases=("custom", "cli", "gemini-cli"),
 )
 default_frontier_registry.register(
     "mock",
@@ -46,7 +66,13 @@ default_frontier_registry.register(
 )
 
 __all__ = [
+    "CLAUDE_EFFORT_ALIASES",
+    "CLAUDE_MODEL_ALIASES",
+    "CODEX_EFFORT_ALIASES",
+    "CODEX_MODEL_ALIASES",
     "AntigravityFrontierProvider",
+    "ClaudeFrontierProvider",
+    "CodexFrontierProvider",
     "CustomCommandFrontierProvider",
     "DiscoveredAgentFile",
     "DiscoveredSkill",

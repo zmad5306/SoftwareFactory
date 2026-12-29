@@ -20,6 +20,8 @@ from software_factory.models import (
 )
 from software_factory.uat.antigravity import AntigravityCLIProvider
 from software_factory.uat.base import ExternalUATProvider, UATProviderRegistry
+from software_factory.uat.claude import ClaudeCLIProvider
+from software_factory.uat.codex import CodexCLIProvider
 from software_factory.uat.custom_command import CustomCommandUATProvider, MockExternalUATProvider
 from software_factory.uat.models import (
     UAT_APPROVAL_MARKER,
@@ -39,6 +41,8 @@ def build_default_uat_registry() -> UATProviderRegistry:
     """Create the default `UATProviderRegistry` with built-in providers registered."""
     registry = UATProviderRegistry()
     registry.register("antigravity", AntigravityCLIProvider, aliases=("agy", "antigravity-cli"))
+    registry.register("claude", ClaudeCLIProvider, aliases=("claude-code", "claude-cli"))
+    registry.register("codex", CodexCLIProvider, aliases=("codex-cli", "openai-codex"))
     registry.register("command", CustomCommandUATProvider, aliases=("cli", "custom", "shell"))
     registry.register("mock", MockExternalUATProvider)
     return registry

@@ -292,6 +292,208 @@ def _run_command_unblock(
     )
 
 
+def _run_claude_unblock(
+    *,
+    config: FallbackConfig,
+    options: dict[str, Any],
+    prompt: str,
+    worktree_path: Path,
+) -> FallbackUnblockResult:
+    from software_factory.frontier.claude import (
+        build_claude_cli_command,
+        claude_envelope_error,
+        extract_claude_usage,
+        normalize_claude_effort,
+        normalize_claude_model,
+        sanitize_claude_command,
+    )
+
+    binary = str(options.get("binary") or "claude")
+    if not shutil.which(binary):
+        raise FallbackUnblockError(
+            f"Claude Code CLI binary '{binary}' not found on PATH for fallback unblock."
+        )
+
+    model = normalize_claude_model(config.model)
+    effort = normalize_claude_effort(config.effort)
+    cmd = build_claude_cli_command(
+        binary=binary,
+        prompt=prompt,
+        model=model,
+        effort=effort,
+        options=options,
+        output_format="json",
+        default_permission_mode="acceptEdits",
+    )
+
+    env = os.environ.copy()
+    env_overrides = options.get("env")
+    if isinstance(env_overrides, dict):
+        for k, v in env_overrides.items():
+            env[str(k)] = str(v)
+
+    timeout_val = int(config.timeout_seconds) + 30 if config.timeout_seconds > 0 else None
+    started = time.monotonic()
+    try:
+        proc = subprocess.run(
+            cmd,
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_val,
+            env=env,
+        )
+    except FileNotFoundError as exc:
+        raise FallbackUnblockError(f"Claude Code CLI '{binary}' not found: {exc}") from exc
+    except subprocess.TimeoutExpired as exc:
+        raise FallbackUnblockError(
+            f"Claude Code fallback unblock timed out after {config.timeout_seconds}s."
+        ) from exc
+
+    duration = round(time.monotonic() - started, 3)
+    stdout = proc.stdout or ""
+    stderr = proc.stderr or ""
+    usage = TokenUsage()
+    summary = ""
+
+    stripped = stdout.strip()
+    if stripped:
+        try:
+            envelope = json.loads(stripped)
+            if isinstance(envelope, dict):
+                env_err = claude_envelope_error(envelope)
+                if proc.returncode != 0 or env_err:
+                    detail = env_err or stderr.strip() or f"exit code {proc.returncode}"
+                    raise FallbackUnblockError(
+                        f"Claude Code CLI exited with code {proc.returncode}: {detail}"
+                    )
+                usage = extract_claude_usage(envelope)
+                summary = str(envelope.get("result") or envelope.get("response") or "").strip()
+        except json.JSONDecodeError:
+            pass
+
+    if proc.returncode != 0 and not summary:
+        detail = stderr.strip() or stripped[-400:] or f"exit code {proc.returncode}"
+        raise FallbackUnblockError(f"Claude Code fallback unblock failed: {detail}")
+
+    return FallbackUnblockResult(
+        provider="claude",
+        model=model,
+        effort=effort,
+        summary=(summary or "Fallback unblock completed.")[:2000],
+        usage=usage,
+        duration_seconds=duration,
+        command=sanitize_claude_command(cmd),
+        raw_stdout=stdout,
+        raw_stderr=stderr,
+    )
+
+
+def _run_codex_unblock(
+    *,
+    config: FallbackConfig,
+    options: dict[str, Any],
+    prompt: str,
+    worktree_path: Path,
+) -> FallbackUnblockResult:
+    import contextlib
+    import tempfile
+
+    from software_factory.frontier.codex import (
+        build_codex_cli_command,
+        normalize_codex_effort,
+        normalize_codex_model,
+        parse_codex_jsonl_output,
+        read_last_message_file,
+    )
+
+    binary = str(options.get("binary") or "codex")
+    if not shutil.which(binary):
+        raise FallbackUnblockError(
+            f"Codex CLI binary '{binary}' not found on PATH for fallback unblock."
+        )
+
+    model = normalize_codex_model(config.model)
+    effort = normalize_codex_effort(config.effort)
+
+    with tempfile.NamedTemporaryFile(
+        mode="w",
+        suffix=".txt",
+        prefix="sf_codex_unblock_last_",
+        delete=False,
+        encoding="utf-8",
+    ) as lf:
+        last_msg_path = Path(lf.name)
+
+    try:
+        cmd = build_codex_cli_command(
+            binary=binary,
+            model=model,
+            effort=effort,
+            options=options,
+            json_events=True,
+            output_last_message_path=last_msg_path,
+            default_sandbox="workspace-write",
+        )
+
+        env = os.environ.copy()
+        env_overrides = options.get("env")
+        if isinstance(env_overrides, dict):
+            for k, v in env_overrides.items():
+                env[str(k)] = str(v)
+
+        timeout_val = int(config.timeout_seconds) + 30 if config.timeout_seconds > 0 else None
+        started = time.monotonic()
+        try:
+            proc = subprocess.run(
+                cmd,
+                cwd=str(worktree_path),
+                input=prompt,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=timeout_val,
+                env=env,
+            )
+        except FileNotFoundError as exc:
+            raise FallbackUnblockError(f"Codex CLI '{binary}' not found: {exc}") from exc
+        except subprocess.TimeoutExpired as exc:
+            raise FallbackUnblockError(
+                f"Codex fallback unblock timed out after {config.timeout_seconds}s."
+            ) from exc
+
+        duration = round(time.monotonic() - started, 3)
+        stdout = proc.stdout or ""
+        stderr = proc.stderr or ""
+        state = parse_codex_jsonl_output(stdout)
+        last_msg = read_last_message_file(last_msg_path)
+        summary = (last_msg or state.last_agent_message).strip()
+
+        if proc.returncode != 0 and state.error_message:
+            raise FallbackUnblockError(
+                f"Codex CLI exited with code {proc.returncode}: {state.error_message}"
+            )
+        if proc.returncode != 0 and not summary:
+            detail = stderr.strip() or stdout.strip()[-400:] or f"exit code {proc.returncode}"
+            raise FallbackUnblockError(f"Codex fallback unblock failed: {detail}")
+
+        return FallbackUnblockResult(
+            provider="codex",
+            model=model,
+            effort=effort,
+            summary=(summary or "Fallback unblock completed.")[:2000],
+            usage=state.usage,
+            duration_seconds=duration,
+            command=cmd,
+            raw_stdout=stdout,
+            raw_stderr=stderr,
+        )
+    finally:
+        with contextlib.suppress(OSError):
+            last_msg_path.unlink(missing_ok=True)
+
+
 def run_fallback_unblock(
     *,
     config: FallbackConfig,
@@ -306,8 +508,11 @@ def run_fallback_unblock(
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> FallbackUnblockResult:
     """Execute one stronger-model/CLI unblock pass inside the live worktree."""
-    provider = config.provider.strip().lower()
-    options = config.provider_options(provider)
+    from software_factory.config import canonical_provider_name
+
+    raw_provider = config.provider.strip().lower()
+    provider = canonical_provider_name(raw_provider)
+    options = config.provider_options(raw_provider)
     prompt = build_unblock_prompt(
         issue=issue,
         po_output=po_output,
@@ -352,6 +557,22 @@ def run_fallback_unblock(
             worktree_path=worktree_path,
         )
 
+    if provider == "claude":
+        return _run_claude_unblock(
+            config=config,
+            options=options,
+            prompt=prompt,
+            worktree_path=worktree_path,
+        )
+
+    if provider == "codex":
+        return _run_codex_unblock(
+            config=config,
+            options=options,
+            prompt=prompt,
+            worktree_path=worktree_path,
+        )
+
     if provider == "command":
         return _run_command_unblock(
             config=config,
@@ -362,5 +583,5 @@ def run_fallback_unblock(
 
     raise FallbackUnblockError(
         f"Unknown fallback unblock provider '{config.provider}'. "
-        "Supported providers: antigravity, command, mock."
+        "Supported providers: antigravity, claude, codex, command, mock."
     )
