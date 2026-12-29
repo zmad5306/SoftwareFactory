@@ -31,6 +31,7 @@ import type {
   BoardPayload,
   DaemonState,
   GitHubAuthStatus,
+  GroomingActivity,
   GroomingSession,
   IssueThroughput,
   LogEntry,
@@ -123,6 +124,9 @@ export function App() {
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
   const [groomIssueNumber, setGroomIssueNumber] = useState<number | null>(null)
   const [liveGroomSession, setLiveGroomSession] = useState<GroomingSession | null>(null)
+  const [liveGroomEvent, setLiveGroomEvent] = useState<
+    (GroomingActivity & { session_id?: string }) | null
+  >(null)
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -400,6 +404,18 @@ export function App() {
 
         if (type === 'grooming_session_updated' && ev.session) {
           setLiveGroomSession(ev.session as GroomingSession)
+          return
+        }
+
+        if (type === 'grooming_event') {
+          setLiveGroomEvent({
+            session_id: typeof ev.session_id === 'string' ? ev.session_id : undefined,
+            stage: typeof ev.stage === 'string' ? ev.stage : '',
+            kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
+            label: typeof ev.label === 'string' ? ev.label : 'activity',
+            status: typeof ev.status === 'string' ? ev.status : 'running',
+            timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
+          })
           return
         }
 
@@ -1014,6 +1030,7 @@ export function App() {
                 }}
                 onRunIssue={(issueNum, rework) => void handleRunIssue(issueNum, Boolean(rework))}
                 liveSessionUpdate={liveGroomSession}
+                liveGroomEvent={liveGroomEvent}
               />
             )}
 

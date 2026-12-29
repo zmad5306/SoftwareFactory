@@ -39,6 +39,68 @@ def _summarize_stream_event(ev: dict[str, Any]) -> dict[str, Any] | None:
     if not ev_type:
         return None
 
+    # Handle `agy 1.6+` nested `init` event
+    if ev_type == "init":
+        raw_init = ev.get("init")
+        init_body: dict[str, Any] = raw_init if isinstance(raw_init, dict) else ev
+        model = str(init_body.get("model") or "").strip()
+        if model:
+            return {"kind": "status", "label": f"Connected to {model}", "status": "running"}
+        return None
+
+    # Handle `agy 1.6+` nested `step_update` events (`tool`, `agent_response`, `finish`, etc.)
+    step_update = ev.get("step_update")
+    if ev_type == "step_update" and isinstance(step_update, dict):
+        step_type = str(step_update.get("step_type") or "").strip().lower()
+        state = str(step_update.get("state") or "").strip().upper()
+        if step_type == "tool":
+            raw_tool_info = step_update.get("tool_info")
+            tool_info: dict[str, Any] = raw_tool_info if isinstance(raw_tool_info, dict) else {}
+            tool_name = str(
+                step_update.get("tool_name") or tool_info.get("name") or "tool"
+            ).strip()
+            params = tool_info.get("parameters") or tool_info.get("arguments")
+            arg_preview = ""
+            if isinstance(params, dict):
+                for key in (
+                    "AbsolutePath",
+                    "TargetFile",
+                    "DirectoryPath",
+                    "SearchPath",
+                    "CommandLine",
+                    "Query",
+                    "Pattern",
+                    "path",
+                    "file",
+                    "file_path",
+                    "command",
+                    "query",
+                    "pattern",
+                ):
+                    if key in params and params[key]:
+                        arg_preview = str(params[key])[:120]
+                        break
+            elif isinstance(params, str):
+                arg_preview = params[:120]
+            dur = step_update.get("duration_seconds")
+            dur_sfx = f" ({float(dur):.1f}s)" if state == "DONE" and isinstance(dur, (int, float)) else ""
+            label = f"{tool_name}{f': {arg_preview}' if arg_preview else ''}{dur_sfx}"
+            return {
+                "kind": "tool",
+                "label": label,
+                "tool": tool_name,
+                "status": "ok" if state == "DONE" else "running",
+            }
+        if step_type == "agent_response" and state == "DONE":
+            dur = step_update.get("duration_seconds")
+            dur_sfx = f" ({float(dur):.1f}s)" if isinstance(dur, (int, float)) else ""
+            return {
+                "kind": "status",
+                "label": f"Agent reasoning step complete{dur_sfx}",
+                "status": "ok",
+            }
+        return None
+
     tool_name = str(
         ev.get("tool")
         or ev.get("tool_name")
@@ -291,17 +353,32 @@ class AntigravityFrontierProvider(FrontierProvider):
                     except json.JSONDecodeError:
                         continue
                     if isinstance(parsed_ev, dict):
+                        nested_result = (
+                            parsed_ev.get("result")
+                            if isinstance(parsed_ev.get("result"), dict)
+                            else None
+                        )
+                        nested_step = (
+                            parsed_ev.get("step_update")
+                            if isinstance(parsed_ev.get("step_update"), dict)
+                            else None
+                        )
                         cid = str(
                             parsed_ev.get("conversation_id")
                             or parsed_ev.get("session_id")
+                            or (nested_result.get("conversation_id") if nested_result else "")
+                            or (nested_step.get("conversation_id") if nested_step else "")
                             or ""
                         ).strip()
                         if cid:
                             conversation_id = cid
-                        ev_usage = _extract_usage(parsed_ev)
+                        usage_source = nested_result or nested_step or parsed_ev
+                        ev_usage = _extract_usage(usage_source)
                         if ev_usage.total_tokens > 0 or ev_usage.estimated_cost_usd > 0:
                             usage = ev_usage
-                        if any(
+                        if nested_result is not None and str(parsed_ev.get("event") or "").lower() == "result":
+                            final_envelope = nested_result
+                        elif any(
                             k in parsed_ev
                             for k in ("structured_output", "result", "response", "payload")
                         ) or (
@@ -340,11 +417,27 @@ class AntigravityFrontierProvider(FrontierProvider):
                     f"Antigravity CLI exited with code {proc.returncode}: {stderr.strip()[:600]}"
                 )
 
+            if final_envelope is not None:
+                fin_reason = str(final_envelope.get("finished_reason") or "").strip().lower()
+                fin_status = str(final_envelope.get("status") or "").strip().lower()
+                has_output = bool(
+                    final_envelope.get("structured_output") or final_envelope.get("response")
+                )
+                if not has_output and (
+                    fin_reason in {"interrupted", "canceled", "cancelled", "timeout", "error"}
+                    or fin_status in {"error", "failed", "interrupted", "canceled", "cancelled"}
+                ):
+                    raise FrontierProviderError(
+                        f"Antigravity turn did not complete "
+                        f"(status={fin_status or 'unknown'}, finished_reason={fin_reason or 'unknown'})."
+                    )
+
             payload_obj: dict[str, Any] | None = None
             if final_envelope is not None:
+                cleaned_env = {k: v for k, v in final_envelope.items() if k != "json_schema"}
                 with contextlib.suppress(FrontierProviderError):
                     payload_obj = extract_json_object_from_payload(
-                        final_envelope,
+                        cleaned_env,
                         required_keys=request.required_keys,
                     )
 
@@ -361,8 +454,9 @@ class AntigravityFrontierProvider(FrontierProvider):
                         whole_usage = _extract_usage(whole)
                         if whole_usage.total_tokens > 0 or whole_usage.estimated_cost_usd > 0:
                             usage = whole_usage
+                        cleaned_whole = {k: v for k, v in whole.items() if k != "json_schema"}
                         payload_obj = extract_json_object_from_payload(
-                            whole,
+                            cleaned_whole,
                             required_keys=request.required_keys,
                         )
                 except (json.JSONDecodeError, FrontierProviderError):

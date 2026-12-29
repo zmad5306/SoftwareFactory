@@ -221,7 +221,12 @@ def _scan_frontmatter_grooming_role(repo_path: Path) -> Path | None:
         except yaml.YAMLError:
             continue
         if isinstance(fm, dict):
-            role = str(fm.get("factory_role") or fm.get("software_factory_role") or "").strip().lower()
+            role = str(
+                fm.get("vibefab_role")
+                or fm.get("factory_role")
+                or fm.get("software_factory_role")
+                or ""
+            ).strip().lower()
             if role in {"grooming", "groom", "issue_planner", "product_owner"}:
                 return skill_md
     return None
@@ -247,6 +252,7 @@ def discover_grooming_overlay_skill(
             repo_path / cleaned,
             repo_path / cleaned / "SKILL.md",
             repo_path / ".agents" / "skills" / cleaned / "SKILL.md",
+            repo_path / ".vibefab" / "skills" / cleaned / "SKILL.md",
             repo_path / ".factory" / "skills" / cleaned / "SKILL.md",
         ]
         abs_p = Path(spec.strip()).expanduser()

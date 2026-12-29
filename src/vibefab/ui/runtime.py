@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import contextlib
 import json
 import logging
+import re
 import secrets
+import subprocess
 import threading
 import time
 from collections import deque
@@ -211,6 +214,8 @@ class FactoryRuntimeManager:
 
         self._board_cache: dict[str, Any] | None = None
         self._board_cache_at: float = 0.0
+        self._grooming_sync_lock = threading.Lock()
+        self._grooming_fetch_timestamps: dict[str, float] = {}
 
         self._log_handler = _RuntimeLogHandler(self)
         self._log_handler.setFormatter(logging.Formatter("%(message)s"))
@@ -2561,6 +2566,122 @@ class FactoryRuntimeManager:
     # Grooming Studio (Frontier Prep Workflow)
     # ------------------------------------------------------------------
 
+    def _ensure_synced_grooming_worktree(self, base_clone: Path, safe_slug: str) -> Path:
+        """Maintain a clean detached read-only worktree synced to `origin/<default_branch>`."""
+        groom_wt = self.config.grooming_worktrees_dir / safe_slug
+        default_branch = self.config.default_branch or "main"
+
+        with self._grooming_sync_lock:
+            now = time.monotonic()
+            last_fetch = self._grooming_fetch_timestamps.get(safe_slug, 0.0)
+            needs_fetch = (not (groom_wt / ".git").exists()) or (now - last_fetch >= 30.0)
+
+            if needs_fetch:
+                fetch_cmd: list[str] = ["git", "-C", str(base_clone)]
+                token: str | None = None
+                try:
+                    auth = self.github_auth
+                    if auth is not None:
+                        token = auth.get_token()
+                except Exception:  # noqa: BLE001
+                    token = None
+                if token:
+                    basic = base64.b64encode(f"x-access-token:{token}".encode()).decode("ascii")
+                    fetch_cmd.extend(
+                        ["-c", f"http.https://github.com/.extraheader=AUTHORIZATION: basic {basic}"]
+                    )
+                fetch_cmd.extend(["fetch", "--quiet", "origin", default_branch])
+                try:
+                    subprocess.run(
+                        fetch_cmd,
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=20,
+                    )
+                    self._grooming_fetch_timestamps[safe_slug] = now
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    logger.debug("Grooming fetch skipped for %s: %s", safe_slug, exc)
+
+            # Resolve target ref: prefer origin/<default_branch>, fall back to HEAD
+            target_ref = f"origin/{default_branch}"
+            verify = subprocess.run(
+                ["git", "-C", str(base_clone), "rev-parse", "--verify", f"{target_ref}^{{commit}}"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=5,
+            )
+            if verify.returncode != 0:
+                target_ref = "HEAD"
+                verify = subprocess.run(
+                    ["git", "-C", str(base_clone), "rev-parse", "--verify", "HEAD^{commit}"],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                    timeout=5,
+                )
+                if verify.returncode != 0:
+                    return base_clone
+            target_sha = verify.stdout.strip()
+
+            try:
+                groom_wt.parent.mkdir(parents=True, exist_ok=True)
+                if not (groom_wt / ".git").exists():
+                    add_proc = subprocess.run(
+                        [
+                            "git",
+                            "-C",
+                            str(base_clone),
+                            "worktree",
+                            "add",
+                            "--detach",
+                            "--force",
+                            str(groom_wt),
+                            target_sha,
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=30,
+                    )
+                    if add_proc.returncode != 0:
+                        logger.warning(
+                            "Could not create grooming worktree for %s: %s",
+                            safe_slug,
+                            (add_proc.stderr or add_proc.stdout).strip()[:300],
+                        )
+                        return base_clone
+                else:
+                    cur = subprocess.run(
+                        ["git", "-C", str(groom_wt), "rev-parse", "HEAD"],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                        timeout=5,
+                    )
+                    if cur.returncode != 0 or cur.stdout.strip() != target_sha:
+                        subprocess.run(
+                            [
+                                "git",
+                                "-C",
+                                str(groom_wt),
+                                "checkout",
+                                "--detach",
+                                "--force",
+                                target_sha,
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=False,
+                            timeout=20,
+                        )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logger.warning("Failed syncing grooming worktree for %s: %s", safe_slug, exc)
+                return base_clone
+
+        return groom_wt if groom_wt.is_dir() else base_clone
+
     def _resolve_local_repo_path(self, repo_full_name: str) -> Path | None:
         """Locate a local checkout of `repo_full_name` for read-only grooming inspection."""
         if self._repos_dir is not None and self._repos_dir.is_dir():
@@ -2573,8 +2694,14 @@ class FactoryRuntimeManager:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Also check cloned grooming/factory worktree bare mirror or sibling workspace folders
+        # Check VibeFab's managed workspace base clone and sync a clean detached grooming worktree
         owner_repo = repo_full_name.strip("/")
+        safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", owner_repo)
+        managed_clone = self.config.workspaces_dir / safe_slug / "repo"
+        if (managed_clone / ".git").exists():
+            return self._ensure_synced_grooming_worktree(managed_clone, safe_slug)
+
+        # Also check sibling workspace folders
         for base in (Path.cwd(), Path.cwd().parent, Path.home()):
             for candidate in (base / owner_repo, base / owner_repo.split("/")[-1]):
                 if (candidate / ".git").exists():
