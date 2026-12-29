@@ -299,7 +299,16 @@ def test_toolbox_can_read_cargo_dep_cache_but_cannot_write_it(
     worktree = tmp_path / "wt"
     worktree.mkdir()
     cargo_home = tmp_path / "cargo"
-    crate_src = cargo_home / "registry" / "src" / "index.crates.io-test" / "ml-kem-0.3.3" / "src"
+    index_dir = cargo_home / "registry" / "src" / "index.crates.io-test"
+    # Populate an alphabetically earlier crate with >10 files to verify root listing
+    # summarizes package directories instead of drowning later crates in recursive files.
+    huge_crate = index_dir / "aaa-huge-0.1.0" / "src"
+    huge_crate.mkdir(parents=True)
+    for i in range(15):
+        (huge_crate / f"mod_{i:02d}.rs").write_text("// filler\n", encoding="utf-8")
+
+    crate_root = index_dir / "ml-kem-0.3.3"
+    crate_src = crate_root / "src"
     crate_src.mkdir(parents=True)
     lib_rs = crate_src / "lib.rs"
     lib_rs.write_text("pub trait Encapsulate { fn encapsulate(&self); }\n", encoding="utf-8")
@@ -311,8 +320,16 @@ def test_toolbox_can_read_cargo_dep_cache_but_cannot_write_it(
     )
     toolbox = WorkspaceToolbox(runner, handle, allowed_tools=WRITE_EXEC_TOOLS)
 
-    listed = toolbox.execute("list_files", {"directory": "$CARGO_HOME/registry/src"})
-    assert str(lib_rs.resolve()) in listed
+    # Listing the cache root summarizes crate directories so later crates are visible even with small max_results.
+    listed_root = toolbox.execute(
+        "list_files", {"directory": "$CARGO_HOME/registry/src", "max_results": 5}
+    )
+    assert f"{crate_root.resolve()}/" in listed_root
+    assert f"{(index_dir / 'aaa-huge-0.1.0').resolve()}/" in listed_root
+
+    # Listing a specific crate directory recursively returns its source files.
+    listed_crate = toolbox.execute("list_files", {"directory": str(crate_root)})
+    assert str(lib_rs.resolve()) in listed_crate
 
     searched = toolbox.execute(
         "search_code",

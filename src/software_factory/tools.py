@@ -10,6 +10,7 @@ from typing import Any
 
 from software_factory.safety import (
     SafetyViolationError,
+    get_readonly_dependency_cache_roots,
     resolve_safe_path,
     resolve_safe_read_path,
 )
@@ -272,6 +273,37 @@ class WorkspaceToolbox:
             return f"ERROR: Directory does not exist: {directory}"
         root = self.handle.worktree_path.resolve()
         in_worktree = target == root or root in target.parents
+        if not in_worktree:
+            # When listing a broad dependency cache root (e.g., `~/.cargo/registry/src` or an
+            # `index.crates.io-*` index dir), return top-level package/crate directories instead
+            # of recursively exhausting `max_results` on the first alphabetically-sorted crate.
+            cache_roots = get_readonly_dependency_cache_roots()
+            is_cache_root = target in cache_roots
+            is_cargo_index_dir = target.parent in cache_roots and target.parent.name == "src"
+            if is_cache_root or is_cargo_index_dir:
+                pkg_dirs: list[str] = []
+                if is_cache_root and target.name == "src":
+                    for index_dir in sorted(p for p in target.iterdir() if p.is_dir()):
+                        for crate_dir in sorted(p for p in index_dir.iterdir() if p.is_dir()):
+                            pkg_dirs.append(f"{crate_dir}/")
+                            if len(pkg_dirs) >= max_results:
+                                break
+                        if len(pkg_dirs) >= max_results:
+                            break
+                else:
+                    for child in sorted(target.iterdir()):
+                        if child.name.startswith("."):
+                            continue
+                        pkg_dirs.append(f"{child}/" if child.is_dir() else str(child))
+                        if len(pkg_dirs) >= max_results:
+                            break
+                if not pkg_dirs:
+                    return "(no packages found)"
+                return (
+                    "# Dependency cache packages (pass a specific package directory to list its files):\n"
+                    + "\n".join(pkg_dirs)
+                )
+
         results: list[str] = []
         for path in sorted(target.rglob("*")):
             if not path.is_file():
