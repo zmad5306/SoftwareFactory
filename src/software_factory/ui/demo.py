@@ -605,6 +605,21 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
             finished_at=(now - timedelta(hours=1, minutes=2)).isoformat(),
         )
     )
+    audit.record_notification(
+        kind="needs_human",
+        severity="urgent",
+        target_repo=github.repo,
+        issue_number=9,
+        issue_title="Migrate legacy HMAC webhook verifier to dual-key window",
+        run_id=run2_id,
+        title="Human needed: #9 Migrate legacy HMAC webhook verifier to dual-key window",
+        message=(
+            f"[{github.repo}] Exceeded maximum rework cycles (3) after rejection from `test`: "
+            "missing test fixture `tests/fixtures/legacy_hmac_key.pem`."
+        ),
+        issue_url=f"https://github.com/{github.repo}/issues/9",
+        created_at=(now - timedelta(hours=1, minutes=2)).isoformat(),
+    )
 
     # --- Run 3: Issue #8 (Blocked at Architect) ---
     run3_id = "issue-8-demo-blocked"

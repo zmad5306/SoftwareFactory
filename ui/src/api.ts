@@ -5,12 +5,16 @@ import type {
   GitHubRepoEntry,
   IssueDetail,
   ManifestStartResponse,
+  NotificationItem,
+  NotificationSettings,
+  NotificationsPayload,
   OverviewPayload,
   ReposPayload,
   RoleEventArtifact,
   RunDetailPayload,
   RunSummary,
   StreamEvent,
+  TestNotificationResponse,
 } from './types'
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
@@ -191,6 +195,44 @@ export const api = {
     }
     return await res.text()
   },
+  listNotifications: (opts?: {
+    limit?: number
+    unreadOnly?: boolean
+    sinceId?: number
+    scope?: 'all' | 'repo'
+  }) => {
+    const params = new URLSearchParams()
+    if (opts?.limit) params.set('limit', String(opts.limit))
+    if (opts?.unreadOnly) params.set('unread_only', 'true')
+    if (opts?.sinceId) params.set('since_id', String(opts.sinceId))
+    params.set('scope', opts?.scope ?? 'all')
+    return requestJson<NotificationsPayload>(`/api/notifications?${params.toString()}`)
+  },
+  ackNotification: (notificationId: number) =>
+    requestJson<{ notification: NotificationItem; unread_count: number }>(
+      `/api/notifications/${notificationId}/ack`,
+      { method: 'POST' },
+    ),
+  ackAllNotifications: (scope: 'all' | 'repo' = 'all') =>
+    requestJson<{ acknowledged_count: number; unread_count: number }>(
+      '/api/notifications/ack-all',
+      {
+        method: 'POST',
+        body: JSON.stringify({ scope }),
+      },
+    ),
+  getNotificationSettings: () =>
+    requestJson<NotificationSettings>('/api/notifications/settings'),
+  updateNotificationSettings: (payload: Record<string, unknown>) =>
+    requestJson<NotificationSettings>('/api/notifications/settings', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  sendTestNotification: (issueNumber?: number | null) =>
+    requestJson<TestNotificationResponse>('/api/notifications/test', {
+      method: 'POST',
+      body: JSON.stringify({ issue_number: issueNumber ?? null }),
+    }),
 }
 
 export function subscribeEvents(

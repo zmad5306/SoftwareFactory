@@ -5,9 +5,11 @@ import {
   KanbanSquare,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import {
+  isAndroidApp,
   notifyAndroidBridgeReady,
+  notifyAndroidHumanNeeded,
   notifyAndroidTheme,
   setAndroidSwipeRefreshEnabled,
 } from './androidBridge'
@@ -18,6 +20,7 @@ import { DependencyGraphView } from './components/DependencyGraphView'
 import { GitHubAppModal } from './components/GitHubAppModal'
 import { IssueDrawer } from './components/IssueDrawer'
 import { LiveMonitorView } from './components/LiveMonitorView'
+import { NotificationsModal } from './components/NotificationsModal'
 import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
 import { TopBar } from './components/TopBar'
@@ -26,6 +29,8 @@ import type {
   DaemonState,
   GitHubAuthStatus,
   LogEntry,
+  NotificationItem,
+  NotificationSettings,
   OverviewPayload,
   ReposPayload,
   RunSummary,
@@ -35,11 +40,25 @@ import type {
 
 type ActiveView = 'board' | 'dag' | 'monitor' | 'history'
 
+interface BannerState {
+  kind: 'error' | 'info' | 'urgent'
+  message: string
+  actionLabel?: string
+  onAction?: () => void
+}
+
 function readInitialGitHubCallback(): {
   openModal: boolean
-  banner: { kind: 'error' | 'info'; message: string } | null
+  banner: BannerState | null
+  initialIssue: number | null
+  initialRepo: string | null
 } {
   const params = new URLSearchParams(window.location.search)
+  const rawIssue = params.get('issue')
+  const parsedIssue = rawIssue ? Number.parseInt(rawIssue, 10) : Number.NaN
+  const initialIssue = Number.isFinite(parsedIssue) && parsedIssue > 0 ? parsedIssue : null
+  const initialRepo = params.get('repo')?.trim() || null
+
   const ghStatus = params.get('github_app')
   if (ghStatus === 'connected') {
     const slug = params.get('slug')
@@ -49,6 +68,8 @@ function readInitialGitHubCallback(): {
         kind: 'info',
         message: `Connected GitHub App${slug ? ` (${slug})` : ''}. Install it on your repositories to start running issues.`,
       },
+      initialIssue,
+      initialRepo,
     }
   }
   if (ghStatus === 'error') {
@@ -58,10 +79,14 @@ function readInitialGitHubCallback(): {
         kind: 'error',
         message: params.get('message') || 'GitHub App setup failed.',
       },
+      initialIssue,
+      initialRepo,
     }
   }
-  return { openModal: false, banner: null }
+  return { openModal: false, banner: null, initialIssue, initialRepo }
 }
+
+const DEFAULT_PAGE_TITLE = 'SoftwareFactory — Autonomous Pipeline Workbench'
 
 export function App() {
   const [initialCallback] = useState(readInitialGitHubCallback)
@@ -70,6 +95,15 @@ export function App() {
   const [reposData, setReposData] = useState<ReposPayload | null>(null)
   const [repoModalOpen, setRepoModalOpen] = useState<boolean>(false)
   const [githubModalOpen, setGithubModalOpen] = useState<boolean>(initialCallback.openModal)
+  const [notificationsModalOpen, setNotificationsModalOpen] = useState<boolean>(false)
+  const [notifications, setNotifications] = useState<NotificationItem[]>([])
+  const [unreadNotifications, setUnreadNotifications] = useState<number>(0)
+  const [browserNotifEnabled, setBrowserNotifEnabled] = useState<boolean>(() => {
+    const saved = window.localStorage.getItem('sf-browser-notifications')
+    if (saved === 'false') return false
+    if (saved === 'true') return true
+    return typeof window !== 'undefined' && 'Notification' in window && Notification.permission === 'granted'
+  })
   const [runScope, setRunScope] = useState<'repo' | 'all'>('repo')
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
@@ -78,15 +112,28 @@ export function App() {
   const [connected, setConnected] = useState<boolean>(false)
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [busyAction, setBusyAction] = useState<boolean>(false)
-  const [selectedIssue, setSelectedIssue] = useState<number | null>(null)
+  const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
-  const [banner, setBanner] = useState<{ kind: 'error' | 'info'; message: string } | null>(
-    initialCallback.banner,
-  )
+  const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
     return saved === 'dark' ? 'dark' : 'light'
   })
+
+  const browserNotifEnabledRef = useRef(browserNotifEnabled)
+  useEffect(() => {
+    browserNotifEnabledRef.current = browserNotifEnabled
+  }, [browserNotifEnabled])
+
+  const activeRepoRef = useRef<string>('')
+  useEffect(() => {
+    activeRepoRef.current = overview?.target_repo || ''
+  }, [overview?.target_repo])
+
+  useEffect(() => {
+    document.title =
+      unreadNotifications > 0 ? `(${unreadNotifications}) ${DEFAULT_PAGE_TITLE}` : DEFAULT_PAGE_TITLE
+  }, [unreadNotifications])
 
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
@@ -98,22 +145,27 @@ export function App() {
     notifyAndroidBridgeReady()
   }, [])
 
-  // Clean callback query params from the URL bar after GitHub App Manifest redirect
+  // Clean callback query params from the URL bar after GitHub App Manifest or deep-link redirect
   useEffect(() => {
     const params = new URLSearchParams(window.location.search)
-    if (params.has('github_app')) {
+    if (params.has('github_app') || params.has('issue') || params.has('repo')) {
       window.history.replaceState({}, document.title, window.location.pathname)
     }
   }, [])
 
   useEffect(() => {
     setAndroidSwipeRefreshEnabled(
-      view !== 'dag' && selectedIssue === null && !repoModalOpen && !githubModalOpen,
+      view !== 'dag' &&
+        selectedIssue === null &&
+        !repoModalOpen &&
+        !githubModalOpen &&
+        !notificationsModalOpen,
     )
-  }, [view, selectedIssue, repoModalOpen, githubModalOpen])
+  }, [view, selectedIssue, repoModalOpen, githubModalOpen, notificationsModalOpen])
 
   useEffect(() => {
-    const overlayOpen = githubModalOpen || repoModalOpen || selectedIssue !== null
+    const overlayOpen =
+      githubModalOpen || repoModalOpen || notificationsModalOpen || selectedIssue !== null
     if (!overlayOpen) return
 
     const html = document.documentElement
@@ -131,7 +183,9 @@ export function App() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (githubModalOpen) {
+      if (notificationsModalOpen) {
+        setNotificationsModalOpen(false)
+      } else if (githubModalOpen) {
         setGithubModalOpen(false)
       } else if (repoModalOpen) {
         setRepoModalOpen(false)
@@ -147,10 +201,14 @@ export function App() {
       body.style.paddingRight = prevBodyPaddingRight
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [githubModalOpen, repoModalOpen, selectedIssue])
+  }, [notificationsModalOpen, githubModalOpen, repoModalOpen, selectedIssue])
 
   useEffect(() => {
     window.__sfHandleBack = () => {
+      if (notificationsModalOpen) {
+        setNotificationsModalOpen(false)
+        return true
+      }
       if (githubModalOpen) {
         setGithubModalOpen(false)
         return true
@@ -172,7 +230,17 @@ export function App() {
     return () => {
       delete window.__sfHandleBack
     }
-  }, [githubModalOpen, repoModalOpen, selectedIssue, view])
+  }, [notificationsModalOpen, githubModalOpen, repoModalOpen, selectedIssue, view])
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await api.listNotifications({ limit: 50, scope: 'all' })
+      setNotifications(res.notifications)
+      setUnreadNotifications(res.unread_count)
+    } catch {
+      // keep existing notifications if polling fails
+    }
+  }, [])
 
   const loadBoardAndRuns = useCallback(
     async (forceRefresh = false, scopeOverride?: 'repo' | 'all') => {
@@ -204,6 +272,9 @@ export function App() {
       setRuntime(ov.runtime)
       setSelectedProfile(ov.active_profile)
       setReposData(repos)
+      if (typeof ov.runtime?.unread_notifications === 'number') {
+        setUnreadNotifications(ov.runtime.unread_notifications)
+      }
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -212,10 +283,88 @@ export function App() {
     }
   }, [])
 
+  const handleOpenIssueFromNotification = useCallback(
+    async (issueNumber: number, targetRepo?: string | null, notificationId?: number | null) => {
+      if (notificationId != null) {
+        void api
+          .ackNotification(notificationId)
+          .then((res) => {
+            setUnreadNotifications(res.unread_count)
+            setNotifications((prev) =>
+              prev.map((n) => (n.id === notificationId ? res.notification : n)),
+            )
+          })
+          .catch(() => {})
+      }
+      if (
+        targetRepo &&
+        activeRepoRef.current &&
+        targetRepo.toLowerCase() !== activeRepoRef.current.toLowerCase()
+      ) {
+        try {
+          await api.selectRepo(targetRepo)
+          await reloadOverviewAndRepos()
+          await loadBoardAndRuns(true)
+        } catch {
+          // If repo switch fails (e.g. worker busy), still open issue if possible
+        }
+      }
+      setNotificationsModalOpen(false)
+      setView('board')
+      setSelectedIssue(issueNumber)
+    },
+    [loadBoardAndRuns, reloadOverviewAndRepos],
+  )
+
+  // Expose deep-link opener for Android notifications tapping straight to an issue
+  useEffect(() => {
+    window.__sfOpenIssue = (
+      issueNumber: number,
+      targetRepo?: string | null,
+      notificationId?: number | null,
+    ) => {
+      if (Number.isFinite(issueNumber) && issueNumber > 0) {
+        void handleOpenIssueFromNotification(issueNumber, targetRepo, notificationId)
+      } else {
+        setNotificationsModalOpen(true)
+        void loadNotifications()
+      }
+    }
+    return () => {
+      delete window.__sfOpenIssue
+    }
+  }, [handleOpenIssueFromNotification, loadNotifications])
+
   // Initial load
   useEffect(() => {
     void reloadOverviewAndRepos()
-  }, [reloadOverviewAndRepos])
+    void loadNotifications()
+  }, [reloadOverviewAndRepos, loadNotifications])
+
+  // If launched with ?repo=...&issue=..., switch to that repo once overview loads
+  const initialRepoHandledRef = useRef(false)
+  useEffect(() => {
+    if (
+      initialRepoHandledRef.current ||
+      !initialCallback.initialRepo ||
+      !overview?.target_repo
+    ) {
+      return
+    }
+    initialRepoHandledRef.current = true
+    if (initialCallback.initialRepo.toLowerCase() !== overview.target_repo.toLowerCase()) {
+      void handleOpenIssueFromNotification(
+        initialCallback.initialIssue ?? 0,
+        initialCallback.initialRepo,
+        null,
+      )
+    }
+  }, [
+    initialCallback.initialIssue,
+    initialCallback.initialRepo,
+    overview?.target_repo,
+    handleOpenIssueFromNotification,
+  ])
 
   // Load board & runs initially and whenever runScope changes
   useEffect(() => {
@@ -229,7 +378,11 @@ export function App() {
         const type = ev.type
 
         if (type === 'snapshot' && ev.runtime) {
-          setRuntime(ev.runtime as RuntimeState)
+          const rt = ev.runtime as RuntimeState
+          setRuntime(rt)
+          if (typeof rt.unread_notifications === 'number') {
+            setUnreadNotifications(rt.unread_notifications)
+          }
           return
         }
 
@@ -341,6 +494,85 @@ export function App() {
           return
         }
 
+        if (type === 'notification' && ev.notification && typeof ev.notification === 'object') {
+          const notif = ev.notification as NotificationItem
+          setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)].slice(0, 60))
+          if (typeof ev.unread_count === 'number') {
+            setUnreadNotifications(ev.unread_count)
+          } else {
+            setUnreadNotifications((c) => c + 1)
+          }
+          setBanner({
+            kind: notif.severity === 'urgent' ? 'urgent' : 'info',
+            message: `${notif.title} — ${notif.message}`,
+            actionLabel: notif.issue_number !== null ? `Inspect #${notif.issue_number}` : 'Open Alerts',
+            onAction: () => {
+              if (notif.issue_number !== null) {
+                void handleOpenIssueFromNotification(
+                  notif.issue_number,
+                  notif.target_repo,
+                  notif.id,
+                )
+              } else {
+                setNotificationsModalOpen(true)
+              }
+            },
+          })
+
+          if (isAndroidApp()) {
+            notifyAndroidHumanNeeded({
+              id: notif.id,
+              title: notif.title,
+              message: notif.message,
+              issueNumber: notif.issue_number,
+              targetRepo: notif.target_repo,
+              kind: notif.kind,
+            })
+          } else if (
+            browserNotifEnabledRef.current &&
+            typeof window !== 'undefined' &&
+            'Notification' in window &&
+            Notification.permission === 'granted'
+          ) {
+            try {
+              const browserNotif = new Notification(notif.title, {
+                body: notif.message,
+                tag: `sf-alert-${notif.id}`,
+              })
+              browserNotif.onclick = () => {
+                window.focus()
+                if (notif.issue_number !== null) {
+                  void handleOpenIssueFromNotification(
+                    notif.issue_number,
+                    notif.target_repo,
+                    notif.id,
+                  )
+                } else {
+                  setNotificationsModalOpen(true)
+                }
+                browserNotif.close()
+              }
+            } catch {
+              // Ignore browser notification errors in restricted contexts
+            }
+          }
+          return
+        }
+
+        if (type === 'notifications_updated') {
+          if (typeof ev.unread_count === 'number') {
+            setUnreadNotifications(ev.unread_count)
+          }
+          void loadNotifications()
+          return
+        }
+
+        if (type === 'notification_settings_updated' && ev.notifications) {
+          const updatedSettings = ev.notifications as NotificationSettings
+          setOverview((prev) => (prev ? { ...prev, notifications: updatedSettings } : prev))
+          return
+        }
+
         if (type === 'run_finished') {
           const summary = ev.summary as RunSummary | undefined
           setRuntime((prev) =>
@@ -352,7 +584,7 @@ export function App() {
                 }
               : prev,
           )
-          if (summary) {
+          if (summary && summary.final_status !== 'status:needs-human') {
             setBanner({
               kind: 'info',
               message: `Finished Issue #${summary.issue_number} -> ${summary.final_status}${
@@ -375,7 +607,7 @@ export function App() {
       setConnected,
     )
     return unsubscribe
-  }, [loadBoardAndRuns, reloadOverviewAndRepos])
+  }, [handleOpenIssueFromNotification, loadBoardAndRuns, loadNotifications, reloadOverviewAndRepos])
 
   const handleRunNext = async () => {
     setBusyAction(true)
@@ -553,6 +785,42 @@ export function App() {
     }
   }
 
+  const handleToggleBrowserNotifications = async (enable: boolean) => {
+    if (!enable) {
+      setBrowserNotifEnabled(false)
+      window.localStorage.setItem('sf-browser-notifications', 'false')
+      return
+    }
+    if (typeof window === 'undefined' || !('Notification' in window)) {
+      throw new Error('Browser notifications are not supported in this browser.')
+    }
+    let perm = Notification.permission
+    if (perm === 'default') {
+      perm = await Notification.requestPermission()
+    }
+    if (perm !== 'granted') {
+      setBrowserNotifEnabled(false)
+      window.localStorage.setItem('sf-browser-notifications', 'false')
+      throw new Error('Notification permission was not granted by the browser.')
+    }
+    setBrowserNotifEnabled(true)
+    window.localStorage.setItem('sf-browser-notifications', 'true')
+  }
+
+  const handleAckNotification = async (notificationId: number) => {
+    const res = await api.ackNotification(notificationId)
+    setUnreadNotifications(res.unread_count)
+    setNotifications((prev) =>
+      prev.map((n) => (n.id === notificationId ? res.notification : n)),
+    )
+  }
+
+  const handleAckAll = async () => {
+    const res = await api.ackAllNotifications('all')
+    setUnreadNotifications(res.unread_count)
+    setNotifications((prev) => prev.map((n) => ({ ...n, acknowledged: true })))
+  }
+
   return (
     <div className="app-shell">
       <TopBar
@@ -574,6 +842,15 @@ export function App() {
             .catch(() => {})
           setGithubModalOpen(true)
         }}
+        onOpenNotifications={() => {
+          void loadNotifications()
+          void api
+            .getNotificationSettings()
+            .then((ns) => setOverview((prev) => (prev ? { ...prev, notifications: ns } : prev)))
+            .catch(() => {})
+          setNotificationsModalOpen(true)
+        }}
+        unreadNotifications={unreadNotifications}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
         onRefresh={() => void loadBoardAndRuns(true)}
@@ -664,14 +941,29 @@ export function App() {
         {banner && (
           <div className={`alert-banner ${banner.kind}`} role="alert">
             <span>{banner.message}</span>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setBanner(null)}
-              aria-label="Dismiss notification"
-            >
-              <X size={14} />
-            </button>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
+              {banner.actionLabel && banner.onAction && (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    const fn = banner.onAction
+                    setBanner(null)
+                    fn?.()
+                  }}
+                >
+                  {banner.actionLabel}
+                </button>
+              )}
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setBanner(null)}
+                aria-label="Dismiss notification"
+              >
+                <X size={14} />
+              </button>
+            </div>
           </div>
         )}
 
@@ -767,6 +1059,27 @@ export function App() {
             setOverview((prev) => (prev ? { ...prev, github_auth: updated } : prev))
             void loadBoardAndRuns(true)
           }}
+        />
+      )}
+
+      {notificationsModalOpen && overview && (
+        <NotificationsModal
+          notifications={notifications}
+          unreadCount={unreadNotifications}
+          settings={overview.notifications ?? null}
+          activeRepo={overview.target_repo}
+          browserNotificationsEnabled={browserNotifEnabled}
+          onToggleBrowserNotifications={handleToggleBrowserNotifications}
+          onClose={() => setNotificationsModalOpen(false)}
+          onInspectIssue={(issueNum, repo, notifId) =>
+            void handleOpenIssueFromNotification(issueNum, repo, notifId)
+          }
+          onAckNotification={handleAckNotification}
+          onAckAll={handleAckAll}
+          onSettingsUpdated={(updated) =>
+            setOverview((prev) => (prev ? { ...prev, notifications: updated } : prev))
+          }
+          onRefreshNotifications={loadNotifications}
         />
       )}
     </div>

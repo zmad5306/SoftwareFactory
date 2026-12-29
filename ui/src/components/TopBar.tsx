@@ -1,5 +1,6 @@
 import {
   Activity,
+  Bell,
   Check,
   ChevronDown,
   Cpu,
@@ -27,6 +28,8 @@ interface TopBarProps {
   onProfileChange: (profile: string) => void
   onOpenRepoModal: () => void
   onOpenGitHubModal: () => void
+  onOpenNotifications: () => void
+  unreadNotifications: number
   onRunNext: () => void
   onToggleDaemon: () => void
   onRefresh: () => void
@@ -44,6 +47,8 @@ export function TopBar({
   onProfileChange,
   onOpenRepoModal,
   onOpenGitHubModal,
+  onOpenNotifications,
+  unreadNotifications,
   onRunNext,
   onToggleDaemon,
   onRefresh,
@@ -305,6 +310,30 @@ export function TopBar({
         >
           {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
           <span>{daemonRunning ? 'Stop Daemon' : 'Start Daemon'}</span>
+        </button>
+
+        <button
+          id="btn-notifications"
+          type="button"
+          className={`btn btn-icon notif-bell-btn ${unreadNotifications > 0 ? 'has-unread' : ''}`}
+          onClick={onOpenNotifications}
+          title={
+            unreadNotifications > 0
+              ? `${unreadNotifications} unread human-needed alert(s)`
+              : 'Human-needed alerts & mobile push settings'
+          }
+          aria-label={
+            unreadNotifications > 0
+              ? `Alerts (${unreadNotifications} unread)`
+              : 'Human-needed alerts'
+          }
+        >
+          <Bell size={15} />
+          {unreadNotifications > 0 && (
+            <span className="notif-badge" aria-hidden="true">
+              {unreadNotifications > 99 ? '99+' : unreadNotifications}
+            </span>
+          )}
         </button>
 
         <button

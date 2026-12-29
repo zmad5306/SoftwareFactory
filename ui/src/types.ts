@@ -253,6 +253,87 @@ export interface RuntimeState {
   last_error: string | null
   daemon: DaemonState
   recent_logs: LogEntry[]
+  unread_notifications?: number
+}
+
+export interface NotificationDeliveryResult {
+  channel: string
+  target?: string
+  ok: boolean
+  status_code?: number
+  error?: string | null
+}
+
+export interface NotificationItem {
+  id: number
+  kind: 'needs_human' | 'blocked' | 'run_error' | 'test' | string
+  severity: 'urgent' | 'warning' | 'info' | string
+  target_repo: string
+  issue_number: number | null
+  issue_title: string
+  run_id: string
+  title: string
+  message: string
+  issue_url: string
+  pr_url: string
+  acknowledged: boolean
+  acknowledged_at: string | null
+  delivery_results: NotificationDeliveryResult[]
+  created_at: string
+}
+
+export interface NotificationsPayload {
+  notifications: NotificationItem[]
+  unread_count: number
+  latest_id: number
+  scope: string
+  target_repo: string
+}
+
+export interface NotificationWebhookSetting {
+  name: string
+  enabled: boolean
+  format: 'generic' | 'slack' | 'discord'
+  has_url: boolean
+  url_preview?: string
+  url_env?: string | null
+  url_env_set?: boolean
+}
+
+export interface NotificationSettings {
+  enabled: boolean
+  dashboard_url: string
+  events: {
+    needs_human: boolean
+    blocked: boolean
+    run_error: boolean
+  }
+  ntfy: {
+    enabled: boolean
+    server_url: string
+    topic: string
+    priority: 'min' | 'low' | 'default' | 'high' | 'urgent'
+    tags: string[]
+    token_env: string
+    has_token: boolean
+    token_from_env?: boolean
+  }
+  pushover: {
+    enabled: boolean
+    priority: number
+    sound: string
+    user_key_env: string
+    api_token_env: string
+    has_user_key: boolean
+    has_api_token: boolean
+  }
+  webhooks: NotificationWebhookSetting[]
+}
+
+export interface TestNotificationResponse {
+  notification: NotificationItem
+  delivery_results: NotificationDeliveryResult[]
+  unread_count: number
 }
 
 export interface ExternalUATOverview {
@@ -333,6 +414,7 @@ export interface OverviewPayload {
   external_uat?: ExternalUATOverview
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
   github_auth?: GitHubAuthStatus
+  notifications?: NotificationSettings
   runtime: RuntimeState
 }
 
