@@ -1,0 +1,363 @@
+"""Tests for process-group timeout cleanup, context compaction, Plan scope tripwire, and fallback unblock."""
+
+from __future__ import annotations
+
+import os
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import ScriptedGateway, json_response
+
+from software_factory.config import (
+    FactoryConfig,
+    FallbackConfig,
+    GuardrailsConfig,
+    RescopeConfig,
+    RoleModelConfig,
+)
+from software_factory.github_client import InMemoryGitHubControlPlane
+from software_factory.llm import (
+    LLMResponse,
+    ToolCallRequest,
+    _compact_older_tool_messages,
+    run_bounded_tool_loop,
+)
+from software_factory.models import (
+    RoleName,
+    StatusLabel,
+    TokenUsage,
+)
+from software_factory.orchestrator import FactoryOrchestrator
+from software_factory.rescope import (
+    MockRescopeProvider,
+    RescopedChildIssue,
+    RescopePlan,
+    RescopeRequest,
+    RescopeRunResult,
+)
+from software_factory.safety import CostBudgetTracker
+from software_factory.tools import READ_ONLY_TOOLS, WorkspaceToolbox
+from software_factory.workspace.base import WorkspaceHandle
+from software_factory.workspace.git_worktree import GitWorktreeRunner
+
+
+@pytest.mark.skipif(os.name != "posix", reason="POSIX process-group killpg verification")
+def test_run_command_kills_entire_process_group_on_timeout(tmp_path: Path) -> None:
+    """A timed-out command must kill grandchild processes so no lock-holding orphans survive."""
+    pid_file = tmp_path / "child.pid"
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=86, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    # Spawn a grandchild python sleep process and record its PID inside the worktree.
+    cmd = (
+        f"{sys.executable} -c "
+        "'import os, time; open(\"child.pid\", \"w\").write(str(os.getpid())); time.sleep(60)'"
+    )
+    ev = runner.run_command(handle, cmd, name="hang_test", timeout_seconds=1)
+    assert ev.exit_code == 124
+    assert "timed out" in ev.stderr.lower()
+    assert pid_file.exists(), "Child process should have started before timeout"
+
+    child_pid = int(pid_file.read_text(encoding="utf-8").strip())
+    # Give the OS a brief moment to reap the killed process.
+    deadline = time.monotonic() + 2.0
+    alive = True
+    while time.monotonic() < deadline:
+        try:
+            os.kill(child_pid, 0)
+            time.sleep(0.05)
+        except ProcessLookupError:
+            alive = False
+            break
+    assert not alive, f"Grandchild PID {child_pid} leaked after command timeout"
+
+
+def test_rolling_tool_output_compaction_triggers_near_context_limit(tmp_path: Path) -> None:
+    (tmp_path / "big.txt").write_text("line\n" * 400, encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=86, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=READ_ONLY_TOOLS)
+    events: list[dict[str, Any]] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx < 10:
+            # Report high prompt_tokens on turn 9 to cross 65% of num_ctx=16384 (~10,649).
+            ptok = 12_000 if idx == 9 else 2_000
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"c{idx}",
+                        name="read_file",
+                        arguments={"path": "big.txt", "start_line": 1 + idx, "end_line": 200},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=ptok, completion_tokens=50),
+            )
+        return json_response({"ok": True})
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    _raw, transcript, _usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=RoleName.BUILD,
+        model_config=RoleModelConfig(
+            max_tool_steps=12,
+            extra_body={"num_ctx": 16384},
+        ),
+        system_prompt="Inspect.",
+        user_prompt="Read file.",
+        budget=budget,
+        toolbox=toolbox,
+        on_event=events.append,
+    )
+    assert any(e.get("type") == "context_compacted" for e in events)
+    tool_msgs = [m for m in transcript if m.get("role") == "tool"]
+    # Older tool outputs were compacted, while the newest 8 stayed full.
+    assert "[compacted " in str(tool_msgs[0]["content"])
+    assert "[compacted " not in str(tool_msgs[-1]["content"])
+
+    # Direct unit test: no-op when <= keep_recent_tool_messages.
+    count, saved = _compact_older_tool_messages(
+        [{"role": "tool", "name": "read_file", "content": "x" * 2000}],
+        keep_recent_tool_messages=8,
+    )
+    assert count == 0 and saved == 0
+
+
+def test_plan_max_files_tripwire_routes_directly_to_rescope(
+    factory_config: FactoryConfig,
+) -> None:
+    factory_config.rescope = RescopeConfig(
+        enabled=True,
+        provider="mock",
+        auto_apply=True,
+        run_inline=True,
+        plan_max_files=4,
+    )
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="[Story] Giant multi-subsystem sandbox & VMEM pipe story",
+        body="Implements executor, framing, auth, and OS memory pipes.\n",
+        labels=[StatusLabel.READY.value, "story", "priority:P1"],
+    )
+
+    built_called = False
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal built_called
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Spec passed",
+                    "acceptance_criteria": ["AC 1"],
+                    "out_of_scope": [],
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                    "scope_issues": [],
+                    "suggested_splits": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Touches 7 files across 3 subsystems.",
+                    "files_to_modify": [
+                        "src/a.py",
+                        "src/b.py",
+                        "src/c.py",
+                        "src/d.py",
+                        "src/e.py",
+                        "tests/test_a.py",
+                        "tests/test_b.py",
+                    ],
+                    "test_plan": ["unit tests"],
+                    "risk_surfaces": ["security"],
+                    "conflict_resolution_strategy": "",
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                }
+            )
+        if role == RoleName.BUILD:
+            built_called = True
+        raise AssertionError(f"Unexpected role {role} after Plan scope tripwire")
+
+    def _mock_rescoper(req: RescopeRequest) -> RescopeRunResult:
+        assert "exceeds rescope.plan_max_files=4" in req.prompt
+        assert "src/a.py" in req.prompt
+        plan = RescopePlan(
+            decision="split",
+            rationale="Split oversized 7-file plan into 2 atomic stories.",
+            children=[
+                RescopedChildIssue(
+                    key="part1",
+                    title="[Story] Part 1: Executor trait",
+                    summary="SandboxExecutor trait and policy types.",
+                    acceptance_criteria=["AC 1"],
+                ),
+                RescopedChildIssue(
+                    key="part2",
+                    title="[Story] Part 2: Memory pipes",
+                    summary="Authenticated anonymous OS memory pipes.",
+                    acceptance_criteria=["AC 2"],
+                    depends_on_keys=["part1"],
+                ),
+            ],
+            terminal_keys=["part2"],
+        )
+        return RescopeRunResult(
+            provider="mock",
+            model="mock-planner",
+            effort="high",
+            plan=plan,
+            usage=TokenUsage(prompt_tokens=200, completion_tokens=100),
+        )
+
+    orch = FactoryOrchestrator(
+        config=factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+        rescope_provider=MockRescopeProvider(handler=_mock_rescoper),
+    )
+    summary = orch.run_issue(issue.number)
+    assert not built_called, "Build must not execute when Plan exceeds plan_max_files"
+    assert summary.final_status == StatusLabel.DONE
+    assert gh.get_issue(issue.number).state == "closed"
+    # Two atomic child stories were created cleanly.
+    open_issues = [i for i in gh.list_issues(state="open") if i.number != issue.number]
+    assert len(open_issues) == 2
+
+
+def test_fallback_unblock_recovers_stalled_local_build_and_publishes_pr(
+    factory_config: FactoryConfig,
+) -> None:
+    unblock_called = False
+
+    def _mock_unblock_fix(worktree_path: Path, prompt: str) -> None:
+        nonlocal unblock_called
+        unblock_called = True
+        assert "Local Build" in prompt or "stalled" in prompt.lower()
+        # Fix the buggy calculator.py directly in the worktree.
+        (worktree_path / "calculator.py").write_text(
+            "def add(a: int, b: int) -> int:\n"
+            "    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n"
+            "    return a * b\n",
+            encoding="utf-8",
+        )
+        (worktree_path / "test_calculator.py").write_text(
+            "from calculator import add, multiply\n\n"
+            "def test_add() -> None:\n"
+            "    assert add(2, 3) == 5\n\n"
+            "def test_multiply() -> None:\n"
+            "    assert multiply(3, 4) == 12\n",
+            encoding="utf-8",
+        )
+
+    factory_config.fallback = FallbackConfig(
+        enabled=True,
+        provider="mock",
+        model="gemini-4-neon",
+        effort="high",
+        trigger_after_build_retries=2,
+        max_attempts_per_issue=1,
+        providers={"mock": {"callback": _mock_unblock_fix, "summary": "Fixed multiply logic"}},
+    )
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add multiply function",
+        body="Implement multiply(a, b) with unit tests.\n",
+        labels=[StatusLabel.READY.value, "story", "priority:P1"],
+    )
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add multiply",
+                    "acceptance_criteria": ["multiply(3, 4) == 12"],
+                    "out_of_scope": [],
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                    "scope_issues": [],
+                    "suggested_splits": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add multiply",
+                    "files_to_modify": ["calculator.py", "test_calculator.py"],
+                    "test_plan": ["test_multiply"],
+                    "risk_surfaces": [],
+                    "conflict_resolution_strategy": "",
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                }
+            )
+        if role == RoleName.BUILD:
+            # Local Build keeps writing a buggy implementation that fails pytest.
+            is_tool_turn = not any(m.get("role") == "tool" for m in messages)
+            if is_tool_turn:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"b_{idx}",
+                            name="write_file",
+                            arguments={
+                                "path": "test_calculator.py",
+                                "content": (
+                                    "from calculator import add\n"
+                                    "def test_broken() -> None:\n"
+                                    "    assert add(1, 1) == 999\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Still broken",
+                    "files_changed": ["test_calculator.py"],
+                    "conflicts_resolved": True,
+                    "local_checks_passed": False,
+                    "notes": "",
+                }
+            )
+        if role == RoleName.TEST:
+            return json_response(
+                {"decision": "pass", "summary": "All tests pass", "failures": [], "notes": ""}
+            )
+        if role == RoleName.CODE_REVIEW:
+            return json_response({"decision": "approve", "summary": "LGTM", "findings": []})
+        if role == RoleName.ACCEPT:
+            return json_response(
+                {
+                    "decision": "accept",
+                    "summary": "Accepted",
+                    "criteria_results": [
+                        {"criterion": "multiply(3, 4) == 12", "passed": True, "evidence": "pytest"}
+                    ],
+                    "feedback": "",
+                }
+            )
+        raise AssertionError(f"Unexpected role {role}")
+
+    orch = FactoryOrchestrator(
+        config=factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert unblock_called, "Fallback unblock should have fired after 2 failed local Build retries"
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert summary.pr_number is not None
