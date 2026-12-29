@@ -19,6 +19,7 @@ from software_factory.models import (
     RoleName,
     RunSummary,
     StatusLabel,
+    ThroughputStats,
     TokenUsage,
 )
 from software_factory.scheduler import select_next_work_item
@@ -534,6 +535,13 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
                 completion_tokens=4120,
                 estimated_cost_usd=0.0164,
             ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=58.4,
+                max_tokens_per_second=79.2,
+                generation_seconds=70.55,
+                timed_completion_tokens=4120,
+                samples=8,
+            ),
             reason="Ready for Merge",
             started_at=t1_start,
             finished_at=t1_end,
@@ -599,6 +607,13 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
                 cached_tokens=14100,
                 completion_tokens=6820,
                 estimated_cost_usd=0.0295,
+            ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=49.8,
+                max_tokens_per_second=71.5,
+                generation_seconds=136.95,
+                timed_completion_tokens=6820,
+                samples=11,
             ),
             reason="Exceeded maximum rework cycles (3) after rejection from `test`: missing test fixture `tests/fixtures/legacy_hmac_key.pem`.",
             started_at=(now - timedelta(hours=1, minutes=10)).isoformat(),
@@ -673,6 +688,13 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
                 cached_tokens=1200,
                 completion_tokens=550,
                 estimated_cost_usd=0.0025,
+            ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=62.5,
+                max_tokens_per_second=68.0,
+                generation_seconds=8.8,
+                timed_completion_tokens=550,
+                samples=2,
             ),
             reason="Target repository does not yet contain `src/billing/ledger.py` or a `LedgerAccount` model.",
             started_at=(now - timedelta(hours=2, minutes=15)).isoformat(),
@@ -783,8 +805,26 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         )
 
         total_usage = TokenUsage()
+        sim_gen_seconds = 0.0
+        sim_comp_tokens = 0
+        sim_max_tps = 0.0
+        sim_samples = 0
         step = 0
         rework_cycles = 0
+
+        def _current_sim_throughput() -> ThroughputStats:
+            avg_tps = (
+                round(sim_comp_tokens / sim_gen_seconds, 2)
+                if sim_gen_seconds > 0 and sim_comp_tokens > 0
+                else 0.0
+            )
+            return ThroughputStats(
+                avg_tokens_per_second=avg_tps,
+                max_tokens_per_second=round(sim_max_tps, 2),
+                generation_seconds=round(sim_gen_seconds, 3),
+                timed_completion_tokens=sim_comp_tokens,
+                samples=sim_samples,
+            )
 
         def _do_stage(
             role: RoleName,
@@ -799,7 +839,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             transcript: list[dict[str, Any]],
             stage_model: str | None = None,
         ) -> None:
-            nonlocal total_usage, step
+            nonlocal total_usage, step, sim_gen_seconds, sim_comp_tokens, sim_max_tps, sim_samples
             step += 1
             used_model = stage_model or model_name
             max_role_steps = config.profiles[profile_name].resolve_role(role).max_tool_steps
@@ -870,7 +910,40 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                         "is_final_turn": False,
                     }
                 )
-                _sleep(0.45)
+                # Realistic simulated local decode speed (varies smoothly by stage)
+                base_tps = 52.0 + ((step * 11 + issue.number * 3) % 24)
+                sim_step_gen = round(max(0.4, comp_t / base_tps), 3) if comp_t > 0 else 0.45
+                if comp_t > 0:
+                    for tick_idx, mult in enumerate((0.92, 1.14, 1.03), start=1):
+                        _sleep(0.15)
+                        tick_tps = round(base_tps * mult, 1)
+                        if tick_tps > sim_max_tps:
+                            sim_max_tps = tick_tps
+                        emit(
+                            {
+                                "type": "token_rate",
+                                "timestamp": datetime.now(UTC).isoformat(),
+                                "run_id": run_id,
+                                "issue_number": issue.number,
+                                "role": role.value,
+                                "step": 1,
+                                "max_steps": max_role_steps,
+                                "model": used_model,
+                                "tokens_per_second": tick_tps,
+                                "streamed_tokens": max(10, int(comp_t * tick_idx / 3)),
+                                "generation_seconds": round(sim_step_gen * tick_idx / 3, 2),
+                                "throughput": _current_sim_throughput().model_dump(),
+                            }
+                        )
+                    sim_comp_tokens += comp_t
+                    sim_gen_seconds += sim_step_gen
+                    sim_samples += 1
+                    step_tps = round(comp_t / sim_step_gen, 2)
+                    if step_tps > sim_max_tps:
+                        sim_max_tps = step_tps
+                else:
+                    _sleep(0.45)
+                    step_tps = 0.0
                 total_usage = total_usage.add(u)
                 emit(
                     {
@@ -882,7 +955,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                         "step": 1,
                         "max_steps": max_role_steps,
                         "model": used_model,
-                        "elapsed_seconds": 0.45,
+                        "elapsed_seconds": round(sim_step_gen, 2),
+                        "generation_seconds": sim_step_gen,
+                        "tokens_per_second": step_tps,
+                        "throughput": _current_sim_throughput().model_dump(),
                         "usage": u.model_dump(),
                         "total_usage": total_usage.model_dump(),
                         "tool_call_count": 1 if role in {RoleName.ARCHITECT, RoleName.DEVELOPER} else 0,
@@ -1234,6 +1310,7 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             pr_url=pr.html_url,
             rework_cycles=rework_cycles,
             usage=total_usage,
+            throughput=_current_sim_throughput(),
             reason="Ready for Merge",
             started_at=started_at,
             finished_at=datetime.now(UTC).isoformat(),

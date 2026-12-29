@@ -253,6 +253,17 @@ class TokenUsage(BaseModel):
         )
 
 
+class ThroughputStats(BaseModel):
+    """Output token generation throughput (tokens/sec) for a run or aggregated across an issue."""
+
+    avg_tokens_per_second: float = 0.0
+    max_tokens_per_second: float = 0.0
+    generation_seconds: float = 0.0
+    timed_completion_tokens: int = 0
+    samples: int = 0
+
+
+
 # ---------------------------------------------------------------------------
 # Structured Role Handoff Artifacts (passed cleanly across fresh contexts)
 # ---------------------------------------------------------------------------
@@ -388,6 +399,7 @@ class RunSummary(BaseModel):
     pr_url: str = ""
     rework_cycles: int = 0
     usage: TokenUsage = Field(default_factory=TokenUsage)
+    throughput: ThroughputStats = Field(default_factory=ThroughputStats)
     reason: str = ""
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())

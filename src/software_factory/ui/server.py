@@ -411,9 +411,11 @@ def create_app(
         provenance_summary = aggregate_provenance_summaries(
             [item["provenance"] for item in items]
         )
+        throughput_summary = runtime.audit.aggregate_throughput(runs)
         return {
             "runs": items,
             "provenance_summary": provenance_summary,
+            "throughput_summary": throughput_summary,
             "scope": scope,
             "target_repo": runtime.config.target_repo,
         }

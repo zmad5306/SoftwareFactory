@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import time
+from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -22,6 +23,7 @@ from software_factory.tools import WorkspaceToolbox
 logger = logging.getLogger(__name__)
 
 ProgressCallback = Callable[[dict[str, Any]], None]
+StreamTokenRateCallback = Callable[[float, int, float], None]
 
 
 def _emit_progress(
@@ -43,6 +45,21 @@ def _emit_progress(
         logger.debug("Ignoring progress callback error for %s", event_type, exc_info=True)
 
 
+def _get_field(obj: Any, key: str, default: Any = None) -> Any:
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _estimate_delta_tokens(text: str) -> int:
+    """Estimate token count for a single streamed text delta."""
+    if not text:
+        return 0
+    return max(1, (len(text) + 2) // 4)
+
+
 @dataclass
 class ToolCallRequest:
     """Normalized tool call emitted by an LLM response."""
@@ -61,6 +78,8 @@ class LLMResponse:
     usage: TokenUsage = field(default_factory=TokenUsage)
     reasoning_content: str = ""
     finish_reason: str = ""
+    generation_seconds: float = 0.0
+    peak_tokens_per_second: float = 0.0
 
 
 class LLMGateway(Protocol):
@@ -93,6 +112,35 @@ def _estimate_cost_usd(
     except Exception:  # noqa: BLE001
         pass
     return 0.0
+
+
+def _extract_token_usage(
+    usage_obj: Any,
+    *,
+    raw_response: Any = None,
+    api_base: str | None = None,
+) -> TokenUsage:
+    prompt_tokens = int(_get_field(usage_obj, "prompt_tokens", 0) or 0)
+    completion_tokens = int(_get_field(usage_obj, "completion_tokens", 0) or 0)
+    cached_tokens = 0
+    details = _get_field(usage_obj, "prompt_tokens_details", None)
+    if details is not None:
+        cached_tokens = int(_get_field(details, "cached_tokens", 0) or 0)
+    else:
+        cache_hit = _get_field(usage_obj, "prompt_cache_hit_tokens", None)
+        if cache_hit is not None:
+            cached_tokens = int(cache_hit or 0)
+
+    cost = _estimate_cost_usd(
+        raw_response=raw_response,
+        api_base=api_base,
+    )
+    return TokenUsage(
+        prompt_tokens=prompt_tokens,
+        cached_tokens=cached_tokens,
+        completion_tokens=completion_tokens,
+        estimated_cost_usd=cost,
+    )
 
 
 def _format_tool_args_preview(tool_name: str, arguments: dict[str, Any] | str) -> str:
@@ -130,17 +178,12 @@ def _format_tool_args_preview(tool_name: str, arguments: dict[str, Any] | str) -
 class LiteLLMGateway:
     """Production LLM gateway backed by LiteLLM targeting a local AI server (OpenAI-compatible)."""
 
-    def complete(
-        self,
-        role: RoleName,
+    @staticmethod
+    def _build_kwargs(
         model_config: RoleModelConfig,
         messages: list[dict[str, Any]],
         tools: list[dict[str, Any]] | None = None,
-    ) -> LLMResponse:
-        import litellm
-
-        litellm.suppress_debug_info = True
-
+    ) -> dict[str, Any]:
         kwargs: dict[str, Any] = {
             "model": model_config.model,
             "messages": messages,
@@ -165,8 +208,23 @@ class LiteLLMGateway:
         if tools:
             kwargs["tools"] = tools
             kwargs["tool_choice"] = "auto"
+        return kwargs
 
+    def complete(
+        self,
+        role: RoleName,
+        model_config: RoleModelConfig,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+    ) -> LLMResponse:
+        import litellm
+
+        litellm.suppress_debug_info = True
+        kwargs = self._build_kwargs(model_config, messages, tools)
+
+        t0 = time.monotonic()
         response = litellm.completion(**kwargs)
+        elapsed = max(0.0, time.monotonic() - t0)
         choice = response.choices[0]
         message = choice.message
 
@@ -185,32 +243,200 @@ class LiteLLMGateway:
             arguments = getattr(fn, "arguments", "{}") or "{}"
             parsed_calls.append(ToolCallRequest(id=tc_id, name=name, arguments=arguments))
 
-        usage_obj = getattr(response, "usage", None)
-        prompt_tokens = int(getattr(usage_obj, "prompt_tokens", 0) or 0)
-        completion_tokens = int(getattr(usage_obj, "completion_tokens", 0) or 0)
-        cached_tokens = 0
-        details = getattr(usage_obj, "prompt_tokens_details", None)
-        if details is not None:
-            cached_tokens = int(getattr(details, "cached_tokens", 0) or 0)
-        elif hasattr(usage_obj, "prompt_cache_hit_tokens"):
-            cached_tokens = int(getattr(usage_obj, "prompt_cache_hit_tokens", 0) or 0)
-
-        cost = _estimate_cost_usd(
+        usage = _extract_token_usage(
+            getattr(response, "usage", None),
             raw_response=response,
             api_base=model_config.api_base,
         )
         return LLMResponse(
             content=content,
             tool_calls=parsed_calls,
-            usage=TokenUsage(
-                prompt_tokens=prompt_tokens,
-                cached_tokens=cached_tokens,
-                completion_tokens=completion_tokens,
-                estimated_cost_usd=cost,
-            ),
+            usage=usage,
             reasoning_content=reasoning,
             finish_reason=finish_reason,
+            generation_seconds=round(elapsed, 3),
         )
+
+    def complete_stream(
+        self,
+        role: RoleName,
+        model_config: RoleModelConfig,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None = None,
+        on_token_rate: StreamTokenRateCallback | None = None,
+    ) -> LLMResponse:
+        """Stream a completion to emit live tok/s updates, falling back cleanly if unsupported."""
+        import litellm
+
+        litellm.suppress_debug_info = True
+        base_kwargs = self._build_kwargs(model_config, messages, tools)
+
+        t_start = time.monotonic()
+        stream: Any = None
+        try:
+            stream = litellm.completion(
+                **base_kwargs,
+                stream=True,
+                stream_options={"include_usage": True},
+            )
+        except Exception:  # noqa: BLE001
+            try:
+                stream = litellm.completion(**base_kwargs, stream=True)
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "Streaming completion unavailable for %s; falling back to non-streaming",
+                    model_config.model,
+                    exc_info=True,
+                )
+                return self.complete(
+                    role=role,
+                    model_config=model_config,
+                    messages=messages,
+                    tools=tools,
+                )
+
+        content_parts: list[str] = []
+        reasoning_parts: list[str] = []
+        tool_calls_acc: dict[int, dict[str, Any]] = {}
+        finish_reason = ""
+        final_usage_obj: Any = None
+        raw_last_chunk: Any = None
+
+        t_first_token: float | None = None
+        last_emit_at = 0.0
+        streamed_tokens = 0
+        peak_live_tps = 0.0
+        rate_window: deque[tuple[float, int]] = deque()
+        received_any_chunk = False
+
+        try:
+            for chunk in stream:
+                received_any_chunk = True
+                raw_last_chunk = chunk
+                now = time.monotonic()
+
+                chunk_usage = _get_field(chunk, "usage", None)
+                if chunk_usage is not None:
+                    final_usage_obj = chunk_usage
+
+                choices = _get_field(chunk, "choices", None) or []
+                delta_tokens = 0
+                if choices:
+                    choice0 = choices[0]
+                    chunk_finish = _get_field(choice0, "finish_reason", None)
+                    if chunk_finish:
+                        finish_reason = str(chunk_finish)
+                    delta = _get_field(choice0, "delta", None)
+                    if delta is not None:
+                        c_part = _get_field(delta, "content", None)
+                        if isinstance(c_part, str) and c_part:
+                            content_parts.append(c_part)
+                            delta_tokens += _estimate_delta_tokens(c_part)
+
+                        r_part = _get_field(delta, "reasoning_content", None)
+                        if isinstance(r_part, str) and r_part:
+                            reasoning_parts.append(r_part)
+                            delta_tokens += _estimate_delta_tokens(r_part)
+
+                        raw_tcs = _get_field(delta, "tool_calls", None) or []
+                        for tc_delta in raw_tcs:
+                            tc_idx = int(_get_field(tc_delta, "index", 0) or 0)
+                            entry = tool_calls_acc.setdefault(
+                                tc_idx,
+                                {"id": "", "name": "", "arguments_parts": []},
+                            )
+                            tc_id = _get_field(tc_delta, "id", None)
+                            if tc_id:
+                                entry["id"] = str(tc_id)
+                            fn = _get_field(tc_delta, "function", None)
+                            if fn is not None:
+                                fn_name = _get_field(fn, "name", None)
+                                if isinstance(fn_name, str) and fn_name:
+                                    entry["name"] += fn_name
+                                    delta_tokens += _estimate_delta_tokens(fn_name)
+                                fn_args = _get_field(fn, "arguments", None)
+                                if isinstance(fn_args, str) and fn_args:
+                                    entry["arguments_parts"].append(fn_args)
+                                    delta_tokens += _estimate_delta_tokens(fn_args)
+
+                if delta_tokens > 0:
+                    if t_first_token is None:
+                        t_first_token = now
+                        last_emit_at = now
+                    streamed_tokens += delta_tokens
+                    rate_window.append((now, delta_tokens))
+                    cutoff = now - 2.5
+                    while rate_window and rate_window[0][0] < cutoff:
+                        rate_window.popleft()
+
+                    gen_elapsed = now - t_first_token
+                    if (
+                        on_token_rate is not None
+                        and gen_elapsed >= 0.25
+                        and (now - last_emit_at) >= 0.35
+                    ):
+                        if len(rate_window) >= 2 and (now - rate_window[0][0]) >= 0.35:
+                            win_tokens = sum(t for _, t in rate_window)
+                            win_span = now - rate_window[0][0]
+                            live_tps = round(win_tokens / win_span, 2)
+                        else:
+                            live_tps = round(streamed_tokens / gen_elapsed, 2)
+                        if streamed_tokens >= 8 and gen_elapsed >= 0.4 and live_tps > peak_live_tps:
+                            peak_live_tps = live_tps
+                        last_emit_at = now
+                        try:
+                            on_token_rate(live_tps, streamed_tokens, round(gen_elapsed, 2))
+                        except Exception:  # noqa: BLE001
+                            logger.debug("Ignoring stream token_rate callback error", exc_info=True)
+        except Exception:  # noqa: BLE001
+            if not received_any_chunk:
+                logger.debug(
+                    "Streaming failed before first chunk for %s; falling back to non-streaming",
+                    model_config.model,
+                    exc_info=True,
+                )
+                return self.complete(
+                    role=role,
+                    model_config=model_config,
+                    messages=messages,
+                    tools=tools,
+                )
+            raise
+
+        t_end = time.monotonic()
+        if t_first_token is not None and (t_end - t_first_token) >= 0.05:
+            gen_seconds = round(t_end - t_first_token, 3)
+        else:
+            gen_seconds = round(max(0.0, t_end - t_start), 3)
+
+        parsed_calls: list[ToolCallRequest] = []
+        for idx in sorted(tool_calls_acc.keys()):
+            entry = tool_calls_acc[idx]
+            name = str(entry["name"] or "")
+            if not name:
+                continue
+            tc_id = str(entry["id"] or f"call_{idx}")
+            arguments = "".join(entry["arguments_parts"]) or "{}"
+            parsed_calls.append(ToolCallRequest(id=tc_id, name=name, arguments=arguments))
+
+        usage = _extract_token_usage(
+            final_usage_obj,
+            raw_response=raw_last_chunk,
+            api_base=model_config.api_base,
+        )
+        if usage.completion_tokens == 0 and streamed_tokens > 0:
+            usage = usage.model_copy(update={"completion_tokens": streamed_tokens})
+
+        return LLMResponse(
+            content="".join(content_parts),
+            tool_calls=parsed_calls,
+            usage=usage,
+            reasoning_content="".join(reasoning_parts),
+            finish_reason=finish_reason,
+            generation_seconds=gen_seconds,
+            peak_tokens_per_second=round(peak_live_tps, 2),
+        )
+
 
 
 def _normalize_tool_sig(tool_name: str, arguments: dict[str, Any] | str) -> tuple[str, str]:
@@ -270,6 +496,54 @@ def _resolve_context_compaction_threshold(model_config: RoleModelConfig) -> int:
         return int(raw_ctx * 0.65)
     # Default conservatively for 64k local Ollama models (65,536 * 0.65 ~= 42,500).
     return 42_000
+
+
+def _invoke_gateway(
+    *,
+    gateway: LLMGateway,
+    role: RoleName,
+    model_config: RoleModelConfig,
+    messages: list[dict[str, Any]],
+    tools: list[dict[str, Any]] | None,
+    budget: CostBudgetTracker,
+    on_event: ProgressCallback | None,
+    step: int,
+    max_steps: int,
+) -> LLMResponse:
+    """Call `complete_stream` when available and progress listeners are attached, else `complete`."""
+    stream_fn = getattr(gateway, "complete_stream", None)
+    if on_event is not None and callable(stream_fn):
+
+        def _on_rate(tps: float, streamed_tokens: int, gen_secs: float) -> None:
+            if streamed_tokens >= 8 and gen_secs >= 0.4:
+                budget.record_live_peak(tps)
+            _emit_progress(
+                on_event,
+                "token_rate",
+                role=role.value,
+                step=step,
+                max_steps=max_steps,
+                model=model_config.model,
+                tokens_per_second=tps,
+                streamed_tokens=streamed_tokens,
+                generation_seconds=gen_secs,
+                throughput=budget.throughput.model_dump(),
+            )
+
+        streamed: LLMResponse = stream_fn(
+            role=role,
+            model_config=model_config,
+            messages=messages,
+            tools=tools,
+            on_token_rate=_on_rate,
+        )
+        return streamed
+    return gateway.complete(
+        role=role,
+        model_config=model_config,
+        messages=messages,
+        tools=tools,
+    )
 
 
 def run_bounded_tool_loop(
@@ -357,15 +631,26 @@ def run_bounded_tool_loop(
             is_final_turn=is_final_turn,
         )
         t0 = time.monotonic()
-        response = gateway.complete(
+        response = _invoke_gateway(
+            gateway=gateway,
             role=role,
             model_config=model_config,
             messages=messages,
             tools=active_tools,
+            budget=budget,
+            on_event=on_event,
+            step=step + 1,
+            max_steps=max_steps,
         )
         elapsed = time.monotonic() - t0
         role_usage = role_usage.add(response.usage)
         budget.record(response.usage)
+        effective_gen = response.generation_seconds if response.generation_seconds > 0 else elapsed
+        step_tps = budget.record_throughput(
+            response.usage.completion_tokens,
+            effective_gen,
+            peak_tokens_per_second=response.peak_tokens_per_second,
+        )
         last_content = response.content
         if response.usage.prompt_tokens > 0:
             last_prompt_tokens = response.usage.prompt_tokens
@@ -377,6 +662,9 @@ def run_bounded_tool_loop(
             max_steps=max_steps,
             model=model_config.model,
             elapsed_seconds=round(elapsed, 2),
+            generation_seconds=round(effective_gen, 3),
+            tokens_per_second=step_tps,
+            throughput=budget.throughput.model_dump(),
             usage=response.usage.model_dump(),
             total_usage=budget.usage.model_dump(),
             tool_call_count=len(response.tool_calls),
@@ -385,13 +673,15 @@ def run_bounded_tool_loop(
 
         if response.tool_calls and toolbox is not None and not is_final_turn:
             consecutive_empty_turns = 0
+            tps_note = f", {step_tps:.1f} tok/s" if step_tps > 0 else ""
             logger.info(
-                "[%s] step %d/%d (%.1fs, +%d tok): %d tool call(s)",
+                "[%s] step %d/%d (%.1fs, +%d tok%s): %d tool call(s)",
                 role.value,
                 step + 1,
                 max_steps,
                 elapsed,
                 response.usage.total_tokens,
+                tps_note,
                 len(response.tool_calls),
             )
             step_sig = tuple(
@@ -565,13 +855,15 @@ def run_bounded_tool_loop(
                 messages.append({"role": "user", "content": gate_feedback})
                 continue
 
+        tps_note = f", {step_tps:.1f} tok/s" if step_tps > 0 else ""
         logger.info(
-            "[%s] final turn step %d/%d (%.1fs, +%d tok)",
+            "[%s] final turn step %d/%d (%.1fs, +%d tok%s)",
             role.value,
             step + 1,
             max_steps,
             elapsed,
             response.usage.total_tokens,
+            tps_note,
         )
         messages.append({"role": "assistant", "content": response.content or ""})
         break
@@ -654,15 +946,26 @@ def run_structured_role_loop[TModel: BaseModel](
                 else model_config
             )
             t0 = time.monotonic()
-            response = gateway.complete(
+            response = _invoke_gateway(
+                gateway=gateway,
                 role=role,
                 model_config=repair_config,
                 messages=messages,
                 tools=None,
+                budget=budget,
+                on_event=on_event,
+                step=model_config.max_tool_steps,
+                max_steps=model_config.max_tool_steps,
             )
             elapsed = time.monotonic() - t0
             role_usage = role_usage.add(response.usage)
             budget.record(response.usage)
+            effective_gen = response.generation_seconds if response.generation_seconds > 0 else elapsed
+            repair_tps = budget.record_throughput(
+                response.usage.completion_tokens,
+                effective_gen,
+                peak_tokens_per_second=response.peak_tokens_per_second,
+            )
             _emit_progress(
                 on_event,
                 "step_completed",
@@ -671,6 +974,9 @@ def run_structured_role_loop[TModel: BaseModel](
                 max_steps=model_config.max_tool_steps,
                 model=model_config.model,
                 elapsed_seconds=round(elapsed, 2),
+                generation_seconds=round(effective_gen, 3),
+                tokens_per_second=repair_tps,
+                throughput=budget.throughput.model_dump(),
                 usage=response.usage.model_dump(),
                 total_usage=budget.usage.model_dump(),
                 tool_call_count=0,

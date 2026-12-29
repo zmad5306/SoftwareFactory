@@ -16,7 +16,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 
 from software_factory.config import GuardrailsConfig, TargetRepoCommands
-from software_factory.models import CommandEvidence, TokenUsage
+from software_factory.models import CommandEvidence, ThroughputStats, TokenUsage
 
 
 class SafetyViolationError(RuntimeError):
@@ -1553,7 +1553,7 @@ def compute_diff_fingerprint(diff_text: str) -> str:
 
 
 class CostBudgetTracker:
-    """Tracks cumulative token, USD spend, and wall-clock elapsed time for an issue run."""
+    """Tracks cumulative token, USD spend, throughput, and wall-clock elapsed time for an issue run."""
 
     def __init__(
         self,
@@ -1564,10 +1564,53 @@ class CostBudgetTracker:
         self.usage = TokenUsage()
         self._clock = clock
         self._started_at = self._clock()
+        self._generation_seconds = 0.0
+        self._timed_completion_tokens = 0
+        self._max_tokens_per_second = 0.0
+        self._tps_samples = 0
 
     @property
     def elapsed_seconds(self) -> float:
         return max(0.0, self._clock() - self._started_at)
+
+    @property
+    def throughput(self) -> ThroughputStats:
+        avg_tps = (
+            round(self._timed_completion_tokens / self._generation_seconds, 2)
+            if self._generation_seconds > 0 and self._timed_completion_tokens > 0
+            else 0.0
+        )
+        return ThroughputStats(
+            avg_tokens_per_second=avg_tps,
+            max_tokens_per_second=round(self._max_tokens_per_second, 2),
+            generation_seconds=round(self._generation_seconds, 3),
+            timed_completion_tokens=self._timed_completion_tokens,
+            samples=self._tps_samples,
+        )
+
+    def record_live_peak(self, tokens_per_second: float) -> None:
+        if tokens_per_second > self._max_tokens_per_second:
+            self._max_tokens_per_second = round(float(tokens_per_second), 2)
+
+    def record_throughput(
+        self,
+        completion_tokens: int,
+        generation_seconds: float,
+        *,
+        peak_tokens_per_second: float = 0.0,
+    ) -> float:
+        """Record a completed LLM generation step and return its tokens/sec."""
+        if peak_tokens_per_second > self._max_tokens_per_second:
+            self._max_tokens_per_second = round(float(peak_tokens_per_second), 2)
+        if completion_tokens <= 0 or generation_seconds <= 0:
+            return 0.0
+        step_tps = round(completion_tokens / generation_seconds, 2)
+        self._timed_completion_tokens += int(completion_tokens)
+        self._generation_seconds += float(generation_seconds)
+        self._tps_samples += 1
+        if step_tps > self._max_tokens_per_second:
+            self._max_tokens_per_second = step_tps
+        return step_tps
 
     def record(self, delta: TokenUsage) -> None:
         self.usage = self.usage.add(delta)
