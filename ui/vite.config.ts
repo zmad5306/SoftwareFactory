@@ -14,7 +14,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: path.resolve(import.meta.dirname, '../src/software_factory/ui/static'),
+    outDir: path.resolve(import.meta.dirname, '../src/vibefab/ui/static'),
     emptyOutDir: true,
     sourcemap: false,
   },

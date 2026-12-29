@@ -11,9 +11,9 @@ from typing import Any
 
 import pytest
 
-from software_factory.config import FactoryConfig, GuardrailsConfig
-from software_factory.llm import LLMResponse
-from software_factory.models import RoleName, TokenUsage
+from vibefab.config import FactoryConfig, GuardrailsConfig
+from vibefab.llm import LLMResponse
+from vibefab.models import RoleName, TokenUsage
 
 
 def _git(args: list[str], cwd: Path) -> subprocess.CompletedProcess[str]:

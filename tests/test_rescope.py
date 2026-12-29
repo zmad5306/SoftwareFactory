@@ -10,13 +10,13 @@ from typing import Any
 import pytest
 from conftest import ScriptedGateway, json_response
 
-from software_factory.config import FactoryConfig
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.issue_parser import parse_issue_metadata
-from software_factory.llm import LLMResponse
-from software_factory.models import RoleName, StatusLabel, TokenUsage
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.rescope import (
+from vibefab.config import FactoryConfig
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.llm import LLMResponse
+from vibefab.models import RoleName, StatusLabel, TokenUsage
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.rescope import (
     AntigravityRescopeProvider,
     CustomCommandRescopeProvider,
     MockRescopeProvider,
@@ -31,8 +31,8 @@ from software_factory.rescope import (
     extract_rescope_plan_from_text,
     rewrite_issue_depends_on,
 )
-from software_factory.rescope.executor import _toposort_children
-from software_factory.scheduler import build_queue_snapshot
+from vibefab.rescope.executor import _toposort_children
+from vibefab.scheduler import build_queue_snapshot
 
 
 def test_extract_rescope_plan_from_fenced_and_envelope_json() -> None:
@@ -98,10 +98,10 @@ def test_antigravity_and_custom_command_rescope_providers(tmp_path: Path) -> Non
     assert agy.normalize_model("neon") == "gemini-4-neon"
     assert agy.normalize_effort("extra-high") == "xhigh"
 
-    # Discover bundled factory-issue-planner skill template even from an empty repo.
+    # Discover bundled vibefab-issue-planner skill template even from an empty repo.
     skill = discover_issue_planner_skill(tmp_path)
     assert skill is not None
-    assert skill.name == "factory-issue-planner"
+    assert skill.name == "vibefab-issue-planner"
 
     # Execute CustomCommandRescopeProvider against a real Python subprocess.
     script = tmp_path / "fake_rescoper.py"
@@ -172,7 +172,7 @@ def test_po_scope_check_labels_needs_rescope_when_auto_rescoper_disabled(
     issue = github.get_issue(1)
     assert issue.state == "open"
     assert issue.has_label(StatusLabel.NEEDS_RESCOPE.value)
-    assert any("factory rescope --issue 1" in c.body for c in issue.comments)
+    assert any("vibefab rescope --issue 1" in c.body for c in issue.comments)
 
 
 def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(

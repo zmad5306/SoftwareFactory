@@ -11,37 +11,37 @@ from typing import Any
 import pytest
 from conftest import ScriptedGateway, json_response
 
-from software_factory.config import (
+from vibefab.config import (
     FactoryConfig,
     FallbackConfig,
     GuardrailsConfig,
     RescopeConfig,
     RoleModelConfig,
 )
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.llm import (
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.llm import (
     LLMResponse,
     ToolCallRequest,
     _compact_older_tool_messages,
     run_bounded_tool_loop,
 )
-from software_factory.models import (
+from vibefab.models import (
     RoleName,
     StatusLabel,
     TokenUsage,
 )
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.rescope import (
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.rescope import (
     MockRescopeProvider,
     RescopedChildIssue,
     RescopePlan,
     RescopeRequest,
     RescopeRunResult,
 )
-from software_factory.safety import CostBudgetTracker
-from software_factory.tools import READ_ONLY_TOOLS, WorkspaceToolbox
-from software_factory.workspace.base import WorkspaceHandle
-from software_factory.workspace.git_worktree import GitWorktreeRunner
+from vibefab.safety import CostBudgetTracker
+from vibefab.tools import READ_ONLY_TOOLS, WorkspaceToolbox
+from vibefab.workspace.base import WorkspaceHandle
+from vibefab.workspace.git_worktree import GitWorktreeRunner
 
 
 @pytest.mark.skipif(os.name != "posix", reason="POSIX process-group killpg verification")

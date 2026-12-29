@@ -1,0 +1,360 @@
+# VibeFab configuration example.
+# Copy to `vibefab.yml`, point `api_base` at your local AI server, and connect a GitHub App
+# via `vibefab github-app setup` (or set `github:` below; GITHUB_TOKEN / `gh` remains a fallback).
+
+target_repo: "owner/target-repo"
+default_branch: "main"
+
+# Local state directory for git worktrees, LangGraph SQLite checkpoints, audit logs,
+# and GitHub App credentials created via `vibefab github-app setup` or the Web UI.
+state_dir: ".vibefab-state"
+
+# Optional root directory scanned by `vibefab ui` to discover local git repositories
+# (can also be configured and persisted directly from the Web UI).
+# repos_dir: "~/repos"
+
+# GitHub integration: each personal account or GitHub organization creates its own private
+# GitHub App (`vibefab github-app setup [--org ORG]`) for scoped access management.
+# Auto-falls back to GITHUB_TOKEN / `gh` if no App is configured.
+github:
+  # "auto" (default: prefer GitHub App if configured, else token), "app" (strict), or "token".
+  auth_mode: "auto"
+  # Optional explicit GitHub App settings (or run `vibefab github-app setup` / use env vars):
+  # app_id: 123456
+  # private_key_path: "./vibefab.private-key.pem"
+  # installation_id: 98765432      # optional: auto-discovered per repo when omitted
+  # app_slug: "my-vibefab"
+  # webhook_secret_env: "GITHUB_WEBHOOK_SECRET"
+  # webhook_auto_run: false        # set true to trigger idle runs on POST /api/webhooks/github
+
+# Polling interval for `vibefab daemon` (seconds).
+poll_interval_seconds: 45
+
+# Active model profile: "local" (single resident model) or "local-split" (per-role overrides).
+active_profile: "local"
+
+profiles:
+  # Default: single resident model served by a local AI server (OpenAI-compatible /v1 endpoint).
+  local:
+    default:
+      model: "openai/local-model"
+      api_base: "http://localhost:11434/v1"
+      api_key_env: "LOCAL_AI_API_KEY"
+      temperature: 0.1
+      max_tokens: 4096
+      max_tool_steps: 12
+    roles:
+      spec:
+        max_tool_steps: 10
+      plan:
+        max_tokens: 6144
+        max_tool_steps: 12
+      build:
+        temperature: 0.0
+        max_tokens: 8192
+        max_tool_steps: 25
+        # Optional: override reasoning_effort on Build retries / rework cycles
+        # (omit to keep `reasoning_effort` unchanged and avoid thinking-token spikes).
+        # retry_reasoning_effort: "medium"
+      test:
+        temperature: 0.0
+        max_tokens: 6144
+        max_tool_steps: 15
+      code_review:
+        max_tool_steps: 10
+      security_review:
+        max_tool_steps: 10
+      ux_ui_review:
+        max_tool_steps: 10
+      accept:
+        max_tool_steps: 10
+
+  # Optional: split reasoning and coding models across phases on your local AI server.
+  local-split:
+    default:
+      model: "openai/local-coder"
+      api_base: "http://localhost:11434/v1"
+      api_key_env: "LOCAL_AI_API_KEY"
+      temperature: 0.1
+      max_tokens: 4096
+    roles:
+      spec:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      plan:
+        model: "openai/local-reasoner"
+        max_tokens: 6144
+        max_tool_steps: 12
+      build:
+        model: "openai/local-coder"
+        temperature: 0.0
+        max_tokens: 8192
+        max_tool_steps: 25
+      test:
+        model: "openai/local-coder"
+        temperature: 0.0
+        max_tokens: 6144
+        max_tool_steps: 15
+      code_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      security_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      ux_ui_review:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+      accept:
+        model: "openai/local-reasoner"
+        max_tool_steps: 10
+
+guardrails:
+  max_stagnant_cycles: 3
+  max_consecutive_same_local_failures: 2
+  max_rework_cycles: 0 # 0 = unbounded (bounded by stagnation, wall-time & budget)
+  max_wall_time_seconds: 2700 # 45 minutes per issue (0 = unlimited)
+  max_tokens_per_issue: 1000000 # Uncached tokens across all phases + rework (0 = unlimited)
+  max_cost_usd_per_issue: 2.50
+  command_timeout_seconds: 120
+  preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
+
+# Isolated Testing Sandbox (ephemeral Docker/Podman containers + headless Xvfb / Playwright UI verification).
+# Defaults to `worktree` (host execution) when omitted so existing setups keep working with zero changes.
+# Server-level settings act as security ceilings for per-repo `.vibefab.yml` `sandbox:` overrides.
+sandbox:
+  backend: "worktree"                 # worktree (default) | docker | podman
+  allowed_backends:                   # Security ceiling: backends target repos may request
+    - "worktree"
+    - "docker"
+    - "podman"
+  allow_custom_dockerfile: false      # Security ceiling: set true for trusted repos using repo-local Dockerfiles
+  max_cpus: 4                         # Hard CPU ceiling applied to repo overrides
+  max_memory: "8g"                    # Hard memory ceiling applied to repo overrides
+  max_pids_limit: 1024                # Hard PID ceiling applied to repo overrides
+  # Default container settings (can be overridden in target repo `.vibefab.yml` within ceilings above):
+  # image: "playwright"               # Preset aliases: playwright | rust-desktop | node | python | or any image tag
+  # dockerfile: ".factory/Dockerfile.sandbox"  # Repo-relative Dockerfile (requires allow_custom_dockerfile: true)
+  network: "bridge"                   # bridge (default) | none (offline test isolation)
+  xvfb: false                         # true wraps GUI/desktop tests with `xvfb-run -a` inside container
+  cpus: 2
+  memory: "4g"
+  pids_limit: 512
+  mount_caches: []                    # Opt-in named container volumes: ["cargo", "npm", "pip"]
+  env_passthrough: []                 # Non-secret env var allowlist only (tokens/keys/SSH are always stripped)
+  # Example 1 — Headless Web UI Verification (Playwright inside Docker):
+  # ui_verification:
+  #   enabled: true
+  #   mode: "web"
+  #   trigger: "ui_changes"           # ui_changes | always
+  #   start_command: "npm run preview -- --host 127.0.0.1 --port 4173"
+  #   url: "http://127.0.0.1:4173"
+  #   ready_timeout_seconds: 45
+  #   routes: ["/", "/settings"]
+  #   viewports:
+  #     - { name: "desktop", width: 1280, height: 800 }
+  #     - { name: "mobile", width: 390, height: 844 }
+  #   test_command: "npx playwright test"
+  #   fail_on_console_error: true
+  #   fail_on_page_error: true
+  #   capture_screenshots: true
+  #
+  # Example 2 — Rust + Desktop App Verification (Docker + Xvfb on a headless server):
+  #   backend: "docker"
+  #   dockerfile: ".factory/Dockerfile.sandbox"
+  #   xvfb: true
+  #   mount_caches: ["cargo"]
+  #   ui_verification:
+  #     enabled: true
+  #     mode: "desktop"
+  #     test_command: "bash scripts/verify-ui-sandbox.sh"
+  #     capture_screenshots: true
+
+# Automated Merge gate (final acceptance review & merge via an installed CLI agent).
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
+# Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.
+# Target repos define their Merge skill via convention (`.agents/skills/vibefab-merge/SKILL.md`
+# or legacy `.agents/skills/vibefab-uat/SKILL.md`) or via `.vibefab.yml` (`merge.skill`).
+# Issues can override provider/model/effort/skill in `<!-- vibefab-meta ... -->` or via
+# `merge-model:*` / `merge-effort:*` labels (legacy `external_uat:` / `uat-*` keys remain supported).
+merge:
+  enabled: false
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"       # Defaults per provider if omitted: gemini-4-neon | opus | default
+  effort: "high"
+  # skill: "vibefab-merge"     # Optional override (defaults to repo convention or .vibefab.yml)
+  run_inline: true             # Run automatically right after Publish opens/updates a PR
+  run_in_daemon: true          # Also pick up waiting `status:ready-for-merge` issues in daemon mode
+  auto_merge: true             # Automatically merge PR on `approve` (false = comment-only dry-run)
+  merge_method: "squash"       # squash | merge | rebase
+  delete_branch_on_merge: true
+  require_skill: false         # Set true to require a repo Merge skill before running Merge gate
+  timeout_seconds: 900
+  max_merge_rounds: 3          # Escalate to status:needs-human after N automated Merge rejections
+  on_provider_error: "leave_ready_for_merge"  # leave_ready_for_merge | needs_human
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"             # Headless permission mode ("auto" or "default")
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: ""      # Optional: auto | acceptEdits | dontAsk | plan | bypassPermissions
+      allowed_tools: []        # Optional tool allowlist (e.g. ["Read", "Grep", "Glob", "Bash"])
+      dangerously_skip_permissions: false
+      max_turns: 0
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "workspace-write"  # read-only | workspace-write | danger-full-access
+      approval_policy: ""
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+    # Example custom CLI provider (switch provider: "command" above to use any other CLI):
+    # command:
+    #   command: ["my-cli", "-p", "{prompt}", "--model", "{model}", "--output-format", "json"]
+
+# Automated rescoping/decomposition when Product Owner Scope Check rejects an oversized issue.
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
+# Auto-discovers `.agents/skills/vibefab-issue-planner/SKILL.md` by convention.
+rescope:
+  enabled: false               # Set true to auto-decompose oversized issues rejected by Scope Check
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  # skill: "vibefab-issue-planner"  # Optional override
+  auto_apply: true             # true = create child issues, re-wire depends_on & close parent; false = comment dry-run
+  run_inline: true             # Trigger immediately when Product Owner returns needs_rescope
+  run_in_daemon: true          # Also pick up waiting `status:needs-rescope` issues in daemon mode
+  timeout_seconds: 600
+  max_child_issues: 8          # Hard cap on child issues created from a single split
+  plan_max_files: 8            # Auto-route to rescope if initial Plan exceeds N files (0 = off)
+  on_provider_error: "leave_needs_rescope"  # leave_needs_rescope | needs_human
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+
+# Optional stronger-model/CLI fallback unblock pass before escalating a stalled Build to a human.
+# When local Build stalls or exceeds `trigger_after_build_retries`, hands the preserved worktree
+# WIP to a frontier CLI (`antigravity`, `claude`, `codex`, or custom `command`) for one targeted
+# unblock pass, then verifies deterministically before continuing into Test -> Review -> Accept -> Publish -> Merge.
+fallback:
+  enabled: false               # Set true to auto-unblock stalled builds before status:needs-human
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  trigger_after_build_retries: 3
+  max_attempts_per_issue: 1
+  timeout_seconds: 900
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: "acceptEdits"
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "workspace-write"
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+
+# Frontier-model Grooming Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
+# Built-in providers: `antigravity` (`agy`), `claude` (`claude`), and `codex` (`codex`) all support
+# session resume, structured JSON schemas, and live stream telemetry; extensible via `command` or `mock`.
+# Automatically composes target repo `AGENTS.md` / `CLAUDE.md`, `.vibefab.yml` (`grooming:`), and
+# optional `.agents/skills/vibefab-grooming/SKILL.md` overlays.
+grooming:
+  enabled: true
+  provider: "antigravity"           # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  # auditor_model: "gemini-4-neon"  # Optional separate model for cold-context 10-point DoR audit
+  # auditor_effort: "high"
+  # skill: "vibefab-grooming"       # Optional repo overlay override
+  timeout_seconds: 600
+  default_queue_label: "status:ready"       # status:ready | status:backlog
+  adr_default_mode: "adr_pr_first"          # adr_pr_first | inline_with_stories
+  link_github_sub_issues: true
+  max_stories_per_epic: 12
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      stream_json: true
+      resume_sessions: true
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      stream_json: true
+      resume_sessions: true
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      stream_json: true
+      resume_sessions: true
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+
+# Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
+# and optional external mobile/chat push channels). Can also be configured in the Web UI.
+notifications:
+  enabled: true
+  # Optional dashboard URL for clickable deep-links in mobile push messages (e.g. Tailscale/LAN):
+  # dashboard_url: "http://192.168.1.50:8420"
+  events:
+    needs_human: true            # Notify whenever an issue escalates to `status:needs-human`
+    run_error: true              # Notify on unexpected pipeline/daemon worker errors
+    blocked: false               # Optional: also notify when an issue is marked `status:blocked`
+  # Zero-setup instant mobile push (iOS & Android) via ntfy (https://ntfy.sh or self-hosted):
+  ntfy:
+    enabled: false
+    server_url: "https://ntfy.sh"
+    topic: ""                    # e.g. "my-secret-vibefab-alerts"
+    token_env: "NTFY_TOKEN"      # optional auth token for private/self-hosted topics
+    priority: "high"             # min | low | default | high | urgent
+  # Optional Pushover mobile push (iOS & Android):
+  pushover:
+    enabled: false
+    user_key_env: "PUSHOVER_USER_KEY"
+    api_token_env: "PUSHOVER_API_TOKEN"
+    priority: 1                  # -2..2 (1 = high priority)
+  # Optional outgoing webhooks (Slack, Discord, or generic JSON):
+  webhooks: []
+  #  - name: "discord"
+  #    enabled: true
+  #    format: "discord"         # generic | slack | discord
+  #    url_env: "DISCORD_WEBHOOK_URL"
+
+# Optional override for target repo build/lint/test commands if the target repo
+# does not contain a `.vibefab.yml` file.
+# target_repo_config_override: "./target-repo.vibefab.yml"

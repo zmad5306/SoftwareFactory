@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Disposable end-to-end sandbox harness demonstrating the full SoftwareFactory v1 loop.
+"""Disposable end-to-end sandbox harness demonstrating the full VibeFab v1 loop.
 
 Runs without external API keys or GitHub network calls by using:
 - A real disposable bare git origin repo + real `GitWorktreeRunner` + real `pytest` execution
@@ -26,11 +26,11 @@ from typing import Any
 from rich.console import Console
 from rich.table import Table
 
-from software_factory.config import FactoryConfig, GuardrailsConfig
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.llm import LLMResponse, ToolCallRequest
-from software_factory.models import RoleName, StatusLabel, TokenUsage
-from software_factory.orchestrator import FactoryOrchestrator
+from vibefab.config import FactoryConfig, GuardrailsConfig
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.llm import LLMResponse, ToolCallRequest
+from vibefab.models import RoleName, StatusLabel, TokenUsage
+from vibefab.orchestrator import FactoryOrchestrator
 
 console = Console()
 
@@ -228,7 +228,7 @@ class SandboxAgentBackend:
 
 
 def run_sandbox() -> None:
-    with tempfile.TemporaryDirectory(prefix="software-factory-sandbox-") as tmp:
+    with tempfile.TemporaryDirectory(prefix="vibefab-sandbox-") as tmp:
         root = Path(tmp)
         origin = root / "origin.git"
         seed = root / "seed"
@@ -238,7 +238,7 @@ def run_sandbox() -> None:
         _git(["init", "--bare", "-b", "main"], cwd=origin)
         _git(["init", "-b", "main"], cwd=seed)
         _git(["remote", "add", "origin", str(origin)], cwd=seed)
-        (seed / ".factory.yml").write_text(
+        (seed / ".vibefab.yml").write_text(
             'stack: python\ncommands:\n  test: "pytest -q"\n',
             encoding="utf-8",
         )
@@ -256,7 +256,7 @@ def run_sandbox() -> None:
         cfg = FactoryConfig(
             target_repo="sandbox/calculator",
             default_branch="main",
-            state_dir=root / ".factory-state",
+            state_dir=root / ".vibefab-state",
             repo_clone_url=str(origin),
             guardrails=GuardrailsConfig(max_rework_cycles=3),
         )
@@ -280,7 +280,7 @@ def run_sandbox() -> None:
             number=3,
             title="Add power function using multiply",
             labels=[StatusLabel.READY.value, "priority:P0"],
-            body="<!-- factory-meta\ndepends_on: [#1]\n-->\nDepends on multiply.",
+            body="<!-- vibefab-meta\ndepends_on: [#1]\n-->\nDepends on multiply.",
         )
 
         # Run 1: P0 issue #2 picked first -> Architect detects missing prerequisite -> status:blocked.
@@ -325,7 +325,7 @@ def run_sandbox() -> None:
             and r3.final_status == StatusLabel.READY_FOR_UAT
         )
 
-        table = Table(title="SoftwareFactory Sandbox E2E Results")
+        table = Table(title="VibeFab Sandbox E2E Results")
         table.add_column("Run")
         table.add_column("Issue")
         table.add_column("Mode")

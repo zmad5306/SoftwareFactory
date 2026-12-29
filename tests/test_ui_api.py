@@ -8,13 +8,13 @@ from typing import Any
 from conftest import ScriptedGateway, json_response
 from fastapi.testclient import TestClient
 
-from software_factory.config import FactoryConfig
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.llm import LLMResponse, ToolCallRequest
-from software_factory.models import RoleName
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.ui.demo import create_demo_runtime
-from software_factory.ui.server import create_app
+from vibefab.config import FactoryConfig
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.llm import LLMResponse, ToolCallRequest
+from vibefab.models import RoleName
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.server import create_app
 
 
 def _wait_for_idle(client: TestClient, timeout_seconds: float = 5.0) -> dict[str, Any]:
@@ -35,7 +35,7 @@ def test_demo_overview_board_and_dag_structure() -> None:
         # Bundled SPA should be served cleanly at root
         root_resp = client.get("/")
         assert root_resp.status_code == 200
-        assert "SoftwareFactory" in root_resp.text
+        assert "VibeFab" in root_resp.text
 
         ov_resp = client.get("/api/overview")
         assert ov_resp.status_code == 200
@@ -382,7 +382,7 @@ def test_runtime_tracks_live_step_progress() -> None:
 
 
 def test_parse_github_remote_url() -> None:
-    from software_factory.ui.repos import parse_github_remote_url
+    from vibefab.ui.repos import parse_github_remote_url
 
     assert parse_github_remote_url("https://github.com/zmad5306/SoftwareFactory.git") == (
         "zmad5306/SoftwareFactory"
@@ -399,7 +399,7 @@ def test_parse_github_remote_url() -> None:
 def test_scan_local_repos_discovers_depth_1_and_2(tmp_path: Any) -> None:
     import subprocess
 
-    from software_factory.ui.repos import scan_local_repos
+    from vibefab.ui.repos import scan_local_repos
 
     root = tmp_path / "repos"
     root.mkdir()
@@ -452,8 +452,8 @@ def test_scan_local_repos_discovers_depth_1_and_2(tmp_path: Any) -> None:
 def test_audit_store_migrates_legacy_db_and_filters_by_repo(tmp_path: Any) -> None:
     import sqlite3
 
-    from software_factory.audit import AuditStore
-    from software_factory.models import RunSummary
+    from vibefab.audit import AuditStore
+    from vibefab.models import RunSummary
 
     db_path = tmp_path / "audit.db"
     # Create a legacy runs table WITHOUT target_repo column
@@ -535,8 +535,8 @@ def test_repos_api_switching_persistence_and_run_scope(
 ) -> None:
     import subprocess
 
-    from software_factory.models import RunSummary
-    from software_factory.ui.runtime import FactoryRuntimeManager
+    from vibefab.models import RunSummary
+    from vibefab.ui.runtime import FactoryRuntimeManager
 
     # Create a real local repos root with one checkout
     repos_root = tmp_path / "my-repos"
@@ -750,8 +750,8 @@ def test_profile_select_api_and_persistence(
     tmp_path: Any,
     factory_config: FactoryConfig,
 ) -> None:
-    from software_factory.config import ModelProfile, RoleModelConfig
-    from software_factory.ui.runtime import FactoryRuntimeManager
+    from vibefab.config import ModelProfile, RoleModelConfig
+    from vibefab.ui.runtime import FactoryRuntimeManager
 
     cfg = factory_config.model_copy(deep=True)
     cfg.state_dir = tmp_path / "state"
@@ -813,8 +813,8 @@ def test_ui_verification_endpoints_and_path_traversal_rejection(
 ) -> None:
     from pathlib import Path
 
-    from software_factory.models import RunSummary, StatusLabel
-    from software_factory.ui.runtime import FactoryRuntimeManager
+    from vibefab.models import RunSummary, StatusLabel
+    from vibefab.ui.runtime import FactoryRuntimeManager
 
     tiny_png = (
         b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01"

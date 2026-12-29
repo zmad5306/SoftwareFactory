@@ -21,8 +21,8 @@ from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
-from software_factory.config import FactoryConfig, GitHubConfig
-from software_factory.github_auth import (
+from vibefab.config import FactoryConfig, GitHubConfig
+from vibefab.github_auth import (
     GitHubAppAuthProvider,
     GitHubAppCredentials,
     GitHubAppCredentialsStore,
@@ -34,10 +34,10 @@ from software_factory.github_auth import (
     normalize_private_key_pem,
     verify_github_webhook_signature,
 )
-from software_factory.github_client import InMemoryGitHubControlPlane, RestGitHubClient
-from software_factory.ui.runtime import FactoryRuntimeManager
-from software_factory.ui.server import create_app
-from software_factory.workspace.git_worktree import GitWorktreeRunner, build_command_env
+from vibefab.github_client import InMemoryGitHubControlPlane, RestGitHubClient
+from vibefab.ui.runtime import FactoryRuntimeManager
+from vibefab.ui.server import create_app
+from vibefab.workspace.git_worktree import GitWorktreeRunner, build_command_env
 
 
 @pytest.fixture(scope="module")
@@ -489,7 +489,7 @@ def test_manifest_helpers_and_ui_github_app_api_and_webhooks(
 
         # Complete callback via mocked exchange_manifest_code
         monkeypatch.setattr(
-            "software_factory.ui.runtime.exchange_manifest_code",
+            "vibefab.ui.runtime.exchange_manifest_code",
             lambda code, **kwargs: {
                 "id": 55501,
                 "slug": "acme-factory-app",

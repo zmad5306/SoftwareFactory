@@ -611,6 +611,7 @@ export interface RepoEntry {
   source: 'local' | 'config' | 'github' | 'github_app' | 'custom' | string
   local_path: string | null
   has_factory_yml: boolean
+  repo_config_file?: string | null
   has_agents_md: boolean
   has_uat_skill?: boolean
   active: boolean

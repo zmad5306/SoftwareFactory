@@ -7,11 +7,11 @@ from typing import Any
 
 from conftest import ScriptedGateway, json_response, push_main_commit
 
-from software_factory.config import FactoryConfig
-from software_factory.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
-from software_factory.llm import LLMResponse, ToolCallRequest
-from software_factory.models import RoleName, StatusLabel, TokenUsage
-from software_factory.orchestrator import FactoryOrchestrator
+from vibefab.config import FactoryConfig
+from vibefab.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
+from vibefab.llm import LLMResponse, ToolCallRequest
+from vibefab.models import RoleName, StatusLabel, TokenUsage
+from vibefab.orchestrator import FactoryOrchestrator
 
 
 def _ok_po() -> LLMResponse:

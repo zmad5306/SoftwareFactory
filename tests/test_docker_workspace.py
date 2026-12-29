@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from software_factory.config import (
+from vibefab.config import (
     FactoryConfig,
     ResolvedSandboxConfig,
     SandboxConfig,
@@ -21,18 +21,18 @@ from software_factory.config import (
     parse_memory_to_bytes,
     resolve_sandbox_config,
 )
-from software_factory.models import GitHubIssue
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.roles.runner import run_developer
-from software_factory.safety import CostBudgetTracker, EnvironmentToolchainError
-from software_factory.workspace.base import WorkspaceHandle
-from software_factory.workspace.docker_runner import (
+from vibefab.models import GitHubIssue
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.roles.runner import run_developer
+from vibefab.safety import CostBudgetTracker, EnvironmentToolchainError
+from vibefab.workspace.base import WorkspaceHandle
+from vibefab.workspace.docker_runner import (
     MANAGED_LABEL,
     DockerWorkspaceRunner,
     prune_orphaned_containers,
     should_wrap_xvfb,
 )
-from software_factory.workspace.git_worktree import GitWorktreeRunner
+from vibefab.workspace.git_worktree import GitWorktreeRunner
 
 
 def _completed(args: list[str], returncode: int = 0, stdout: str = "", stderr: str = "") -> subprocess.CompletedProcess[str]:
@@ -227,7 +227,7 @@ def test_docker_runner_hardening_uid_mounts_no_secret_leak_and_cleanup(
     assert "--pids-limit" in start_cmd and "512" in start_cmd
     assert "--network" in start_cmd and "none" in start_cmd
     assert MANAGED_LABEL in start_cmd
-    assert "softwarefactory.issue=42" in start_cmd
+    assert "vibefab.issue=42" in start_cmd
     assert f"{wt.resolve()}:/workspace" in start_cmd
     assert "--user" in start_cmd
 
@@ -328,7 +328,7 @@ def test_podman_backend_rootful_uses_host_uid_gid(
     monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
     monkeypatch.setattr("subprocess.run", fake_run)
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner._host_uid_gid",
+        "vibefab.workspace.docker_runner._host_uid_gid",
         lambda: (1000, 1000),
     )
 
@@ -480,7 +480,7 @@ def test_docker_preflight_failures(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     )
     info = runner_df.preflight(repo_path=wt)
     assert info["built"] is True
-    assert info["image"].startswith("softwarefactory-sandbox-zmad5306-veilaitest:")
+    assert info["image"].startswith("vibefab-sandbox-zmad5306-veilaitest:")
     assert any(c[1] == "build" for c in built_cmds)
 
 
@@ -568,7 +568,7 @@ def test_run_developer_skips_host_preflight_when_containerized(
         raise AssertionError("Host check_toolchain_preflight should be skipped for containers")
 
     monkeypatch.setattr(
-        "software_factory.roles.runner.check_toolchain_preflight",
+        "vibefab.roles.runner.check_toolchain_preflight",
         _fail_if_host_preflight_called,
     )
     stub = ContainerStub()

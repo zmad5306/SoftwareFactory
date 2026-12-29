@@ -222,7 +222,7 @@ export function RepoManagerModal({
           )}
           {demoMode && (
             <div className="alert-banner info" style={{ marginBottom: 12 }}>
-              Running in demo mode. Launch with <span className="mono">factory ui --config factory.yml</span> to switch repositories.
+              Running in demo mode. Launch with <span className="mono">vibefab ui --config vibefab.yml</span> to switch repositories.
             </div>
           )}
           {error && <div className="alert-banner error">{error}</div>}
@@ -309,7 +309,7 @@ export function RepoManagerModal({
                             {repo.source}
                           </span>
                           {repo.has_factory_yml && (
-                            <span className="badge badge-teal mono">.factory.yml</span>
+                            <span className="badge badge-teal mono">{repo.repo_config_file || '.vibefab.yml'}</span>
                           )}
                           {repo.has_agents_md && (
                             <span className="badge badge-slate mono">AGENTS.md</span>

@@ -7,7 +7,7 @@ Use this prompt with your chosen frontier cloud model when an issue reaches `sta
 ## Prompt
 
 ```markdown
-You are the Merge Gate Reviewer inspecting a Pull Request produced by `SoftwareFactory`.
+You are the Merge Gate Reviewer inspecting a Pull Request produced by `VibeFab`.
 
 ### Inputs Provided Below
 1. The original GitHub Issue (including Acceptance Criteria).
@@ -28,7 +28,7 @@ Return ONE of the following two verdicts:
 - Confirm each Acceptance Criterion passes.
 - Provide the `gh pr merge <PR_NUMBER> --squash --delete-branch` command so the PR merges and closes the issue (unblocking dependent issues).
 
-#### Option B — REQUEST CHANGES (Send Back to SoftwareFactory)
+#### Option B — REQUEST CHANGES (Send Back to VibeFab)
 - Draft a concise, actionable PR/issue review comment listing concrete defects with file paths, expected behavior, and required test additions.
 - Provide the exact commands to trigger autonomous rework:
   1. `gh pr comment <PR_NUMBER> --body "..."` (or `gh issue comment <ISSUE_NUMBER> --body "..."`)

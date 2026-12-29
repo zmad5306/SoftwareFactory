@@ -14,7 +14,7 @@ import pytest
 from conftest import ScriptedGateway, json_response
 from fastapi.testclient import TestClient
 
-from software_factory.config import (
+from vibefab.config import (
     DEFAULT_UAT_EFFORT,
     DEFAULT_UAT_MODEL,
     DEFAULT_UAT_PROVIDER,
@@ -22,18 +22,18 @@ from software_factory.config import (
     FactoryConfig,
     TargetRepoConfig,
 )
-from software_factory.github_client import InMemoryGitHubControlPlane
-from software_factory.issue_parser import parse_issue_metadata
-from software_factory.llm import LLMResponse
-from software_factory.models import (
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.llm import LLMResponse
+from vibefab.models import (
     GitHubIssue,
     ParsedIssueMetadata,
     PullRequestInfo,
     RoleName,
     StatusLabel,
 )
-from software_factory.orchestrator import FactoryOrchestrator
-from software_factory.uat import (
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.uat import (
     UAT_APPROVAL_MARKER,
     UAT_REJECTION_MARKER,
     AntigravityCLIProvider,
@@ -52,8 +52,8 @@ from software_factory.uat import (
     extract_verdict_from_text,
     resolve_uat_settings,
 )
-from software_factory.ui.demo import create_demo_runtime
-from software_factory.ui.server import create_app
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.server import create_app
 
 # ---------------------------------------------------------------------------
 # 1. Per-issue UAT metadata parsing
@@ -333,8 +333,8 @@ def test_antigravity_provider_run_and_stdout_parsing(tmp_path: Path) -> None:
         args=["agy"], returncode=0, stdout=json.dumps(envelope), stderr=""
     )
     with (
-        patch("software_factory.uat.antigravity.shutil.which", return_value="/usr/local/bin/agy"),
-        patch("software_factory.uat.antigravity.subprocess.run", return_value=fake_proc) as mock_run,
+        patch("vibefab.uat.antigravity.shutil.which", return_value="/usr/local/bin/agy"),
+        patch("vibefab.uat.antigravity.subprocess.run", return_value=fake_proc) as mock_run,
     ):
         result = provider.run_uat(req)
 

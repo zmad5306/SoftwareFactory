@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">SoftwareFactory</string>
-    <string name="welcome_title">Connect to SoftwareFactory</string>
-    <string name="welcome_subtitle">Point this app to a running SoftwareFactory web dashboard on your local network, Tailscale, emulator host, or HTTPS reverse proxy.</string>
+    <string name="app_name">VibeFab</string>
+    <string name="welcome_title">Connect to VibeFab</string>
+    <string name="welcome_subtitle">Point this app to a running VibeFab web dashboard on your local network, Tailscale, emulator host, or HTTPS reverse proxy.</string>
     <string name="cli_hint_label">Start the dashboard on your workstation:</string>
-    <string name="cli_hint_command">factory ui --host 0.0.0.0 --port 8420\n# or explore with zero API keys:\nfactory ui --demo --host 0.0.0.0</string>
+    <string name="cli_hint_command">vibefab ui --host 0.0.0.0 --port 8420\n# or explore with zero API keys:\nvibefab ui --demo --host 0.0.0.0</string>
     <string name="action_connect_server">Connect to Server</string>
     <string name="action_retry">Retry</string>
     <string name="action_server_settings">Server Settings</string>
     <string name="action_server_chip">Server</string>
-    <string name="offline_title">Unable to reach SoftwareFactory</string>
+    <string name="offline_title">Unable to reach VibeFab</string>
     <string name="sheet_title">Server &amp; App Settings</string>
-    <string name="sheet_subtitle">Enter your SoftwareFactory UI server address or pick a saved endpoint.</string>
+    <string name="sheet_subtitle">Enter your VibeFab UI server address or pick a saved endpoint.</string>
     <string name="hint_server_url">Server URL (e.g. http://192.168.1.50:8420)</string>
     <string name="hint_server_label">Optional label (e.g. Home Workstation)</string>
     <string name="action_test_connection">Test</string>
@@ -30,7 +30,7 @@
     <string name="error_invalid_url">Enter a valid http:// or https:// server URL.</string>
     <string name="content_desc_remove_server">Remove saved server</string>
     <string name="notif_channel_name">Human Needed Alerts</string>
-    <string name="notif_channel_description">Urgent alerts when SoftwareFactory escalates an issue to status:needs-human or needs your intervention.</string>
+    <string name="notif_channel_description">Urgent alerts when VibeFab escalates an issue to status:needs-human or needs your intervention.</string>
     <string name="notif_action_mark_read">Mark Read</string>
     <string name="pref_human_alerts">Human-needed mobile alerts</string>
     <string name="notif_status_active">Active · Live stream + background checks</string>

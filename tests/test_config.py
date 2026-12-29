@@ -6,16 +6,17 @@ from pathlib import Path
 
 import pytest
 
-from software_factory.config import (
+from vibefab.config import (
     FactoryConfig,
     TargetRepoConfig,
     load_repo_agent_instructions,
+    resolve_default_config_path,
 )
-from software_factory.models import RoleName
+from vibefab.models import RoleName
 
 
 def test_example_config_loads_local_and_split_profiles() -> None:
-    example_path = Path(__file__).resolve().parents[1] / "factory.example.yml"
+    example_path = Path(__file__).resolve().parents[1] / "vibefab.example.yml"
     cfg = FactoryConfig.from_yaml(example_path)
 
     assert cfg.active_profile == "local"
@@ -35,6 +36,29 @@ def test_example_config_loads_local_and_split_profiles() -> None:
     assert cfg.role_config(RoleName.INTERNAL_UAT).model == "openai/local-reasoner"
     assert cfg.role_config(RoleName.DEVELOPER).model == "openai/local-coder"
     assert cfg.role_config(RoleName.QA_TESTER).model == "openai/local-coder"
+
+
+def test_resolve_default_config_path_prefers_vibefab_with_factory_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    assert resolve_default_config_path() == Path("vibefab.yml")
+
+    (tmp_path / "factory.yml").write_text("target_repo: a/b\n", encoding="utf-8")
+    assert resolve_default_config_path() == Path("factory.yml")
+
+    (tmp_path / "vibefab.yml").write_text("target_repo: a/b\n", encoding="utf-8")
+    assert resolve_default_config_path() == Path("vibefab.yml")
+
+
+def test_target_repo_config_prefers_vibefab_yml_over_legacy_factory_yml(tmp_path: Path) -> None:
+    (tmp_path / ".factory.yml").write_text("stack: python\n", encoding="utf-8")
+    assert TargetRepoConfig.load_or_detect(tmp_path).source == ".factory.yml"
+
+    (tmp_path / ".vibefab.yml").write_text("stack: rust\n", encoding="utf-8")
+    loaded = TargetRepoConfig.load_or_detect(tmp_path)
+    assert loaded.source == ".vibefab.yml"
+    assert loaded.stack == "rust"
 
 
 def test_invalid_profile_raises() -> None:

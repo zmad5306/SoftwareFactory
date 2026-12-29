@@ -11,7 +11,9 @@ venv/
 .mypy_cache/
 .ruff_cache/
 
-# Factory runtime artifacts & secrets
+# VibeFab runtime artifacts & secrets
+.vibefab-state/
+vibefab.yml
 .factory-state/
 factory.yml
 .env

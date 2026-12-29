@@ -24,11 +24,11 @@ val keystorePath = System.getenv("ANDROID_KEYSTORE_PATH")?.takeIf { it.isNotBlan
 val hasReleaseKeystore = keystorePath != null && file(keystorePath).exists()
 
 android {
-    namespace = "com.softwarefactory.app"
+    namespace = "dev.zachmaddox.vibefab"
     compileSdk = 35
 
     defaultConfig {
-        applicationId = "com.softwarefactory.app"
+        applicationId = "dev.zachmaddox.vibefab"
         minSdk = 26
         targetSdk = 35
         versionCode = resolvedVersionCode

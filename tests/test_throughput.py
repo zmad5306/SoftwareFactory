@@ -10,18 +10,18 @@ from unittest.mock import patch
 
 from fastapi.testclient import TestClient
 
-from software_factory.audit import AuditStore
-from software_factory.config import GuardrailsConfig, RoleModelConfig
-from software_factory.llm import (
+from vibefab.audit import AuditStore
+from vibefab.config import GuardrailsConfig, RoleModelConfig
+from vibefab.llm import (
     LiteLLMGateway,
     LLMResponse,
     StreamTokenRateCallback,
     run_bounded_tool_loop,
 )
-from software_factory.models import RoleName, RunSummary, StatusLabel, ThroughputStats, TokenUsage
-from software_factory.safety import CostBudgetTracker
-from software_factory.ui.demo import create_demo_runtime
-from software_factory.ui.server import create_app
+from vibefab.models import RoleName, RunSummary, StatusLabel, ThroughputStats, TokenUsage
+from vibefab.safety import CostBudgetTracker
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.server import create_app
 
 
 def test_budget_tracker_computes_weighted_avg_and_max_tps() -> None:
@@ -203,7 +203,7 @@ def test_litellm_gateway_complete_stream_assembles_chunks_and_emits_rates() -> N
 
     with (
         patch("litellm.completion", return_value=iter(chunks)),
-        patch("software_factory.llm.time.monotonic", side_effect=lambda: next(fake_times, 11.6)),
+        patch("vibefab.llm.time.monotonic", side_effect=lambda: next(fake_times, 11.6)),
     ):
         gw = LiteLLMGateway()
         resp = gw.complete_stream(

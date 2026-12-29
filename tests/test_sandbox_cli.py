@@ -9,9 +9,9 @@ from typing import Any
 import pytest
 from typer.testing import CliRunner
 
-from software_factory.cli import app
-from software_factory.models import CommandEvidence
-from software_factory.workspace.base import WorkspaceHandle
+from vibefab.cli import app
+from vibefab.models import CommandEvidence
+from vibefab.workspace.base import WorkspaceHandle
 
 runner = CliRunner()
 
@@ -74,7 +74,7 @@ def test_cli_sandbox_check_passes_with_mocked_docker(
         }
 
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner.DockerWorkspaceRunner.preflight",
+        "vibefab.workspace.docker_runner.DockerWorkspaceRunner.preflight",
         fake_preflight,
     )
 
@@ -162,19 +162,19 @@ def test_cli_sandbox_smoke_runs_checks_ui_verification_and_cleans_up(
         handle.container_id = None
 
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner.DockerWorkspaceRunner.preflight",
+        "vibefab.workspace.docker_runner.DockerWorkspaceRunner.preflight",
         fake_preflight,
     )
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner.DockerWorkspaceRunner.ensure_container",
+        "vibefab.workspace.docker_runner.DockerWorkspaceRunner.ensure_container",
         fake_ensure_container,
     )
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner.DockerWorkspaceRunner.run_command",
+        "vibefab.workspace.docker_runner.DockerWorkspaceRunner.run_command",
         fake_run_command,
     )
     monkeypatch.setattr(
-        "software_factory.workspace.docker_runner.DockerWorkspaceRunner.stop_container",
+        "vibefab.workspace.docker_runner.DockerWorkspaceRunner.stop_container",
         fake_stop_container,
     )
 

@@ -8,8 +8,8 @@ from typing import Any
 
 from conftest import ScriptedGateway, json_response
 
-from software_factory.audit import AuditStore
-from software_factory.config import (
+from vibefab.audit import AuditStore
+from vibefab.config import (
     FactoryConfig,
     ResolvedSandboxConfig,
     TargetRepoCommands,
@@ -17,8 +17,8 @@ from software_factory.config import (
     UIVerificationConfig,
     UIViewport,
 )
-from software_factory.graph import render_pr_description
-from software_factory.models import (
+from vibefab.graph import render_pr_description
+from vibefab.models import (
     ArchitectOutput,
     CommandEvidence,
     GitHubIssue,
@@ -28,19 +28,19 @@ from software_factory.models import (
     UIVerificationReport,
     UIVerificationScreenshot,
 )
-from software_factory.roles.runner import (
+from vibefab.roles.runner import (
     run_internal_uat,
     run_qa_tester,
     run_specialist_reviewer,
 )
-from software_factory.safety import CostBudgetTracker
-from software_factory.ui_verification import (
+from vibefab.safety import CostBudgetTracker
+from vibefab.ui_verification import (
     format_ui_verification_summary,
     is_ui_or_desktop_path,
     run_ui_verification,
     should_run_ui_verification,
 )
-from software_factory.workspace.base import WorkspaceHandle
+from vibefab.workspace.base import WorkspaceHandle
 
 # Minimal valid 1x1 PNG bytes for screenshot artifact tests.
 _TINY_PNG = (
