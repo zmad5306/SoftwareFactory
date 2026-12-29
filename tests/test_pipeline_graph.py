@@ -159,13 +159,29 @@ def test_full_six_role_happy_path_and_audit_trail(factory_config: FactoryConfig)
         return _ok_uat()
 
     gateway = ScriptedGateway(handler)
-    orchestrator = FactoryOrchestrator(factory_config, github=github, gateway=gateway)
+    captured_events: list[dict[str, Any]] = []
+    orchestrator = FactoryOrchestrator(
+        factory_config, github=github, gateway=gateway, on_event=captured_events.append
+    )
     summary = orchestrator.run_next()
 
     assert summary is not None
     assert summary.final_status == StatusLabel.READY_FOR_UAT
     assert summary.pr_number == 100
     assert summary.rework_cycles == 0
+
+    publish_started = [
+        e for e in captured_events if e.get("type") == "stage_started" and e.get("stage") == "publish"
+    ]
+    publish_completed = [
+        e for e in captured_events if e.get("type") == "stage_completed" and e.get("stage") == "publish"
+    ]
+    assert len(publish_started) == 1
+    assert len(publish_completed) == 1
+    assert publish_completed[0]["decision"] == "published"
+    assert publish_completed[0]["model"] == "deterministic-publish"
+    assert publish_completed[0]["pr_number"] == 100
+    assert bool(publish_completed[0]["pr_url"])
 
     # Verify GitHub state: label transitioned, 1 updating status comment, structured PR body.
     issue = github.get_issue(1)

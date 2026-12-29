@@ -1018,6 +1018,10 @@ class FactoryRuntimeManager:
                 )
                 if isinstance(event.get("total_usage"), dict):
                     self._active_run["usage"] = event["total_usage"]
+                if event.get("pr_number") is not None:
+                    self._active_run["pr_number"] = event["pr_number"]
+                if event.get("pr_url"):
+                    self._active_run["pr_url"] = str(event["pr_url"])
                 self._recompute_active_provenance_unlocked()
                 self._append_activity_unlocked(
                     {

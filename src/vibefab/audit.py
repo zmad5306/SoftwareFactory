@@ -81,6 +81,9 @@ def classify_role_event(
     role_lower = (role or "").strip().lower()
     model_lower = (model or "").strip().lower()
 
+    if role_lower in {"publish", "publish_pr"}:
+        return "deterministic", "publish"
+
     if model_lower.startswith(DETERMINISTIC_MODEL_PREFIXES):
         return "deterministic", role_lower
 
