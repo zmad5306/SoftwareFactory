@@ -261,7 +261,10 @@ def test_docker_runner_hardening_uid_mounts_no_secret_leak_and_cleanup(
     git_stub.cleanup_workspace.assert_called_once_with(handle)
 
 
-def test_podman_backend_adds_userns_keep_id(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_podman_backend_rootless_info_and_user_mapping(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     wt = tmp_path / "wt-pod"
     wt.mkdir()
     git_stub = _make_git_runner_stub(wt)
@@ -274,6 +277,8 @@ def test_podman_backend_adds_userns_keep_id(tmp_path: Path, monkeypatch: pytest.
 
     def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
         run_calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="5.7.0 true\n")
         if cmd[1] == "run" and "-d" in cmd:
             return _completed(cmd, 0, stdout="pod-cid-1\n")
         return _completed(cmd, 0, stdout="ok")
@@ -283,9 +288,56 @@ def test_podman_backend_adds_userns_keep_id(tmp_path: Path, monkeypatch: pytest.
 
     runner = DockerWorkspaceRunner(git_runner=git_stub, sandbox_config=resolved, repo_slug="a/b")
     handle = runner.prepare_issue_workspace(7, "factory/issue-7")
+
+    info_cmd = next(c for c in run_calls if c[1] == "info")
+    assert "{{.Version.Version}}" in info_cmd[-1]
+    assert "{{.ServerVersion}}" not in info_cmd[-1]
+
     start_cmd = next(c for c in run_calls if c[1] == "run" and "-d" in c)
     assert start_cmd[0] == "podman"
-    assert "--userns=keep-id" in start_cmd
+    assert "--userns=keep-id" not in start_cmd
+    user_idx = start_cmd.index("--user")
+    assert start_cmd[user_idx + 1] == "0:0"
+    assert "--cap-drop=ALL" in start_cmd
+    assert "--security-opt=no-new-privileges" in start_cmd
+    runner.cleanup_workspace(handle)
+
+
+def test_podman_backend_rootful_uses_host_uid_gid(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt-pod-rootful"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="podman",
+        runtime_binary="podman",
+        image="node:22-bookworm",
+    )
+    run_calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        run_calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="5.7.0 false\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            return _completed(cmd, 0, stdout="pod-cid-2\n")
+        return _completed(cmd, 0, stdout="ok")
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr(
+        "software_factory.workspace.docker_runner._host_uid_gid",
+        lambda: (1000, 1000),
+    )
+
+    runner = DockerWorkspaceRunner(git_runner=git_stub, sandbox_config=resolved, repo_slug="a/b")
+    handle = runner.prepare_issue_workspace(8, "factory/issue-8")
+    start_cmd = next(c for c in run_calls if c[1] == "run" and "-d" in c)
+    assert "--userns=keep-id" not in start_cmd
+    user_idx = start_cmd.index("--user")
+    assert start_cmd[user_idx + 1] == "1000:1000"
     runner.cleanup_workspace(handle)
 
 
