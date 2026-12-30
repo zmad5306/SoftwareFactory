@@ -3993,5 +3993,460 @@ body {
   }
 }
 
+/* ==========================================================================
+   Live Server & GPU Telemetry
+   ========================================================================== */
+
+.compact-sys-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 4px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.15s ease, border-color 0.15s ease, color 0.15s ease;
+}
+
+.compact-sys-strip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.compact-sys-strip:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.compact-sys-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.compact-sys-sep {
+  width: 1px;
+  height: 12px;
+  background: var(--border-subtle);
+}
+
+.compact-sys-temp {
+  font-weight: 600;
+}
+
+.compact-sys-temp.tone-emerald {
+  color: var(--tone-emerald-fg);
+}
+
+.compact-sys-temp.tone-amber {
+  color: var(--tone-amber-fg);
+}
+
+.compact-sys-temp.tone-crimson {
+  color: var(--tone-crimson-fg);
+}
+
+.compact-sys-temp.tone-slate {
+  color: var(--text-muted);
+}
+
+.sys-header-meta {
+  font-size: 11.5px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-live-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone-emerald-fg);
+  display: inline-block;
+  margin-right: 4px;
+  animation: sysPulse 1.8s ease-in-out infinite;
+}
+
+@keyframes sysPulse {
+  0%,
+  100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.45;
+    transform: scale(0.82);
+  }
+}
+
+.sys-host-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sys-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sys-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-width: 0;
+}
+
+.sys-card-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+  letter-spacing: -0.01em;
+}
+
+.sys-muted-tag {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-card-main {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 30px;
+}
+
+.sys-big-value {
+  font-size: 22px;
+  font-weight: 700;
+  line-height: 1.05;
+  letter-spacing: -0.03em;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-card-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-card-footnote {
+  font-size: 11px;
+  color: var(--text-muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  border-top: 1px solid var(--border-subtle);
+  padding-top: 6px;
+  margin-top: auto;
+}
+
+/* Progress bars */
+.progress-track {
+  width: 100%;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  overflow: hidden;
+}
+
+.progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  transition: width 0.35s ease-out;
+  background: var(--tone-cobalt-fg);
+}
+
+.progress-fill.emerald {
+  background: var(--tone-emerald-fg);
+}
+
+.progress-fill.cobalt {
+  background: var(--tone-cobalt-fg);
+}
+
+.progress-fill.amber {
+  background: var(--tone-amber-fg);
+}
+
+.progress-fill.crimson {
+  background: var(--tone-crimson-fg);
+}
+
+/* Inline SVG sparklines */
+.sys-sparkline {
+  width: 96px;
+  height: 28px;
+  flex-shrink: 0;
+  display: block;
+}
+
+.sys-sparkline-line {
+  fill: none;
+  stroke-width: 1.75;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.sys-sparkline-area {
+  stroke: none;
+  opacity: 0.14;
+}
+
+.sys-sparkline.tone-cobalt .sys-sparkline-line {
+  stroke: var(--tone-cobalt-fg);
+}
+.sys-sparkline.tone-cobalt .sys-sparkline-area {
+  fill: var(--tone-cobalt-fg);
+}
+
+.sys-sparkline.tone-teal .sys-sparkline-line {
+  stroke: var(--tone-teal-fg);
+}
+.sys-sparkline.tone-teal .sys-sparkline-area {
+  fill: var(--tone-teal-fg);
+}
+
+.sys-sparkline.tone-emerald .sys-sparkline-line {
+  stroke: var(--tone-emerald-fg);
+}
+.sys-sparkline.tone-emerald .sys-sparkline-area {
+  fill: var(--tone-emerald-fg);
+}
+
+.sys-sparkline.tone-amber .sys-sparkline-line {
+  stroke: var(--tone-amber-fg);
+}
+.sys-sparkline.tone-amber .sys-sparkline-area {
+  fill: var(--tone-amber-fg);
+}
+
+.sys-sparkline.tone-crimson .sys-sparkline-line {
+  stroke: var(--tone-crimson-fg);
+}
+.sys-sparkline.tone-crimson .sys-sparkline-area {
+  fill: var(--tone-crimson-fg);
+}
+
+/* GPU cards */
+.sys-gpu-section {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.sys-gpu-section-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.sys-gpu-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+.sys-gpu-grid.single {
+  grid-template-columns: minmax(0, 1fr);
+}
+
+.sys-gpu-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 11px;
+  min-width: 0;
+}
+
+.sys-gpu-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.sys-gpu-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1;
+}
+
+.sys-gpu-name {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-gpu-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.sys-gpu-metrics {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto;
+  gap: 14px;
+  align-items: center;
+}
+
+.sys-metric-block {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+
+.sys-metric-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.sys-metric-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+}
+
+.sys-metric-value {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-metric-sub {
+  font-size: 11px;
+  color: var(--text-muted);
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.sys-gpu-spark-col {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.sys-gpu-footer {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.sys-gpu-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.sys-no-gpu-note {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px dashed var(--border-subtle);
+}
+
+.sys-no-gpu-note code {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+@media (max-width: 1280px) {
+  .subnav-limits-text {
+    display: none;
+  }
+}
+
+@media (max-width: 1120px) {
+  .sys-host-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .sys-card-disk {
+    grid-column: 1 / -1;
+  }
+
+  .sys-gpu-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 680px) {
+  .sys-host-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .sys-card-disk {
+    grid-column: auto;
+  }
+
+  .sys-gpu-metrics {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 10px;
+  }
+
+  .sys-gpu-spark-col {
+    align-items: flex-start;
+  }
+}
+
 
 

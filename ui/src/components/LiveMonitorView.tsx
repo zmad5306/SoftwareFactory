@@ -29,13 +29,18 @@ import {
   totalTokens,
   uncachedTokens,
 } from '../format'
-import type { BoardPayload, OverviewPayload, RuntimeState } from '../types'
+import type { BoardPayload, OverviewPayload, RuntimeState, SystemStatsSnapshot } from '../types'
+import { ServerStatsPanel } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 
 interface LiveMonitorViewProps {
   overview: OverviewPayload
   board: BoardPayload
   runtime: RuntimeState
+  systemStats: SystemStatsSnapshot | null
+  connected: boolean
+  refreshingSystemStats?: boolean
+  onRefreshSystemStats?: () => void
   selectedProfile: string
   onRunNext: () => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
@@ -62,6 +67,10 @@ export function LiveMonitorView({
   overview,
   board,
   runtime,
+  systemStats,
+  connected,
+  refreshingSystemStats = false,
+  onRefreshSystemStats,
   selectedProfile,
   onRunNext,
   onRunIssue,
@@ -162,7 +171,7 @@ export function LiveMonitorView({
         <div>
           <h1 className="page-title">Live monitor</h1>
           <p className="page-subtitle">
-            Track the active run, local vs. frontier usage, resource limits, and live logs.
+            Track the active run, server CPU/memory/GPU telemetry, resource limits, and live logs.
           </p>
         </div>
       </div>
@@ -772,6 +781,14 @@ export function LiveMonitorView({
               )}
             </div>
           </div>
+
+          {/* Live Server & GPU Telemetry Panel */}
+          <ServerStatsPanel
+            stats={systemStats}
+            connected={connected}
+            onRefresh={onRefreshSystemStats}
+            refreshing={refreshingSystemStats}
+          />
 
           {/* Live Log Stream Panel */}
           <div className="panel">

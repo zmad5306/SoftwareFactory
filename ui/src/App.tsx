@@ -25,6 +25,7 @@ import { LiveMonitorView } from './components/LiveMonitorView'
 import { NotificationsModal } from './components/NotificationsModal'
 import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
+import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { TopBar } from './components/TopBar'
 import { formatStatusLabel } from './format'
 import type {
@@ -43,6 +44,7 @@ import type {
   RunSummary,
   RuntimeState,
   StreamEvent,
+  SystemStatsSnapshot,
 } from './types'
 
 type ActiveView = 'groom' | 'board' | 'dag' | 'monitor' | 'history'
@@ -114,6 +116,8 @@ export function App() {
   const [runScope, setRunScope] = useState<'repo' | 'all'>('repo')
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
+  const [systemStats, setSystemStats] = useState<SystemStatsSnapshot | null>(null)
+  const [refreshingSystemStats, setRefreshingSystemStats] = useState<boolean>(false)
   const [runs, setRuns] = useState<RunSummary[]>([])
   const [provenanceSummary, setProvenanceSummary] = useState<ProvenanceSummary | null>(null)
   const [throughputSummary, setThroughputSummary] = useState<IssueThroughput | null>(null)
@@ -351,10 +355,23 @@ export function App() {
     }
   }, [handleOpenIssueFromNotification, loadNotifications])
 
+  const refreshSystemStats = useCallback(async (force = true) => {
+    setRefreshingSystemStats(true)
+    try {
+      const next = await api.getSystemStats(force)
+      setSystemStats(next)
+    } catch {
+      // keep latest snapshot if telemetry poll fails transiently
+    } finally {
+      setRefreshingSystemStats(false)
+    }
+  }, [])
+
   // Initial load
   useEffect(() => {
     void reloadOverviewAndRepos()
     void loadNotifications()
+    void api.getSystemStats(false).then(setSystemStats).catch(() => {})
   }, [reloadOverviewAndRepos, loadNotifications])
 
   // If launched with ?repo=...&issue=..., switch to that repo once overview loads
@@ -399,6 +416,14 @@ export function App() {
           if (typeof rt.unread_notifications === 'number') {
             setUnreadNotifications(rt.unread_notifications)
           }
+          if (ev.system_stats && typeof ev.system_stats === 'object') {
+            setSystemStats(ev.system_stats as SystemStatsSnapshot)
+          }
+          return
+        }
+
+        if (type === 'system_stats' && ev.stats && typeof ev.stats === 'object') {
+          setSystemStats(ev.stats as SystemStatsSnapshot)
           return
         }
 
@@ -975,8 +1000,19 @@ export function App() {
         </div>
 
         <div className="subnav-meta">
+          <CompactServerStatsStrip
+            stats={systemStats}
+            onOpenMonitor={() => {
+              setView('monitor')
+              window.requestAnimationFrame(() => {
+                document
+                  .getElementById('server-telemetry-panel')
+                  ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+              })
+            }}
+          />
           {overview && (
-            <span className="mono">
+            <span className="mono subnav-limits-text">
               Limits:{' '}
               {overview.guardrails.max_rework_cycles > 0
                 ? `${overview.guardrails.max_rework_cycles} rework`
@@ -1077,6 +1113,10 @@ export function App() {
                 overview={overview}
                 board={board}
                 runtime={runtime}
+                systemStats={systemStats}
+                connected={connected}
+                refreshingSystemStats={refreshingSystemStats}
+                onRefreshSystemStats={() => void refreshSystemStats(true)}
                 selectedProfile={selectedProfile}
                 onRunNext={handleRunNext}
                 onRunIssue={handleRunIssue}
