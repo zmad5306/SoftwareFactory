@@ -22,9 +22,12 @@ import httpx
 
 from vibefab.audit import (
     AuditStore,
+    build_lifecycle_steps,
     classify_role_event,
     compute_run_provenance,
     event_uncached_tokens,
+    format_findings_counts,
+    normalize_lifecycle_stage,
 )
 from vibefab.config import FactoryConfig, NotificationsConfig
 from vibefab.github_auth import (
@@ -43,7 +46,15 @@ from vibefab.grooming import (
     GroomingEngine,
     GroomingStore,
 )
-from vibefab.models import RoleName, RunSummary
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.models import (
+    GitHubIssue,
+    RoleName,
+    RunSummary,
+    StatusLabel,
+    ThroughputStats,
+    TokenUsage,
+)
 from vibefab.notifications import (
     NotificationService,
     merge_notifications_update,
@@ -60,6 +71,61 @@ from vibefab.ui.repos import (
 from vibefab.ui.system_stats import SystemStatsCollector
 
 logger = logging.getLogger(__name__)
+
+_ISSUE_NUM_REF_RE = re.compile(r"#?(\d+)")
+_RESCOPE_CHILDREN_RE = re.compile(r"child issue\(s\):\s*(.+?)(?:\.|$)", re.IGNORECASE)
+_UAT_ROUND_RE = re.compile(r"round\s+(\d+(?:/\d+)?)", re.IGNORECASE)
+
+
+def _parse_iso_dt(value: str | None) -> datetime | None:
+    if not value:
+        return None
+    raw = value.strip()
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=UTC)
+        return dt
+    except ValueError:
+        return None
+
+
+def _compute_duration_seconds(
+    started_at: str | None,
+    finished_at: str | None,
+    *,
+    is_live: bool = False,
+) -> float:
+    start_dt = _parse_iso_dt(started_at)
+    if start_dt is None:
+        return 0.0
+    end_dt = _parse_iso_dt(finished_at) if finished_at else (datetime.now(UTC) if is_live else None)
+    if end_dt is None or end_dt < start_dt:
+        return 0.0
+    return round((end_dt - start_dt).total_seconds(), 1)
+
+
+def _extract_issue_status_label(issue: GitHubIssue | None) -> str | None:
+    if issue is None:
+        return None
+    managed = StatusLabel.all_managed_values()
+    for lbl in issue.labels:
+        if lbl.lower() in managed:
+            return StatusLabel.from_value(lbl).value
+    return None
+
+
+def _parse_split_from_value(raw: Any) -> int | None:
+    if isinstance(raw, int) and raw > 0:
+        return raw
+    if isinstance(raw, str):
+        m = _ISSUE_NUM_REF_RE.search(raw.strip())
+        if m:
+            num = int(m.group(1))
+            return num if num > 0 else None
+    return None
 
 CustomRunnerFn = Callable[
     [int | None, bool, str, Callable[[dict[str, Any]], None]],
@@ -1484,6 +1550,682 @@ class FactoryRuntimeManager:
             audit=self.audit,
             target_repo=self.config.target_repo,
         )
+
+    def _collect_grooming_events_for_issue(
+        self,
+        issue_number: int,
+        target_repo: str,
+    ) -> list[dict[str, Any]]:
+        sessions = self.grooming_store.list_sessions(repo_full_name=target_repo, limit=200)
+        sessions.sort(key=lambda s: (s.created_at or "", s.updated_at or ""))
+        matched: list[dict[str, Any]] = []
+
+        for sess in sessions:
+            pub = sess.publish_result
+            relation: str | None = None
+            created_refs: list[dict[str, Any]] = []
+            updated_num: int | None = None
+            superseded_num: int | None = None
+
+            if pub is not None:
+                updated_num = pub.updated_source_issue
+                superseded_num = pub.superseded_source_issue
+                if pub.epic_issue is not None:
+                    created_refs.append(
+                        {
+                            "key": pub.epic_issue.key,
+                            "number": pub.epic_issue.number,
+                            "title": pub.epic_issue.title,
+                            "html_url": pub.epic_issue.html_url,
+                            "is_epic": True,
+                        }
+                    )
+                for st in pub.story_issues:
+                    created_refs.append(
+                        {
+                            "key": st.key,
+                            "number": st.number,
+                            "title": st.title,
+                            "html_url": st.html_url,
+                            "is_epic": False,
+                        }
+                    )
+
+                if superseded_num == issue_number:
+                    relation = "superseded_source"
+                elif updated_num == issue_number:
+                    relation = "updated_issue"
+                elif pub.epic_issue is not None and pub.epic_issue.number == issue_number:
+                    relation = "epic"
+                elif any(st.number == issue_number for st in pub.story_issues):
+                    relation = "created_story"
+
+            if relation is None and sess.source_issue_number == issue_number:
+                relation = "source"
+
+            if relation is None:
+                continue
+
+            story_refs = [c for c in created_refs if not c["is_epic"]]
+            if pub is not None and not pub.dry_run:
+                if superseded_num is not None and story_refs:
+                    nums = ", ".join(f"#{c['number']}" for c in story_refs[:4])
+                    extra_cnt = f" +{len(story_refs) - 4}" if len(story_refs) > 4 else ""
+                    summary = f"Split #{superseded_num} into {len(story_refs)} stories ({nums}{extra_cnt})"
+                elif updated_num is not None:
+                    summary = f"Groomed & updated #{updated_num} in place"
+                elif story_refs:
+                    nums = ", ".join(f"#{c['number']}" for c in story_refs[:4])
+                    extra_cnt = f" +{len(story_refs) - 4}" if len(story_refs) > 4 else ""
+                    epic_part = f" under Epic #{pub.epic_issue.number}" if pub.epic_issue else ""
+                    summary = f"Published {len(story_refs)} stories ({nums}{extra_cnt}){epic_part}"
+                else:
+                    summary = f"Published grooming session ({sess.mode})"
+            elif sess.grounding and sess.grounding.summary:
+                summary = " ".join(sess.grounding.summary.split())[:200]
+            else:
+                summary = f"Grooming session ({sess.mode}) at stage {sess.stage}"
+
+            status = (
+                "running"
+                if sess.active_stage_running
+                else ("error" if sess.last_error else sess.stage)
+            )
+            matched.append(
+                {
+                    "session_id": sess.id,
+                    "mode": sess.mode,
+                    "title": sess.title,
+                    "stage": sess.stage,
+                    "status": status,
+                    "relation": relation,
+                    "provider": sess.provider,
+                    "model": sess.model,
+                    "summary": summary,
+                    "source_issue_number": sess.source_issue_number,
+                    "created_issues": created_refs,
+                    "updated_issue_number": updated_num,
+                    "superseded_source_issue": superseded_num,
+                    "timestamp": sess.updated_at or sess.created_at,
+                    "created_at": sess.created_at,
+                }
+            )
+        return matched
+
+    @staticmethod
+    def _build_cross_run_transitions(
+        grooming_events: list[dict[str, Any]],
+        lifecycle_runs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        transitions: list[dict[str, Any]] = []
+
+        if grooming_events and lifecycle_runs:
+            first_run = lifecycle_runs[0]
+            # Prefer the latest published grooming session (else the most recent matching session).
+            published = [g for g in grooming_events if g.get("stage") == "published"]
+            g_ev = published[-1] if published else grooming_events[-1]
+            is_split = bool(
+                g_ev.get("superseded_source_issue")
+                or len([c for c in g_ev.get("created_issues") or [] if not c.get("is_epic")]) > 1
+            )
+            if is_split:
+                label = f"Groomed & split → Run #{first_run['run_index']}"
+            elif g_ev.get("updated_issue_number"):
+                label = f"Groomed & updated → Run #{first_run['run_index']}"
+            else:
+                label = f"Groomed → Run #{first_run['run_index']}"
+            transitions.append(
+                {
+                    "from_type": "grooming",
+                    "from_id": str(g_ev["session_id"]),
+                    "to_type": "run",
+                    "to_id": str(first_run["run_id"]),
+                    "kind": "groomed",
+                    "label": label,
+                    "reason": str(g_ev.get("summary") or g_ev.get("title") or ""),
+                    "tone": "teal",
+                }
+            )
+
+        merge_reject_round = 0
+        for idx in range(len(lifecycle_runs) - 1):
+            prev_run = lifecycle_runs[idx]
+            next_run = lifecycle_runs[idx + 1]
+            prev_steps = prev_run.get("steps") or []
+            next_steps = next_run.get("steps") or []
+            prev_status = str(prev_run.get("final_status") or "")
+            prev_reason = str(prev_run.get("reason") or "")
+            next_idx = int(next_run["run_index"])
+
+            merge_reject_step = next(
+                (
+                    s
+                    for s in reversed(prev_steps)
+                    if s.get("stage") == "merge"
+                    and str(s.get("decision") or "").lower() == "request_changes"
+                ),
+                None,
+            )
+            next_is_merge_only = bool(
+                str(next_run.get("run_id") or "").startswith("uat-")
+                or (next_steps and all(s.get("stage") == "merge" for s in next_steps))
+            )
+
+            kind = "retry"
+            tone = "slate"
+            label = f"Follow-up → Run #{next_idx}"
+            reason = prev_reason
+
+            if merge_reject_step is not None or prev_status == StatusLabel.CHANGES_REQUESTED.value:
+                merge_reject_round += 1
+                kind = "merge_changes_requested"
+                tone = "amber"
+                m_round = _UAT_ROUND_RE.search(prev_reason)
+                round_text = m_round.group(1) if m_round else str(merge_reject_round)
+                if merge_reject_step is not None:
+                    label = f"Merge gate requested changes (round {round_text}) → Rework Run #{next_idx}"
+                    f_str = format_findings_counts(merge_reject_step.get("findings_counts") or {})
+                    step_summary = str(merge_reject_step.get("summary") or "").strip()
+                    if f_str and step_summary:
+                        reason = f"{f_str} — {step_summary}"
+                    elif f_str:
+                        reason = f_str
+                    elif step_summary:
+                        reason = step_summary
+                else:
+                    label = f"Changes requested → Rework Run #{next_idx}"
+            elif next_is_merge_only:
+                kind = "merge_gate"
+                tone = "cobalt"
+                pr_num = prev_run.get("pr_number") or next_run.get("pr_number")
+                pr_part = f"PR #{pr_num}" if pr_num else "PR"
+                label = f"{pr_part} ready → Merge Gate Run #{next_idx}"
+                reason = prev_reason or "Local pipeline passed; invoked Frontier Merge Gate."
+            elif prev_status == StatusLabel.NEEDS_HUMAN.value:
+                kind = "escalation_retry"
+                tone = "crimson"
+                lower_r = prev_reason.lower()
+                if "token" in lower_r:
+                    label = f"Token cap exceeded → Retry Run #{next_idx}"
+                elif "cost" in lower_r:
+                    label = f"Cost cap exceeded → Retry Run #{next_idx}"
+                elif "wall" in lower_r or "timeout" in lower_r:
+                    label = f"Time limit exceeded → Retry Run #{next_idx}"
+                elif "rework" in lower_r or "stagnat" in lower_r:
+                    label = f"Max rework cycles hit → Retry Run #{next_idx}"
+                else:
+                    label = f"Escalated (needs human) → Retry Run #{next_idx}"
+            elif prev_status == StatusLabel.BLOCKED.value:
+                kind = "retry"
+                tone = "ochre"
+                label = f"Unblocked → Retry Run #{next_idx}"
+            elif next_run.get("is_rework"):
+                kind = "rework"
+                tone = "amber"
+                label = f"Rework triggered → Rework Run #{next_idx}"
+                if not reason:
+                    reason = "Re-entered pipeline at Plan on existing PR branch."
+
+            transitions.append(
+                {
+                    "from_type": "run",
+                    "from_id": str(prev_run["run_id"]),
+                    "to_type": "run",
+                    "to_id": str(next_run["run_id"]),
+                    "kind": kind,
+                    "label": label,
+                    "reason": reason,
+                    "tone": tone,
+                }
+            )
+
+        return transitions
+
+    def get_issue_lifecycle(self, issue_number: int) -> dict[str, Any]:
+        """Return complete multi-run lifecycle payload for an issue in the active target_repo."""
+        target_repo = self.config.target_repo
+
+        issue: GitHubIssue | None = None
+        all_issues: list[GitHubIssue] = []
+        open_pr = None
+        try:
+            issue = self.github.get_issue(issue_number)
+        except KeyError:
+            issue = None
+        except Exception:  # noqa: BLE001
+            issue = None
+
+        try:
+            all_issues = self.github.list_issues(state="all")
+        except Exception:  # noqa: BLE001
+            all_issues = []
+
+        try:
+            open_pr = self.github.find_open_pr_for_issue(issue_number)
+        except Exception:  # noqa: BLE001
+            open_pr = None
+
+        audit_runs = self.audit.list_runs_for_issue_chronological(
+            issue_number, limit=100, target_repo=target_repo
+        )
+        grooming_events = self._collect_grooming_events_for_issue(issue_number, target_repo)
+
+        active_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            if (
+                self._active_run is not None
+                and self._active_run.get("issue_number") == issue_number
+            ):
+                active_snapshot = {
+                    **self._active_run,
+                    "usage": dict(self._active_run.get("usage") or {}),
+                    "throughput": dict(self._active_run.get("throughput") or {}),
+                    "provenance": dict(self._active_run.get("provenance") or {}),
+                    "stages": list(self._active_run.get("stages") or []),
+                    "rework_events": list(self._active_run.get("rework_events") or []),
+                }
+
+        if issue is None and not audit_runs and not grooming_events and active_snapshot is None:
+            raise KeyError(f"Issue #{issue_number} not found")
+
+        events_by_run = self.audit.get_role_events_for_runs([r.run_id for r in audit_runs])
+        lifecycle_runs: list[dict[str, Any]] = []
+        all_raw_events: list[dict[str, Any]] = []
+        throughput_inputs: list[RunSummary] = list(reversed(audit_runs))
+
+        for idx, run in enumerate(audit_runs, start=1):
+            raw_events = events_by_run.get(run.run_id, [])
+            all_raw_events.extend(raw_events)
+            steps = build_lifecycle_steps(raw_events, load_artifacts=True)
+            prov = compute_run_provenance(raw_events)
+            is_live_match = bool(
+                active_snapshot is not None and active_snapshot.get("run_id") == run.run_id
+            )
+            dur = _compute_duration_seconds(
+                run.started_at, run.finished_at, is_live=is_live_match
+            )
+            usage_dict = {
+                "prompt_tokens": run.usage.prompt_tokens,
+                "cached_tokens": run.usage.cached_tokens,
+                "completion_tokens": run.usage.completion_tokens,
+                "total_tokens": run.usage.total_tokens,
+                "uncached_tokens": run.usage.uncached_tokens,
+                "estimated_cost_usd": round(run.usage.estimated_cost_usd, 6),
+            }
+            lifecycle_runs.append(
+                {
+                    "run_id": run.run_id,
+                    "run_index": idx,
+                    "is_rework": run.is_rework,
+                    "is_live": is_live_match,
+                    "final_status": run.final_status.value,
+                    "rework_cycles": run.rework_cycles,
+                    "branch_name": run.branch_name,
+                    "pr_number": run.pr_number,
+                    "pr_url": run.pr_url,
+                    "sandbox_backend": run.sandbox_backend or "worktree",
+                    "reason": run.reason,
+                    "started_at": run.started_at,
+                    "finished_at": run.finished_at,
+                    "duration_seconds": dur,
+                    "usage": usage_dict,
+                    "throughput": run.throughput.model_dump(),
+                    "provenance": prov,
+                    "current_stage": None,
+                    "current_action": None,
+                    "steps": steps,
+                }
+            )
+
+        # Merge live active_run state into matching run or append as a new live run entry.
+        if active_snapshot is not None:
+            active_run_id = str(active_snapshot.get("run_id") or f"live-{issue_number}")
+            target_entry = next(
+                (r for r in lifecycle_runs if r["run_id"] == active_run_id), None
+            )
+            live_usage_raw = active_snapshot.get("usage") or {}
+            live_usage_obj = TokenUsage(
+                prompt_tokens=max(0, int(live_usage_raw.get("prompt_tokens") or 0)),
+                cached_tokens=max(0, int(live_usage_raw.get("cached_tokens") or 0)),
+                completion_tokens=max(0, int(live_usage_raw.get("completion_tokens") or 0)),
+                estimated_cost_usd=max(
+                    0.0, float(live_usage_raw.get("estimated_cost_usd") or 0.0)
+                ),
+            )
+            live_tp_raw = active_snapshot.get("throughput") or {}
+            live_tp_obj = ThroughputStats(
+                avg_tokens_per_second=float(live_tp_raw.get("avg_tps") or 0.0),
+                max_tokens_per_second=float(live_tp_raw.get("max_tps") or 0.0),
+                generation_seconds=float(live_tp_raw.get("generation_seconds") or 0.0),
+                timed_completion_tokens=int(live_tp_raw.get("timed_completion_tokens") or 0),
+                samples=int(live_tp_raw.get("samples") or 0),
+            )
+            started_at = str(active_snapshot.get("started_at") or datetime.now(UTC).isoformat())
+            live_dur = _compute_duration_seconds(started_at, "", is_live=True)
+
+            # Build combined raw events for live run (DB role_events + any unpersisted live stages)
+            existing_raw = list(events_by_run.get(active_run_id, []))
+            existing_keys = {
+                (int(e.get("iteration") or 0), normalize_lifecycle_stage(str(e.get("role") or "")))
+                for e in existing_raw
+            }
+            extra_live_events: list[dict[str, Any]] = []
+            for st_idx, st in enumerate(active_snapshot.get("stages") or [], start=1):
+                st_iter = int(st.get("iteration") or st_idx)
+                st_role = str(st.get("role") or st.get("stage") or "")
+                key = (st_iter, normalize_lifecycle_stage(st_role))
+                if key in existing_keys:
+                    continue
+                st_usage = st.get("usage") if isinstance(st.get("usage"), dict) else {}
+                ev_rec = {
+                    "id": None,
+                    "role": st_role,
+                    "model": str(st.get("model") or ""),
+                    "iteration": st_iter,
+                    "decision": str(st.get("decision") or ""),
+                    "prompt_tokens": int(st_usage.get("prompt_tokens") or 0),
+                    "cached_tokens": int(st_usage.get("cached_tokens") or 0),
+                    "completion_tokens": int(st_usage.get("completion_tokens") or 0),
+                    "estimated_cost_usd": float(st_usage.get("estimated_cost_usd") or 0.0),
+                    "summary": str(st.get("summary") or ""),
+                    "created_at": str(st.get("timestamp") or ""),
+                }
+                extra_live_events.append(ev_rec)
+                existing_keys.add(key)
+
+            all_raw_events.extend(extra_live_events)
+            combined_live_raw = [*existing_raw, *extra_live_events]
+            live_steps = build_lifecycle_steps(combined_live_raw, load_artifacts=True)
+
+            cur_stage = str(active_snapshot.get("current_stage") or "").strip()
+            cur_action = str(active_snapshot.get("current_action") or "").strip()
+            if cur_stage and cur_stage != "init":
+                norm_cur = normalize_lifecycle_stage(cur_stage)
+                active_model = str(active_snapshot.get("active_model") or "")
+                tier, eff_role = classify_role_event(cur_stage, active_model)
+                if active_snapshot.get("active_tier") in {"local", "frontier", "deterministic"}:
+                    tier = active_snapshot["active_tier"]
+                last_cycle = int(live_steps[-1]["attempt_cycle"]) if live_steps else 1
+                if live_steps and live_steps[-1].get("triggered_loopback") and norm_cur in {
+                    "plan",
+                    "build",
+                    "fallback_unblock",
+                }:
+                    last_cycle += 1
+                live_steps.append(
+                    {
+                        "event_id": None,
+                        "iteration": len(live_steps) + 1,
+                        "role": cur_stage,
+                        "effective_role": eff_role or norm_cur,
+                        "stage": norm_cur,
+                        "tier": tier,
+                        "model": active_model,
+                        "decision": "running",
+                        "summary": cur_action or f"Running {norm_cur.replace('_', ' ')}...",
+                        "findings_counts": {"critical": 0, "major": 0, "minor": 0},
+                        "created_at": str(
+                            active_snapshot.get("stage_started_at")
+                            or active_snapshot.get("last_activity_at")
+                            or started_at
+                        ),
+                        "uncached_tokens": 0,
+                        "estimated_cost_usd": 0.0,
+                        "is_live": True,
+                        "triggered_loopback": False,
+                        "loopback_target": None,
+                        "attempt_cycle": last_cycle,
+                    }
+                )
+
+            live_prov = (
+                dict(active_snapshot["provenance"])
+                if isinstance(active_snapshot.get("provenance"), dict)
+                and (
+                    active_snapshot["provenance"].get("local_calls")
+                    or active_snapshot["provenance"].get("frontier_calls")
+                    or active_snapshot["provenance"].get("used_fallback_unblock")
+                )
+                else compute_run_provenance(combined_live_raw)
+            )
+            live_usage_dict = {
+                "prompt_tokens": live_usage_obj.prompt_tokens,
+                "cached_tokens": live_usage_obj.cached_tokens,
+                "completion_tokens": live_usage_obj.completion_tokens,
+                "total_tokens": live_usage_obj.total_tokens,
+                "uncached_tokens": live_usage_obj.uncached_tokens,
+                "estimated_cost_usd": round(live_usage_obj.estimated_cost_usd, 6),
+            }
+
+            if target_entry is not None:
+                target_entry["is_live"] = True
+                target_entry["final_status"] = StatusLabel.IN_PROGRESS.value
+                target_entry["rework_cycles"] = max(
+                    int(target_entry.get("rework_cycles") or 0),
+                    int(active_snapshot.get("rework_cycles") or 0),
+                )
+                target_entry["usage"] = live_usage_dict
+                target_entry["throughput"] = live_tp_obj.model_dump()
+                target_entry["provenance"] = live_prov
+                target_entry["duration_seconds"] = live_dur
+                target_entry["current_stage"] = cur_stage or None
+                target_entry["current_action"] = cur_action or None
+                target_entry["steps"] = live_steps
+                if active_snapshot.get("pr_number") is not None:
+                    target_entry["pr_number"] = active_snapshot["pr_number"]
+                if active_snapshot.get("pr_url"):
+                    target_entry["pr_url"] = str(active_snapshot["pr_url"])
+            else:
+                lifecycle_runs.append(
+                    {
+                        "run_id": active_run_id,
+                        "run_index": len(lifecycle_runs) + 1,
+                        "is_rework": bool(active_snapshot.get("is_rework", False)),
+                        "is_live": True,
+                        "final_status": StatusLabel.IN_PROGRESS.value,
+                        "rework_cycles": int(active_snapshot.get("rework_cycles") or 0),
+                        "branch_name": str(active_snapshot.get("branch_name") or ""),
+                        "pr_number": active_snapshot.get("pr_number"),
+                        "pr_url": str(active_snapshot.get("pr_url") or ""),
+                        "sandbox_backend": "worktree",
+                        "reason": cur_action,
+                        "started_at": started_at,
+                        "finished_at": "",
+                        "duration_seconds": live_dur,
+                        "usage": live_usage_dict,
+                        "throughput": live_tp_obj.model_dump(),
+                        "provenance": live_prov,
+                        "current_stage": cur_stage or None,
+                        "current_action": cur_action or None,
+                        "steps": live_steps,
+                    }
+                )
+                throughput_inputs.insert(
+                    0,
+                    RunSummary(
+                        run_id=active_run_id,
+                        target_repo=target_repo,
+                        issue_number=issue_number,
+                        issue_title=str(active_snapshot.get("issue_title") or ""),
+                        is_rework=bool(active_snapshot.get("is_rework", False)),
+                        final_status=StatusLabel.IN_PROGRESS,
+                        throughput=live_tp_obj,
+                        started_at=started_at,
+                        finished_at="",
+                    ),
+                )
+
+        # Rescope lineage (split_from parent + superseded child issues)
+        issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
+        split_from: int | None = None
+        if issue is not None:
+            meta = parse_issue_metadata(issue)
+            split_from = _parse_split_from_value(meta.extra.get("split_from"))
+        if split_from is None:
+            for g_ev in grooming_events:
+                if g_ev.get("relation") == "created_story" and g_ev.get("superseded_source_issue"):
+                    split_from = int(g_ev["superseded_source_issue"])
+                    break
+
+        superseded_by_map: dict[int, dict[str, Any]] = {}
+        for other in issues_by_num.values():
+            if other.number == issue_number:
+                continue
+            other_meta = parse_issue_metadata(other)
+            if _parse_split_from_value(other_meta.extra.get("split_from")) == issue_number:
+                superseded_by_map[other.number] = {
+                    "number": other.number,
+                    "title": other.title,
+                    "state": other.state,
+                }
+        for g_ev in grooming_events:
+            if g_ev.get("superseded_source_issue") == issue_number:
+                for ref in g_ev.get("created_issues") or []:
+                    if ref.get("is_epic"):
+                        continue
+                    c_num = int(ref["number"])
+                    if c_num not in superseded_by_map:
+                        known = issues_by_num.get(c_num)
+                        superseded_by_map[c_num] = {
+                            "number": c_num,
+                            "title": known.title if known else str(ref.get("title") or f"Issue #{c_num}"),
+                            "state": known.state if known else "open",
+                        }
+        for run_item in lifecycle_runs:
+            m_child = _RESCOPE_CHILDREN_RE.search(str(run_item.get("reason") or ""))
+            if m_child:
+                for ref_str in re.findall(r"#(\d+)", m_child.group(1)):
+                    c_num = int(ref_str)
+                    if c_num != issue_number and c_num not in superseded_by_map:
+                        known = issues_by_num.get(c_num)
+                        superseded_by_map[c_num] = {
+                            "number": c_num,
+                            "title": known.title if known else f"Issue #{c_num}",
+                            "state": known.state if known else "open",
+                        }
+
+        rescope_lineage: dict[str, Any] | None = None
+        if split_from is not None or superseded_by_map:
+            parent_issue = issues_by_num.get(split_from) if split_from is not None else None
+            rescope_lineage = {
+                "split_from": split_from,
+                "split_from_title": parent_issue.title if parent_issue else None,
+                "superseded_by_issues": [
+                    superseded_by_map[k] for k in sorted(superseded_by_map.keys())
+                ],
+                "is_superseded": bool(superseded_by_map),
+            }
+
+        # Resolve PR header metadata (number, URL, state)
+        pr_number: int | None = None
+        pr_url = ""
+        pr_state: str | None = None
+        if open_pr is not None:
+            pr_number = open_pr.number
+            pr_url = open_pr.html_url
+            pr_state = open_pr.state
+        else:
+            for r_item in reversed(lifecycle_runs):
+                if r_item.get("pr_number") is not None:
+                    pr_number = int(r_item["pr_number"])
+                    pr_url = str(r_item.get("pr_url") or "")
+                    break
+            if pr_number is not None:
+                in_mem_prs = getattr(self.github, "_prs", None)
+                if isinstance(in_mem_prs, dict) and pr_number in in_mem_prs:
+                    pr_state = str(in_mem_prs[pr_number].state)
+                elif any(
+                    r_item.get("final_status") == StatusLabel.DONE.value
+                    or "merged pr" in str(r_item.get("reason") or "").lower()
+                    for r_item in lifecycle_runs
+                ):
+                    pr_state = "merged"
+                elif issue is not None and issue.state == "closed":
+                    pr_state = (
+                        "merged"
+                        if _extract_issue_status_label(issue) == StatusLabel.DONE.value
+                        or not (rescope_lineage and rescope_lineage["is_superseded"])
+                        else "closed"
+                    )
+                else:
+                    pr_state = "open"
+
+        # Aggregate issue-level usage, rework, duration, throughput, and provenance.
+        agg_prompt = sum(int(r["usage"]["prompt_tokens"]) for r in lifecycle_runs)
+        agg_cached = sum(int(r["usage"]["cached_tokens"]) for r in lifecycle_runs)
+        agg_comp = sum(int(r["usage"]["completion_tokens"]) for r in lifecycle_runs)
+        agg_cost = round(sum(float(r["usage"]["estimated_cost_usd"]) for r in lifecycle_runs), 6)
+        agg_usage = {
+            "prompt_tokens": agg_prompt,
+            "cached_tokens": agg_cached,
+            "completion_tokens": agg_comp,
+            "total_tokens": agg_prompt + agg_comp,
+            "uncached_tokens": max(0, agg_prompt - agg_cached) + agg_comp,
+            "estimated_cost_usd": agg_cost,
+        }
+        agg_provenance = compute_run_provenance(all_raw_events)
+        if active_snapshot is not None and lifecycle_runs and lifecycle_runs[-1].get("is_live"):
+            live_prov_last = lifecycle_runs[-1].get("provenance") or {}
+            if live_prov_last.get("used_fallback_unblock"):
+                agg_provenance["used_fallback_unblock"] = True
+                agg_provenance["badge"] = "frontier_unblocked"
+
+        agg_throughput = self.audit.aggregate_throughput(throughput_inputs)
+        total_rework_cycles = sum(int(r["rework_cycles"]) for r in lifecycle_runs)
+        total_duration_seconds = round(
+            sum(float(r["duration_seconds"]) for r in lifecycle_runs), 1
+        )
+
+        transitions = self._build_cross_run_transitions(grooming_events, lifecycle_runs)
+
+        issue_title = (
+            issue.title
+            if issue is not None
+            else (
+                str(active_snapshot.get("issue_title") or "")
+                if active_snapshot is not None
+                else (
+                    str(lifecycle_runs[-1].get("issue_title") or "")
+                    if lifecycle_runs and lifecycle_runs[-1].get("issue_title")
+                    else (audit_runs[-1].issue_title if audit_runs else f"Issue #{issue_number}")
+                )
+            )
+        )
+        if not issue_title and audit_runs:
+            issue_title = audit_runs[-1].issue_title
+        if not issue_title and grooming_events:
+            issue_title = str(grooming_events[-1].get("title") or f"Issue #{issue_number}")
+
+        status_label = _extract_issue_status_label(issue)
+        if status_label is None and lifecycle_runs:
+            status_label = str(lifecycle_runs[-1]["final_status"])
+
+        return {
+            "target_repo": target_repo,
+            "issue_number": issue_number,
+            "issue_title": issue_title,
+            "issue_state": issue.state if issue is not None else "unknown",
+            "issue_url": issue.html_url if issue is not None else "",
+            "status_label": status_label,
+            "pr_number": pr_number,
+            "pr_url": pr_url,
+            "pr_state": pr_state,
+            "total_runs": len(lifecycle_runs),
+            "total_rework_cycles": total_rework_cycles,
+            "total_duration_seconds": total_duration_seconds,
+            "has_live_run": any(bool(r.get("is_live")) for r in lifecycle_runs),
+            "usage": agg_usage,
+            "throughput": (
+                {"issue_number": issue_number, **agg_throughput}
+                if agg_throughput is not None
+                else None
+            ),
+            "provenance": agg_provenance,
+            "grooming_events": grooming_events,
+            "rescope_lineage": rescope_lineage,
+            "runs": lifecycle_runs,
+            "transitions": transitions,
+        }
 
     # ------------------------------------------------------------------
     # Multi-repository discovery, settings, and switching

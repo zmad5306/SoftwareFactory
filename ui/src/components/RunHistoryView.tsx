@@ -7,6 +7,7 @@ import {
   GitPullRequest,
   ShieldAlert,
   Sparkles,
+  Workflow,
   XCircle,
 } from 'lucide-react'
 import { useEffect, useState } from 'react'
@@ -32,6 +33,7 @@ import type {
   RunDetailPayload,
   RunSummary,
 } from '../types'
+import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
 
 interface RunHistoryViewProps {
@@ -39,13 +41,14 @@ interface RunHistoryViewProps {
   provenanceSummary?: ProvenanceSummary | null
   throughputSummary?: IssueThroughput | null
   initialRunId: string | null
+  initialEventId?: number | null
   runScope: 'repo' | 'all'
   activeRepo: string
   onRunScopeChange: (scope: 'repo' | 'all') => void
   onSelectIssue: (issueNumber: number) => void
 }
 
-type InspectorTab = 'timeline' | 'qa' | 'reviews' | 'diff'
+type InspectorTab = 'timeline' | 'lifecycle' | 'qa' | 'reviews' | 'diff'
 
 function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   let localOnlyRuns = 0
@@ -119,6 +122,7 @@ export function RunHistoryView({
   provenanceSummary,
   throughputSummary,
   initialRunId,
+  initialEventId = null,
   runScope,
   activeRepo,
   onRunScopeChange,
@@ -127,6 +131,7 @@ export function RunHistoryView({
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     () => initialRunId || runs[0]?.run_id || null,
   )
+  const [pendingEventId, setPendingEventId] = useState<number | null>(() => initialEventId)
   const [statusFilter, setStatusFilter] = useState<string>('ALL')
   const [detail, setDetail] = useState<RunDetailPayload | null>(null)
   const [diffText, setDiffText] = useState<string | null>(null)
@@ -139,6 +144,10 @@ export function RunHistoryView({
   useEffect(() => {
     if (initialRunId && runs.some((r) => r.run_id === initialRunId)) {
       setSelectedRunId(initialRunId)
+      if (initialEventId != null) {
+        setPendingEventId(initialEventId)
+        setActiveTab('timeline')
+      }
     } else if (runs.length === 0) {
       setSelectedRunId(null)
       setDetail(null)
@@ -146,7 +155,7 @@ export function RunHistoryView({
     } else if (!selectedRunId || !runs.some((r) => r.run_id === selectedRunId)) {
       setSelectedRunId(runs[0].run_id)
     }
-  }, [initialRunId, runs, selectedRunId])
+  }, [initialRunId, initialEventId, runs, selectedRunId])
 
   useEffect(() => {
     if (!selectedRunId) return
@@ -180,6 +189,35 @@ export function RunHistoryView({
       active = false
     }
   }, [selectedRunId])
+
+  // Auto-expand, load transcript, and scroll to deep-linked eventId once run detail loads.
+  useEffect(() => {
+    if (pendingEventId == null || !detail || detail.run.run_id !== selectedRunId) return
+    const target = detail.events.find((ev) => ev.id === pendingEventId)
+    if (!target) {
+      setPendingEventId(null)
+      return
+    }
+    const targetId = target.id
+    setActiveTab('timeline')
+    setExpandedEventIds((prev) => ({ ...prev, [targetId]: true }))
+    setPendingEventId(null)
+    if (!loadedArtifacts[targetId]) {
+      api
+        .getRunEvent(selectedRunId, targetId)
+        .then((artifact) => {
+          setLoadedArtifacts((prev) => ({ ...prev, [targetId]: artifact }))
+        })
+        .catch(() => {
+          // ignore
+        })
+    }
+    window.requestAnimationFrame(() => {
+      document
+        .getElementById(`run-event-${targetId}`)
+        ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
+    })
+  }, [pendingEventId, detail, selectedRunId, loadedArtifacts])
 
   const toggleEvent = async (eventId: number) => {
     const nextOpen = !expandedEventIds[eventId]
@@ -646,6 +684,18 @@ export function RunHistoryView({
                   Timeline ({detail.events.length})
                 </button>
                 <button
+                  id="tab-run-lifecycle"
+                  type="button"
+                  role="tab"
+                  aria-selected={activeTab === 'lifecycle'}
+                  className={`inspector-tab ${activeTab === 'lifecycle' ? 'active' : ''}`}
+                  onClick={() => setActiveTab('lifecycle')}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                >
+                  <Workflow size={13} />
+                  <span>Lifecycle (#{detail.run.issue_number})</span>
+                </button>
+                <button
                   id="tab-run-qa"
                   type="button"
                   role="tab"
@@ -678,6 +728,20 @@ export function RunHistoryView({
               </div>
 
               <div className="panel-body">
+                {/* Tab: Issue Lifecycle Diagram */}
+                {activeTab === 'lifecycle' && (
+                  <IssueLifecycleDiagram
+                    issueNumber={detail.run.issue_number}
+                    highlightedRunId={detail.run.run_id}
+                    onSelectIssue={onSelectIssue}
+                    onInspectRun={(runId, eventId) => {
+                      setSelectedRunId(runId)
+                      setActiveTab('timeline')
+                      setPendingEventId(eventId ?? null)
+                    }}
+                  />
+                )}
+
                 {/* Tab 1: Timeline & Transcripts */}
                 {activeTab === 'timeline' && (
                   <div>
@@ -693,6 +757,7 @@ export function RunHistoryView({
                       return (
                         <div
                           key={ev.id}
+                          id={`run-event-${ev.id}`}
                           className={`event-accordion ${
                             isFallback
                               ? 'event-fallback'

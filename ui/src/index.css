@@ -4810,5 +4810,717 @@ body {
   }
 }
 
+/* ==================================================================
+   Complete Issue Lifecycle Diagram
+   ================================================================== */
 
+.lifecycle-root {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
 
+.lifecycle-loading,
+.lifecycle-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 12px 14px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 12.5px;
+}
+
+.lifecycle-summary-banner {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.lifecycle-summary-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-summary-badges {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-pr-link {
+  text-decoration: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.lifecycle-pr-link:hover {
+  filter: brightness(0.95);
+}
+
+.lifecycle-expand-btn {
+  flex-shrink: 0;
+}
+
+.lifecycle-summary-metrics {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+}
+
+.lifecycle-summary-metrics strong {
+  color: var(--text-primary);
+}
+
+.lifecycle-metric-sep {
+  color: var(--border-strong);
+}
+
+.lifecycle-lineage-bar {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding: 7px 11px;
+  border: 1px solid var(--tone-teal-bd);
+  border-radius: var(--radius-sm);
+  background: var(--tone-teal-bg);
+  color: var(--text-primary);
+  font-size: 12px;
+}
+
+.lifecycle-lineage-bar.is-superseded {
+  border-color: var(--tone-amber-bd);
+  background: var(--tone-amber-bg);
+}
+
+.lifecycle-grooming-group {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.lifecycle-grooming-card {
+  border: 1px solid var(--tone-teal-bd);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  box-shadow: var(--shadow-xs);
+}
+
+.lifecycle-grooming-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-grooming-summary {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.lifecycle-swimlanes {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+.lifecycle-run-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0;
+}
+
+/* Cross-run vertical transition connector */
+.lifecycle-transition {
+  display: flex;
+  align-items: stretch;
+  gap: 10px;
+  padding: 6px 8px 6px 14px;
+}
+
+.lifecycle-transition-rail {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  flex-shrink: 0;
+  color: var(--text-muted);
+}
+
+.lifecycle-transition-line {
+  width: 2px;
+  flex: 1;
+  min-height: 10px;
+  background: currentColor;
+  opacity: 0.5;
+  border-radius: 2px;
+}
+
+.lifecycle-transition.tone-amber .lifecycle-transition-rail {
+  color: var(--tone-amber-fg);
+}
+
+.lifecycle-transition.tone-cobalt .lifecycle-transition-rail {
+  color: var(--tone-cobalt-fg);
+}
+
+.lifecycle-transition.tone-crimson .lifecycle-transition-rail {
+  color: var(--tone-crimson-fg);
+}
+
+.lifecycle-transition.tone-teal .lifecycle-transition-rail {
+  color: var(--tone-teal-fg);
+}
+
+.lifecycle-transition.tone-ochre .lifecycle-transition-rail {
+  color: var(--tone-ochre-fg);
+}
+
+.lifecycle-transition-card {
+  flex: 1;
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  padding: 5px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.lifecycle-transition.tone-amber .lifecycle-transition-card {
+  border-color: var(--tone-amber-bd);
+  border-left-color: var(--tone-amber-fg);
+  background: var(--tone-amber-bg);
+}
+
+.lifecycle-transition.tone-cobalt .lifecycle-transition-card {
+  border-color: var(--tone-cobalt-bd);
+  border-left-color: var(--tone-cobalt-fg);
+  background: var(--tone-cobalt-bg);
+}
+
+.lifecycle-transition.tone-crimson .lifecycle-transition-card {
+  border-color: var(--tone-crimson-bd);
+  border-left-color: var(--tone-crimson-fg);
+  background: var(--tone-crimson-bg);
+}
+
+.lifecycle-transition.tone-teal .lifecycle-transition-card {
+  border-color: var(--tone-teal-bd);
+  border-left-color: var(--tone-teal-fg);
+  background: var(--tone-teal-bg);
+}
+
+.lifecycle-transition.tone-ochre .lifecycle-transition-card {
+  border-color: var(--tone-ochre-bd);
+  border-left-color: var(--tone-ochre-fg);
+  background: var(--tone-ochre-bg);
+}
+
+.lifecycle-transition-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.lifecycle-transition-reason {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  line-height: 1.35;
+}
+
+/* Individual Run Swimlane Card */
+.lifecycle-swimlane {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  box-shadow: var(--shadow-xs);
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.lifecycle-swimlane.is-highlighted {
+  border-color: var(--tone-cobalt-fg);
+  box-shadow: 0 0 0 2px var(--tone-cobalt-bg);
+}
+
+.lifecycle-swimlane.is-live {
+  border-color: var(--tone-cobalt-fg);
+  box-shadow: 0 0 0 2px var(--tone-cobalt-bg);
+}
+
+.lifecycle-swimlane-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-swimlane-title-group {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-run-index {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.lifecycle-swimlane-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.lifecycle-inspect-run-btn {
+  padding: 2px 7px;
+  font-size: 11.5px;
+}
+
+.lifecycle-live-action {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--tone-cobalt-bg);
+  border: 1px solid var(--tone-cobalt-bd);
+  color: var(--tone-cobalt-fg);
+  font-size: 11.5px;
+}
+
+.lifecycle-no-steps {
+  font-size: 12px;
+  color: var(--text-muted);
+  padding: 4px 2px;
+}
+
+/* Attempt Cycles & Horizontal Stage Track */
+.lifecycle-cycles-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lifecycle-cycles-toggle-row {
+  display: flex;
+  justify-content: flex-end;
+}
+
+.lifecycle-collapsed-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  align-self: flex-start;
+  padding: 3px 9px;
+  margin-bottom: 4px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  font-size: 11px;
+}
+
+.lifecycle-cycle-group {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.lifecycle-cycle-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  overflow-x: auto;
+  padding: 2px 2px 4px;
+  scrollbar-width: thin;
+}
+
+.lifecycle-cycle-tag {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  font-weight: 700;
+  padding: 3px 7px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+  border: 1px solid var(--border-subtle);
+}
+
+.lifecycle-cycle-tag.is-rework {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border-color: var(--tone-amber-bd);
+}
+
+.lifecycle-stage-track {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: max-content;
+}
+
+.lifecycle-node-segment {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.lifecycle-arrow {
+  display: inline-flex;
+  align-items: center;
+  color: var(--text-muted);
+  opacity: 0.7;
+  flex-shrink: 0;
+}
+
+/* Stage Node Button */
+.lifecycle-stage-node {
+  appearance: none;
+  border: 1.5px solid var(--border-strong);
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  padding: 5px 8px;
+  min-width: 82px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  text-align: left;
+  cursor: pointer;
+  transition: transform 0.12s ease, border-color 0.12s ease, box-shadow 0.12s ease, background 0.12s ease;
+}
+
+.lifecycle-root.is-expanded .lifecycle-stage-node {
+  min-width: 98px;
+  padding: 6px 10px;
+}
+
+.lifecycle-stage-node.is-static {
+  cursor: default;
+}
+
+.lifecycle-stage-node:not(.is-static):hover,
+.lifecycle-stage-node:not(.is-static):focus-visible {
+  transform: translateY(-1px);
+  box-shadow: var(--shadow-xs);
+  outline: none;
+}
+
+.lifecycle-stage-node.is-selected {
+  box-shadow: 0 0 0 2px var(--border-focus);
+}
+
+/* Outcome border & icon semantics */
+.lifecycle-stage-node.outcome-pass {
+  border-color: var(--tone-emerald-bd);
+  background: var(--bg-surface);
+}
+.lifecycle-stage-node.outcome-pass .lifecycle-node-icon {
+  color: var(--tone-emerald-fg);
+}
+
+.lifecycle-stage-node.outcome-warn {
+  border-color: var(--tone-amber-fg);
+  background: var(--tone-amber-bg);
+}
+.lifecycle-stage-node.outcome-warn .lifecycle-node-icon {
+  color: var(--tone-amber-fg);
+}
+
+.lifecycle-stage-node.outcome-fail {
+  border-color: var(--tone-crimson-fg);
+  background: var(--tone-crimson-bg);
+}
+.lifecycle-stage-node.outcome-fail .lifecycle-node-icon {
+  color: var(--tone-crimson-fg);
+}
+
+.lifecycle-stage-node.outcome-blocked {
+  border-color: var(--tone-ochre-fg);
+  background: var(--tone-ochre-bg);
+}
+.lifecycle-stage-node.outcome-blocked .lifecycle-node-icon {
+  color: var(--tone-ochre-fg);
+}
+
+.lifecycle-stage-node.outcome-live {
+  border-color: var(--tone-cobalt-fg);
+  background: var(--tone-cobalt-bg);
+  animation: lifecycleLivePulse 1.8s ease-in-out infinite;
+}
+.lifecycle-stage-node.outcome-live .lifecycle-node-icon {
+  color: var(--tone-cobalt-fg);
+}
+
+/* Subtle tint highlight when a Frontier model executed the step */
+.lifecycle-stage-node.tier-frontier-amber.outcome-pass {
+  border-color: var(--tone-amber-fg);
+  background: var(--tone-amber-bg);
+}
+
+.lifecycle-stage-node.tier-frontier-cobalt.outcome-pass {
+  border-color: var(--tone-cobalt-bd);
+  background: var(--tone-cobalt-bg);
+}
+
+@keyframes lifecycleLivePulse {
+  0%,
+  100% {
+    box-shadow: 0 0 0 0 rgba(59, 130, 246, 0.35);
+  }
+  50% {
+    box-shadow: 0 0 0 4px rgba(59, 130, 246, 0.08);
+  }
+}
+
+.lifecycle-node-top {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.lifecycle-node-icon {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+}
+
+.lifecycle-node-label {
+  color: var(--text-primary);
+}
+
+.lifecycle-visit-badge {
+  margin-left: auto;
+  font-size: 10px;
+  padding: 0 4px;
+  border-radius: 4px;
+  background: var(--bg-muted);
+  color: var(--text-secondary);
+}
+
+.lifecycle-node-bottom {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.lifecycle-node-decision {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.lifecycle-tier-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  font-size: 9.5px;
+  font-weight: 600;
+  padding: 1px 5px;
+  border-radius: 999px;
+  white-space: nowrap;
+}
+
+.lifecycle-tier-pill.tier-local {
+  background: var(--tone-emerald-bg);
+  color: var(--tone-emerald-fg);
+}
+
+.lifecycle-tier-pill.tier-deterministic {
+  background: var(--tone-slate-bg);
+  color: var(--tone-slate-fg);
+}
+
+.lifecycle-tier-pill.tier-frontier-amber {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border: 1px solid var(--tone-amber-bd);
+}
+
+.lifecycle-tier-pill.tier-frontier-cobalt {
+  background: var(--tone-cobalt-bg);
+  color: var(--tone-cobalt-fg);
+  border: 1px solid var(--tone-cobalt-bd);
+}
+
+/* Curved SVG Loopback Arc between rework cycles inside a run */
+.lifecycle-loopback-arc {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0 12px 2px;
+  color: var(--tone-amber-fg);
+}
+
+.lifecycle-loopback-svg {
+  width: 100%;
+  max-width: 520px;
+  height: 22px;
+  display: block;
+}
+
+.lifecycle-loopback-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: -10px;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 600;
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border: 1px solid var(--tone-amber-bd);
+}
+
+.lifecycle-run-reason {
+  font-size: 12px;
+  padding: 7px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.lifecycle-run-reason.tone-crimson {
+  border-color: var(--tone-crimson-bd);
+  background: var(--tone-crimson-bg);
+  color: var(--tone-crimson-fg);
+}
+
+.lifecycle-run-reason.tone-ochre {
+  border-color: var(--tone-ochre-bd);
+  background: var(--tone-ochre-bg);
+  color: var(--tone-ochre-fg);
+}
+
+.lifecycle-run-reason.tone-amber {
+  border-color: var(--tone-amber-bd);
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+}
+
+/* Interactive Node Inspector Bar */
+.lifecycle-inspector-bar {
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 9px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lifecycle-inspector-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-inspector-meta {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.lifecycle-inspector-summary-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-inspector-summary {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  line-height: 1.4;
+  flex: 1;
+  min-width: 180px;
+}
+
+.lifecycle-open-event-btn {
+  flex-shrink: 0;
+}
+
+/* Expanded Lifecycle Modal */
+.lifecycle-modal-backdrop {
+  z-index: 95;
+}
+
+.lifecycle-modal {
+  width: min(1140px, 95vw);
+  max-height: 90vh;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg);
+  box-shadow: var(--shadow-md);
+  display: flex;
+  flex-direction: column;
+}
+
+.lifecycle-modal-body {
+  padding: 16px 20px 20px;
+  overflow-y: auto;
+  flex: 1;
+}
+
+/* Live Monitor Collapsible Issue History Strip */
+.live-history-panel {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  padding: 10px 12px;
+  margin-bottom: 12px;
+}
+
+.live-history-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}

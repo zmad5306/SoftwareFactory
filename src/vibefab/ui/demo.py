@@ -14,6 +14,8 @@ from typing import Any
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, GuardrailsConfig
 from vibefab.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
+from vibefab.grooming.models import CreatedIssueRef, GroomingSession, PublishResult
+from vibefab.grooming.store import GroomingStore
 from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
 from vibefab.models import (
     RoleName,
@@ -312,6 +314,18 @@ def _seed_demo_issues(github: InMemoryGitHubControlPlane) -> None:
             "- [ ] Increments counter labeled by route when HTTP 429 is emitted\n"
         ),
     )
+
+    # Merged PR for closed foundation Issue #2 to showcase full multi-run lifecycle in demo mode
+    pr_2 = github.open_or_update_pr(
+        head_branch=branch_name_for_issue(
+            2, "Implement cryptographic token signer and key rotation helper"
+        ),
+        base_branch="main",
+        title="[Factory #2] Implement cryptographic token signer and key rotation helper",
+        body="Closes #2\n\nImplemented Ed25519/HS256 signer with constant-time verification and dual-key grace window.",
+    )
+    github.merge_pr(pr_2.number)
+    github.set_status_label(2, StatusLabel.DONE)
 
 
 def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPlane) -> None:
@@ -702,6 +716,566 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
         )
     )
 
+    # --- Issue #2 Rich Multi-Run Lifecycle Fixture ---
+    # Groomed -> Run #1 (Security Review loopback + Fallback Unblock + PR opened -> Merge Gate request_changes)
+    # -> Run #2 Rework -> Merge Gate approve & PR Merged
+    pr_2 = next(
+        (p for p in github._prs.values() if "issue-2-" in p.head_branch),
+        None,
+    )
+    pr_2_branch = (
+        pr_2.head_branch
+        if pr_2 is not None
+        else branch_name_for_issue(2, "Implement cryptographic token signer and key rotation helper")
+    )
+    pr_2_num = pr_2.number if pr_2 is not None else 102
+    pr_2_url = pr_2.html_url if pr_2 is not None else f"https://github.com/{github.repo}/pull/{pr_2_num}"
+
+    run2_init_id = "issue-2-demo-initial"
+    audit.start_run(
+        run_id=run2_init_id,
+        issue_number=2,
+        issue_title="Implement cryptographic token signer and key rotation helper",
+        is_rework=False,
+        branch_name=pr_2_branch,
+        target_repo=github.repo,
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.SPEC,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=1340, cached_tokens=420, completion_tokens=260, estimated_cost_usd=0.0011),
+        transcript=[{"role": "assistant", "content": "Validated signing and dual-key rotation acceptance criteria."}],
+        structured_output={
+            "decision": "proceed",
+            "summary": "Scope verified: Ed25519/HS256 token signer with kid lookup and rotation grace window.",
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.PLAN,
+        model="openai/qwen3-coder-30b",
+        iteration=2,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=2560, cached_tokens=980, completion_tokens=480, estimated_cost_usd=0.0019),
+        transcript=[{"role": "assistant", "content": "Planned src/auth/signer.py and tests/test_signer.py."}],
+        structured_output={
+            "decision": "proceed",
+            "plan_summary": "Implement TokenSigner in src/auth/signer.py with kid registry and rotation tests.",
+            "risk_surfaces": ["security"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.BUILD,
+        model="openai/qwen3-coder-30b",
+        iteration=3,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=4980, cached_tokens=2300, completion_tokens=1320, estimated_cost_usd=0.0039),
+        transcript=[{"role": "assistant", "content": "Implemented initial TokenSigner and tests."}],
+        structured_output={
+            "summary": "Implemented TokenSigner with HS256/Ed25519 signing and key registry.",
+            "files_changed": ["src/auth/signer.py", "tests/test_signer.py"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.TEST,
+        model="openai/qwen3-coder-30b",
+        iteration=4,
+        decision="pass",
+        usage=TokenUsage(prompt_tokens=1750, cached_tokens=820, completion_tokens=220, estimated_cost_usd=0.0012),
+        transcript=[{"role": "assistant", "content": "pytest, ruff, mypy all green."}],
+        structured_output={
+            "decision": "pass",
+            "summary": "All unit tests and static checks passed (14 passed).",
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=5,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2210, cached_tokens=940, completion_tokens=280, estimated_cost_usd=0.0015),
+        transcript=[{"role": "assistant", "content": "Code structure is clean and well-typed."}],
+        structured_output={
+            "decision": "approve",
+            "summary": "Clean modular API and readable test coverage.",
+            "findings": [],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.SECURITY_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=6,
+        decision="reject",
+        usage=TokenUsage(prompt_tokens=2480, cached_tokens=1010, completion_tokens=390, estimated_cost_usd=0.0018),
+        transcript=[{"role": "assistant", "content": "Rejected: timing side-channel in signature comparison."}],
+        structured_output={
+            "decision": "reject",
+            "summary": "Non-constant-time signature comparison (`sig == expected`) exposes timing side-channel.",
+            "findings": [
+                {
+                    "severity": "critical",
+                    "file": "src/auth/signer.py",
+                    "line": 48,
+                    "message": "Use hmac.compare_digest instead of `==` when verifying MAC signatures.",
+                }
+            ],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.BUILD,
+        model="openai/qwen3-coder-30b",
+        iteration=7,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=3890, cached_tokens=2100, completion_tokens=610, estimated_cost_usd=0.0026),
+        transcript=[{"role": "assistant", "content": "Local build stalled trying to reconcile bytes/str digest comparison."}],
+        structured_output={
+            "decision": "fail",
+            "summary": "Local build stalled on TypeError in constant-time digest helper; escalated to Fallback Unblock.",
+            "failures": ["TypeError: a bytes-like object is required, not 'str' in src/auth/signer.py:48"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.FALLBACK_UNBLOCK,
+        model="antigravity/gemini-4-neon (high)",
+        iteration=8,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=4200, cached_tokens=1200, completion_tokens=840, estimated_cost_usd=0.0145),
+        transcript=[{"role": "assistant", "content": "Replaced digest check with hmac.compare_digest on normalized ASCII bytes."}],
+        structured_output={
+            "summary": "[Fallback Unblock] Fixed constant-time hmac.compare_digest signature verification and added timing-safe test.",
+            "files_changed": ["src/auth/signer.py", "tests/test_signer.py"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.TEST,
+        model="openai/qwen3-coder-30b",
+        iteration=9,
+        decision="pass",
+        usage=TokenUsage(prompt_tokens=1680, cached_tokens=790, completion_tokens=210, estimated_cost_usd=0.0011),
+        transcript=[{"role": "assistant", "content": "All 16 tests pass."}],
+        structured_output={"decision": "pass", "summary": "Full verification suite passed (16 passed)."},
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=10,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2120, cached_tokens=960, completion_tokens=250, estimated_cost_usd=0.0014),
+        transcript=[{"role": "assistant", "content": "Approved updated diff."}],
+        structured_output={"decision": "approve", "summary": "Clean fix after fallback unblock.", "findings": []},
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.SECURITY_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=11,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2290, cached_tokens=990, completion_tokens=270, estimated_cost_usd=0.0016),
+        transcript=[{"role": "assistant", "content": "Verified hmac.compare_digest usage."}],
+        structured_output={
+            "decision": "approve",
+            "summary": "Constant-time signature verification confirmed; no remaining security findings.",
+            "findings": [],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.ACCEPT,
+        model="openai/qwen3-coder-30b",
+        iteration=12,
+        decision="accept",
+        usage=TokenUsage(prompt_tokens=2410, cached_tokens=1050, completion_tokens=310, estimated_cost_usd=0.0017),
+        transcript=[{"role": "assistant", "content": "All criteria satisfied."}],
+        structured_output={"decision": "accept", "summary": "All acceptance criteria verified; opening PR."},
+    )
+    audit.record_role_event(
+        run_id=run2_init_id,
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon (high)",
+        iteration=13,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=5100, cached_tokens=1400, completion_tokens=680, estimated_cost_usd=0.0185),
+        transcript=[{"role": "assistant", "content": "Merge gate requested changes on rotation overlap handling."}],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Dual-key rotation grace period rejects tokens signed by the outgoing key when clock skew exceeds 5s.",
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "file": "src/auth/signer.py",
+                        "line": 74,
+                        "message": "Outgoing key lookup fails when rotated_at is within the active grace window.",
+                    },
+                    {
+                        "severity": "major",
+                        "file": "src/auth/signer.py",
+                        "line": 91,
+                        "message": "Reject unknown `kid` with typed InvalidKeyIdError instead of raw KeyError.",
+                    },
+                    {
+                        "severity": "major",
+                        "file": "tests/test_signer.py",
+                        "line": 62,
+                        "message": "Add regression test for dual-key verification during overlap window.",
+                    },
+                ],
+            }
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run2_init_id,
+            target_repo=github.repo,
+            issue_number=2,
+            issue_title="Implement cryptographic token signer and key rotation helper",
+            is_rework=False,
+            final_status=StatusLabel.CHANGES_REQUESTED,
+            branch_name=pr_2_branch,
+            pr_number=pr_2_num,
+            pr_url=pr_2_url,
+            rework_cycles=1,
+            usage=TokenUsage(
+                prompt_tokens=37010,
+                cached_tokens=13960,
+                completion_tokens=6120,
+                estimated_cost_usd=0.0528,
+            ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=56.2,
+                max_tokens_per_second=76.8,
+                generation_seconds=108.9,
+                timed_completion_tokens=6120,
+                samples=11,
+            ),
+            reason=(
+                "External UAT requested changes (round 1/3, antigravity/gemini-4-neon (high)): "
+                "Dual-key rotation grace period rejects tokens signed by the outgoing key."
+            ),
+            started_at=(now - timedelta(hours=3, minutes=40)).isoformat(),
+            finished_at=(now - timedelta(hours=3, minutes=27)).isoformat(),
+        )
+    )
+
+    run2_rework_id = "issue-2-demo-rework"
+    audit.start_run(
+        run_id=run2_rework_id,
+        issue_number=2,
+        issue_title="Implement cryptographic token signer and key rotation helper",
+        is_rework=True,
+        branch_name=pr_2_branch,
+        target_repo=github.repo,
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.PLAN,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=2380, cached_tokens=1040, completion_tokens=390, estimated_cost_usd=0.0017),
+        transcript=[{"role": "assistant", "content": "Re-entered at Plan to address 3 merge gate findings."}],
+        structured_output={
+            "decision": "proceed",
+            "plan_summary": "Add dual-key grace window check, typed InvalidKeyIdError, and overlap regression test.",
+            "risk_surfaces": ["security"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.BUILD,
+        model="openai/qwen3-coder-30b",
+        iteration=2,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=4120, cached_tokens=2240, completion_tokens=880, estimated_cost_usd=0.0029),
+        transcript=[{"role": "assistant", "content": "Updated signer rotation window and added tests."}],
+        structured_output={
+            "summary": "Fixed dual-key rotation overlap window, added InvalidKeyIdError, and added overlap tests.",
+            "files_changed": ["src/auth/signer.py", "tests/test_signer.py"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.TEST,
+        model="openai/qwen3-coder-30b",
+        iteration=3,
+        decision="pass",
+        usage=TokenUsage(prompt_tokens=1640, cached_tokens=780, completion_tokens=190, estimated_cost_usd=0.0011),
+        transcript=[{"role": "assistant", "content": "19 passed."}],
+        structured_output={"decision": "pass", "summary": "All 19 tests, ruff, and mypy checks passed."},
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=4,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2040, cached_tokens=950, completion_tokens=240, estimated_cost_usd=0.0014),
+        transcript=[{"role": "assistant", "content": "Clean rework diff."}],
+        structured_output={"decision": "approve", "summary": "All merge gate review comments cleanly resolved.", "findings": []},
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.SECURITY_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=5,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2190, cached_tokens=980, completion_tokens=250, estimated_cost_usd=0.0015),
+        transcript=[{"role": "assistant", "content": "Rotation grace window bounded and constant-time verified."}],
+        structured_output={"decision": "approve", "summary": "Dual-key rotation grace window verified safe.", "findings": []},
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.ACCEPT,
+        model="openai/qwen3-coder-30b",
+        iteration=6,
+        decision="accept",
+        usage=TokenUsage(prompt_tokens=2260, cached_tokens=1020, completion_tokens=260, estimated_cost_usd=0.0016),
+        transcript=[{"role": "assistant", "content": "Rework verified."}],
+        structured_output={"decision": "accept", "summary": "All acceptance criteria and merge findings resolved."},
+    )
+    audit.record_role_event(
+        run_id=run2_rework_id,
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon (high)",
+        iteration=7,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=4420, cached_tokens=1650, completion_tokens=510, estimated_cost_usd=0.0152),
+        transcript=[{"role": "assistant", "content": "Approved and merged PR."}],
+        structured_output={
+            "verdict": {
+                "decision": "approve",
+                "summary": f"All findings resolved, dual-key overlap verified; merged PR #{pr_2_num}.",
+                "findings": [],
+            }
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run2_rework_id,
+            target_repo=github.repo,
+            issue_number=2,
+            issue_title="Implement cryptographic token signer and key rotation helper",
+            is_rework=True,
+            final_status=StatusLabel.DONE,
+            branch_name=pr_2_branch,
+            pr_number=pr_2_num,
+            pr_url=pr_2_url,
+            rework_cycles=0,
+            usage=TokenUsage(
+                prompt_tokens=19050,
+                cached_tokens=8660,
+                completion_tokens=2720,
+                estimated_cost_usd=0.0254,
+            ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=61.4,
+                max_tokens_per_second=81.0,
+                generation_seconds=44.3,
+                timed_completion_tokens=2720,
+                samples=6,
+            ),
+            reason=f"Merge gate approved (antigravity/gemini-4-neon (high)) and merged PR #{pr_2_num}.",
+            started_at=(now - timedelta(hours=3, minutes=18)).isoformat(),
+            finished_at=(now - timedelta(hours=3, minutes=11)).isoformat(),
+        )
+    )
+
+    # --- Issue #3 Initial Run (explains why #3 is currently in status:changes-requested) ---
+    pr_3 = github.find_open_pr_for_issue(3)
+    run3_init_id = "issue-3-demo-initial"
+    audit.start_run(
+        run_id=run3_init_id,
+        issue_number=3,
+        issue_title="Add JWT bearer authentication middleware for API routes",
+        is_rework=False,
+        branch_name=(
+            pr_3.head_branch
+            if pr_3 is not None
+            else branch_name_for_issue(3, "Add JWT bearer authentication middleware for API routes")
+        ),
+        target_repo=github.repo,
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.SPEC,
+        model="openai/qwen3-coder-30b",
+        iteration=1,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=1380, cached_tokens=450, completion_tokens=260, estimated_cost_usd=0.0011),
+        transcript=[{"role": "assistant", "content": "Scope validated for JWT bearer auth middleware."}],
+        structured_output={"decision": "proceed", "summary": "Validated 4 JWT middleware acceptance criteria."},
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.PLAN,
+        model="openai/qwen3-coder-30b",
+        iteration=2,
+        decision="proceed",
+        usage=TokenUsage(prompt_tokens=2490, cached_tokens=1020, completion_tokens=440, estimated_cost_usd=0.0018),
+        transcript=[{"role": "assistant", "content": "Planned src/auth/middleware.py."}],
+        structured_output={
+            "decision": "proceed",
+            "plan_summary": "Protect /v1/* routes with JWT middleware in src/auth/middleware.py.",
+            "risk_surfaces": ["security"],
+        },
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.BUILD,
+        model="openai/qwen3-coder-30b",
+        iteration=3,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=4760, cached_tokens=2180, completion_tokens=1210, estimated_cost_usd=0.0037),
+        transcript=[{"role": "assistant", "content": "Implemented JWT bearer middleware."}],
+        structured_output={"summary": "Implemented JWT bearer middleware and route guard tests."},
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.TEST,
+        model="openai/qwen3-coder-30b",
+        iteration=4,
+        decision="pass",
+        usage=TokenUsage(prompt_tokens=1720, cached_tokens=810, completion_tokens=210, estimated_cost_usd=0.0012),
+        transcript=[{"role": "assistant", "content": "Tests green."}],
+        structured_output={"decision": "pass", "summary": "Lint, mypy, and unit tests passed."},
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen3-coder-30b",
+        iteration=5,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=2150, cached_tokens=920, completion_tokens=260, estimated_cost_usd=0.0015),
+        transcript=[{"role": "assistant", "content": "Approved."}],
+        structured_output={"decision": "approve", "summary": "Middleware wiring looks clean.", "findings": []},
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.ACCEPT,
+        model="openai/qwen3-coder-30b",
+        iteration=6,
+        decision="accept",
+        usage=TokenUsage(prompt_tokens=2280, cached_tokens=980, completion_tokens=280, estimated_cost_usd=0.0016),
+        transcript=[{"role": "assistant", "content": "Accepted; opening PR."}],
+        structured_output={"decision": "accept", "summary": "Internal acceptance passed; opened PR."},
+    )
+    audit.record_role_event(
+        run_id=run3_init_id,
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon (high)",
+        iteration=7,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=4680, cached_tokens=1350, completion_tokens=590, estimated_cost_usd=0.0168),
+        transcript=[{"role": "assistant", "content": "Merge gate requested explicit alg:none rejection and WWW-Authenticate header."}],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Missing explicit `alg: none` rejection and `WWW-Authenticate: Bearer` header on 401.",
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "file": "src/auth/middleware.py",
+                        "line": 34,
+                        "message": "Reject `alg: none` headers before signature verification.",
+                    },
+                    {
+                        "severity": "major",
+                        "file": "src/auth/middleware.py",
+                        "line": 51,
+                        "message": "Include `WWW-Authenticate: Bearer` header on all HTTP 401 responses.",
+                    },
+                ],
+            }
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run3_init_id,
+            target_repo=github.repo,
+            issue_number=3,
+            issue_title="Add JWT bearer authentication middleware for API routes",
+            is_rework=False,
+            final_status=StatusLabel.CHANGES_REQUESTED,
+            branch_name=pr_3.head_branch if pr_3 is not None else "vibefab/issue-3-jwt-middleware",
+            pr_number=pr_3.number if pr_3 is not None else 100,
+            pr_url=pr_3.html_url if pr_3 is not None else "",
+            rework_cycles=0,
+            usage=TokenUsage(
+                prompt_tokens=19460,
+                cached_tokens=7710,
+                completion_tokens=3250,
+                estimated_cost_usd=0.0277,
+            ),
+            throughput=ThroughputStats(
+                avg_tokens_per_second=59.1,
+                max_tokens_per_second=78.4,
+                generation_seconds=55.0,
+                timed_completion_tokens=3250,
+                samples=6,
+            ),
+            reason=(
+                "External UAT requested changes (round 1/3, antigravity/gemini-4-neon (high)): "
+                "Missing explicit `alg: none` rejection and `WWW-Authenticate: Bearer` header on 401."
+            ),
+            started_at=(now - timedelta(hours=1, minutes=45)).isoformat(),
+            finished_at=(now - timedelta(hours=1, minutes=38)).isoformat(),
+        )
+    )
+
+
+def _seed_demo_grooming_history(
+    grooming_store: GroomingStore,
+    github: InMemoryGitHubControlPlane,
+) -> None:
+    now = datetime.now(UTC)
+    created_ts = (now - timedelta(hours=4, minutes=10)).isoformat()
+    updated_ts = (now - timedelta(hours=3, minutes=55)).isoformat()
+    session = GroomingSession(
+        id="groom-demo-auth-foundation",
+        repo_full_name=github.repo,
+        base_branch="main",
+        base_sha="8f3a1c2",
+        title="Cryptographic Token Signer & JWT Auth Middleware",
+        mode="security",
+        raw_input="Design cryptographic token signing with key rotation and JWT bearer middleware.",
+        stage="published",
+        provider="antigravity",
+        model="gemini-4-neon",
+        effort="high",
+        publish_result=PublishResult(
+            dry_run=False,
+            queue_label="status:ready",
+            story_issues=[
+                CreatedIssueRef(
+                    key="S1",
+                    number=2,
+                    title="Implement cryptographic token signer and key rotation helper",
+                    html_url=f"https://github.com/{github.repo}/issues/2",
+                ),
+                CreatedIssueRef(
+                    key="S2",
+                    number=3,
+                    title="Add JWT bearer authentication middleware for API routes",
+                    html_url=f"https://github.com/{github.repo}/issues/3",
+                ),
+            ],
+        ),
+        created_at=created_ts,
+        updated_at=updated_ts,
+    )
+    grooming_store.save_session(session)
+
 
 def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManager:
     """Create a fully interactive, self-contained demo runtime manager (no API key required)."""
@@ -721,8 +1295,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
     )
     github = InMemoryGitHubControlPlane(repo=config.target_repo)
     audit = AuditStore(db_path=config.audit_db_path, artifacts_dir=config.audit_artifacts_dir)
+    grooming_store = GroomingStore(db_path=audit.db_path)
     _seed_demo_issues(github)
     _seed_demo_audit_history(audit, github)
+    _seed_demo_grooming_history(grooming_store, github)
 
     def _sleep(mult: float = 1.0) -> None:
         if step_delay_seconds > 0:

@@ -115,6 +115,273 @@ def event_uncached_tokens(event: dict[str, Any]) -> int:
     return max(0, prompt - cached) + completion
 
 
+LOOPBACK_DECISIONS: frozenset[str] = frozenset(
+    {
+        "fail",
+        "request_changes",
+        "reject",
+        "fallback_unblock",
+        "rescope",
+        "needs_rescope",
+    }
+)
+
+_LIFECYCLE_STAGE_ALIASES: dict[str, str] = {
+    "product_owner": "spec",
+    "spec": "spec",
+    "architect": "plan",
+    "plan": "plan",
+    "developer": "build",
+    "build": "build",
+    "build_verification": "build",
+    "developer_verification": "build",
+    "fallback_unblock": "fallback_unblock",
+    "fallback": "fallback_unblock",
+    "unblock": "fallback_unblock",
+    "qa_tester": "test",
+    "qa_gate": "test",
+    "test": "test",
+    "code_reviewer": "code_review",
+    "code_review": "code_review",
+    "security_reviewer": "security_review",
+    "security_review": "security_review",
+    "ux_ui_reviewer": "ux_ui_review",
+    "ux_ui_review": "ux_ui_review",
+    "review": "code_review",
+    "specialist_reviewers": "code_review",
+    "internal_uat": "accept",
+    "accept": "accept",
+    "publish_pr": "publish",
+    "publish": "publish",
+    "external_uat": "merge",
+    "merge": "merge",
+    "rescope": "rescoper",
+    "rescoper": "rescoper",
+}
+
+_LIFECYCLE_STAGE_RANK: dict[str, int] = {
+    "workspace_prep": 0,
+    "spec": 1,
+    "plan": 2,
+    "build": 3,
+    "fallback_unblock": 3,
+    "test": 4,
+    "code_review": 5,
+    "security_review": 5,
+    "ux_ui_review": 5,
+    "accept": 6,
+    "publish": 7,
+    "merge": 8,
+    "rescoper": 9,
+}
+
+
+def normalize_lifecycle_stage(role: str) -> str:
+    """Normalize canonical or legacy role/stage names for lifecycle visualization."""
+    cleaned = (role or "").strip().lower()
+    return _LIFECYCLE_STAGE_ALIASES.get(cleaned, cleaned or "unknown")
+
+
+def _clean_one_line(text: str, max_len: int = 220) -> str:
+    collapsed = " ".join(str(text or "").split()).strip()
+    if len(collapsed) <= max_len:
+        return collapsed
+    return collapsed[: max_len - 1].rstrip() + "…"
+
+
+def _count_findings_by_severity(findings: Any) -> dict[str, int]:
+    counts: dict[str, int] = {"critical": 0, "major": 0, "minor": 0}
+    if not isinstance(findings, list):
+        return counts
+    for item in findings:
+        if not isinstance(item, dict):
+            continue
+        sev = str(item.get("severity") or "").strip().lower()
+        if sev in counts:
+            counts[sev] += 1
+    return counts
+
+
+def format_findings_counts(counts: dict[str, int]) -> str:
+    parts: list[str] = []
+    for key in ("critical", "major", "minor"):
+        n = int(counts.get(key) or 0)
+        if n > 0:
+            parts.append(f"{n} {key}")
+    if not parts:
+        return ""
+    total = sum(int(counts.get(k) or 0) for k in ("critical", "major", "minor"))
+    noun = "finding" if total == 1 else "findings"
+    return f"{', '.join(parts)} {noun}"
+
+
+def extract_role_event_summary(
+    transcript_path: str = "",
+    *,
+    structured_output: dict[str, Any] | None = None,
+    decision: str = "",
+) -> tuple[str, dict[str, int]]:
+    """Extract a concise 1-line summary and finding severity counts without returning full transcripts."""
+    so: dict[str, Any] = structured_output if isinstance(structured_output, dict) else {}
+    if not so and transcript_path:
+        path = Path(transcript_path)
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+                if isinstance(loaded, dict) and isinstance(loaded.get("structured_output"), dict):
+                    so = loaded["structured_output"]
+            except (OSError, json.JSONDecodeError):
+                so = {}
+
+    raw_verdict = so.get("verdict")
+    verdict: dict[str, Any] = raw_verdict if isinstance(raw_verdict, dict) else {}
+    findings_raw = verdict.get("findings") if verdict.get("findings") else so.get("findings")
+    finding_counts = _count_findings_by_severity(findings_raw)
+
+    candidates: list[str] = []
+    for container in (verdict, so):
+        if not isinstance(container, dict):
+            continue
+        for key in ("summary", "plan_summary", "blocked_reason", "reason", "rationale", "feedback"):
+            val = container.get(key)
+            if isinstance(val, str) and val.strip():
+                candidates.append(val)
+
+    failures = so.get("failures")
+    if isinstance(failures, list) and failures:
+        first_fail = str(failures[0] or "").strip()
+        if first_fail:
+            candidates.append(first_fail)
+
+    if isinstance(findings_raw, list) and findings_raw:
+        first_finding = findings_raw[0]
+        if isinstance(first_finding, dict):
+            sev = str(first_finding.get("severity") or "").strip()
+            msg = str(first_finding.get("message") or "").strip()
+            loc = str(first_finding.get("file") or "").strip()
+            if msg:
+                prefix = f"[{sev}] " if sev else ""
+                loc_part = f" ({loc})" if loc else ""
+                candidates.append(f"{prefix}{msg}{loc_part}")
+
+    summary = _clean_one_line(candidates[0]) if candidates else ""
+    if not summary and any(finding_counts.values()):
+        summary = format_findings_counts(finding_counts)
+    if not summary and decision:
+        summary = f"Decision: {decision}"
+    return summary, finding_counts
+
+
+def build_lifecycle_steps(
+    events: list[dict[str, Any]],
+    *,
+    load_artifacts: bool = True,
+) -> list[dict[str, Any]]:
+    """Convert ordered role events into enriched lifecycle steps with loopback annotations."""
+    raw_steps: list[dict[str, Any]] = []
+    for idx, ev in enumerate(events, start=1):
+        so = ev.get("structured_output") if isinstance(ev.get("structured_output"), dict) else None
+        tpath = str(ev.get("transcript_path") or "") if load_artifacts else ""
+        explicit_summary = str(ev.get("summary") or "").strip()
+        extracted_summary, finding_counts = extract_role_event_summary(
+            tpath,
+            structured_output=so,
+            decision=str(ev.get("decision") or ""),
+        )
+        summary = _clean_one_line(explicit_summary) if explicit_summary else extracted_summary
+
+        role = str(ev.get("role") or "").strip()
+        model = str(ev.get("model") or "").strip()
+        tier, effective_role = classify_role_event(
+            role,
+            model,
+            summary=summary,
+            transcript_path=tpath,
+        )
+        stage = normalize_lifecycle_stage(effective_role or role)
+        ev_id = ev.get("id")
+        if ev_id is None:
+            ev_id = ev.get("event_id")
+        iteration = int(ev.get("iteration") or idx)
+        uncached = (
+            int(ev["uncached_tokens"])
+            if ev.get("uncached_tokens") is not None
+            else event_uncached_tokens(ev)
+        )
+        raw_steps.append(
+            {
+                "event_id": int(ev_id) if ev_id is not None else None,
+                "iteration": iteration,
+                "role": role or stage,
+                "effective_role": effective_role or stage,
+                "stage": stage,
+                "tier": tier,
+                "model": model,
+                "decision": str(ev.get("decision") or ""),
+                "summary": summary,
+                "findings_counts": finding_counts,
+                "created_at": str(ev.get("created_at") or ev.get("timestamp") or ""),
+                "uncached_tokens": max(0, uncached),
+                "estimated_cost_usd": round(max(0.0, float(ev.get("estimated_cost_usd") or 0.0)), 6),
+                "is_live": bool(ev.get("is_live", False)),
+                "triggered_loopback": False,
+                "loopback_target": None,
+                "attempt_cycle": 1,
+            }
+        )
+
+    # Annotate loopbacks and attempt cycles in a single forward pass with lookahead.
+    attempt_cycle = 1
+    cycle_had_internal_loopback = False
+    for i, step in enumerate(raw_steps):
+        stage = str(step["stage"])
+        rank = _LIFECYCLE_STAGE_RANK.get(stage, 3)
+
+        if i > 0:
+            prev_stage = str(raw_steps[i - 1]["stage"])
+            prev_rank = _LIFECYCLE_STAGE_RANK.get(prev_stage, 3)
+            went_backward = rank < prev_rank and stage in {"plan", "build", "fallback_unblock"}
+            restarted_after_loop = cycle_had_internal_loopback and stage in {
+                "plan",
+                "build",
+                "fallback_unblock",
+            }
+            if went_backward or restarted_after_loop:
+                attempt_cycle += 1
+                cycle_had_internal_loopback = False
+
+        step["attempt_cycle"] = attempt_cycle
+
+        dec_lower = str(step["decision"] or "").strip().lower()
+        if dec_lower in LOOPBACK_DECISIONS:
+            step["triggered_loopback"] = True
+            target: str | None = None
+            if stage == "merge" and dec_lower == "request_changes":
+                target = "plan"
+            elif dec_lower in {"rescope", "needs_rescope"}:
+                target = "rescoper"
+            else:
+                # Look ahead to find the stage this rejection routed back to within the run.
+                for nxt in raw_steps[i + 1 :]:
+                    nxt_stage = str(nxt["stage"])
+                    nxt_rank = _LIFECYCLE_STAGE_RANK.get(nxt_stage, 3)
+                    if nxt_stage == "plan":
+                        target = "plan"
+                        break
+                    if nxt_stage in {"build", "fallback_unblock"}:
+                        target = "build"
+                        break
+                    if nxt_rank < rank:
+                        target = nxt_stage
+                        break
+                if target is None:
+                    target = "build"
+                cycle_had_internal_loopback = True
+            step["loopback_target"] = target
+
+    return raw_steps
+
+
 def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
     """Compute per-run Local vs. Frontier provenance metrics and badge from role events."""
     local_calls = 0
@@ -703,6 +970,29 @@ class AuditStore:
                 ).fetchall()
         return [self._row_to_run_summary(row) for row in rows]
 
+    def list_runs_for_issue_chronological(
+        self,
+        issue_number: int,
+        *,
+        limit: int = 100,
+        target_repo: str | None = None,
+    ) -> list[RunSummary]:
+        """List runs for an issue ordered oldest -> newest for lifecycle reconstruction."""
+        with self._connect() as conn:
+            if target_repo:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE issue_number = ? AND lower(target_repo) = lower(?) "
+                    "ORDER BY started_at ASC, rowid ASC LIMIT ?",
+                    (issue_number, target_repo, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM runs WHERE issue_number = ? "
+                    "ORDER BY started_at ASC, rowid ASC LIMIT ?",
+                    (issue_number, limit),
+                ).fetchall()
+        return [self._row_to_run_summary(row) for row in rows]
+
     @staticmethod
     def _enrich_role_event(record: dict[str, Any], summary: str = "") -> dict[str, Any]:
         tier, effective_role = classify_role_event(
@@ -725,6 +1015,25 @@ class AuditStore:
                 (run_id,),
             ).fetchall()
         return [self._enrich_role_event(dict(row)) for row in rows]
+
+    def get_role_events_for_runs(self, run_ids: list[str]) -> dict[str, list[dict[str, Any]]]:
+        """Batch-load raw role_events rows grouped by run_id in chronological id order."""
+        unique_ids = list(dict.fromkeys(r for r in run_ids if r))
+        if not unique_ids:
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM role_events WHERE run_id IN ({placeholders}) ORDER BY id ASC",
+                unique_ids,
+            ).fetchall()
+        for row in rows:
+            rec = dict(row)
+            rid = str(rec.get("run_id") or "")
+            if rid in grouped:
+                grouped[rid].append(rec)
+        return grouped
 
     def get_run_provenance(self, run_id: str) -> dict[str, Any]:
         """Compute Local vs. Frontier provenance metrics for a single run."""

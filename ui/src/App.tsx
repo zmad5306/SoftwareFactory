@@ -140,6 +140,7 @@ export function App() {
   const [liveGroomStartedAtById, setLiveGroomStartedAtById] = useState<Record<string, number>>({})
   const prevGroomStageByIdRef = useRef<Record<string, string | null>>({})
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
+  const [inspectEventId, setInspectEventId] = useState<number | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
@@ -894,8 +895,9 @@ export function App() {
     }
   }
 
-  const handleInspectRun = (runId: string) => {
+  const handleInspectRun = (runId: string, eventId?: number | null) => {
     setInspectRunId(runId)
+    setInspectEventId(eventId ?? null)
     setView('history')
   }
 
@@ -918,6 +920,7 @@ export function App() {
       setLiveGroomStartedAtById({})
       setSelectedIssue(null)
       setInspectRunId(null)
+      setInspectEventId(null)
       setBanner({
         kind: 'info',
         message: `Switched repository to ${updated.active_repo}`,
@@ -1232,6 +1235,7 @@ export function App() {
                 overview={overview}
                 board={board}
                 runtime={runtime}
+                runs={runs}
                 systemStats={systemStats}
                 connected={connected}
                 refreshingSystemStats={refreshingSystemStats}
@@ -1242,6 +1246,7 @@ export function App() {
                 onStartDaemon={handleStartDaemon}
                 onStopDaemon={handleStopDaemon}
                 onInspectRun={handleInspectRun}
+                onSelectIssue={setSelectedIssue}
               />
             )}
 
@@ -1251,6 +1256,7 @@ export function App() {
                 provenanceSummary={provenanceSummary}
                 throughputSummary={throughputSummary}
                 initialRunId={inspectRunId}
+                initialEventId={inspectEventId}
                 runScope={runScope}
                 activeRepo={overview.target_repo}
                 onRunScopeChange={setRunScope}

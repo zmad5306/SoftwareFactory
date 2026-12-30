@@ -2,7 +2,10 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Cpu,
+  History,
   Loader2,
   Play,
   Radio,
@@ -29,7 +32,14 @@ import {
   totalTokens,
   uncachedTokens,
 } from '../format'
-import type { BoardPayload, OverviewPayload, RuntimeState, SystemStatsSnapshot } from '../types'
+import type {
+  BoardPayload,
+  OverviewPayload,
+  RunSummary,
+  RuntimeState,
+  SystemStatsSnapshot,
+} from '../types'
+import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { ServerStatsPanel } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 
@@ -37,6 +47,7 @@ interface LiveMonitorViewProps {
   overview: OverviewPayload
   board: BoardPayload
   runtime: RuntimeState
+  runs?: RunSummary[]
   systemStats: SystemStatsSnapshot | null
   connected: boolean
   refreshingSystemStats?: boolean
@@ -46,7 +57,8 @@ interface LiveMonitorViewProps {
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
   onStartDaemon: (intervalSeconds: number) => void
   onStopDaemon: () => void
-  onInspectRun: (runId: string) => void
+  onInspectRun: (runId: string, eventId?: number | null) => void
+  onSelectIssue?: (issueNumber: number) => void
 }
 
 function secondsSince(iso: string | undefined, nowMs: number): number {
@@ -67,6 +79,7 @@ export function LiveMonitorView({
   overview,
   board,
   runtime,
+  runs = [],
   systemStats,
   connected,
   refreshingSystemStats = false,
@@ -77,6 +90,7 @@ export function LiveMonitorView({
   onStartDaemon,
   onStopDaemon,
   onInspectRun,
+  onSelectIssue,
 }: LiveMonitorViewProps) {
   const openIssues = board.issues.filter((i) => i.state === 'open')
   const [targetIssue, setTargetIssue] = useState<number>(
@@ -85,11 +99,26 @@ export function LiveMonitorView({
   const [forceRework, setForceRework] = useState(false)
   const [pollInterval, setPollInterval] = useState<number>(overview.poll_interval_seconds)
   const [autoScroll, setAutoScroll] = useState(true)
+  const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
 
   const activeRun = runtime.active_run
   const isBusy = runtime.worker_state === 'running'
+  const monitoredIssueNumber = activeRun?.issue_number ?? runtime.last_run?.issue_number ?? null
+  const showIssueHistory =
+    monitoredIssueNumber != null && historyOpenForIssue === monitoredIssueNumber
+  const toggleIssueHistory = () => {
+    if (monitoredIssueNumber == null) return
+    setHistoryOpenForIssue((prev) => (prev === monitoredIssueNumber ? null : monitoredIssueNumber))
+  }
+  const priorRunsForMonitored = monitoredIssueNumber
+    ? runs.filter(
+        (r) => r.issue_number === monitoredIssueNumber && r.run_id !== activeRun?.run_id,
+      )
+    : []
+  const hasPriorHistory =
+    priorRunsForMonitored.length > 0 || Boolean(activeRun?.is_rework)
 
   // Live 1-second ticker while a run is active so timers & heartbeat update continuously.
   useEffect(() => {
@@ -215,6 +244,24 @@ export function LiveMonitorView({
                     flexWrap: 'wrap',
                   }}
                 >
+                  {hasPriorHistory && monitoredIssueNumber != null && (
+                    <button
+                      id="btn-live-issue-history"
+                      type="button"
+                      className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
+                      onClick={toggleIssueHistory}
+                      title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
+                    >
+                      <History size={13} />
+                      <span>
+                        Issue History
+                        {priorRunsForMonitored.length > 0
+                          ? ` (${priorRunsForMonitored.length + 1})`
+                          : ''}
+                      </span>
+                      {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    </button>
+                  )}
                   {isFallbackActive && (
                     <span className="badge badge-amber" id="live-fallback-badge">
                       <Sparkles size={11} />
@@ -236,6 +283,19 @@ export function LiveMonitorView({
                 </div>
               ) : runtime.last_run ? (
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  {monitoredIssueNumber != null && (
+                    <button
+                      id="btn-live-issue-history"
+                      type="button"
+                      className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
+                      onClick={toggleIssueHistory}
+                      title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
+                    >
+                      <History size={13} />
+                      <span>Issue History</span>
+                      {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
+                    </button>
+                  )}
                   {runtime.last_run.provenance && (() => {
                     const b = formatProvenanceBadge(runtime.last_run.provenance.badge)
                     return (
@@ -262,6 +322,32 @@ export function LiveMonitorView({
             </div>
 
             <div className="panel-body">
+              {/* Collapsible Issue History Lifecycle Strip */}
+              {showIssueHistory && monitoredIssueNumber != null && (
+                <div className="live-history-panel" id="live-issue-history-panel">
+                  <div className="live-history-header" style={{ marginBottom: 8 }}>
+                    <span className="drawer-section-title" style={{ margin: 0 }}>
+                      Issue #{monitoredIssueNumber} lifecycle history
+                    </span>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      onClick={() => setHistoryOpenForIssue(null)}
+                    >
+                      Hide
+                    </button>
+                  </div>
+                  <IssueLifecycleDiagram
+                    issueNumber={monitoredIssueNumber}
+                    compact
+                    highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
+                    refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
+                    onInspectRun={onInspectRun}
+                    onSelectIssue={onSelectIssue}
+                  />
+                </div>
+              )}
+
               {/* Visual Pipeline Stage Stepper */}
               <div
                 className="stage-stepper"
