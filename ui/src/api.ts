@@ -18,6 +18,7 @@ import type {
   RunDetailPayload,
   RunsListPayload,
   StreamEvent,
+  SystemStatsSnapshot,
   TestNotificationResponse,
   UIVerificationReport,
 } from './types'
@@ -48,6 +49,8 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getOverview: () => requestJson<OverviewPayload>('/api/overview'),
+  getSystemStats: (refresh = false) =>
+    requestJson<SystemStatsSnapshot>(`/api/system/stats${refresh ? '?refresh=true' : ''}`),
   selectProfile: (profile: string) =>
     requestJson<OverviewPayload>('/api/profile/select', {
       method: 'POST',

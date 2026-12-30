@@ -967,3 +967,74 @@ export interface GroomingLesson {
   created_at: string
 }
 
+export interface CpuStats {
+  usage_percent: number | null
+  logical_cores: number
+  physical_cores: number | null
+  model_name: string | null
+  frequency_mhz: number | null
+  load_avg: [number, number, number] | null
+  temperature_c: number | null
+  temperature_sensor: string | null
+  history: number[]
+}
+
+export interface MemoryStats {
+  total_bytes: number | null
+  used_bytes: number | null
+  available_bytes: number | null
+  usage_percent: number | null
+  swap_total_bytes: number | null
+  swap_used_bytes: number | null
+  swap_percent: number | null
+  history: number[]
+}
+
+export interface DiskStats {
+  path: string
+  total_bytes: number | null
+  used_bytes: number | null
+  free_bytes: number | null
+  usage_percent: number | null
+}
+
+export interface GpuStats {
+  id: string
+  index: number
+  vendor: 'nvidia' | 'amd' | string
+  source: 'nvidia-smi' | 'amd-smi' | 'rocm-smi' | 'sysfs' | string
+  name: string
+  utilization_percent: number | null
+  memory_utilization_percent: number | null
+  memory_used_mb: number | null
+  memory_total_mb: number | null
+  vram_percent: number | null
+  temperature_c: number | null
+  power_draw_w: number | null
+  power_limit_w: number | null
+  fan_speed_percent: number | null
+  clock_mhz: number | null
+  history: number[]
+}
+
+export interface GpuProbes {
+  nvidia_smi: boolean
+  amd_smi: boolean
+  rocm_smi: boolean
+  amd_sysfs: boolean
+}
+
+export interface SystemStatsSnapshot {
+  collected_at: string
+  hostname: string
+  platform: string
+  uptime_seconds: number | null
+  simulated: boolean
+  cpu: CpuStats
+  memory: MemoryStats
+  disk: DiskStats
+  gpus: GpuStats[]
+  gpu_probes: GpuProbes
+}
+
+

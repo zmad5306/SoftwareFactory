@@ -60,6 +60,7 @@ from vibefab.ui.repos import (
     scan_local_repos,
     validate_repo_full_name,
 )
+from vibefab.ui.system_stats import SystemStatsCollector
 
 logger = logging.getLogger(__name__)
 
@@ -211,6 +212,15 @@ class FactoryRuntimeManager:
 
         self._logs: deque[dict[str, Any]] = deque(maxlen=400)
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._system_stats = SystemStatsCollector(
+            demo_mode=demo_mode,
+            disk_path=config.state_dir,
+            is_busy_fn=lambda: self._worker_running,
+        )
+        self._stats_interval_seconds: float = 2.0
+        self._stats_stop = threading.Event()
+        self._stats_thread: threading.Thread | None = None
+        self._closed = False
 
         self._board_cache: dict[str, Any] | None = None
         self._board_cache_at: float = 0.0
@@ -267,8 +277,57 @@ class FactoryRuntimeManager:
         return self._github_instance
 
     def close(self) -> None:
+        with self._lock:
+            self._closed = True
+        self._stop_stats_sampler()
         self.stop_daemon()
         logging.getLogger("vibefab").removeHandler(self._log_handler)
+
+    # ------------------------------------------------------------------
+    # Live host & GPU telemetry
+    # ------------------------------------------------------------------
+
+    def get_system_stats(self, *, force: bool = False) -> dict[str, Any]:
+        """Return latest host CPU, memory, thermal, disk, and GPU stats."""
+        return self._system_stats.collect(
+            force=force,
+            min_interval_seconds=0.0 if force else 1.0,
+        )
+
+    def _ensure_stats_sampler_unlocked(self) -> None:
+        if self._closed:
+            return
+        self._stats_stop.clear()
+        if self._stats_thread is not None and self._stats_thread.is_alive():
+            return
+        self._stats_thread = threading.Thread(
+            target=self._stats_sampler_loop,
+            name="vibefab-system-stats",
+            daemon=True,
+        )
+        self._stats_thread.start()
+
+    def _stop_stats_sampler(self) -> None:
+        self._stats_stop.set()
+        with self._lock:
+            thread = self._stats_thread
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=1.5)
+
+    def _stats_sampler_loop(self) -> None:
+        while True:
+            self._stats_stop.wait(self._stats_interval_seconds)
+            with self._lock:
+                if self._closed or not self._subscribers:
+                    self._stats_thread = None
+                    return
+                if self._stats_stop.is_set():
+                    self._stats_stop.clear()
+            try:
+                stats = self._system_stats.collect(force=True)
+                self.broadcast({"type": "system_stats", "stats": stats})
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("System stats collection failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Pub/sub & logging
@@ -279,6 +338,7 @@ class FactoryRuntimeManager:
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=250)
         with self._lock:
             self._subscribers.append((loop, queue))
+            self._ensure_stats_sampler_unlocked()
         return loop, queue
 
     def unsubscribe(
@@ -287,6 +347,8 @@ class FactoryRuntimeManager:
         with self._lock:
             if sub in self._subscribers:
                 self._subscribers.remove(sub)
+            if not self._subscribers:
+                self._stats_stop.set()
 
     def broadcast(self, event: dict[str, Any]) -> None:
         with self._lock:

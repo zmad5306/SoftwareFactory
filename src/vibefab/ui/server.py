@@ -131,6 +131,10 @@ def create_app(
     def api_overview() -> dict[str, Any]:
         return runtime.get_overview()
 
+    @app.get("/api/system/stats")
+    def api_system_stats(refresh: bool = Query(default=False)) -> dict[str, Any]:
+        return runtime.get_system_stats(force=refresh)
+
     @app.post("/api/profile/select")
     def api_select_profile(body: SelectProfileRequest) -> dict[str, Any]:
         try:
@@ -846,10 +850,12 @@ def create_app(
 
         async def _event_gen() -> AsyncGenerator[str, None]:
             try:
-                # Immediately push full runtime state snapshot upon connect.
+                # Immediately push full runtime state and host telemetry snapshot upon connect.
+                initial_stats = await asyncio.to_thread(runtime.get_system_stats)
                 init_payload = {
                     "type": "snapshot",
                     "runtime": runtime.get_runtime_state(),
+                    "system_stats": initial_stats,
                 }
                 yield f"data: {json.dumps(init_payload)}\n\n"
                 while True:

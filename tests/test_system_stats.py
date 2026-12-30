@@ -1,0 +1,325 @@
+"""Tests for live host CPU, memory, thermal, disk, and NVIDIA/AMD GPU telemetry."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+
+from fastapi.testclient import TestClient
+
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.server import create_app
+from vibefab.ui.system_stats import (
+    SystemStatsCollector,
+    parse_amd_smi_json,
+    parse_nvidia_smi_csv,
+    parse_proc_meminfo,
+    parse_proc_stat_cpu,
+    parse_rocm_smi_json,
+    read_amd_sysfs_gpus,
+    read_linux_cpu_temperature,
+)
+
+
+def test_parse_proc_stat_cpu_and_delta() -> None:
+    sample_1 = (
+        "cpu  1000 50 500 8000 200 10 40 0 0 0\n"
+        "cpu0 500 25 250 4000 100 5 20 0 0 0\n"
+    )
+    sample_2 = (
+        "cpu  1250 50 600 8550 250 10 40 0 0 0\n"
+        "cpu0 625 25 300 4275 125 5 20 0 0 0\n"
+    )
+    t1 = parse_proc_stat_cpu(sample_1)
+    t2 = parse_proc_stat_cpu(sample_2)
+    assert t1 == (8200, 9800)
+    assert t2 == (8800, 10750)
+    idle_delta = t2[0] - t1[0]
+    total_delta = t2[1] - t1[1]
+    pct = round(((total_delta - idle_delta) / total_delta) * 100.0, 1)
+    assert pct == 36.8
+
+
+def test_parse_proc_meminfo_with_and_without_available() -> None:
+    meminfo = """\
+MemTotal:       32768000 kB
+MemFree:         4096000 kB
+MemAvailable:   20480000 kB
+Buffers:         1024000 kB
+Cached:         15360000 kB
+SwapTotal:       8192000 kB
+SwapFree:        6144000 kB
+"""
+    parsed = parse_proc_meminfo(meminfo)
+    assert parsed is not None
+    assert parsed["total_bytes"] == 32768000 * 1024
+    assert parsed["available_bytes"] == 20480000 * 1024
+    assert parsed["used_bytes"] == (32768000 - 20480000) * 1024
+    assert parsed["usage_percent"] == 37.5
+    assert parsed["swap_percent"] == 25.0
+
+    # Fallback when MemAvailable is absent (older kernels/containers)
+    legacy = """\
+MemTotal:       1000000 kB
+MemFree:         200000 kB
+Buffers:         100000 kB
+Cached:          300000 kB
+"""
+    legacy_parsed = parse_proc_meminfo(legacy)
+    assert legacy_parsed is not None
+    assert legacy_parsed["available_bytes"] == 600000 * 1024
+    assert legacy_parsed["usage_percent"] == 40.0
+
+
+def test_read_linux_cpu_temperature_prefers_package_hwmon_and_falls_back(tmp_path: Path) -> None:
+    hwmon = tmp_path / "hwmon"
+    thermal = tmp_path / "thermal"
+
+    # Lower-priority acpitz sensor
+    hw0 = hwmon / "hwmon0"
+    hw0.mkdir(parents=True)
+    (hw0 / "name").write_text("acpitz\n", encoding="utf-8")
+    (hw0 / "temp1_input").write_text("41000\n", encoding="utf-8")
+
+    # Higher-priority k10temp with Tctl label
+    hw1 = hwmon / "hwmon1"
+    hw1.mkdir(parents=True)
+    (hw1 / "name").write_text("k10temp\n", encoding="utf-8")
+    (hw1 / "temp1_label").write_text("Tctl\n", encoding="utf-8")
+    (hw1 / "temp1_input").write_text("62500\n", encoding="utf-8")
+
+    temp, sensor = read_linux_cpu_temperature(hwmon_root=hwmon, thermal_root=thermal)
+    assert temp == 62.5
+    assert sensor == "k10temp · Tctl"
+
+    # Fallback to thermal_zone when hwmon is empty
+    empty_hwmon = tmp_path / "empty_hwmon"
+    empty_hwmon.mkdir()
+    tz0 = thermal / "thermal_zone0"
+    tz0.mkdir(parents=True)
+    (tz0 / "type").write_text("x86_pkg_temp\n", encoding="utf-8")
+    (tz0 / "temp").write_text("57000\n", encoding="utf-8")
+
+    temp2, sensor2 = read_linux_cpu_temperature(hwmon_root=empty_hwmon, thermal_root=thermal)
+    assert temp2 == 57.0
+    assert sensor2 == "x86_pkg_temp"
+
+
+def test_parse_nvidia_smi_csv_multi_gpu_and_na_fields() -> None:
+    stdout = (
+        "0, NVIDIA GeForce RTX 4090, 74, 51, 16384, 24576, 66, 312.45, 450.00, 58, 2520\n"
+        "1, NVIDIA T4, 12, 4, 2048, 15360, 44, 28.5, [N/A], [Not Supported], 585\n"
+    )
+    gpus = parse_nvidia_smi_csv(stdout)
+    assert len(gpus) == 2
+
+    g0 = gpus[0]
+    assert g0["id"] == "nvidia:0"
+    assert g0["vendor"] == "nvidia"
+    assert g0["source"] == "nvidia-smi"
+    assert g0["name"] == "NVIDIA GeForce RTX 4090"
+    assert g0["utilization_percent"] == 74.0
+    assert g0["memory_utilization_percent"] == 51.0
+    assert g0["memory_used_mb"] == 16384.0
+    assert g0["memory_total_mb"] == 24576.0
+    assert g0["vram_percent"] == 66.7
+    assert g0["temperature_c"] == 66.0
+    assert g0["power_draw_w"] == 312.4
+    assert g0["power_limit_w"] == 450.0
+    assert g0["fan_speed_percent"] == 58.0
+    assert g0["clock_mhz"] == 2520.0
+
+    g1 = gpus[1]
+    assert g1["id"] == "nvidia:1"
+    assert g1["power_limit_w"] is None
+    assert g1["fan_speed_percent"] is None
+    assert g1["vram_percent"] == 13.3
+
+
+def test_parse_amd_smi_json_with_static_metadata() -> None:
+    static_stdout = json.dumps(
+        [
+            {
+                "gpu": 0,
+                "asic": {"market_name": "AMD Radeon RX 7900 XTX"},
+                "limit": {"max_power": {"value": 355, "unit": "W"}},
+                "vram": {"size": {"value": 24, "unit": "GB"}},
+            }
+        ]
+    )
+    metric_stdout = json.dumps(
+        {
+            "gpu_data": [
+                {
+                    "gpu": 0,
+                    "usage": {
+                        "gfx_activity": {"value": 81, "unit": "%"},
+                        "umc_activity": {"value": 44, "unit": "%"},
+                    },
+                    "temperature": {
+                        "edge": {"value": 63, "unit": "C"},
+                        "hotspot": {"value": 76, "unit": "C"},
+                    },
+                    "power": {"socket_power": {"value": 289.5, "unit": "W"}},
+                    "mem_usage": {
+                        "used_vram": {"value": 12288, "unit": "MB"},
+                        "total_vram": {"value": 24576, "unit": "MB"},
+                    },
+                    "fan": {"usage": {"value": 48, "unit": "%"}},
+                    "clock": {"gfx_0": {"clk": {"value": 2380, "unit": "MHz"}}},
+                }
+            ]
+        }
+    )
+
+    gpus = parse_amd_smi_json(metric_stdout, static_stdout=static_stdout)
+    assert len(gpus) == 1
+    g = gpus[0]
+    assert g["id"] == "amd:0"
+    assert g["vendor"] == "amd"
+    assert g["source"] == "amd-smi"
+    assert g["name"] == "AMD Radeon RX 7900 XTX"
+    assert g["utilization_percent"] == 81.0
+    assert g["memory_utilization_percent"] == 44.0
+    assert g["memory_used_mb"] == 12288.0
+    assert g["memory_total_mb"] == 24576.0
+    assert g["vram_percent"] == 50.0
+    assert g["temperature_c"] == 63.0
+    assert g["power_draw_w"] == 289.5
+    assert g["power_limit_w"] == 355.0
+    assert g["fan_speed_percent"] == 48.0
+    assert g["clock_mhz"] == 2380.0
+
+
+def test_parse_rocm_smi_json() -> None:
+    stdout = json.dumps(
+        {
+            "card0": {
+                "Card series": "AMD Instinct MI250X",
+                "GPU use (%)": "67",
+                "Temperature (Sensor edge) (C)": "54.0",
+                "VRAM Total Memory (B)": str(64 * 1024 * 1024 * 1024),
+                "VRAM Total Used Memory (B)": str(32 * 1024 * 1024 * 1024),
+                "Average Graphics Package Power (W)": "215.5",
+                "Max Graphics Package Power (W)": "500.0",
+                "Fan speed (%)": "N/A",
+                "sclk clock speed:": "(1700Mhz)",
+            }
+        }
+    )
+    gpus = parse_rocm_smi_json(stdout)
+    assert len(gpus) == 1
+    g = gpus[0]
+    assert g["id"] == "amd:0"
+    assert g["source"] == "rocm-smi"
+    assert g["name"] == "AMD Instinct MI250X"
+    assert g["utilization_percent"] == 67.0
+    assert g["temperature_c"] == 54.0
+    assert g["vram_percent"] == 50.0
+    assert g["power_draw_w"] == 215.5
+    assert g["power_limit_w"] == 500.0
+    assert g["fan_speed_percent"] is None
+    assert g["clock_mhz"] == 1700.0
+
+
+def test_read_amd_sysfs_gpus(tmp_path: Path) -> None:
+    drm = tmp_path / "drm"
+    # Non-AMD card should be ignored
+    intel_dev = drm / "card0" / "device"
+    intel_dev.mkdir(parents=True)
+    (intel_dev / "vendor").write_text("0x8086\n", encoding="utf-8")
+
+    # AMD card
+    amd_dev = drm / "card1" / "device"
+    hw = amd_dev / "hwmon" / "hwmon3"
+    hw.mkdir(parents=True)
+    (amd_dev / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (amd_dev / "product_name").write_text("AMD Radeon RX 7800 XT\n", encoding="utf-8")
+    (amd_dev / "gpu_busy_percent").write_text("45\n", encoding="utf-8")
+    (amd_dev / "mem_info_vram_used").write_text(str(8 * 1024 * 1024 * 1024), encoding="utf-8")
+    (amd_dev / "mem_info_vram_total").write_text(str(16 * 1024 * 1024 * 1024), encoding="utf-8")
+    (hw / "temp1_input").write_text("58000\n", encoding="utf-8")
+    (hw / "power1_average").write_text("142000000\n", encoding="utf-8")
+    (hw / "power1_cap").write_text("263000000\n", encoding="utf-8")
+    (hw / "pwm1").write_text("128\n", encoding="utf-8")
+    (hw / "pwm1_max").write_text("255\n", encoding="utf-8")
+    (hw / "freq1_input").write_text("2124000000\n", encoding="utf-8")
+
+    # Connector symlink directory like card1-DP-1 must be ignored
+    (drm / "card1-DP-1").mkdir()
+
+    gpus = read_amd_sysfs_gpus(drm_root=drm)
+    assert len(gpus) == 1
+    g = gpus[0]
+    assert g["id"] == "amd:1"
+    assert g["source"] == "sysfs"
+    assert g["name"] == "AMD Radeon RX 7800 XT"
+    assert g["utilization_percent"] == 45.0
+    assert g["vram_percent"] == 50.0
+    assert g["temperature_c"] == 58.0
+    assert g["power_draw_w"] == 142.0
+    assert g["power_limit_w"] == 263.0
+    assert g["fan_speed_percent"] == 50.2
+    assert g["clock_mhz"] == 2124.0
+
+
+def test_collector_real_host_and_demo_history() -> None:
+    # Real host collector should succeed on Linux without optional deps
+    real = SystemStatsCollector(demo_mode=False)
+    snap1 = real.collect(force=True)
+    snap2 = real.collect(force=True)
+    assert snap1["simulated"] is False
+    assert snap1["cpu"]["logical_cores"] >= 1
+    assert snap1["memory"]["total_bytes"] is not None
+    assert snap1["disk"]["total_bytes"] is not None
+    assert len(snap2["cpu"]["history"]) >= 2
+
+    # Demo collector reacts to busy state and tracks GPU sparkline history
+    busy = False
+    demo = SystemStatsCollector(demo_mode=True, is_busy_fn=lambda: busy)
+    idle_snap = demo.collect(force=True)
+    busy = True
+    busy_snap = demo.collect(force=True)
+    assert idle_snap["simulated"] is True
+    assert len(busy_snap["gpus"]) == 1
+    assert len(busy_snap["gpus"][0]["history"]) == 2
+    assert busy_snap["gpus"][0]["utilization_percent"] > idle_snap["gpus"][0]["utilization_percent"]
+
+
+def test_system_stats_api_endpoint_and_sse_streaming() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    runtime._stats_interval_seconds = 0.05
+    try:
+        client = TestClient(create_app(runtime))
+        resp = client.get("/api/system/stats")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["simulated"] is True
+        assert data["hostname"] == "vibefab-demo-node"
+        assert data["cpu"]["usage_percent"] is not None
+        assert data["cpu"]["temperature_c"] is not None
+        assert data["memory"]["usage_percent"] is not None
+        assert len(data["gpus"]) == 1
+        assert data["gpus"][0]["vendor"] == "nvidia"
+
+        # Refresh param forces a new sample and grows rolling history
+        resp2 = client.get("/api/system/stats?refresh=true")
+        assert resp2.status_code == 200
+        assert len(resp2.json()["cpu"]["history"]) >= 2
+
+        # Verify demand-driven SSE publisher pushes live system_stats events
+        async def _check_sub() -> dict[str, object]:
+            sub = runtime.subscribe()
+            _, queue = sub
+            try:
+                event = await asyncio.wait_for(queue.get(), timeout=1.0)
+                return event
+            finally:
+                runtime.unsubscribe(sub)
+
+        ev = asyncio.run(_check_sub())
+        assert ev["type"] == "system_stats"
+        assert isinstance(ev["stats"], dict)
+    finally:
+        runtime.close()
