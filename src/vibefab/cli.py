@@ -1167,6 +1167,13 @@ def cmd_groom(
     ] = None,
     model: Annotated[str | None, typer.Option("--model", help="Override frontier model")] = None,
     effort: Annotated[str | None, typer.Option("--effort", help="Override frontier effort")] = None,
+    grill: Annotated[
+        bool | None,
+        typer.Option(
+            "--grill/--no-grill",
+            help="Use the interactive Grill Me interview in Stage 3 (defaults to enabled for brand new features)",
+        ),
+    ] = None,
     publish: Annotated[
         bool,
         typer.Option("--publish", help="Publish to GitHub immediately if 10-point DoR passes"),
@@ -1182,9 +1189,12 @@ def cmd_groom(
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Run the 6-stage frontier Grooming Studio pipeline from the CLI (idea -> DoR-verified stories)."""
+    import sys
+
     from vibefab.frontier import default_frontier_registry
     from vibefab.github_client import RestGitHubClient
     from vibefab.grooming import GroomingEngine, GroomingStore
+    from vibefab.grooming.models import GroomingMode
 
     if list_providers:
         table = Table(title="Registered Frontier Grooming Providers")
@@ -1225,19 +1235,91 @@ def cmd_groom(
         console.print("[red]Provide an IDEA string or --issue NUMBER (or use `vibefab ui` -> Groom tab).[/red]")
         raise typer.Exit(code=1)
 
+    mode: GroomingMode = "existing_issue" if issue is not None else "idea"
     session = engine.create_session(
         title=(idea or f"Groom Issue #{issue}")[:100],
         raw_input=idea or "",
-        mode="existing_issue" if issue is not None else "idea",
+        mode=mode,
         source_issue_number=issue,
+        grill_enabled=grill,
         provider=provider,
         model=model,
         effort=effort,
     )
     console.print(f"[cyan]Created grooming session {session.id}[/cyan] — running Stage 2 (Repo Grounding)...")
     session = engine.run_grounding(session.id)
-    console.print("[cyan]Running Stage 3 (Clarify & ADR)...[/cyan]")
+    if session.grill_enabled:
+        console.print("[cyan]Running Stage 3 (Grill Me Interview via vibefab-grill-me)...[/cyan]")
+    else:
+        console.print("[cyan]Running Stage 3 (Clarify & ADR)...[/cyan]")
     session = engine.run_clarify(session.id)
+
+    if (
+        session.refinement is not None
+        and session.refinement.grill is not None
+        and session.refinement.grill.active
+        and not session.refinement.grill.completed
+    ):
+        is_tty = sys.stdin.isatty()
+        if is_tty:
+            while (
+                session.refinement is not None
+                and session.refinement.grill is not None
+                and not session.refinement.grill.completed
+                and session.refinement.grill.current_question is not None
+            ):
+                gr = session.refinement.grill
+                q = gr.current_question
+                assert q is not None
+                console.print(
+                    f"\n[bold magenta]Grill Me · Question {gr.turn_count}[/bold magenta] "
+                    f"[dim]({gr.current_branch or q.category})[/dim]"
+                )
+                if gr.current_codebase_context:
+                    console.print(f"[dim]Verified in codebase: {gr.current_codebase_context}[/dim]")
+                console.print(f"[bold]{q.question}[/bold]")
+                if q.why_it_matters:
+                    console.print(f"[dim]Why it matters: {q.why_it_matters}[/dim]")
+                default_idx = 1
+                for idx, opt in enumerate(q.options, start=1):
+                    if opt.recommended:
+                        default_idx = idx
+                    rec_tag = " [green](Recommended)[/green]" if opt.recommended else ""
+                    console.print(f"  [cyan]{idx}.[/cyan] {opt.label}{rec_tag}")
+                raw_reply = typer.prompt(
+                    f"Choose 1-{max(1, len(q.options))}, type a custom answer, or 'done' to wrap up",
+                    default=str(default_idx),
+                ).strip()
+                if raw_reply.lower() in {"done", "wrap", "wrap up", "stop", "skip"}:
+                    session = engine.answer_grill_question(session.id, finish_early=True)
+                    break
+                if raw_reply.isdigit() and 1 <= int(raw_reply) <= len(q.options):
+                    chosen_opt = q.options[int(raw_reply) - 1]
+                    session = engine.answer_grill_question(
+                        session.id,
+                        selected_option_id=chosen_opt.id,
+                    )
+                else:
+                    session = engine.answer_grill_question(
+                        session.id,
+                        selected_option_id="",
+                        custom_answer=raw_reply,
+                    )
+            if (
+                session.refinement is not None
+                and session.refinement.grill is not None
+                and session.refinement.grill.shared_understanding_summary
+            ):
+                console.print(
+                    f"\n[green]Shared Understanding:[/green]\n"
+                    f"{session.refinement.grill.shared_understanding_summary}\n"
+                )
+        else:
+            console.print(
+                "[yellow]Non-interactive terminal detected; locking recommended Grill Me default and wrapping up Stage 3.[/yellow]"
+            )
+            session = engine.answer_grill_question(session.id, finish_early=True)
+
     console.print("[cyan]Running Stage 4 (Slice & Draft)...[/cyan]")
     session = engine.run_slice(session.id)
     console.print("[cyan]Running Stage 5 (Cold-Context 10-Point DoR Audit)...[/cyan]")

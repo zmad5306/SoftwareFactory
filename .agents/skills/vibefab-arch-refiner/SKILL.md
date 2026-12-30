@@ -6,7 +6,7 @@ vibefab_role: grooming_refiner
 
 # VibeFab — Architectural Refinement & ADR Gate (`vibefab-arch-refiner`)
 
-Before writing Story cards, identify **every design fork where two reasonable engineers (or two autonomous coding runs) would make incompatible choices** and resolve them explicitly.
+Before writing Story cards, identify **every design fork where two reasonable engineers (or two autonomous coding runs) would make incompatible choices** and resolve them explicitly. (For brand new features in `idea` mode, Grooming Studio defaults to the iterative `vibefab-grill-me` interview skill instead of a single-shot card dump.)
 
 ## Procedure
 

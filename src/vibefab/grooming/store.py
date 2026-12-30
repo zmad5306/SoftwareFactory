@@ -49,6 +49,7 @@ class GroomingStore:
                     source_issue_number INTEGER,
                     adr_policy TEXT NOT NULL DEFAULT 'auto',
                     sanitization_enabled INTEGER NOT NULL DEFAULT 0,
+                    grill_enabled INTEGER NOT NULL DEFAULT 0,
                     stage TEXT NOT NULL DEFAULT 'intake',
                     active_stage_running TEXT,
                     last_error TEXT,
@@ -109,6 +110,14 @@ class GroomingStore:
                     ON grooming_lessons(repo_full_name, status, created_at DESC);
                 """
             )
+            existing_cols = {
+                row["name"]
+                for row in conn.execute("PRAGMA table_info(grooming_sessions)").fetchall()
+            }
+            if "grill_enabled" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE grooming_sessions ADD COLUMN grill_enabled INTEGER NOT NULL DEFAULT 0"
+                )
 
     @staticmethod
     def _dump_opt(model: Any) -> str | None:
@@ -135,6 +144,7 @@ class GroomingStore:
             source_issue_number=row["source_issue_number"],
             adr_policy=row["adr_policy"],
             sanitization_enabled=bool(row["sanitization_enabled"]),
+            grill_enabled=bool(row["grill_enabled"]) if "grill_enabled" in set(row.keys()) else False,
             stage=row["stage"],
             active_stage_running=row["active_stage_running"],
             last_error=row["last_error"],
@@ -165,14 +175,14 @@ class GroomingStore:
                 """
                 INSERT OR REPLACE INTO grooming_sessions (
                     id, repo_full_name, base_branch, base_sha, title, mode, raw_input,
-                    source_issue_number, adr_policy, sanitization_enabled, stage,
+                    source_issue_number, adr_policy, sanitization_enabled, grill_enabled, stage,
                     active_stage_running, last_error, provider, model, effort,
                     overlay_skill, frontier_conversation_id, grounding_json,
                     refinement_json, adr_mode_selected, draft_json, dor_report_json,
                     publish_result_json, activities_json, total_usage_json,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -186,6 +196,7 @@ class GroomingStore:
                     session.source_issue_number,
                     session.adr_policy,
                     1 if session.sanitization_enabled else 0,
+                    1 if session.grill_enabled else 0,
                     session.stage,
                     session.active_stage_running,
                     session.last_error,

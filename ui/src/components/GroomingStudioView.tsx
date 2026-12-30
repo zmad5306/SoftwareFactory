@@ -14,6 +14,7 @@ import {
   Layers,
   Loader2,
   Lock,
+  MessageSquare,
   Play,
   Plus,
   RefreshCw,
@@ -235,13 +236,17 @@ export function GroomingStudioView({
   const [intakeIssueNum, setIntakeIssueNum] = useState<string>('')
   const [adrPolicy, setAdrPolicy] = useState<ADRPolicyMode>('auto')
   const [sanitizationEnabled, setSanitizationEnabled] = useState<boolean>(false)
+  const [grillEnabled, setGrillEnabled] = useState<boolean>(true)
   const [provider, setProvider] = useState<string>('antigravity')
   const [model, setModel] = useState<string>('gemini-4-neon')
   const [effort, setEffort] = useState<string>('high')
 
-  // Stage 3 local decision state
+  // Stage 3 local decision & Grill Me interview state
   const [decisionSelections, setDecisionSelections] = useState<Record<string, string>>({})
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({})
+  const [grillSelectedOption, setGrillSelectedOption] = useState<string>('')
+  const [grillCustomAnswer, setGrillCustomAnswer] = useState<string>('')
+  const [grillFollowUpTopic, setGrillFollowUpTopic] = useState<string>('')
   const [adrMode, setAdrMode] = useState<'adr_pr_first' | 'inline_with_stories'>('adr_pr_first')
   const [adrMarkdown, setAdrMarkdown] = useState<string>('')
 
@@ -325,6 +330,7 @@ export function GroomingStudioView({
     setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
     setAdrPolicy(sess.adr_policy)
     setSanitizationEnabled(sess.sanitization_enabled)
+    setGrillEnabled(Boolean(sess.grill_enabled))
     setProvider(sess.provider)
     setModel(sess.model)
     setEffort(sess.effort)
@@ -344,6 +350,19 @@ export function GroomingStudioView({
       setDecisionSelections(sel)
       setCustomAnswers(cust)
       setAdrMarkdown(sess.refinement.adr_proposal.markdown || '')
+
+      const activeQ = sess.refinement.grill?.current_question
+      if (activeQ) {
+        const defaultOpt =
+          activeQ.selected_option_id ??
+          (activeQ.options.find((o) => o.recommended) ?? activeQ.options[0])?.id ??
+          ''
+        setGrillSelectedOption(defaultOpt)
+        setGrillCustomAnswer(activeQ.custom_answer || '')
+      } else {
+        setGrillSelectedOption('')
+        setGrillCustomAnswer('')
+      }
     }
 
     if (sess.draft && sess.draft.stories.length > 0) {
@@ -420,6 +439,7 @@ export function GroomingStudioView({
     activeSessionIdRef.current = null
     setActiveSession(null)
     setIntakeMode('existing_issue')
+    setGrillEnabled(false)
     setIntakeIssueNum(String(initialIssueNumber))
     setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
     setIntakeBody('')
@@ -517,7 +537,11 @@ export function GroomingStudioView({
     setIntakeTitle('')
     setIntakeBody('')
     setIntakeMode('idea')
+    setGrillEnabled(true)
     setIntakeIssueNum('')
+    setGrillSelectedOption('')
+    setGrillCustomAnswer('')
+    setGrillFollowUpTopic('')
     setDryRunPlan(null)
     setErrorMsg(null)
     setInfoMsg(null)
@@ -541,6 +565,7 @@ export function GroomingStudioView({
           source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
+          grill_enabled: grillEnabled,
           provider,
           model,
           effort,
@@ -552,6 +577,7 @@ export function GroomingStudioView({
           mode: intakeMode,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
+          grill_enabled: grillEnabled,
           provider,
           model,
           effort,
@@ -592,8 +618,13 @@ export function GroomingStudioView({
     if (!activeSession) return
     const prevStep = activeStep
     setErrorMsg(null)
+    setInfoMsg(null)
     setBusyStep(3)
-    setBusyLabel('Running Stage 3: Identifying architectural forks & ADR gate...')
+    setBusyLabel(
+      activeSession.grill_enabled
+        ? 'Running Stage 3: Starting Grill Me interview (vibefab-grill-me)...'
+        : 'Running Stage 3: Identifying architectural forks & ADR gate...',
+    )
     setActiveStep(3)
     try {
       const updated = await api.clarifyGroomingSession(activeSession.id, false)
@@ -604,6 +635,69 @@ export function GroomingStudioView({
         setActiveStep(prevStep)
       }
       setErrorMsg(err instanceof Error ? err.message : 'Clarification stage failed')
+    } finally {
+      setBusyLabel(null)
+      setBusyStep(null)
+    }
+  }
+
+  const handleAnswerGrill = async (finishEarly = false) => {
+    if (!activeSession) return
+    setErrorMsg(null)
+    setInfoMsg(null)
+    setBusyStep(3)
+    setBusyLabel(
+      finishEarly
+        ? 'Wrapping up Grill Me interview & locking decisions...'
+        : 'Recording decision & walking next branch of the design tree (vibefab-grill-me)...',
+    )
+    try {
+      const updated = await api.answerGroomingGrill(
+        activeSession.id,
+        {
+          selected_option_id: grillSelectedOption || null,
+          custom_answer: grillCustomAnswer,
+          finish_early: finishEarly,
+        },
+        false,
+      )
+      upsertSessionList(updated)
+      setActiveStep(3)
+      if (updated.refinement?.grill?.completed) {
+        setInfoMsg(
+          finishEarly
+            ? `Wrapped up Grill Me with ${updated.refinement.grill.exchanges.length} locked decision(s). Review and slice when ready.`
+            : `Shared understanding reached after ${updated.refinement.grill.exchanges.length} question(s)! Confirm and slice into Stories.`,
+        )
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Grill Me turn failed')
+    } finally {
+      setBusyLabel(null)
+      setBusyStep(null)
+    }
+  }
+
+  const handleGrillFollowUp = async () => {
+    if (!activeSession || !grillFollowUpTopic.trim()) return
+    setErrorMsg(null)
+    setInfoMsg(null)
+    setBusyStep(3)
+    setBusyLabel('Probing follow-up angle with vibefab-grill-me...')
+    try {
+      const updated = await api.answerGroomingGrill(
+        activeSession.id,
+        {
+          custom_answer: grillFollowUpTopic.trim(),
+          finish_early: false,
+        },
+        false,
+      )
+      upsertSessionList(updated)
+      setGrillFollowUpTopic('')
+      setActiveStep(3)
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Follow-up Grill Me turn failed')
     } finally {
       setBusyLabel(null)
       setBusyStep(null)
@@ -962,13 +1056,28 @@ export function GroomingStudioView({
     )
   }
 
+  const isGrillMode = activeSession ? activeSession.grill_enabled : grillEnabled
+  const stagesForView = STAGES.map((st) =>
+    st.id === 3 && isGrillMode
+      ? { ...st, label: '3. Grill Me & ADR', skill: 'vibefab-grill-me' }
+      : st,
+  )
+
   const activeStageMissingData =
     (activeStep === 2 && !activeSession?.grounding) ||
     (activeStep === 3 && !activeSession?.refinement) ||
     (activeStep === 4 && !activeSession?.draft) ||
     (activeStep === 5 && !activeSession?.dor_report)
-  const activeStageProgressCopy = STAGE_PROGRESS_COPY[activeStep]
-  const activeStageMeta = STAGES.find((s) => s.id === activeStep)
+  const activeStageProgressCopy =
+    activeStep === 3 && isGrillMode
+      ? {
+          title: 'Stage 3 · Grill Me Design Interview & ADR Gate',
+          subtitle:
+            'Exploring the codebase and preparing the next high-leverage design-tree question via vibefab-grill-me.',
+          backLabel: '← View Stage 2 (Grounding)',
+        }
+      : STAGE_PROGRESS_COPY[activeStep]
+  const activeStageMeta = stagesForView.find((s) => s.id === activeStep)
   const runningStageActivities =
     liveActivities.length > 0
       ? liveActivities.slice(-6)
@@ -1043,7 +1152,7 @@ export function GroomingStudioView({
 
       {/* 6-Stage Pipeline Stepper */}
       <nav className="groom-stepper" aria-label="Grooming stages">
-        {STAGES.map((st, idx) => {
+        {stagesForView.map((st, idx) => {
           const isCurrent = activeStep === st.id
           const isRunning = runningStep === st.id
           const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
@@ -1275,7 +1384,7 @@ export function GroomingStudioView({
             <div className="groom-stack-layer">
               <span className="groom-stack-k">Layer 1 · Core Skill</span>
               <span className="mono groom-stack-v">
-                {STAGES.find((s) => s.id === activeStep)?.skill}
+                {activeStageMeta?.skill}
               </span>
             </div>
             <div className="groom-stack-layer">
@@ -1412,7 +1521,10 @@ export function GroomingStudioView({
                       key={m.value}
                       type="button"
                       className={`btn btn-sm ${intakeMode === m.value ? 'btn-primary' : ''}`}
-                      onClick={() => setIntakeMode(m.value)}
+                      onClick={() => {
+                        setIntakeMode(m.value)
+                        setGrillEnabled(m.value === 'idea')
+                      }}
                     >
                       {m.label}
                     </button>
@@ -1525,6 +1637,20 @@ export function GroomingStudioView({
 
                 <label className="groom-checkbox-row">
                   <input
+                    id="groom-grill-toggle"
+                    type="checkbox"
+                    checked={grillEnabled}
+                    onChange={(e) => setGrillEnabled(e.target.checked)}
+                  />
+                  <span>
+                    Leverage <code>{context?.grill_skill?.name ?? 'vibefab-grill-me'}</code>{' '}
+                    interview in Stage 3 — walk down the feature design tree one decision at a time
+                    until shared understanding is reached (default for New Feature / Epic)
+                  </span>
+                </label>
+
+                <label className="groom-checkbox-row">
+                  <input
                     type="checkbox"
                     checked={sanitizationEnabled}
                     onChange={(e) => setSanitizationEnabled(e.target.checked)}
@@ -1534,8 +1660,15 @@ export function GroomingStudioView({
 
                 <div className="groom-footer-bar">
                   <span className="groom-hint">
-                    Next: <code>factory-repo-scout</code> inspects live <code>main</code> &amp; open
-                    PRs before drafting.
+                    Next: <code>vibefab-repo-scout</code> inspects live <code>main</code> &amp; open
+                    PRs
+                    {grillEnabled ? (
+                      <>
+                        , then <code>vibefab-grill-me</code> interviews you branch-by-branch.
+                      </>
+                    ) : (
+                      ' before drafting.'
+                    )}
                   </span>
                   <button
                     type="button"
@@ -1698,7 +1831,12 @@ export function GroomingStudioView({
                     disabled={isBusy}
                     onClick={() => void handleRunClarify()}
                   >
-                    <span>Resolve Architectural Forks</span>
+                    {activeSession.grill_enabled && <MessageSquare size={14} />}
+                    <span>
+                      {activeSession.grill_enabled
+                        ? 'Start Grill Me Interview'
+                        : 'Resolve Architectural Forks'}
+                    </span>
                     <ArrowRight size={14} />
                   </button>
                 </div>
@@ -1706,133 +1844,426 @@ export function GroomingStudioView({
             </section>
           )}
 
-          {/* STAGE 3: INTERACTIVE DECISION DECK & ADR GATE */}
+          {/* STAGE 3: GRILL ME INTERVIEW OR INTERACTIVE DECISION DECK & ADR GATE */}
           {activeStep === 3 && activeSession?.refinement && (
             <section className="panel">
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">Stage 3 · Interactive Decision Deck &amp; ADR Gate</h2>
-                  <p className="groom-subtitle">
-                    Lock every design fork before slicing so autonomous workers spend tokens
-                    engineering, not guessing.
-                  </p>
-                </div>
-                <span className="groom-pill mono">
-                  {activeSession.refinement.decision_cards.length} Decision Card(s)
-                </span>
-              </div>
-              <div className="panel-body groom-stage-body">
-                {activeSession.refinement.decision_cards.map((card, idx) => (
-                  <div key={card.id} className="groom-decision-card">
-                    <div className="groom-decision-head">
-                      <strong>
-                        {idx + 1}. {card.title}
-                      </strong>
-                      <span className="groom-pill mono">{card.category}</span>
-                    </div>
-                    <p className="groom-decision-q">{card.question}</p>
-                    {card.why_it_matters && (
-                      <p className="groom-muted">
-                        <strong>Why it matters:</strong> {card.why_it_matters}
+              {activeSession.refinement.grill?.active ? (
+                <>
+                  <div className="panel-header">
+                    <div>
+                      <h2 className="panel-title">
+                        Stage 3 · Grill Me Design Interview &amp; ADR Gate
+                      </h2>
+                      <p className="groom-subtitle">
+                        Walking down each branch of the feature design tree one decision at a time
+                        until shared understanding is reached.
                       </p>
-                    )}
-                    <div className="groom-options-two">
-                      {card.options.map((opt) => {
-                        const chosen = decisionSelections[card.id] === opt.id
-                        return (
-                          <button
-                            key={opt.id}
-                            type="button"
-                            className={`groom-option-btn ${chosen ? 'selected' : ''}`}
-                            onClick={() =>
-                              setDecisionSelections((prev) => ({ ...prev, [card.id]: opt.id }))
-                            }
-                          >
-                            <div className="groom-option-top">
-                              <span>
-                                {opt.recommended ? '★ ' : ''}
-                                {opt.label}
-                              </span>
-                              {chosen && <Check size={14} />}
-                            </div>
-                            {opt.pros.length > 0 && (
-                              <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
-                            )}
-                            {opt.cons.length > 0 && (
-                              <div className="groom-cons">− {opt.cons.join(' · ')}</div>
-                            )}
-                          </button>
-                        )
-                      })}
                     </div>
-                    <input
-                      type="text"
-                      className="groom-input"
-                      placeholder="Optional custom note / override for this decision..."
-                      value={customAnswers[card.id] ?? ''}
-                      onChange={(e) =>
-                        setCustomAnswers((prev) => ({ ...prev, [card.id]: e.target.value }))
-                      }
-                    />
+                    <span className="groom-pill mono">
+                      {activeSession.refinement.grill.completed
+                        ? `Aligned ✓ (${activeSession.refinement.grill.exchanges.length} settled)`
+                        : `Question #${activeSession.refinement.grill.turn_count} · ${activeSession.refinement.grill.skill_used}`}
+                    </span>
                   </div>
-                ))}
+                  <div className="panel-body groom-stage-body">
+                    {/* Design Tree Branch Progress */}
+                    <div className="groom-grill-branches">
+                      {activeSession.refinement.grill.resolved_branches.map((branch) => (
+                        <span key={`res-${branch}`} className="groom-branch-chip resolved">
+                          <Check size={11} />
+                          <span>{branch}</span>
+                        </span>
+                      ))}
+                      {!activeSession.refinement.grill.completed &&
+                        activeSession.refinement.grill.current_branch && (
+                          <span className="groom-branch-chip active">
+                            <MessageSquare size={11} />
+                            <span>{activeSession.refinement.grill.current_branch}</span>
+                          </span>
+                        )}
+                      {activeSession.refinement.grill.remaining_branches.map((branch) => (
+                        <span key={`rem-${branch}`} className="groom-branch-chip open">
+                          <span>{branch}</span>
+                        </span>
+                      ))}
+                    </div>
 
-                {/* ADR Gate Editor */}
-                {activeSession.refinement.adr_proposal.required && (
-                  <div className="groom-subcard">
-                    <div className="groom-collision-head">
-                      <div>
+                    {/* Locked Q&A Transcript */}
+                    {activeSession.refinement.grill.exchanges.length > 0 && (
+                      <div className="groom-subcard">
                         <div className="groom-subcard-title">
-                          <AlertTriangle size={14} />
-                          <span>Design-Only ADR Gate Triggered</span>
+                          <CheckCircle2 size={14} />
+                          <span>
+                            Locked Design Decisions ({activeSession.refinement.grill.exchanges.length})
+                          </span>
                         </div>
-                        <div className="mono groom-muted">
-                          {activeSession.refinement.adr_proposal.path}
+                        <div className="groom-grill-transcript">
+                          {activeSession.refinement.grill.exchanges.map((ex) => (
+                            <div key={`${ex.turn}-${ex.question.id}`} className="groom-grill-ex">
+                              <div className="groom-grill-ex-head">
+                                <span className="mono groom-muted">Q{ex.turn}</span>
+                                <span className="groom-pill mono">{ex.branch}</span>
+                                <strong style={{ fontSize: 12.5 }}>{ex.question.title}</strong>
+                              </div>
+                              <div className="groom-muted" style={{ fontSize: 12 }}>
+                                {ex.question.question}
+                              </div>
+                              <div className="groom-grill-ex-answer">
+                                <Check size={12} />
+                                <span>{ex.answer_summary}</span>
+                              </div>
+                            </div>
+                          ))}
                         </div>
                       </div>
-                      <div style={{ display: 'flex', gap: 6 }}>
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
-                          onClick={() => setAdrMode('adr_pr_first')}
-                        >
-                          Design-Only ADR PR First
-                        </button>
-                        <button
-                          type="button"
-                          className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
-                          onClick={() => setAdrMode('inline_with_stories')}
-                        >
-                          Draft ADR + Stories Together
-                        </button>
-                      </div>
-                    </div>
-                    <textarea
-                      rows={6}
-                      className="groom-textarea mono"
-                      value={adrMarkdown}
-                      onChange={(e) => setAdrMarkdown(e.target.value)}
-                    />
-                  </div>
-                )}
+                    )}
 
-                <div className="groom-footer-bar">
-                  <button type="button" className="btn" onClick={() => setActiveStep(2)}>
-                    ← Back to Grounding
-                  </button>
-                  <button
-                    type="button"
-                    id="btn-lock-and-slice"
-                    className="btn btn-primary"
-                    disabled={isBusy}
-                    onClick={() => void handleLockDecisionsAndSlice()}
-                  >
-                    <Layers size={14} />
-                    <span>Lock Decisions &amp; Slice Stories</span>
-                    <ArrowRight size={14} />
-                  </button>
-                </div>
-              </div>
+                    {/* Active Grill Me Question */}
+                    {!activeSession.refinement.grill.completed &&
+                      activeSession.refinement.grill.current_question && (
+                        <div className="groom-decision-card groom-grill-active-card">
+                          <div className="groom-decision-head">
+                            <strong>
+                              Question {activeSession.refinement.grill.turn_count} ·{' '}
+                              {activeSession.refinement.grill.current_question.title}
+                            </strong>
+                            <span className="groom-pill mono">
+                              {activeSession.refinement.grill.current_branch ||
+                                activeSession.refinement.grill.current_question.category}
+                            </span>
+                          </div>
+                          {activeSession.refinement.grill.current_codebase_context && (
+                            <div className="groom-grill-codebase">
+                              <strong>Verified in codebase:</strong>{' '}
+                              {activeSession.refinement.grill.current_codebase_context}
+                            </div>
+                          )}
+                          <p className="groom-decision-q">
+                            {activeSession.refinement.grill.current_question.question}
+                          </p>
+                          {activeSession.refinement.grill.current_question.why_it_matters && (
+                            <p className="groom-muted" style={{ margin: 0 }}>
+                              <strong>Why it matters:</strong>{' '}
+                              {activeSession.refinement.grill.current_question.why_it_matters}
+                            </p>
+                          )}
+                          <div className="groom-options-two">
+                            {activeSession.refinement.grill.current_question.options.map((opt) => {
+                              const chosen = grillSelectedOption === opt.id
+                              return (
+                                <button
+                                  key={opt.id}
+                                  type="button"
+                                  disabled={isBusy}
+                                  className={`groom-option-btn ${chosen ? 'selected' : ''}`}
+                                  onClick={() =>
+                                    setGrillSelectedOption((prev) => (prev === opt.id ? '' : opt.id))
+                                  }
+                                >
+                                  <div className="groom-option-top">
+                                    <span>
+                                      {opt.recommended ? '★ (Recommended) ' : ''}
+                                      {opt.label}
+                                    </span>
+                                    {chosen && <Check size={14} />}
+                                  </div>
+                                  {opt.pros.length > 0 && (
+                                    <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
+                                  )}
+                                  {opt.cons.length > 0 && (
+                                    <div className="groom-cons">− {opt.cons.join(' · ')}</div>
+                                  )}
+                                </button>
+                              )
+                            })}
+                          </div>
+                          <textarea
+                            id="groom-grill-custom-answer"
+                            rows={2}
+                            className="groom-textarea"
+                            disabled={isBusy}
+                            placeholder="Optional: add nuance, challenge an assumption, or write your own answer instead..."
+                            value={grillCustomAnswer}
+                            onChange={(e) => setGrillCustomAnswer(e.target.value)}
+                          />
+                          <div className="groom-footer-bar" style={{ marginTop: 4 }}>
+                            <button
+                              type="button"
+                              className="btn"
+                              disabled={isBusy}
+                              onClick={() => setActiveStep(2)}
+                            >
+                              ← Back to Grounding
+                            </button>
+                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                              <button
+                                type="button"
+                                id="btn-grill-wrap-up"
+                                className="btn"
+                                disabled={isBusy}
+                                onClick={() => void handleAnswerGrill(true)}
+                              >
+                                <span>Wrap Up &amp; Lock Decisions</span>
+                              </button>
+                              <button
+                                type="button"
+                                id="btn-grill-next"
+                                className="btn btn-primary"
+                                disabled={
+                                  isBusy || (!grillSelectedOption && !grillCustomAnswer.trim())
+                                }
+                                onClick={() => void handleAnswerGrill(false)}
+                              >
+                                <span>Answer &amp; Next Question</span>
+                                <ArrowRight size={14} />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      )}
+
+                    {/* Shared Understanding Confirmed View */}
+                    {activeSession.refinement.grill.completed && (
+                      <>
+                        <div className="groom-subcard groom-grill-summary-card">
+                          <div className="groom-subcard-title">
+                            <CheckCircle2 size={14} />
+                            <span>
+                              Shared Understanding Summary
+                              {activeSession.refinement.grill.wrapped_up_early
+                                ? ' (Wrapped Up Early)'
+                                : ''}
+                            </span>
+                          </div>
+                          <p className="groom-grill-summary-text">
+                            {activeSession.refinement.grill.shared_understanding_summary ||
+                              'All design-tree branches settled and ready for Story slicing.'}
+                          </p>
+                          {activeSession.refinement.inline_technical_decisions.length > 0 && (
+                            <div style={{ marginTop: 8 }}>
+                              <div
+                                className="groom-muted"
+                                style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}
+                              >
+                                Settled Technical Invariants:
+                              </div>
+                              <ul className="groom-bullet-list">
+                                {activeSession.refinement.inline_technical_decisions.map((inv) => (
+                                  <li key={inv}>{inv}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+
+                        {/* Optional Follow-Up Probe before slicing */}
+                        <div className="groom-inline-prompt">
+                          <input
+                            type="text"
+                            className="groom-input"
+                            disabled={isBusy}
+                            placeholder="Want to probe another edge case or requirement before slicing?"
+                            value={grillFollowUpTopic}
+                            onChange={(e) => setGrillFollowUpTopic(e.target.value)}
+                          />
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            disabled={isBusy || !grillFollowUpTopic.trim()}
+                            onClick={() => void handleGrillFollowUp()}
+                          >
+                            <MessageSquare size={12} />
+                            <span>Grill Follow-Up</span>
+                          </button>
+                        </div>
+
+                        {/* ADR Gate Editor */}
+                        {activeSession.refinement.adr_proposal.required && (
+                          <div className="groom-subcard">
+                            <div className="groom-collision-head">
+                              <div>
+                                <div className="groom-subcard-title">
+                                  <AlertTriangle size={14} />
+                                  <span>Design-Only ADR Gate Triggered</span>
+                                </div>
+                                <div className="mono groom-muted">
+                                  {activeSession.refinement.adr_proposal.path}
+                                </div>
+                              </div>
+                              <div style={{ display: 'flex', gap: 6 }}>
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
+                                  onClick={() => setAdrMode('adr_pr_first')}
+                                >
+                                  Design-Only ADR PR First
+                                </button>
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
+                                  onClick={() => setAdrMode('inline_with_stories')}
+                                >
+                                  Draft ADR + Stories Together
+                                </button>
+                              </div>
+                            </div>
+                            <textarea
+                              rows={6}
+                              className="groom-textarea mono"
+                              value={adrMarkdown}
+                              onChange={(e) => setAdrMarkdown(e.target.value)}
+                            />
+                          </div>
+                        )}
+
+                        <div className="groom-footer-bar">
+                          <button type="button" className="btn" onClick={() => setActiveStep(2)}>
+                            ← Back to Grounding
+                          </button>
+                          <button
+                            type="button"
+                            id="btn-lock-and-slice"
+                            className="btn btn-primary"
+                            disabled={isBusy}
+                            onClick={() => void handleLockDecisionsAndSlice()}
+                          >
+                            <Layers size={14} />
+                            <span>Confirm Shared Understanding &amp; Slice Stories</span>
+                            <ArrowRight size={14} />
+                          </button>
+                        </div>
+                      </>
+                    )}
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="panel-header">
+                    <div>
+                      <h2 className="panel-title">Stage 3 · Interactive Decision Deck &amp; ADR Gate</h2>
+                      <p className="groom-subtitle">
+                        Lock every design fork before slicing so autonomous workers spend tokens
+                        engineering, not guessing.
+                      </p>
+                    </div>
+                    <span className="groom-pill mono">
+                      {activeSession.refinement.decision_cards.length} Decision Card(s)
+                    </span>
+                  </div>
+                  <div className="panel-body groom-stage-body">
+                    {activeSession.refinement.decision_cards.map((card, idx) => (
+                      <div key={card.id} className="groom-decision-card">
+                        <div className="groom-decision-head">
+                          <strong>
+                            {idx + 1}. {card.title}
+                          </strong>
+                          <span className="groom-pill mono">{card.category}</span>
+                        </div>
+                        <p className="groom-decision-q">{card.question}</p>
+                        {card.why_it_matters && (
+                          <p className="groom-muted">
+                            <strong>Why it matters:</strong> {card.why_it_matters}
+                          </p>
+                        )}
+                        <div className="groom-options-two">
+                          {card.options.map((opt) => {
+                            const chosen = decisionSelections[card.id] === opt.id
+                            return (
+                              <button
+                                key={opt.id}
+                                type="button"
+                                className={`groom-option-btn ${chosen ? 'selected' : ''}`}
+                                onClick={() =>
+                                  setDecisionSelections((prev) => ({ ...prev, [card.id]: opt.id }))
+                                }
+                              >
+                                <div className="groom-option-top">
+                                  <span>
+                                    {opt.recommended ? '★ ' : ''}
+                                    {opt.label}
+                                  </span>
+                                  {chosen && <Check size={14} />}
+                                </div>
+                                {opt.pros.length > 0 && (
+                                  <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
+                                )}
+                                {opt.cons.length > 0 && (
+                                  <div className="groom-cons">− {opt.cons.join(' · ')}</div>
+                                )}
+                              </button>
+                            )
+                          })}
+                        </div>
+                        <input
+                          type="text"
+                          className="groom-input"
+                          placeholder="Optional custom note / override for this decision..."
+                          value={customAnswers[card.id] ?? ''}
+                          onChange={(e) =>
+                            setCustomAnswers((prev) => ({ ...prev, [card.id]: e.target.value }))
+                          }
+                        />
+                      </div>
+                    ))}
+
+                    {/* ADR Gate Editor */}
+                    {activeSession.refinement.adr_proposal.required && (
+                      <div className="groom-subcard">
+                        <div className="groom-collision-head">
+                          <div>
+                            <div className="groom-subcard-title">
+                              <AlertTriangle size={14} />
+                              <span>Design-Only ADR Gate Triggered</span>
+                            </div>
+                            <div className="mono groom-muted">
+                              {activeSession.refinement.adr_proposal.path}
+                            </div>
+                          </div>
+                          <div style={{ display: 'flex', gap: 6 }}>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
+                              onClick={() => setAdrMode('adr_pr_first')}
+                            >
+                              Design-Only ADR PR First
+                            </button>
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
+                              onClick={() => setAdrMode('inline_with_stories')}
+                            >
+                              Draft ADR + Stories Together
+                            </button>
+                          </div>
+                        </div>
+                        <textarea
+                          rows={6}
+                          className="groom-textarea mono"
+                          value={adrMarkdown}
+                          onChange={(e) => setAdrMarkdown(e.target.value)}
+                        />
+                      </div>
+                    )}
+
+                    <div className="groom-footer-bar">
+                      <button type="button" className="btn" onClick={() => setActiveStep(2)}>
+                        ← Back to Grounding
+                      </button>
+                      <button
+                        type="button"
+                        id="btn-lock-and-slice"
+                        className="btn btn-primary"
+                        disabled={isBusy}
+                        onClick={() => void handleLockDecisionsAndSlice()}
+                      >
+                        <Layers size={14} />
+                        <span>Lock Decisions &amp; Slice Stories</span>
+                        <ArrowRight size={14} />
+                      </button>
+                    </div>
+                  </div>
+                </>
+              )}
             </section>
           )}
 

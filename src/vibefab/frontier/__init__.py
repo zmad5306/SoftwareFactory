@@ -30,6 +30,7 @@ from vibefab.frontier.context import (
     build_repo_grooming_context,
     compose_grooming_prompt,
     discover_agent_files,
+    discover_grill_me_skill,
     discover_grooming_overlay_skill,
     load_bundled_core_skill,
 )
@@ -88,6 +89,7 @@ __all__ = [
     "compose_grooming_prompt",
     "default_frontier_registry",
     "discover_agent_files",
+    "discover_grill_me_skill",
     "discover_grooming_overlay_skill",
     "extract_json_object_from_payload",
     "extract_json_object_from_text",

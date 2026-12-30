@@ -2860,6 +2860,8 @@ class FactoryRuntimeManager:
         return data
 
     def create_grooming_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+        raw_grill = payload.get("grill_enabled")
+        grill_enabled = None if raw_grill is None else bool(raw_grill)
         session = self.grooming_engine.create_session(
             title=str(payload.get("title") or ""),
             raw_input=str(payload.get("raw_input") or ""),
@@ -2867,6 +2869,7 @@ class FactoryRuntimeManager:
             source_issue_number=payload.get("source_issue_number"),
             adr_policy=payload.get("adr_policy") or "auto",
             sanitization_enabled=bool(payload.get("sanitization_enabled", False)),
+            grill_enabled=grill_enabled,
             provider=payload.get("provider"),
             model=payload.get("model"),
             effort=payload.get("effort"),
@@ -2887,6 +2890,7 @@ class FactoryRuntimeManager:
             "mode",
             "adr_policy",
             "sanitization_enabled",
+            "grill_enabled",
             "provider",
             "model",
             "effort",
@@ -2941,6 +2945,28 @@ class FactoryRuntimeManager:
             session_id,
             "clarifying",
             lambda: self.grooming_engine.run_clarify(session_id, on_event=self._grooming_event_cb),
+            async_run=async_run,
+        )
+
+    def answer_grooming_grill(
+        self,
+        session_id: str,
+        *,
+        selected_option_id: str | None = None,
+        custom_answer: str = "",
+        finish_early: bool = False,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        return self._run_grooming_task(
+            session_id,
+            "clarifying",
+            lambda: self.grooming_engine.answer_grill_question(
+                session_id,
+                selected_option_id=selected_option_id,
+                custom_answer=custom_answer,
+                finish_early=finish_early,
+                on_event=self._grooming_event_cb,
+            ),
             async_run=async_run,
         )
 

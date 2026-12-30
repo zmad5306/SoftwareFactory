@@ -265,7 +265,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     assert ctx_resp.status_code == 200
     assert ctx_resp.json()["repo_full_name"] == "zmad5306/VeilAITest"
 
-    # 2. Create session & run Stages 2 -> 3 -> 4 -> 5
+    # 2. Create session & run Stages 2 -> 3 (Grill Me) -> 4 -> 5
     sess = client.post(
         "/api/grooming/sessions",
         json={
@@ -275,6 +275,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
         },
     ).json()
     sid = sess["id"]
+    assert sess["grill_enabled"] is True
 
     g_resp = client.post(f"/api/grooming/sessions/{sid}/ground")
     assert g_resp.status_code == 200
@@ -282,8 +283,32 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
 
     c_resp = client.post(f"/api/grooming/sessions/{sid}/clarify")
     assert c_resp.status_code == 200
-    cards = c_resp.json()["refinement"]["decision_cards"]
-    assert len(cards) >= 1
+    grill = c_resp.json()["refinement"]["grill"]
+    assert grill["active"] is True
+    assert grill["completed"] is False
+    assert grill["current_question"] is not None
+
+    # Walk down the Grill Me design tree until shared understanding is reached
+    cur_data = c_resp.json()
+    turns = 0
+    while not cur_data["refinement"]["grill"]["completed"]:
+        q = cur_data["refinement"]["grill"]["current_question"]
+        ans_resp = client.post(
+            f"/api/grooming/sessions/{sid}/grill/answer",
+            json={
+                "selected_option_id": q["options"][0]["id"],
+                "custom_answer": "Confirmed for v1" if turns == 0 else "",
+            },
+        )
+        assert ans_resp.status_code == 200
+        cur_data = ans_resp.json()
+        turns += 1
+        assert turns <= 5
+
+    assert cur_data["refinement"]["grill"]["completed"] is True
+    assert cur_data["refinement"]["grill"]["shared_understanding_summary"]
+    cards = cur_data["refinement"]["decision_cards"]
+    assert len(cards) == turns
 
     d_resp = client.post(
         f"/api/grooming/sessions/{sid}/decisions",
@@ -749,3 +774,301 @@ def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
         assert session_events[-1]["stage"] == "grounding"
     finally:
         runtime.close()
+
+
+def test_grill_me_skill_loading_discovery_and_prompt_composition(tmp_path: Path) -> None:
+    from vibefab.frontier import discover_grill_me_skill
+
+    for alias in ("vibefab-grill-me", "factory-grill-me", "grill-me"):
+        core = load_bundled_core_skill(alias)
+        assert core is not None, f"Missing core skill for alias {alias}"
+        assert core.name == "vibefab-grill-me"
+        assert "design tree" in core.instructions.lower()
+
+    repo = _make_sample_repo(tmp_path)
+    custom_dir = repo / ".agents" / "skills" / "grill-me"
+    custom_dir.mkdir(parents=True)
+    (custom_dir / "SKILL.md").write_text(
+        "---\nname: grill-me\ndescription: Custom repo grill skill\n---\n"
+        "Always interrogate rollback strategy before finalizing.\n",
+        encoding="utf-8",
+    )
+
+    found = discover_grill_me_skill(repo, include_user_home=False)
+    assert found is not None
+    assert found.name == "grill-me"
+    assert found.source == "repo_grill_me"
+
+    ctx = build_repo_grooming_context(repo)
+    prompt, label = compose_grooming_prompt(
+        core_skill_name="vibefab-grill-me",
+        repo_context=ctx,
+        task_body="## Task\nGrill new feature.",
+        json_schema={"type": "object"},
+    )
+    assert "vibefab-grill-me+grill-me" in label
+    assert "Always interrogate rollback strategy" in prompt
+    assert "Control Plane Ownership" in prompt
+
+
+def test_grill_me_mode_defaults_wrap_up_and_non_idea_arch_refiner(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".factory-state",
+    )
+    store = GroomingStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    engine = GroomingEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        demo_mode=True,
+    )
+
+    # Brand new feature (`idea`) automatically enables Grill Me
+    idea_sess = engine.create_session(title="Live Collaboration Mode", raw_input="Add multi-cursor editing", mode="idea")
+    assert idea_sess.grill_enabled is True
+    idea_sess = engine.run_grounding(idea_sess.id)
+    idea_sess = engine.run_clarify(idea_sess.id)
+    assert idea_sess.refinement is not None
+    assert idea_sess.refinement.grill is not None
+    assert idea_sess.refinement.grill.active is True
+    assert idea_sess.refinement.grill.completed is False
+    assert idea_sess.refinement.grill.current_question is not None
+
+    # Early wrap-up locks current answer and marks interview complete
+    wrapped = engine.answer_grill_question(
+        idea_sess.id,
+        selected_option_id=idea_sess.refinement.grill.current_question.options[0].id,
+        custom_answer="Start with opt-in workspace toggle",
+        finish_early=True,
+    )
+    assert wrapped.refinement is not None
+    assert wrapped.refinement.grill is not None
+    assert wrapped.refinement.grill.completed is True
+    assert wrapped.refinement.grill.wrapped_up_early is True
+    assert len(wrapped.refinement.grill.exchanges) == 1
+    assert len(wrapped.refinement.decision_cards) == 1
+    assert "opt-in workspace toggle" in wrapped.refinement.grill.exchanges[0].answer_summary
+
+    # Follow-up probe re-opens completed interview cleanly
+    reopened = engine.answer_grill_question(
+        idea_sess.id,
+        custom_answer="Offline conflict resolution",
+        finish_early=False,
+    )
+    assert reopened.refinement is not None and reopened.refinement.grill is not None
+    assert reopened.refinement.grill.completed is False
+    assert reopened.refinement.grill.current_question is not None
+    assert "Offline conflict resolution" in reopened.refinement.grill.current_question.question
+
+    # Non-idea modes default to single-shot vibefab-arch-refiner (grill_enabled=False)
+    for other_mode in ("bug", "security", "existing_issue", "refactor"):
+        s = engine.create_session(title=f"Handle {other_mode}", raw_input="details", mode=other_mode)  # type: ignore[arg-type]
+        assert s.grill_enabled is False
+    bug_sess = engine.create_session(title="Fix crash on null", raw_input="stacktrace", mode="bug")
+    bug_sess = engine.run_grounding(bug_sess.id)
+    bug_sess = engine.run_clarify(bug_sess.id)
+    assert bug_sess.refinement is not None
+    assert bug_sess.refinement.grill is None
+    assert len(bug_sess.refinement.decision_cards) >= 1
+
+
+def test_grill_me_live_provider_invokes_grill_skill_and_feeds_slice(tmp_path: Path) -> None:
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import TokenUsage
+
+    repo = _make_sample_repo(tmp_path)
+    recorded_requests: list[FrontierTurnRequest] = []
+
+    class _StubGrillProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "stub"
+
+        def run_turn(
+            self,
+            request: FrontierTurnRequest,
+            *,
+            on_event: Any = None,
+            cancel_event: Any = None,
+        ) -> FrontierTurnResult:
+            recorded_requests.append(request)
+            if request.stage == "grounding":
+                payload: dict[str, Any] = {
+                    "detected_stack": "rust",
+                    "candidate_modules": [{"path": "crates/veil-server/src/http.rs", "role": "HTTP"}],
+                    "summary": "Grounded.",
+                }
+            elif request.stage == "clarifying" and "Interview Transcript So Far" not in request.prompt:
+                payload = {
+                    "interview_complete": False,
+                    "current_branch": "Retention Policy",
+                    "codebase_context": "Checked crates/veil-server/src/http.rs.",
+                    "current_question": {
+                        "id": "q-retention",
+                        "title": "Audit Log Retention Window",
+                        "category": "Retention Policy",
+                        "question": "How long should audit events be retained before pruning?",
+                        "why_it_matters": "Controls table partitioning and migration schema.",
+                        "options": [
+                            {
+                                "id": "90-days",
+                                "label": "90 days with background pruning",
+                                "pros": ["Bounded disk growth"],
+                                "cons": ["Needs scheduled job"],
+                                "recommended": True,
+                            },
+                            {
+                                "id": "forever",
+                                "label": "Retain indefinitely",
+                                "pros": ["Zero pruning complexity"],
+                                "cons": ["Unbounded storage"],
+                                "recommended": False,
+                            },
+                        ],
+                    },
+                    "resolved_branches": [],
+                    "remaining_branches": ["Access Control"],
+                }
+            elif request.stage == "clarifying":
+                payload = {
+                    "interview_complete": True,
+                    "current_branch": "",
+                    "current_question": None,
+                    "resolved_branches": ["Retention Policy", "Access Control"],
+                    "remaining_branches": [],
+                    "shared_understanding_summary": "Retain audit logs 90 days with admin-only export.",
+                    "inline_technical_decisions": ["Prune job uses bounded batch delete."],
+                }
+            else:
+                payload = {
+                    "epic": {"create_epic": True, "title": "[Epic] Audit Export", "summary": "Export"},
+                    "stories": [
+                        {
+                            "key": "S1",
+                            "title": "[Story] Audit retention migration",
+                            "target_modules": ["crates/veil-server/src/http.rs"],
+                            "contract_spec": "GET /v1/audit -> 200",
+                            "non_goals": ["UI"],
+                            "frozen_boundaries": ["deny.toml"],
+                            "adversarial_edge_cases": ["A", "B", "C"],
+                            "acceptance_criteria": ["Passes tests"],
+                            "verification_commands": ["cargo test --workspace"],
+                        }
+                    ],
+                }
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload=payload,
+                conversation_id="conv-grill-1",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                skill_used=request.skill_name,
+            )
+
+    reg = FrontierProviderRegistry()
+    reg.register("stub", _StubGrillProvider)
+    cfg = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".factory-state",
+    )
+    cfg.grooming.provider = "stub"
+    store = GroomingStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    engine = GroomingEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _: repo,
+        registry=reg,
+        demo_mode=False,
+    )
+
+    sess = engine.create_session(title="Audit Export", raw_input="Export audit logs", mode="idea")
+    assert sess.grill_enabled is True
+    sess = engine.run_grounding(sess.id)
+    sess = engine.run_clarify(sess.id)
+    assert sess.refinement is not None and sess.refinement.grill is not None
+    assert sess.refinement.grill.completed is False
+    assert sess.refinement.grill.current_question is not None
+    assert sess.refinement.grill.current_question.id == "q-retention"
+
+    sess = engine.answer_grill_question(sess.id, selected_option_id="90-days", custom_answer="Admin-only export")
+    assert sess.refinement is not None and sess.refinement.grill is not None
+    assert sess.refinement.grill.completed is True
+    assert "90 days" in sess.refinement.grill.shared_understanding_summary
+
+    sess = engine.run_slice(sess.id)
+    assert sess.draft is not None and len(sess.draft.stories) == 1
+
+    clarify_reqs = [r for r in recorded_requests if r.stage == "clarifying"]
+    assert len(clarify_reqs) == 2
+    assert clarify_reqs[0].skill_name.startswith("vibefab-grill-me")
+    assert clarify_reqs[1].session_id == "conv-grill-1"
+    assert "Admin-only export" in clarify_reqs[1].prompt
+
+    slice_req = next(r for r in recorded_requests if r.stage == "slicing")
+    assert "Grill Me Shared Understanding & Locked Q&A Transcript" in slice_req.prompt
+    assert "Retain audit logs 90 days with admin-only export." in slice_req.prompt
+
+
+def test_grooming_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path) -> None:
+    import sqlite3
+
+    db_path = tmp_path / "legacy.db"
+    with sqlite3.connect(str(db_path)) as conn:
+        conn.execute(
+            """
+            CREATE TABLE grooming_sessions (
+                id TEXT PRIMARY KEY,
+                repo_full_name TEXT NOT NULL,
+                base_branch TEXT NOT NULL DEFAULT 'main',
+                base_sha TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL DEFAULT 'idea',
+                raw_input TEXT NOT NULL DEFAULT '',
+                source_issue_number INTEGER,
+                adr_policy TEXT NOT NULL DEFAULT 'auto',
+                sanitization_enabled INTEGER NOT NULL DEFAULT 0,
+                stage TEXT NOT NULL DEFAULT 'intake',
+                active_stage_running TEXT,
+                last_error TEXT,
+                provider TEXT NOT NULL DEFAULT 'antigravity',
+                model TEXT NOT NULL DEFAULT 'gemini-4-neon',
+                effort TEXT NOT NULL DEFAULT 'high',
+                overlay_skill TEXT,
+                frontier_conversation_id TEXT NOT NULL DEFAULT '',
+                grounding_json TEXT,
+                refinement_json TEXT,
+                adr_mode_selected TEXT NOT NULL DEFAULT 'adr_pr_first',
+                draft_json TEXT,
+                dor_report_json TEXT,
+                publish_result_json TEXT,
+                activities_json TEXT NOT NULL DEFAULT '[]',
+                total_usage_json TEXT NOT NULL DEFAULT '{}',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT INTO grooming_sessions (id, repo_full_name, title, created_at, updated_at)
+            VALUES ('legacy-1', 'owner/demo', 'Legacy Session', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
+            """
+        )
+
+    store = GroomingStore(db_path=db_path)
+    loaded = store.get_session("legacy-1")
+    assert loaded is not None
+    assert loaded.grill_enabled is False
+    loaded.grill_enabled = True
+    store.save_session(loaded)
+    reloaded = store.get_session("legacy-1")
+    assert reloaded is not None
+    assert reloaded.grill_enabled is True
+
