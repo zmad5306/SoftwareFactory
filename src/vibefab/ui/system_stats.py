@@ -40,6 +40,60 @@ _NVIDIA_QUERY_FIELDS = (
 
 _CARD_NAME_RE = re.compile(r"^card(\d+)$")
 _MHZ_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mhz", re.IGNORECASE)
+_WSL_WINDOWS_MOUNT_RE = re.compile(r"^/mnt/[a-zA-Z]/")
+_WINDOWS_EXEC_SUFFIXES: tuple[str, ...] = (
+    ".exe",
+    ".bat",
+    ".cmd",
+    ".com",
+    ".ps1",
+    ".vbs",
+    ".msi",
+)
+
+
+def _is_wsl_environment(system_name: str | None = None, release: str | None = None) -> bool:
+    """Return True when running Linux inside Windows Subsystem for Linux (WSL)."""
+    sys_name = platform.system() if system_name is None else system_name
+    if sys_name != "Linux":
+        return False
+    if os.environ.get("WSL_DISTRO_NAME") or os.environ.get("WSL_INTEROP"):
+        return True
+    rel = (platform.release() if release is None else release).lower()
+    return "microsoft" in rel or "wsl" in rel
+
+
+def _is_windows_interop_binary(path: str) -> bool:
+    """Return True if a resolved binary path points to a Windows mount or executable."""
+    lower = path.lower()
+    if lower.endswith(_WINDOWS_EXEC_SUFFIXES):
+        return True
+    return bool(_WSL_WINDOWS_MOUNT_RE.match(path))
+
+
+def _discover_nvidia_smi(*, is_windows: bool) -> str | None:
+    """Locate `nvidia-smi` on PATH (with standard Windows NVSMI fallback)."""
+    resolved = shutil.which("nvidia-smi")
+    if resolved:
+        return resolved
+    if is_windows:
+        program_files = os.environ.get("PROGRAMFILES") or r"C:\Program Files"
+        candidate = Path(program_files) / "NVIDIA Corporation" / "NVSMI" / "nvidia-smi.exe"
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _discover_linux_amd_cli(name: str, *, is_linux: bool, is_wsl: bool) -> str | None:
+    """Locate Linux-only AMD ROCm CLIs (`amd-smi`/`rocm-smi`), skipping non-Linux hosts and WSL Windows mounts."""
+    if not is_linux:
+        return None
+    resolved = shutil.which(name)
+    if not resolved:
+        return None
+    if is_wsl and _is_windows_interop_binary(resolved):
+        return None
+    return resolved
 
 # Lower rank = higher preference for CPU package/die temperature.
 _CPU_HWMON_DRIVERS: dict[str, int] = {
@@ -944,12 +998,43 @@ class SystemStatsCollector:
             "AMD Ryzen 9 7950X 16-Core Processor" if demo_mode else self._detect_cpu_model()
         )
 
-        # CLI binary discovery cached once
-        self._nvidia_smi_bin = None if demo_mode else shutil.which("nvidia-smi")
-        self._amd_smi_bin = None if demo_mode else shutil.which("amd-smi")
-        self._rocm_smi_bin = None if demo_mode else shutil.which("rocm-smi")
+        system_name = "Linux" if demo_mode else platform.system()
+        self._is_windows = not demo_mode and system_name == "Windows"
+        self._is_linux = not demo_mode and system_name == "Linux"
+        self._is_wsl = self._is_linux and _is_wsl_environment(system_name=system_name)
+
+        # CLI binary discovery cached once.
+        # AMD ROCm CLIs (`amd-smi`, `rocm-smi`) and `/sys/class/drm` sysfs are
+        # Linux-only interfaces; never discover or execute them on Windows/macOS
+        # (on Windows, PATH/PATHEXT collisions or elevated shims can trigger
+        # recurring UAC prompts on every telemetry poll).
+        self._nvidia_smi_bin = (
+            None if demo_mode else _discover_nvidia_smi(is_windows=self._is_windows)
+        )
+        self._amd_smi_bin = (
+            None
+            if demo_mode
+            else _discover_linux_amd_cli(
+                "amd-smi",
+                is_linux=self._is_linux,
+                is_wsl=self._is_wsl,
+            )
+        )
+        self._rocm_smi_bin = (
+            None
+            if demo_mode
+            else _discover_linux_amd_cli(
+                "rocm-smi",
+                is_linux=self._is_linux,
+                is_wsl=self._is_wsl,
+            )
+        )
+        self._amd_sysfs_enabled = self._is_linux
         self._amd_static_cache: str | None = None
         self._amd_static_loaded = False
+        self._nvidia_smi_seen_gpu = False
+        self._amd_smi_seen_gpu = False
+        self._rocm_smi_seen_gpu = False
 
     def _detect_cpu_model(self) -> str | None:
         text = _read_text(_PROC_CPUINFO)
@@ -1118,14 +1203,29 @@ class SystemStatsCollector:
             }
 
     def _run_smi(self, args: list[str]) -> str | None:
+        creationflags = (
+            int(getattr(subprocess, "CREATE_NO_WINDOW", 0)) if self._is_windows else 0
+        )
         try:
-            proc = subprocess.run(
-                args,
-                capture_output=True,
-                text=True,
-                timeout=_SMI_TIMEOUT_SECONDS,
-                check=False,
-            )
+            if creationflags:
+                proc = subprocess.run(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=_SMI_TIMEOUT_SECONDS,
+                    check=False,
+                    creationflags=creationflags,
+                )
+            else:
+                proc = subprocess.run(
+                    args,
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    text=True,
+                    timeout=_SMI_TIMEOUT_SECONDS,
+                    check=False,
+                )
         except (OSError, subprocess.SubprocessError):
             return None
         if proc.returncode != 0 or not proc.stdout.strip():
@@ -1149,22 +1249,34 @@ class SystemStatsCollector:
                     "--format=csv,noheader,nounits",
                 ]
             )
-            if out:
-                nv_gpus = parse_nvidia_smi_csv(out)
-                if nv_gpus:
-                    probes["nvidia_smi"] = True
-                    gpus.extend(nv_gpus)
+            nv_gpus = parse_nvidia_smi_csv(out) if out else []
+            if nv_gpus:
+                self._nvidia_smi_seen_gpu = True
+                probes["nvidia_smi"] = True
+                gpus.extend(nv_gpus)
+            elif not self._nvidia_smi_seen_gpu:
+                # Binary is on PATH but no NVIDIA GPU/driver responded; disable
+                # so it is not respawned on every telemetry poll.
+                self._nvidia_smi_bin = None
 
         amd_gpus: list[dict[str, Any]] = []
         if self._amd_smi_bin:
-            if not self._amd_static_loaded:
-                self._amd_static_cache = self._run_smi([self._amd_smi_bin, "static", "--json"])
-                self._amd_static_loaded = True
             metric_out = self._run_smi([self._amd_smi_bin, "metric", "--json"])
             if metric_out:
                 amd_gpus = parse_amd_smi_json(metric_out, static_stdout=self._amd_static_cache)
-                if amd_gpus:
-                    probes["amd_smi"] = True
+                if amd_gpus and not self._amd_static_loaded:
+                    self._amd_static_cache = self._run_smi([self._amd_smi_bin, "static", "--json"])
+                    self._amd_static_loaded = True
+                    if self._amd_static_cache:
+                        amd_gpus = parse_amd_smi_json(
+                            metric_out,
+                            static_stdout=self._amd_static_cache,
+                        )
+            if amd_gpus:
+                self._amd_smi_seen_gpu = True
+                probes["amd_smi"] = True
+            elif not self._amd_smi_seen_gpu:
+                self._amd_smi_bin = None
 
         if not amd_gpus and self._rocm_smi_bin:
             rocm_out = self._run_smi(
@@ -1183,14 +1295,19 @@ class SystemStatsCollector:
             )
             if rocm_out:
                 amd_gpus = parse_rocm_smi_json(rocm_out)
-                if amd_gpus:
-                    probes["rocm_smi"] = True
+            if amd_gpus:
+                self._rocm_smi_seen_gpu = True
+                probes["rocm_smi"] = True
+            elif not self._rocm_smi_seen_gpu:
+                self._rocm_smi_bin = None
 
-        if not amd_gpus:
+        if not amd_gpus and self._amd_sysfs_enabled:
             sysfs_gpus = read_amd_sysfs_gpus()
             if sysfs_gpus:
                 probes["amd_sysfs"] = True
                 amd_gpus = sysfs_gpus
+            else:
+                self._amd_sysfs_enabled = False
 
         gpus.extend(amd_gpus)
         return gpus, probes

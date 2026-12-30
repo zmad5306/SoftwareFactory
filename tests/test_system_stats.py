@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import json
+import subprocess
 from pathlib import Path
+from typing import Any
 
+import pytest
 from fastapi.testclient import TestClient
 
+import vibefab.ui.system_stats as stats_mod
 from vibefab.ui.demo import create_demo_runtime
 from vibefab.ui.server import create_app
 from vibefab.ui.system_stats import (
@@ -450,3 +454,235 @@ def test_system_stats_api_endpoint_and_sse_streaming() -> None:
         assert isinstance(ev["stats"], dict)
     finally:
         runtime.close()
+
+
+def test_windows_host_skips_amd_probes_and_keeps_nvidia_monitoring(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stats_mod.platform, "system", lambda: "Windows")
+    monkeypatch.setattr(stats_mod.platform, "release", lambda: "11")
+    monkeypatch.setattr(stats_mod.platform, "machine", lambda: "AMD64")
+
+    which_calls: list[str] = []
+
+    def fake_which(name: str) -> str | None:
+        which_calls.append(name)
+        mapping = {
+            "nvidia-smi": r"C:\Windows\System32\nvidia-smi.exe",
+            "amd-smi": r"C:\Program Files\AMD\amd-smi.exe",
+            "rocm-smi": r"C:\Program Files\AMD\rocm-smi.exe",
+        }
+        return mapping.get(name)
+
+    monkeypatch.setattr(stats_mod.shutil, "which", fake_which)
+    monkeypatch.setattr(stats_mod.subprocess, "CREATE_NO_WINDOW", 0x08000000, raising=False)
+
+    sysfs_called = False
+
+    def fail_sysfs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal sysfs_called
+        sysfs_called = True
+        return []
+
+    monkeypatch.setattr(stats_mod, "read_amd_sysfs_gpus", fail_sysfs)
+
+    run_calls: list[tuple[list[str], dict[str, Any]]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        run_calls.append((list(args), dict(kwargs)))
+        assert args[0] == r"C:\Windows\System32\nvidia-smi.exe"
+        return subprocess.CompletedProcess(
+            args=args,
+            returncode=0,
+            stdout="0, NVIDIA GeForce RTX 4090, 42, 30, 10240, 24576, 58, 190.5, 450.0, 40, 2400\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(stats_mod.subprocess, "run", fake_run)
+
+    collector = SystemStatsCollector(demo_mode=False)
+    assert which_calls == ["nvidia-smi"]
+    assert collector._amd_smi_bin is None
+    assert collector._rocm_smi_bin is None
+
+    gpus, probes = collector._read_gpus()
+    assert not sysfs_called
+    assert len(run_calls) == 1
+    assert run_calls[0][1]["stdin"] is subprocess.DEVNULL
+    assert run_calls[0][1]["creationflags"] == 0x08000000
+    assert probes == {
+        "nvidia_smi": True,
+        "amd_smi": False,
+        "rocm_smi": False,
+        "amd_sysfs": False,
+    }
+    assert len(gpus) == 1
+    assert gpus[0]["vendor"] == "nvidia"
+    assert gpus[0]["name"] == "NVIDIA GeForce RTX 4090"
+
+
+def test_wsl_rejects_windows_interop_amd_binaries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(stats_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(stats_mod.platform, "release", lambda: "5.15.153.1-microsoft-standard-WSL2")
+    monkeypatch.setattr(
+        stats_mod.shutil,
+        "which",
+        lambda name: {
+            "nvidia-smi": "/usr/lib/wsl/lib/nvidia-smi",
+            "amd-smi": "/mnt/c/Program Files/AMD/amd-smi",
+            "rocm-smi": "/mnt/c/Windows/System32/rocm-smi.exe",
+        }.get(name),
+    )
+
+    collector = SystemStatsCollector(demo_mode=False)
+    assert collector._is_wsl is True
+    assert collector._nvidia_smi_bin == "/usr/lib/wsl/lib/nvidia-smi"
+    assert collector._amd_smi_bin is None
+    assert collector._rocm_smi_bin is None
+
+
+def test_unproductive_gpu_probes_auto_disable_while_active_probes_recover(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stats_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(stats_mod.platform, "release", lambda: "6.8.0-generic")
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+    monkeypatch.setattr(
+        stats_mod.shutil,
+        "which",
+        lambda name: {
+            "nvidia-smi": "/usr/bin/nvidia-smi",
+            "amd-smi": "/opt/rocm/bin/amd-smi",
+            "rocm-smi": "/opt/rocm/bin/rocm-smi",
+        }.get(name),
+    )
+
+    sysfs_calls = 0
+
+    def fake_sysfs(*args: Any, **kwargs: Any) -> list[dict[str, Any]]:
+        nonlocal sysfs_calls
+        sysfs_calls += 1
+        return []
+
+    monkeypatch.setattr(stats_mod, "read_amd_sysfs_gpus", fake_sysfs)
+
+    commands: list[list[str]] = []
+    nvidia_fail_next = False
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if args[0] == "/usr/bin/nvidia-smi":
+            if nvidia_fail_next:
+                return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="busy")
+            return subprocess.CompletedProcess(
+                args=args,
+                returncode=0,
+                stdout="0, NVIDIA RTX 5090, 55, 40, 12000, 32768, 61, 280.0, 575.0, 45, 2600\n",
+                stderr="",
+            )
+        return subprocess.CompletedProcess(args=args, returncode=1, stdout="", stderr="no amd gpu")
+
+    monkeypatch.setattr(stats_mod.subprocess, "run", fake_run)
+
+    collector = SystemStatsCollector(demo_mode=False)
+
+    # Poll 1: nvidia-smi succeeds; amd-smi metric fails (static never called);
+    # rocm-smi fails; amd_sysfs returns empty -> all AMD probes auto-disabled.
+    gpus1, probes1 = collector._read_gpus()
+    assert len(gpus1) == 1
+    assert probes1["nvidia_smi"] is True
+    assert probes1["amd_smi"] is False
+    assert probes1["rocm_smi"] is False
+    assert probes1["amd_sysfs"] is False
+    assert sysfs_calls == 1
+    assert [c[0] for c in commands] == [
+        "/usr/bin/nvidia-smi",
+        "/opt/rocm/bin/amd-smi",
+        "/opt/rocm/bin/rocm-smi",
+    ]
+    assert commands[1] == ["/opt/rocm/bin/amd-smi", "metric", "--json"]
+
+    # Poll 2: transient nvidia-smi failure must NOT disable nvidia-smi, and AMD probes stay disabled.
+    commands.clear()
+    nvidia_fail_next = True
+    gpus2, probes2 = collector._read_gpus()
+    assert gpus2 == []
+    assert probes2["nvidia_smi"] is False
+    assert [c[0] for c in commands] == ["/usr/bin/nvidia-smi"]
+    assert sysfs_calls == 1
+
+    # Poll 3: nvidia-smi recovers cleanly.
+    commands.clear()
+    nvidia_fail_next = False
+    gpus3, probes3 = collector._read_gpus()
+    assert len(gpus3) == 1
+    assert probes3["nvidia_smi"] is True
+    assert [c[0] for c in commands] == ["/usr/bin/nvidia-smi"]
+
+
+def test_amd_smi_loads_static_metadata_lazily_only_after_metric_succeeds(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(stats_mod.platform, "system", lambda: "Linux")
+    monkeypatch.setattr(stats_mod.platform, "release", lambda: "6.8.0-generic")
+    monkeypatch.delenv("WSL_DISTRO_NAME", raising=False)
+    monkeypatch.delenv("WSL_INTEROP", raising=False)
+    monkeypatch.setattr(
+        stats_mod.shutil,
+        "which",
+        lambda name: "/opt/rocm/bin/amd-smi" if name == "amd-smi" else None,
+    )
+
+    metric_json = json.dumps(
+        {
+            "gpu_data": [
+                {
+                    "gpu": 0,
+                    "usage": {"gfx_activity": {"value": 64, "unit": "%"}},
+                    "temperature": {"hotspot": {"value": 78, "unit": "C"}},
+                }
+            ]
+        }
+    )
+    static_json = json.dumps(
+        [
+            {
+                "gpu": 0,
+                "asic": {"market_name": "AMD Radeon AI PRO R9700"},
+                "limit": {"max_power": {"value": 300, "unit": "W"}},
+            }
+        ]
+    )
+
+    commands: list[list[str]] = []
+
+    def fake_run(args: list[str], **kwargs: Any) -> subprocess.CompletedProcess[str]:
+        commands.append(list(args))
+        if args[1] == "metric":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=metric_json, stderr="")
+        if args[1] == "static":
+            return subprocess.CompletedProcess(args=args, returncode=0, stdout=static_json, stderr="")
+        raise AssertionError(f"Unexpected command: {args}")
+
+    monkeypatch.setattr(stats_mod.subprocess, "run", fake_run)
+
+    collector = SystemStatsCollector(demo_mode=False)
+
+    gpus1, probes1 = collector._read_gpus()
+    assert probes1["amd_smi"] is True
+    assert len(gpus1) == 1
+    assert gpus1[0]["name"] == "AMD Radeon AI PRO R9700"
+    assert gpus1[0]["power_limit_w"] == 300.0
+    assert commands == [
+        ["/opt/rocm/bin/amd-smi", "metric", "--json"],
+        ["/opt/rocm/bin/amd-smi", "static", "--json"],
+    ]
+
+    # Second poll uses cached static metadata without re-running `amd-smi static`
+    commands.clear()
+    gpus2, probes2 = collector._read_gpus()
+    assert probes2["amd_smi"] is True
+    assert gpus2[0]["name"] == "AMD Radeon AI PRO R9700"
+    assert commands == [["/opt/rocm/bin/amd-smi", "metric", "--json"]]
+
