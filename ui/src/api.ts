@@ -261,6 +261,7 @@ export const api = {
     source_issue_number?: number | null
     adr_policy?: string
     sanitization_enabled?: boolean
+    grill_enabled?: boolean
     provider?: string | null
     model?: string | null
     effort?: string | null
@@ -289,6 +290,22 @@ export const api = {
     requestJson<GroomingSession>(
       `/api/grooming/sessions/${encodeURIComponent(sessionId)}/clarify${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
+    ),
+  answerGroomingGrill: (
+    sessionId: string,
+    payload: {
+      selected_option_id?: string | null
+      custom_answer?: string
+      finish_early?: boolean
+    },
+    asyncRun = false,
+  ) =>
+    requestJson<GroomingSession>(
+      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/grill/answer${asyncRun ? '?async_run=true' : ''}`,
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
     ),
   submitGroomingDecisions: (
     sessionId: string,

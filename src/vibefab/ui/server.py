@@ -688,6 +688,33 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/grooming/sessions/{session_id}/grill/answer")
+    async def api_grooming_grill_answer(
+        session_id: str,
+        request: Request,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        raw = await request.json()
+        if not isinstance(raw, dict):
+            raise HTTPException(status_code=400, detail="Expected JSON object payload")
+        sel = raw.get("selected_option_id")
+        try:
+            return runtime.answer_grooming_grill(
+                session_id,
+                selected_option_id=str(sel) if sel is not None else None,
+                custom_answer=str(raw.get("custom_answer") or ""),
+                finish_early=bool(raw.get("finish_early", False)),
+                async_run=async_run,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
     @app.post("/api/grooming/sessions/{session_id}/decisions")
     async def api_grooming_decisions(session_id: str, request: Request) -> dict[str, Any]:
         raw = await request.json()

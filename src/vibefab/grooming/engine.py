@@ -42,6 +42,9 @@ from vibefab.grooming.models import (
     DraftEpic,
     DraftStory,
     FrozenBoundaryItem,
+    GrillExchange,
+    GrillInterviewState,
+    GrillTurnResponse,
     GroomingDraft,
     GroomingLesson,
     GroomingMode,
@@ -294,6 +297,311 @@ def _demo_refinement(session: GroomingSession) -> RefinementPlan:
                 "- **Retry & Rollback:** Preserve staged payload on `408`/`429`/`5xx`; roll back deterministically on definitive `4xx`.\n"
                 "- **Lock Order:** Lock parent resource row before child state rows; zero network I/O inside DB transactions.\n"
                 "- **Migration Reservation:** Reserve next contiguous sequence slot before implementation stories execute.\n"
+            )
+            if adr_req
+            else "",
+        ),
+    )
+
+
+def _preselect_card_default(card: DecisionCard | None) -> None:
+    if card is None:
+        return
+    if not card.selected_option_id and card.options:
+        rec = next((o for o in card.options if o.recommended), card.options[0])
+        card.selected_option_id = rec.id
+
+
+def _format_answer_summary(card: DecisionCard) -> str:
+    opt_label = ""
+    if card.selected_option_id:
+        match = next((o for o in card.options if o.id == card.selected_option_id), None)
+        opt_label = match.label if match else card.selected_option_id
+    custom = card.custom_answer.strip()
+    if opt_label and custom:
+        return f"{opt_label} — Custom note: {custom}"
+    if custom:
+        return custom
+    return opt_label or "(accepted default)"
+
+
+def _merge_unique_str(existing: list[str], incoming: list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for item in [*existing, *incoming]:
+        clean = item.strip()
+        if clean and clean not in seen:
+            seen.add(clean)
+            out.append(clean)
+    return out
+
+
+def _build_grill_task_body(
+    session: GroomingSession,
+    exchanges: list[GrillExchange],
+    resolved_branches: list[str],
+    remaining_branches: list[str],
+    *,
+    follow_up_topic: str = "",
+) -> str:
+    parts: list[str] = [
+        "## Brand-New Feature To Grill (`vibefab-grill-me`)",
+        f"- **Title:** {session.title}",
+        f"- **Mode:** `{session.mode}`",
+        f"- **ADR Policy:** `{session.adr_policy}`",
+        "",
+        "### Raw Feature Idea & Requirements",
+        session.raw_input or "(none)",
+        "",
+        "### Stage 2 Grounding Report",
+        f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```",
+    ]
+    if exchanges:
+        transcript = [
+            {
+                "turn": ex.turn,
+                "branch": ex.branch,
+                "question_id": ex.question.id,
+                "question": ex.question.question,
+                "locked_answer": ex.answer_summary,
+                "selected_option_id": ex.question.selected_option_id,
+                "custom_answer": ex.question.custom_answer,
+            }
+            for ex in exchanges
+        ]
+        parts.extend(
+            [
+                "",
+                f"### Interview Transcript So Far ({len(exchanges)} Answered Question(s))",
+                f"- **Resolved Branches:** {json.dumps(resolved_branches)}",
+                f"- **Remaining Branches:** {json.dumps(remaining_branches)}",
+                f"```json\n{json.dumps(transcript, indent=2)}\n```",
+            ]
+        )
+    if follow_up_topic.strip():
+        parts.extend(
+            [
+                "",
+                "### User Follow-Up Probe",
+                f"The user asked to continue grilling on this specific angle before slicing: {follow_up_topic.strip()}",
+            ]
+        )
+    parts.extend(
+        [
+            "",
+            "### Your Turn Instructions",
+            "- First inspect the repository if any open question can be answered from code; report verified facts in `codebase_context` rather than asking the user.",
+            "- Ask **exactly ONE** highest-leverage unresolved question (`current_question`) whose prerequisites are settled, with 2–4 concrete options and your recommended answer marked `recommended: true`.",
+            "- Do NOT repeat any question already answered in the transcript above.",
+            "- Only set `interview_complete: true` (and `current_question: null`) once every branch of the design tree is settled and you have written a concrete `shared_understanding_summary`, `inline_technical_decisions`, and (if triggered) `adr_proposal`.",
+        ]
+    )
+    return "\n".join(parts)
+
+
+def _demo_grill_turn(
+    session: GroomingSession,
+    turn: int,
+    exchanges: list[GrillExchange],
+    *,
+    follow_up_topic: str = "",
+) -> GrillTurnResponse:
+    """Deterministic multi-turn Grill Me fixture for demo/mock mode."""
+    adr_req = bool(
+        session.adr_policy == "adr_pr_first"
+        or (
+            session.adr_policy == "auto"
+            and session.grounding
+            and session.grounding.adr_assessment.recommended
+        )
+    )
+    adr_path = (
+        session.grounding.adr_assessment.suggested_adr_path
+        if (session.grounding and session.grounding.adr_assessment.suggested_adr_path)
+        else "docs/adr/ADR-0019-design.md"
+    )
+    modules_str = (
+        ", ".join(m.path for m in session.grounding.candidate_modules[:3])
+        if (session.grounding and session.grounding.candidate_modules)
+        else "core modules"
+    )
+
+    if follow_up_topic.strip():
+        card = DecisionCard(
+            id=f"grill-followup-{turn}",
+            title="Follow-Up Design Probe",
+            category="Follow-Up Probe",
+            question=f"Regarding \"{follow_up_topic.strip()}\", how strictly should we bound its behavior in v1?",
+            why_it_matters="Keeps the first shipped increment tight while locking exact acceptance criteria for the follow-up concern.",
+            options=[
+                DecisionOption(
+                    id="scoped-v1-strict",
+                    label="Enforce strict fail-closed validation in v1 and defer optional enhancements to a follow-up story",
+                    pros=["Keeps PR scope under 400 LOC", "Fail-closed security/correctness from day 1"],
+                    cons=["Deferring secondary ergonomics to a follow-up"],
+                    recommended=True,
+                ),
+                DecisionOption(
+                    id="full-scope-now",
+                    label="Include full end-to-end configurability inside this Epic",
+                    pros=["Complete capability in one Epic"],
+                    cons=["Adds extra stories and surface area to test"],
+                    recommended=False,
+                ),
+            ],
+        )
+        _preselect_card_default(card)
+        return GrillTurnResponse(
+            interview_complete=False,
+            current_branch="Follow-Up Probe",
+            codebase_context=f"Checked {modules_str} for existing hooks related to your follow-up topic.",
+            current_question=card,
+            resolved_branches=[ex.branch for ex in exchanges if ex.branch],
+            remaining_branches=[],
+        )
+
+    if turn <= 1:
+        card = DecisionCard(
+            id="grill-scope-workflow",
+            title="Feature Trigger & Scope Boundary",
+            category="Scope & User Workflow",
+            question=f"For '{session.title}', should this capability activate automatically by default or require explicit opt-in per workflow?",
+            why_it_matters="Determines backwards compatibility, rollout risk, and whether existing callers need migration guards.",
+            options=[
+                DecisionOption(
+                    id="default-enabled-with-optout",
+                    label="Enable by default for new workflows with an explicit opt-out flag for legacy callers",
+                    pros=["Immediate value on new features", "Safe escape hatch for edge cases"],
+                    cons=["Requires documenting the default behavior clearly"],
+                    recommended=True,
+                ),
+                DecisionOption(
+                    id="explicit-opt-in",
+                    label="Keep strictly opt-in behind a feature flag until manually enabled",
+                    pros=["Zero behavior change for existing flows"],
+                    cons=["Extra friction for users adopting the new feature"],
+                    recommended=False,
+                ),
+            ],
+        )
+        _preselect_card_default(card)
+        return GrillTurnResponse(
+            interview_complete=False,
+            current_branch="Scope & User Workflow",
+            codebase_context=f"Verified live repo layout ({modules_str}) and frozen boundaries so we only ask product/design forks the code cannot answer.",
+            current_question=card,
+            resolved_branches=[],
+            remaining_branches=["Conflict & Failure Semantics", "Concurrency & Lock Ordering"],
+            inline_technical_decisions=[
+                "No secrets or raw tokens appear in logs, error responses, or Debug representations.",
+            ],
+        )
+
+    if turn == 2:
+        card = DecisionCard(
+            id="conflict-semantics",
+            title="Conflict & Transient Failure Semantics",
+            category="Conflict & Failure Semantics",
+            question="When a concurrent conflict or stale state version occurs during write/commit, how should the server and client respond?",
+            why_it_matters="Pins exact HTTP status code, machine-readable error code, and whether staged work is preserved on transient errors.",
+            options=[
+                DecisionOption(
+                    id="fail-closed-409",
+                    label="Return HTTP 409 CONFLICT_STALE_STATE; preserve staged state on 408/429/5xx, roll back only on definitive 4xx",
+                    pros=["Fail-closed before mutation", "Zero data loss on transient retries", "Deterministic client recovery"],
+                    cons=["Requires bounded retry cap (max 2) and TTL cleanup"],
+                    recommended=True,
+                ),
+                DecisionOption(
+                    id="purge-immediately",
+                    label="Return HTTP 409 and immediately discard staged state",
+                    pros=["Simpler server cleanup"],
+                    cons=["Forces full caller retry from scratch on concurrent races"],
+                    recommended=False,
+                ),
+            ],
+        )
+        _preselect_card_default(card)
+        return GrillTurnResponse(
+            interview_complete=False,
+            current_branch="Conflict & Failure Semantics",
+            codebase_context="Inspected error handling conventions in the target modules; HTTP/error code semantics remain an explicit product/API fork.",
+            current_question=card,
+            resolved_branches=["Scope & User Workflow"],
+            remaining_branches=["Concurrency & Lock Ordering"],
+            inline_technical_decisions=[
+                "Every write path fails closed on malformed, oversized, or stale-version inputs before mutating state.",
+            ],
+        )
+
+    if turn == 3:
+        card = DecisionCard(
+            id="concurrency-locking",
+            title="Concurrency & Lock Ordering Strategy",
+            category="Concurrency & Lock Ordering",
+            question="How should concurrent state transitions guarantee deterministic winners with zero deadlocks?",
+            why_it_matters="Prevents TOCTOU races and database deadlocks under parallel factory or user requests.",
+            options=[
+                DecisionOption(
+                    id="deterministic-cas",
+                    label="Explicit parent-before-child lock order + version CAS guard; zero external I/O inside transactions",
+                    pros=["Deadlock-free total order", "Short transaction hold time"],
+                    cons=["Requires explicit transaction helper"],
+                    recommended=True,
+                ),
+                DecisionOption(
+                    id="optimistic-retry",
+                    label="Serializable isolation with unbounded retry loop",
+                    pros=["Less boilerplate"],
+                    cons=["Risk of retry storms under contention"],
+                    recommended=False,
+                ),
+            ],
+        )
+        _preselect_card_default(card)
+        return GrillTurnResponse(
+            interview_complete=False,
+            current_branch="Concurrency & Lock Ordering",
+            codebase_context="Checked persistence & transaction helpers; final branch is locking and contention behavior.",
+            current_question=card,
+            resolved_branches=["Scope & User Workflow", "Conflict & Failure Semantics"],
+            remaining_branches=[],
+        )
+
+    locked_bullets = "\n".join(
+        f"- **{ex.branch or ex.question.title}:** {ex.answer_summary}" for ex in exchanges
+    )
+    summary = (
+        f"Shared understanding reached for **{session.title}** after {len(exchanges)} design-tree decision(s):\n"
+        f"{locked_bullets or '- All core contracts aligned with repository conventions.'}"
+    )
+    return GrillTurnResponse(
+        interview_complete=True,
+        current_branch="",
+        codebase_context="",
+        current_question=None,
+        resolved_branches=[
+            "Scope & User Workflow",
+            "Conflict & Failure Semantics",
+            "Concurrency & Lock Ordering",
+        ],
+        remaining_branches=[],
+        shared_understanding_summary=summary,
+        inline_technical_decisions=[
+            "Every write path fails closed on malformed, oversized, or stale-version inputs before mutating state.",
+            "No secrets or raw tokens appear in logs, error responses, or Debug representations.",
+        ],
+        adr_proposal=ADRProposal(
+            required=adr_req,
+            path=adr_path,
+            title=f"ADR: {session.title}",
+            markdown=(
+                f"# ADR: {session.title}\n\n"
+                "## Status\nProposed (Design-Only ADR)\n\n"
+                "## Locked Contracts (from Grill Me Interview)\n"
+                f"{locked_bullets}\n"
+                "- **Conflict Response:** `HTTP 409` with `{ \"code\": \"CONFLICT_STALE_STATE\", \"current_version\": <int> }`.\n"
+                "- **Lock Order:** Lock parent resource row before child state rows; zero network I/O inside DB transactions.\n"
             )
             if adr_req
             else "",
@@ -574,6 +882,19 @@ class GroomingEngine:
                 if (ctx and ctx.overlay_skill)
                 else None
             ),
+            "grill_skill": (
+                {
+                    "name": ctx.grill_skill.name,
+                    "path": ctx.grill_skill.path,
+                    "source": ctx.grill_skill.source,
+                }
+                if (ctx and ctx.grill_skill)
+                else {
+                    "name": "vibefab-grill-me",
+                    "path": ".agents/skills/vibefab-grill-me/SKILL.md",
+                    "source": "bundled_core",
+                }
+            ),
             "frozen_boundaries": ctx.frozen_boundaries if ctx else [],
             "standing_invariants": ctx.standing_invariants if ctx else extra_invs,
             "sequence_counters": seq_counters,
@@ -596,6 +917,7 @@ class GroomingEngine:
         source_issue_number: int | None = None,
         adr_policy: ADRPolicyMode = "auto",
         sanitization_enabled: bool = False,
+        grill_enabled: bool | None = None,
         provider: str | None = None,
         model: str | None = None,
         effort: str | None = None,
@@ -637,6 +959,7 @@ class GroomingEngine:
         else:
             eff_model = self.config.grooming.model.strip()
         eff_effort = (effort or self.config.grooming.effort).strip().lower()
+        eff_grill = (mode == "idea") if grill_enabled is None else bool(grill_enabled)
 
         session = GroomingSession(
             id=f"groom-{uuid.uuid4().hex[:10]}",
@@ -649,6 +972,7 @@ class GroomingEngine:
             source_issue_number=source_issue_number,
             adr_policy=adr_policy,
             sanitization_enabled=sanitization_enabled,
+            grill_enabled=eff_grill,
             stage="intake",
             provider=eff_provider,
             model=eff_model,
@@ -917,8 +1241,108 @@ class GroomingEngine:
             raise
 
     # ------------------------------------------------------------------
-    # Stage 3: Clarify Ambiguities & ADR Gate
+    # Stage 3: Clarify Ambiguities (Grill Me for New Features / Arch Refiner) & ADR Gate
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _synthesize_grill_summary(session: GroomingSession, exchanges: list[GrillExchange]) -> str:
+        if exchanges:
+            bullets = "\n".join(
+                f"- **{ex.branch or ex.question.title}:** {ex.answer_summary}" for ex in exchanges
+            )
+            return (
+                f"Shared understanding locked for **{session.title}** "
+                f"({len(exchanges)} decision(s)):\n{bullets}"
+            )
+        return f"Proceeding with grounded requirements for **{session.title}**."
+
+    @staticmethod
+    def _ensure_fallback_adr(session: GroomingSession, exchanges: list[GrillExchange]) -> ADRProposal:
+        adr_req = bool(
+            session.adr_policy == "adr_pr_first"
+            or (
+                session.adr_policy == "auto"
+                and session.grounding
+                and session.grounding.adr_assessment.recommended
+            )
+        )
+        if not adr_req:
+            return ADRProposal()
+        adr_path = (
+            session.grounding.adr_assessment.suggested_adr_path
+            if (session.grounding and session.grounding.adr_assessment.suggested_adr_path)
+            else "docs/adr/ADR-0001-design.md"
+        )
+        bullets = "\n".join(
+            f"- **{ex.branch or ex.question.title}:** {ex.answer_summary}" for ex in exchanges
+        )
+        return ADRProposal(
+            required=True,
+            path=adr_path,
+            title=f"ADR: {session.title}",
+            markdown=(
+                f"# ADR: {session.title}\n\n"
+                "## Status\nProposed (Design-Only ADR)\n\n"
+                "## Locked Contracts (from Grill Me Interview)\n"
+                f"{bullets or '- See Stage 3 inline technical decisions.'}\n"
+            ),
+        )
+
+    def _run_grill_turn(
+        self,
+        *,
+        session: GroomingSession,
+        turn_number: int,
+        exchanges: list[GrillExchange],
+        resolved_branches: list[str],
+        remaining_branches: list[str],
+        repo_path: Path | None,
+        repo_ctx: RepoGroomingContext | None,
+        follow_up_topic: str = "",
+        on_event: EventCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> tuple[GrillTurnResponse, str]:
+        if self._effective_provider_name(session.provider) == "mock":
+            resp = _demo_grill_turn(
+                session,
+                turn=turn_number,
+                exchanges=exchanges,
+                follow_up_topic=follow_up_topic,
+            )
+            session.total_usage = _add_usage(
+                session.total_usage,
+                TokenUsage(prompt_tokens=2100, completion_tokens=550, estimated_cost_usd=0.025),
+            )
+            skill_used = (
+                f"vibefab-grill-me+{repo_ctx.grill_skill.name}"
+                if (repo_ctx and repo_ctx.grill_skill)
+                else "vibefab-grill-me"
+            )
+            return resp, skill_used
+
+        task_body = _build_grill_task_body(
+            session,
+            exchanges,
+            resolved_branches,
+            remaining_branches,
+            follow_up_topic=follow_up_topic,
+        )
+        res = self._invoke_frontier(
+            session=session,
+            stage="clarifying",
+            core_skill_name="vibefab-grill-me",
+            task_body=task_body,
+            json_schema=GrillTurnResponse.model_json_schema(),
+            required_keys=("interview_complete",),
+            repo_path=repo_path,
+            repo_context=repo_ctx,
+            resume_session=True,
+            on_event=on_event,
+            cancel_event=cancel_event,
+        )
+        resp = GrillTurnResponse.model_validate(res.payload)
+        _preselect_card_default(resp.current_question)
+        return resp, res.skill_used or "vibefab-grill-me"
 
     def run_clarify(
         self,
@@ -929,7 +1353,65 @@ class GroomingEngine:
         session, cancel_ev = self._begin_stage(session_id, "clarifying")
         try:
             repo_path, repo_ctx = self._load_repo_context(session)
-            if self._effective_provider_name(session.provider) == "mock":
+            if session.grill_enabled:
+                turn_resp, skill_used = self._run_grill_turn(
+                    session=session,
+                    turn_number=1,
+                    exchanges=[],
+                    resolved_branches=[],
+                    remaining_branches=[],
+                    repo_path=repo_path,
+                    repo_ctx=repo_ctx,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                completed = bool(turn_resp.interview_complete or turn_resp.current_question is None)
+                branch = (
+                    ""
+                    if completed
+                    else (
+                        turn_resp.current_branch
+                        or (turn_resp.current_question.category if turn_resp.current_question else "")
+                    )
+                )
+                summary = turn_resp.shared_understanding_summary.strip()
+                if completed and not summary:
+                    summary = self._synthesize_grill_summary(session, [])
+                grill_state = GrillInterviewState(
+                    active=True,
+                    completed=completed,
+                    wrapped_up_early=False,
+                    turn_count=0 if completed else 1,
+                    current_branch=branch,
+                    current_question=None if completed else turn_resp.current_question,
+                    current_codebase_context="" if completed else turn_resp.codebase_context,
+                    resolved_branches=list(turn_resp.resolved_branches),
+                    remaining_branches=list(turn_resp.remaining_branches),
+                    exchanges=[],
+                    shared_understanding_summary=summary,
+                    skill_used=skill_used,
+                )
+                plan = RefinementPlan(
+                    needs_human_input=not completed,
+                    decision_cards=[],
+                    inline_technical_decisions=list(turn_resp.inline_technical_decisions),
+                    adr_proposal=turn_resp.adr_proposal,
+                    grill=grill_state,
+                )
+                session.activities.append(
+                    {
+                        "stage": "clarifying",
+                        "kind": "tool",
+                        "label": (
+                            f"{skill_used} reached shared understanding immediately"
+                            if completed
+                            else f"{skill_used} asked Question 1 ({branch or 'Design Tree'})"
+                        ),
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            elif self._effective_provider_name(session.provider) == "mock":
                 plan = _demo_refinement(session)
                 session.total_usage = _add_usage(
                     session.total_usage,
@@ -969,11 +1451,187 @@ class GroomingEngine:
                 plan = RefinementPlan.model_validate(res.payload)
                 # Pre-select recommended option on each card for smooth UX
                 for card in plan.decision_cards:
-                    if not card.selected_option_id and card.options:
-                        rec = next((o for o in card.options if o.recommended), card.options[0])
-                        card.selected_option_id = rec.id
+                    _preselect_card_default(card)
 
             session.refinement = plan
+            session.stage = "clarifying"
+            return self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+    def answer_grill_question(
+        self,
+        session_id: str,
+        *,
+        selected_option_id: str | None = None,
+        custom_answer: str = "",
+        finish_early: bool = False,
+        on_event: EventCallback | None = None,
+    ) -> GroomingSession:
+        """Record the user's answer to the active Grill Me question and advance down the design tree."""
+        session, cancel_ev = self._begin_stage(session_id, "clarifying")
+        try:
+            if (
+                session.refinement is None
+                or session.refinement.grill is None
+                or not session.refinement.grill.active
+            ):
+                raise ValueError(
+                    "Session does not have an active Grill Me interview; run Stage 3 first."
+                )
+
+            grill = session.refinement.grill
+            had_pending_question = grill.current_question is not None
+
+            if grill.current_question is not None:
+                answered_card = grill.current_question.model_copy(deep=True)
+                if selected_option_id is not None:
+                    answered_card.selected_option_id = selected_option_id or None
+                elif not custom_answer.strip():
+                    _preselect_card_default(answered_card)
+                answered_card.custom_answer = custom_answer.strip()
+                answer_summary = _format_answer_summary(answered_card)
+                branch = grill.current_branch or answered_card.category or f"Question {len(grill.exchanges) + 1}"
+
+                grill.exchanges.append(
+                    GrillExchange(
+                        turn=max(1, grill.turn_count or (len(grill.exchanges) + 1)),
+                        branch=branch,
+                        question=answered_card,
+                        codebase_context=grill.current_codebase_context,
+                        answer_summary=answer_summary,
+                        answered_at=datetime.now(UTC).isoformat(),
+                    )
+                )
+
+                # Mirror every locked Grill Me decision into decision_cards for Stage 4 & compatibility
+                existing_idx = next(
+                    (
+                        i
+                        for i, dc in enumerate(session.refinement.decision_cards)
+                        if dc.id == answered_card.id
+                    ),
+                    None,
+                )
+                if existing_idx is None:
+                    session.refinement.decision_cards.append(answered_card)
+                else:
+                    session.refinement.decision_cards[existing_idx] = answered_card
+
+                grill.resolved_branches = _merge_unique_str(grill.resolved_branches, [branch])
+                grill.remaining_branches = [
+                    b for b in grill.remaining_branches if b.strip() != branch.strip()
+                ]
+
+            if finish_early:
+                grill.completed = True
+                grill.wrapped_up_early = True
+                grill.current_question = None
+                grill.current_branch = ""
+                grill.current_codebase_context = ""
+                session.refinement.needs_human_input = False
+                if not grill.shared_understanding_summary.strip():
+                    grill.shared_understanding_summary = self._synthesize_grill_summary(
+                        session, grill.exchanges
+                    )
+                if not session.refinement.adr_proposal.required:
+                    fallback_adr = self._ensure_fallback_adr(session, grill.exchanges)
+                    if fallback_adr.required:
+                        session.refinement.adr_proposal = fallback_adr
+                session.activities.append(
+                    {
+                        "stage": "clarifying",
+                        "kind": "tool",
+                        "label": f"{grill.skill_used} wrapped up with {len(grill.exchanges)} locked decision(s)",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                session.stage = "clarifying"
+                return self._finish_stage(session)
+
+            follow_up_topic = "" if had_pending_question else custom_answer.strip()
+            if not had_pending_question and not follow_up_topic:
+                # Nothing pending and no follow-up requested; keep interview completed cleanly.
+                grill.completed = True
+                session.refinement.needs_human_input = False
+                session.stage = "clarifying"
+                return self._finish_stage(session)
+
+            repo_path, repo_ctx = self._load_repo_context(session)
+            next_turn = len(grill.exchanges) + 1
+            turn_resp, skill_used = self._run_grill_turn(
+                session=session,
+                turn_number=next_turn,
+                exchanges=grill.exchanges,
+                resolved_branches=grill.resolved_branches,
+                remaining_branches=grill.remaining_branches,
+                repo_path=repo_path,
+                repo_ctx=repo_ctx,
+                follow_up_topic=follow_up_topic,
+                on_event=on_event,
+                cancel_event=cancel_ev,
+            )
+
+            completed = bool(turn_resp.interview_complete or turn_resp.current_question is None)
+            grill.completed = completed
+            grill.wrapped_up_early = False
+            grill.skill_used = skill_used
+            grill.resolved_branches = _merge_unique_str(
+                grill.resolved_branches, turn_resp.resolved_branches
+            )
+            resolved_set = set(grill.resolved_branches)
+            grill.remaining_branches = [
+                b.strip()
+                for b in turn_resp.remaining_branches
+                if b.strip() and b.strip() not in resolved_set
+            ]
+
+            if completed:
+                grill.current_branch = ""
+                grill.current_question = None
+                grill.current_codebase_context = ""
+                if turn_resp.shared_understanding_summary.strip():
+                    grill.shared_understanding_summary = turn_resp.shared_understanding_summary.strip()
+                elif not grill.shared_understanding_summary.strip():
+                    grill.shared_understanding_summary = self._synthesize_grill_summary(
+                        session, grill.exchanges
+                    )
+            else:
+                grill.turn_count = next_turn
+                grill.current_branch = (
+                    turn_resp.current_branch
+                    or (turn_resp.current_question.category if turn_resp.current_question else "")
+                )
+                grill.current_question = turn_resp.current_question
+                grill.current_codebase_context = turn_resp.codebase_context
+
+            session.refinement.inline_technical_decisions = _merge_unique_str(
+                session.refinement.inline_technical_decisions,
+                turn_resp.inline_technical_decisions,
+            )
+            if turn_resp.adr_proposal.required or turn_resp.adr_proposal.markdown.strip():
+                session.refinement.adr_proposal = turn_resp.adr_proposal
+            elif completed and not session.refinement.adr_proposal.required:
+                fallback_adr = self._ensure_fallback_adr(session, grill.exchanges)
+                if fallback_adr.required:
+                    session.refinement.adr_proposal = fallback_adr
+
+            session.refinement.needs_human_input = not completed
+            session.activities.append(
+                {
+                    "stage": "clarifying",
+                    "kind": "tool",
+                    "label": (
+                        f"{skill_used} reached shared understanding after {len(grill.exchanges)} question(s)"
+                        if completed
+                        else f"{skill_used} asked Question {grill.turn_count} ({grill.current_branch or 'Design Tree'})"
+                    ),
+                    "status": "ok",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
             session.stage = "clarifying"
             return self._finish_stage(session)
         except Exception as exc:  # noqa: BLE001
@@ -1040,13 +1698,31 @@ class GroomingEngine:
                     }
                 )
             else:
+                grill_section = ""
+                if (
+                    session.refinement is not None
+                    and session.refinement.grill is not None
+                    and session.refinement.grill.active
+                ):
+                    gr = session.refinement.grill
+                    qa_lines = "\n".join(
+                        f"{ex.turn}. **[{ex.branch}]** {ex.question.question}\n"
+                        f"   - **Locked Decision:** {ex.answer_summary}"
+                        for ex in gr.exchanges
+                    )
+                    grill_section = (
+                        "\n### Grill Me Shared Understanding & Locked Q&A Transcript\n"
+                        f"{gr.shared_understanding_summary or '(none)'}\n\n"
+                        f"{qa_lines}\n"
+                    )
                 task_body = (
                     f"## Slice & Author Canonical Story Cards\n"
                     f"- **Title:** {session.title}\n"
                     f"- **Max Stories:** {self.config.grooming.max_stories_per_epic}\n\n"
                     f"### Raw Requirements\n{session.raw_input}\n\n"
                     f"### Grounding Report (Live Repo + Pinned Open PR Collisions)\n"
-                    f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n\n"
+                    f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n"
+                    f"{grill_section}\n"
                     f"### Locked Architectural Decisions & ADR\n"
                     f"```json\n{json.dumps(session.refinement.model_dump() if session.refinement else {}, indent=2)}\n```\n"
                 )

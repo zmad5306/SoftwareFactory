@@ -722,6 +722,11 @@ export interface GroomingContextPayload {
     source: string
     has_learned_invariants: boolean
   } | null
+  grill_skill?: {
+    name: string
+    path: string
+    source: string
+  } | null
   frozen_boundaries: string[]
   standing_invariants: string[]
   sequence_counters: SequenceCounter[]
@@ -803,6 +808,30 @@ export interface DecisionCard {
   custom_answer: string
 }
 
+export interface GrillExchange {
+  turn: number
+  branch: string
+  question: DecisionCard
+  codebase_context: string
+  answer_summary: string
+  answered_at: string
+}
+
+export interface GrillInterviewState {
+  active: boolean
+  completed: boolean
+  wrapped_up_early: boolean
+  turn_count: number
+  current_branch: string
+  current_question: DecisionCard | null
+  current_codebase_context: string
+  resolved_branches: string[]
+  remaining_branches: string[]
+  exchanges: GrillExchange[]
+  shared_understanding_summary: string
+  skill_used: string
+}
+
 export interface RefinementPlan {
   needs_human_input: boolean
   decision_cards: DecisionCard[]
@@ -813,6 +842,7 @@ export interface RefinementPlan {
     title: string
     markdown: string
   }
+  grill?: GrillInterviewState | null
 }
 
 export interface DraftStory {
@@ -931,6 +961,7 @@ export interface GroomingSession {
   source_issue_number: number | null
   adr_policy: ADRPolicyMode
   sanitization_enabled: boolean
+  grill_enabled: boolean
   stage: GroomingStage
   active_stage_running: string | null
   last_error: string | null

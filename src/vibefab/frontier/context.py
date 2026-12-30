@@ -26,6 +26,19 @@ OVERLAY_CONVENTION_PATHS: tuple[str, ...] = (
     ".agents/skills/issue-planner/SKILL.md",
 )
 
+GRILL_SKILL_REPO_PATHS: tuple[str, ...] = (
+    ".agents/skills/grill-me/SKILL.md",
+    ".vibefab/skills/grill-me/SKILL.md",
+    ".claude/skills/grill-me/SKILL.md",
+    ".agents/skills/vibefab-grill-me/SKILL.md",
+)
+
+GRILL_SKILL_HOME_PATHS: tuple[str, ...] = (
+    ".agents/skills/grill-me/SKILL.md",
+    ".claude/skills/grill-me/SKILL.md",
+    ".gemini/antigravity/skills/grill-me/SKILL.md",
+)
+
 
 class DiscoveredSkill(BaseModel):
     """Parsed metadata and body for a core or target-repository skill."""
@@ -53,6 +66,7 @@ class RepoGroomingContext(BaseModel):
     target_config: TargetRepoConfig
     agent_files: list[DiscoveredAgentFile] = Field(default_factory=list)
     overlay_skill: DiscoveredSkill | None = None
+    grill_skill: DiscoveredSkill | None = None
     standing_invariants: list[str] = Field(default_factory=list)
     frozen_boundaries: list[str] = Field(default_factory=list)
 
@@ -132,10 +146,12 @@ def parse_skill_file(
 
 
 def load_bundled_core_skill(skill_name: str) -> DiscoveredSkill | None:
-    """Load one of VibeFab's built-in core grooming skills by name (supports vibefab-* and legacy factory-*)."""
+    """Load one of VibeFab's built-in core grooming skills by name (supports vibefab-*, factory-*, and grill-me)."""
     root = _package_skills_root()
     candidates = [skill_name]
-    if skill_name.startswith("factory-"):
+    if skill_name in {"grill-me", "grill_me"}:
+        candidates.extend(["vibefab-grill-me", "factory-grill-me"])
+    elif skill_name.startswith("factory-"):
         candidates.append("vibefab-" + skill_name[len("factory-") :])
     elif skill_name.startswith("vibefab-"):
         candidates.append("factory-" + skill_name[len("vibefab-") :])
@@ -274,6 +290,30 @@ def discover_grooming_overlay_skill(
     return None
 
 
+def discover_grill_me_skill(
+    repo_path: Path | None = None,
+    *,
+    include_user_home: bool = True,
+) -> DiscoveredSkill | None:
+    """Discover a target-repo or user-installed `grill-me` skill distinct from the bundled core skill."""
+    bundled_file = (_package_skills_root() / "vibefab-grill-me" / "SKILL.md").resolve()
+
+    if repo_path is not None:
+        for rel in GRILL_SKILL_REPO_PATHS:
+            cand = repo_path / rel
+            if cand.is_file() and cand.resolve() != bundled_file:
+                return parse_skill_file(cand, base_root=repo_path, source="repo_grill_me")
+
+    if include_user_home:
+        home = Path.home()
+        for rel in GRILL_SKILL_HOME_PATHS:
+            cand = home / rel
+            if cand.is_file() and cand.resolve() != bundled_file:
+                return parse_skill_file(cand, base_root=home, source="user_grill_me")
+
+    return None
+
+
 def build_repo_grooming_context(
     repo_path: Path,
     *,
@@ -283,7 +323,7 @@ def build_repo_grooming_context(
     touched_subdirs: list[str] | None = None,
     extra_invariants: list[str] | None = None,
 ) -> RepoGroomingContext:
-    """Assemble Layer 2 (agent files + `.factory.yml`) and Layer 3 (repo overlay skill)."""
+    """Assemble Layer 2 (agent files + `.factory.yml`) and Layer 3 (repo overlay + grill-me skill)."""
     target_cfg = TargetRepoConfig.load_or_detect(repo_path, override_path=target_config_override)
     agent_files = discover_agent_files(repo_path, touched_subdirs=touched_subdirs)
     overlay = discover_grooming_overlay_skill(
@@ -292,6 +332,7 @@ def build_repo_grooming_context(
         repo_skill=target_cfg.grooming.configured_skill,
         factory_skill=factory_skill,
     )
+    grill_skill = discover_grill_me_skill(repo_path)
 
     frozen: list[str] = []
     seen_frozen: set[str] = set()
@@ -314,6 +355,7 @@ def build_repo_grooming_context(
         target_config=target_cfg,
         agent_files=agent_files,
         overlay_skill=overlay,
+        grill_skill=grill_skill,
         standing_invariants=invariants,
         frozen_boundaries=frozen,
     )
@@ -338,6 +380,21 @@ def compose_grooming_prompt(
         )
     else:
         sections.append(f"# VibeFab Core Skill: `{core_skill_name}`")
+
+    # Optional External / Repo Grill Me Skill Addendum (when running Stage 3 Grill Me)
+    if (
+        core_skill_name in {"vibefab-grill-me", "factory-grill-me", "grill-me", "grill_me"}
+        and repo_context.grill_skill is not None
+        and repo_context.grill_skill.instructions
+    ):
+        gs = repo_context.grill_skill
+        skill_label = f"{skill_label}+{gs.name}"
+        sections.append(
+            f"## Supplemental Grill Me Skill (`{gs.name}` — `{gs.path}`)\n"
+            "Follow these additional Grill Me interviewing guidelines while preserving the "
+            "read-only Control Plane rules and exact JSON output schema below:\n\n"
+            f"{gs.instructions}"
+        )
 
     # Control Plane Hard Rule (invariant across all overlays)
     sections.append(
@@ -396,7 +453,7 @@ def compose_grooming_prompt(
     # Layer 3: Target Repository Grooming Overlay Skill
     if repo_context.overlay_skill is not None:
         ov = repo_context.overlay_skill
-        skill_label = f"{core_skill_name}+{ov.name}"
+        skill_label = f"{skill_label}+{ov.name}"
         overlay_lines = [
             f"## Repository Grooming Policy Overlay (`{ov.name}` — `{ov.path}`)",
             "Apply these repository-specific domain rules, invariants, frozen boundaries, and checklists "

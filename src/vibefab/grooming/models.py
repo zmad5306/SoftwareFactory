@@ -115,13 +115,56 @@ class ADRProposal(BaseModel):
     markdown: str = ""
 
 
+class GrillExchange(BaseModel):
+    """One answered Q&A turn in a Stage 3 Grill Me design-tree interview."""
+
+    turn: int
+    branch: str = ""
+    question: DecisionCard
+    codebase_context: str = ""
+    answer_summary: str = ""
+    answered_at: str = ""
+
+
+class GrillInterviewState(BaseModel):
+    """Persistent state of an interactive Stage 3 Grill Me interview (`vibefab-grill-me`)."""
+
+    active: bool = False
+    completed: bool = False
+    wrapped_up_early: bool = False
+    turn_count: int = 0
+    current_branch: str = ""
+    current_question: DecisionCard | None = None
+    current_codebase_context: str = ""
+    resolved_branches: list[str] = Field(default_factory=list)
+    remaining_branches: list[str] = Field(default_factory=list)
+    exchanges: list[GrillExchange] = Field(default_factory=list)
+    shared_understanding_summary: str = ""
+    skill_used: str = "vibefab-grill-me"
+
+
+class GrillTurnResponse(BaseModel):
+    """Structured JSON payload returned by a single `vibefab-grill-me` turn."""
+
+    interview_complete: bool = False
+    current_branch: str = ""
+    codebase_context: str = ""
+    current_question: DecisionCard | None = None
+    resolved_branches: list[str] = Field(default_factory=list)
+    remaining_branches: list[str] = Field(default_factory=list)
+    shared_understanding_summary: str = ""
+    inline_technical_decisions: list[str] = Field(default_factory=list)
+    adr_proposal: ADRProposal = Field(default_factory=ADRProposal)
+
+
 class RefinementPlan(BaseModel):
-    """Stage 3 output produced by `factory-arch-refiner`."""
+    """Stage 3 output produced by `vibefab-arch-refiner` or `vibefab-grill-me`."""
 
     needs_human_input: bool = False
     decision_cards: list[DecisionCard] = Field(default_factory=list)
     inline_technical_decisions: list[str] = Field(default_factory=list)
     adr_proposal: ADRProposal = Field(default_factory=ADRProposal)
+    grill: GrillInterviewState | None = None
 
 
 class DraftStory(BaseModel):
@@ -297,6 +340,7 @@ class GroomingSession(BaseModel):
     source_issue_number: int | None = None
     adr_policy: ADRPolicyMode = "auto"
     sanitization_enabled: bool = False
+    grill_enabled: bool = False
     stage: GroomingStage = "intake"
     active_stage_running: str | None = None
     last_error: str | None = None
