@@ -1025,6 +1025,7 @@ export function App() {
           void loadSkillsStatus(false)
           setSkillsModalOpen(true)
         }}
+        onOpenMonitor={() => setView('monitor')}
         onOpenNotifications={() => {
           void loadNotifications()
           void api

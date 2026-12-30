@@ -3,6 +3,7 @@ import {
   Bell,
   Check,
   ChevronDown,
+  ChevronRight,
   Cpu,
   GitBranch,
   Lock,
@@ -32,6 +33,7 @@ interface TopBarProps {
   onOpenRepoModal: () => void
   onOpenGitHubModal: () => void
   onOpenSkillsModal: () => void
+  onOpenMonitor?: () => void
   onOpenNotifications: () => void
   unreadNotifications: number
   onRunNext: () => void
@@ -53,6 +55,7 @@ export function TopBar({
   onOpenRepoModal,
   onOpenGitHubModal,
   onOpenSkillsModal,
+  onOpenMonitor,
   onOpenNotifications,
   unreadNotifications,
   onRunNext,
@@ -64,14 +67,29 @@ export function TopBar({
   onToggleTheme,
 }: TopBarProps) {
   const [profileMenuOpen, setProfileMenuOpen] = useState(false)
+  const [workspaceMenuOpen, setWorkspaceMenuOpen] = useState(false)
   const profileWrapRef = useRef<HTMLDivElement | null>(null)
   const profileBtnRef = useRef<HTMLButtonElement | null>(null)
+  const workspaceWrapRef = useRef<HTMLDivElement | null>(null)
+  const workspaceBtnRef = useRef<HTMLButtonElement | null>(null)
 
   const isRunning = runtime?.worker_state === 'running'
   const daemonRunning = runtime?.daemon.running ?? false
   const inAndroidApp = isAndroidApp()
   const ghAuth = overview?.github_auth
   const isAppAuth = ghAuth?.mode === 'app' || ghAuth?.mode === 'demo'
+  const isTokenAuth = ghAuth?.mode === 'token'
+  const authUnconfigured = Boolean(overview && !isAppAuth && !isTokenAuth)
+  const authNeedsAttention = Boolean(overview && !isAppAuth)
+
+  const skillsMissingCount = skillsStatus
+    ? skillsStatus.report.missing_required.length + skillsStatus.report.invalid_required.length
+    : 0
+  const skillsFullyReady = Boolean(
+    skillsStatus && skillsStatus.report.ready && skillsStatus.report.has_agents_md,
+  )
+  const skillsNeedsAttention = Boolean(skillsStatus && !skillsFullyReady)
+  const setupAttentionCount = (authNeedsAttention ? 1 : 0) + (skillsNeedsAttention ? 1 : 0)
 
   const activePrimaryModel =
     overview?.roles?.build?.model ?? overview?.roles?.developer?.model ?? ''
@@ -100,6 +118,30 @@ export function TopBar({
     }
   }, [profileMenuOpen])
 
+  useEffect(() => {
+    if (!workspaceMenuOpen) return
+
+    const onPointerDown = (e: PointerEvent) => {
+      if (workspaceWrapRef.current && !workspaceWrapRef.current.contains(e.target as Node)) {
+        setWorkspaceMenuOpen(false)
+      }
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setWorkspaceMenuOpen(false)
+        workspaceBtnRef.current?.focus()
+      }
+    }
+
+    document.addEventListener('pointerdown', onPointerDown)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [workspaceMenuOpen])
+
   const getProfileModelSummary = (profileName: string): string | null => {
     const info = overview?.profiles?.[profileName]
     if (info) {
@@ -114,6 +156,77 @@ export function TopBar({
     return null
   }
 
+  const ghAuthDetail =
+    ghAuth?.mode === 'app'
+      ? `App: ${ghAuth.app_slug || ghAuth.app_id || 'connected'}`
+      : ghAuth?.mode === 'demo'
+        ? 'Demo app'
+        : ghAuth?.mode === 'token'
+          ? 'Token auth'
+          : 'Not connected'
+
+  const skillsDetail = skillsStatus
+    ? skillsFullyReady
+      ? 'Ready'
+      : skillsStatus.report.ready
+        ? 'Add AGENTS.md'
+        : `Onboard (${skillsMissingCount})`
+    : null
+
+  const workspaceTriggerLabel = (() => {
+    if (setupAttentionCount >= 2) return `Setup (${setupAttentionCount})`
+    if (authUnconfigured) return 'Connect App'
+    if (isTokenAuth) return 'Token auth'
+    if (skillsNeedsAttention && skillsStatus) {
+      return skillsStatus.report.ready ? 'Add AGENTS.md' : `Onboard (${skillsMissingCount})`
+    }
+    return 'Setup'
+  })()
+
+  const workspaceTriggerTone = authUnconfigured
+    ? 'is-unconfigured'
+    : setupAttentionCount > 0
+      ? 'is-attention'
+      : 'is-ready'
+
+  const workspaceTooltipParts = [ghAuthDetail]
+  if (skillsStatus) {
+    workspaceTooltipParts.push(skillsStatus.summary_line)
+  }
+  if (overview?.sandbox) {
+    workspaceTooltipParts.push(
+      `Sandbox: ${overview.sandbox.backend}${overview.sandbox.xvfb ? ' (Xvfb)' : ''}`,
+    )
+  }
+
+  const statusLabel = !connected
+    ? 'Offline'
+    : isRunning
+      ? `Running #${runtime?.active_run?.issue_number ?? ''}`
+      : daemonRunning
+        ? 'Polling'
+        : 'Idle'
+
+  const statusTitle = !connected
+    ? 'Disconnected — reconnecting to live updates...'
+    : isRunning
+      ? `Issue #${runtime?.active_run?.issue_number ?? ''} is running — click to open Live monitor`
+      : daemonRunning
+        ? 'Polling daemon active — connected to live updates'
+        : 'Idle — connected to live updates'
+
+  const limitsSummary = overview
+    ? `${
+        overview.guardrails.max_rework_cycles > 0
+          ? `${overview.guardrails.max_rework_cycles} rework`
+          : `stagnation ≤ ${overview.guardrails.max_stagnant_cycles ?? 3}`
+      }${
+        (overview.guardrails.max_wall_time_seconds ?? 0) > 0
+          ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
+          : ''
+      } · ${(overview.guardrails.max_tokens_per_issue / 1000).toFixed(0)}k tok · $${overview.guardrails.max_cost_usd_per_issue.toFixed(2)}`
+    : null
+
   return (
     <header className="topbar">
       <div className="topbar-left">
@@ -121,10 +234,10 @@ export function TopBar({
           <div className="brand-icon" aria-hidden="true">
             <Activity size={16} strokeWidth={2.4} />
           </div>
-          <div>
-            <div className="brand-title">VibeFab</div>
-          </div>
+          <div className="brand-title">VibeFab</div>
         </div>
+
+        {overview && <span className="topbar-divider" aria-hidden="true" />}
 
         {overview && (
           <button
@@ -132,100 +245,204 @@ export function TopBar({
             type="button"
             className="repo-switcher-btn"
             onClick={onOpenRepoModal}
-            title="Switch repository or configure local folder"
+            title={`${overview.target_repo} (${overview.default_branch}) — Switch repository or configure local folder`}
           >
-            <GitBranch size={13} />
-            <span>{overview.target_repo}</span>
+            <GitBranch size={13} className="repo-switcher-icon" aria-hidden="true" />
+            <span className="repo-switcher-name">{overview.target_repo}</span>
             <span className="repo-branch">/{overview.default_branch}</span>
-            <ChevronDown size={13} style={{ color: 'var(--text-muted)', marginLeft: 2 }} />
+            <ChevronDown size={13} className="repo-switcher-chevron" aria-hidden="true" />
           </button>
         )}
 
         {overview && (
-          <button
-            id="btn-github-app-status"
-            type="button"
-            className={`auth-status-btn ${
-              isAppAuth ? 'is-app' : ghAuth?.mode === 'token' ? 'is-token' : 'is-unconfigured'
-            }`}
-            onClick={onOpenGitHubModal}
-            title="GitHub App authentication and webhooks"
-          >
-            {isAppAuth ? <ShieldCheck size={13} /> : <ShieldAlert size={13} />}
-            <span>
-              {ghAuth?.mode === 'app'
-                ? `App: ${ghAuth.app_slug || ghAuth.app_id || 'connected'}`
-                : ghAuth?.mode === 'demo'
-                  ? 'Demo app'
-                  : ghAuth?.mode === 'token'
-                    ? 'Token auth'
-                    : 'Connect GitHub App'}
-            </span>
-          </button>
-        )}
+          <div className="workspace-status-wrap" ref={workspaceWrapRef}>
+            <button
+              ref={workspaceBtnRef}
+              id="btn-workspace-status"
+              type="button"
+              className={`workspace-status-btn ${workspaceTriggerTone} ${
+                workspaceMenuOpen ? 'open' : ''
+              }`}
+              aria-haspopup="menu"
+              aria-expanded={workspaceMenuOpen}
+              aria-controls="workspace-status-menu"
+              onClick={() => {
+                setProfileMenuOpen(false)
+                setWorkspaceMenuOpen((prev) => !prev)
+              }}
+              title={workspaceTooltipParts.join(' · ')}
+            >
+              {authNeedsAttention ? (
+                <ShieldAlert size={13} className="workspace-status-icon" aria-hidden="true" />
+              ) : skillsNeedsAttention ? (
+                <Sparkles size={13} className="workspace-status-icon" aria-hidden="true" />
+              ) : (
+                <ShieldCheck size={13} className="workspace-status-icon" aria-hidden="true" />
+              )}
+              <span>{workspaceTriggerLabel}</span>
+              <ChevronDown
+                size={12}
+                className={`profile-chevron ${workspaceMenuOpen ? 'open' : ''}`}
+                aria-hidden="true"
+              />
+            </button>
 
-        {overview && skillsStatus && (
-          <button
-            id="btn-skills-status"
-            type="button"
-            className={`auth-status-btn ${
-              skillsStatus.report.ready && skillsStatus.report.has_agents_md
-                ? 'is-app'
-                : 'is-token'
-            }`}
-            onClick={onOpenSkillsModal}
-            title={skillsStatus.summary_line}
-          >
-            <Sparkles size={13} />
-            <span>
-              {skillsStatus.report.ready && skillsStatus.report.has_agents_md
-                ? 'Skills: Ready'
-                : skillsStatus.report.ready
-                  ? 'Add AGENTS.md'
-                  : `Onboard (${
-                      skillsStatus.report.missing_required.length +
-                      skillsStatus.report.invalid_required.length
-                    })`}
-            </span>
-          </button>
-        )}
+            {workspaceMenuOpen && (
+              <div
+                id="workspace-status-menu"
+                className="workspace-status-menu"
+                role="menu"
+                aria-label="Workspace environment and setup"
+              >
+                <div className="profile-menu-header">
+                  <span>Workspace setup</span>
+                  <span
+                    className={`workspace-health-pill ${
+                      setupAttentionCount === 0 ? 'is-ready' : authUnconfigured ? 'is-error' : 'is-warn'
+                    }`}
+                  >
+                    {setupAttentionCount === 0
+                      ? 'Healthy'
+                      : `${setupAttentionCount} ${setupAttentionCount === 1 ? 'issue' : 'issues'}`}
+                  </span>
+                </div>
 
-        {overview?.sandbox && (
-          <SandboxBackendBadge
-            backend={overview.sandbox.backend}
-            title={`Sandbox backend: ${overview.sandbox.backend}${
-              overview.sandbox.xvfb ? ' (Xvfb)' : ''
-            }`}
-          />
+                <div className="workspace-status-list">
+                  <button
+                    id="btn-github-app-status"
+                    type="button"
+                    role="menuitem"
+                    className="workspace-menu-row"
+                    onClick={() => {
+                      setWorkspaceMenuOpen(false)
+                      onOpenGitHubModal()
+                    }}
+                  >
+                    <span
+                      className={`workspace-row-icon ${
+                        isAppAuth ? 'is-ready' : isTokenAuth ? 'is-warn' : 'is-error'
+                      }`}
+                      aria-hidden="true"
+                    >
+                      {isAppAuth ? <ShieldCheck size={14} /> : <ShieldAlert size={14} />}
+                    </span>
+                    <span className="workspace-row-body">
+                      <span className="workspace-row-title">GitHub Auth</span>
+                      <span className="workspace-row-sub mono" title={ghAuthDetail}>
+                        {ghAuthDetail}
+                      </span>
+                    </span>
+                    <span
+                      className={`badge ${
+                        isAppAuth
+                          ? 'badge-emerald'
+                          : isTokenAuth
+                            ? 'badge-amber'
+                            : 'badge-crimson'
+                      }`}
+                    >
+                      {isAppAuth ? (ghAuth?.mode === 'demo' ? 'Demo' : 'Connected') : isTokenAuth ? 'Token' : 'Connect'}
+                    </span>
+                    <ChevronRight size={13} className="workspace-row-chevron" aria-hidden="true" />
+                  </button>
+
+                  {skillsStatus && (
+                    <button
+                      id="btn-skills-status"
+                      type="button"
+                      role="menuitem"
+                      className="workspace-menu-row"
+                      onClick={() => {
+                        setWorkspaceMenuOpen(false)
+                        onOpenSkillsModal()
+                      }}
+                    >
+                      <span
+                        className={`workspace-row-icon ${skillsFullyReady ? 'is-ready' : 'is-warn'}`}
+                        aria-hidden="true"
+                      >
+                        <Sparkles size={14} />
+                      </span>
+                      <span className="workspace-row-body">
+                        <span className="workspace-row-title">Repo Skills</span>
+                        <span className="workspace-row-sub mono" title={skillsStatus.summary_line}>
+                          {skillsStatus.summary_line}
+                        </span>
+                      </span>
+                      <span className={`badge ${skillsFullyReady ? 'badge-emerald' : 'badge-amber'}`}>
+                        {skillsDetail}
+                      </span>
+                      <ChevronRight size={13} className="workspace-row-chevron" aria-hidden="true" />
+                    </button>
+                  )}
+
+                  {overview.sandbox && (
+                    <div className="workspace-menu-info-row">
+                      <span className="workspace-info-label">Execution sandbox</span>
+                      <span className="workspace-info-value">
+                        <SandboxBackendBadge
+                          backend={overview.sandbox.backend}
+                          title={`Sandbox backend: ${overview.sandbox.backend}${
+                            overview.sandbox.xvfb ? ' (Xvfb)' : ''
+                          }`}
+                        />
+                        {overview.sandbox.xvfb && (
+                          <span className="badge badge-slate mono">Xvfb</span>
+                        )}
+                      </span>
+                    </div>
+                  )}
+                </div>
+
+                {limitsSummary && (
+                  <div className="workspace-menu-footer mono">
+                    <span>Limits: {limitsSummary}</span>
+                  </div>
+                )}
+              </div>
+            )}
+          </div>
         )}
 
         {overview?.demo_mode && (
           <span className="demo-tag" id="demo-mode-badge" title="Simulated demo mode">
-            Demo mode
+            Demo
           </span>
         )}
       </div>
 
       <div className="topbar-controls">
-        <div
-          className="repo-pill"
-          title={connected ? 'Connected to live updates' : 'Reconnecting...'}
-        >
-          <span
-            className={`conn-dot ${
-              !connected ? 'offline' : isRunning ? 'running' : ''
+        {onOpenMonitor ? (
+          <button
+            type="button"
+            className={`repo-pill status-pill is-interactive ${
+              !connected ? 'is-offline' : isRunning ? 'is-running' : ''
             }`}
-          />
-          <span>
-            {!connected
-              ? 'Offline'
-              : isRunning
-                ? `Running #${runtime?.active_run?.issue_number ?? ''}`
-                : daemonRunning
-                  ? 'Daemon running'
-                  : 'Idle'}
-          </span>
-        </div>
+            onClick={onOpenMonitor}
+            title={statusTitle}
+          >
+            <span
+              className={`conn-dot ${
+                !connected ? 'offline' : isRunning ? 'running' : ''
+              }`}
+            />
+            <span>{statusLabel}</span>
+          </button>
+        ) : (
+          <div
+            className={`repo-pill status-pill ${
+              !connected ? 'is-offline' : isRunning ? 'is-running' : ''
+            }`}
+            title={statusTitle}
+          >
+            <span
+              className={`conn-dot ${
+                !connected ? 'offline' : isRunning ? 'running' : ''
+              }`}
+            />
+            <span>{statusLabel}</span>
+          </div>
+        )}
 
         {overview && overview.available_profiles.length > 0 && (
           <div className="profile-dropdown-wrap" ref={profileWrapRef}>
@@ -240,7 +457,10 @@ export function TopBar({
               aria-haspopup="listbox"
               aria-expanded={profileMenuOpen}
               aria-controls="profile-dropdown-menu"
-              onClick={() => setProfileMenuOpen((prev) => !prev)}
+              onClick={() => {
+                setWorkspaceMenuOpen(false)
+                setProfileMenuOpen((prev) => !prev)
+              }}
               title={
                 isRunning
                   ? `Active profile: ${selectedProfile} (locked while a run is active)`
@@ -250,8 +470,7 @@ export function TopBar({
               }
             >
               <span className="profile-switcher-left">
-                <Cpu size={13} />
-                <span className="profile-switcher-prefix">Profile</span>
+                <Cpu size={13} className="profile-switcher-icon" aria-hidden="true" />
                 <span className="profile-switcher-name">{selectedProfile}</span>
               </span>
               <span className="profile-switcher-right">
@@ -329,89 +548,97 @@ export function TopBar({
           </div>
         )}
 
-        <button
-          id="btn-run-next"
-          type="button"
-          className="btn btn-primary"
-          onClick={onRunNext}
-          disabled={isRunning || busyAction}
-          title="Run the next ready issue (rework runs first)"
-        >
-          <Play size={14} />
-          <span>Run next</span>
-        </button>
-
-        <button
-          id="btn-toggle-daemon"
-          type="button"
-          className={`btn ${daemonRunning ? 'btn-danger' : ''}`}
-          onClick={onToggleDaemon}
-          disabled={busyAction}
-          title={daemonRunning ? 'Stop polling daemon' : 'Start polling daemon'}
-        >
-          {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
-          <span>{daemonRunning ? 'Stop daemon' : 'Start daemon'}</span>
-        </button>
-
-        <button
-          id="btn-notifications"
-          type="button"
-          className={`btn btn-icon notif-bell-btn ${unreadNotifications > 0 ? 'has-unread' : ''}`}
-          onClick={onOpenNotifications}
-          title={
-            unreadNotifications > 0
-              ? `${unreadNotifications} unread ${unreadNotifications === 1 ? 'alert' : 'alerts'}`
-              : 'Alerts and push settings'
-          }
-          aria-label={
-            unreadNotifications > 0
-              ? `Alerts (${unreadNotifications} unread)`
-              : 'Alerts'
-          }
-        >
-          <Bell size={15} />
-          {unreadNotifications > 0 && (
-            <span className="notif-badge" aria-hidden="true">
-              {unreadNotifications > 99 ? '99+' : unreadNotifications}
-            </span>
-          )}
-        </button>
-
-        <button
-          id="btn-refresh-board"
-          type="button"
-          className="btn btn-icon"
-          onClick={onRefresh}
-          disabled={refreshing}
-          title="Refresh issues"
-          aria-label="Refresh issues"
-        >
-          <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
-        </button>
-
-        <button
-          id="btn-theme-toggle"
-          type="button"
-          className="btn btn-icon btn-ghost"
-          onClick={onToggleTheme}
-          title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
-          aria-label="Toggle color theme"
-        >
-          {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
-        </button>
-
-        {inAndroidApp && (
+        <div className="topbar-actions">
           <button
-            id="btn-android-server-settings"
+            id="btn-run-next"
+            type="button"
+            className="btn btn-primary"
+            onClick={onRunNext}
+            disabled={isRunning || busyAction}
+            title="Run the next ready issue (rework runs first)"
+          >
+            <Play size={14} />
+            <span>Run next</span>
+          </button>
+
+          <button
+            id="btn-toggle-daemon"
+            type="button"
+            className={`btn ${daemonRunning ? 'btn-danger' : ''}`}
+            onClick={onToggleDaemon}
+            disabled={busyAction}
+            title={daemonRunning ? 'Stop polling daemon' : 'Start polling daemon'}
+          >
+            {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
+            <span>{daemonRunning ? 'Stop daemon' : 'Start daemon'}</span>
+          </button>
+        </div>
+
+        <span className="topbar-divider" aria-hidden="true" />
+
+        <div className="topbar-utils">
+          <button
+            id="btn-notifications"
+            type="button"
+            className={`btn btn-icon btn-ghost notif-bell-btn ${
+              unreadNotifications > 0 ? 'has-unread' : ''
+            }`}
+            onClick={onOpenNotifications}
+            title={
+              unreadNotifications > 0
+                ? `${unreadNotifications} unread ${unreadNotifications === 1 ? 'alert' : 'alerts'}`
+                : 'Alerts and push settings'
+            }
+            aria-label={
+              unreadNotifications > 0
+                ? `Alerts (${unreadNotifications} unread)`
+                : 'Alerts'
+            }
+          >
+            <Bell size={15} />
+            {unreadNotifications > 0 && (
+              <span className="notif-badge" aria-hidden="true">
+                {unreadNotifications > 99 ? '99+' : unreadNotifications}
+              </span>
+            )}
+          </button>
+
+          <button
+            id="btn-refresh-board"
             type="button"
             className="btn btn-icon btn-ghost"
-            onClick={openAndroidServerSettings}
-            title="Server and app settings"
-            aria-label="Server settings"
+            onClick={onRefresh}
+            disabled={refreshing}
+            title="Refresh issues"
+            aria-label="Refresh issues"
           >
-            <Server size={15} />
+            <RefreshCw size={15} className={refreshing ? 'spin' : ''} />
           </button>
-        )}
+
+          <button
+            id="btn-theme-toggle"
+            type="button"
+            className="btn btn-icon btn-ghost"
+            onClick={onToggleTheme}
+            title={`Switch to ${theme === 'light' ? 'dark' : 'light'} theme`}
+            aria-label="Toggle color theme"
+          >
+            {theme === 'light' ? <Moon size={15} /> : <Sun size={15} />}
+          </button>
+
+          {inAndroidApp && (
+            <button
+              id="btn-android-server-settings"
+              type="button"
+              className="btn btn-icon btn-ghost"
+              onClick={openAndroidServerSettings}
+              title="Server and app settings"
+              aria-label="Server settings"
+            >
+              <Server size={15} />
+            </button>
+          )}
+        </div>
       </div>
     </header>
   )
