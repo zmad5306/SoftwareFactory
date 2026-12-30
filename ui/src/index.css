@@ -2929,9 +2929,14 @@ body {
   border-radius: 4px;
 }
 
-.groom-icon-btn:hover {
+.groom-icon-btn:hover:not(:disabled) {
   color: var(--tone-crimson-fg);
   background: var(--tone-crimson-bg);
+}
+
+.groom-icon-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
 }
 
 .groom-skill-stack {
