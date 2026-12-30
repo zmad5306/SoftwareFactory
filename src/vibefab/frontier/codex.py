@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import json
 import os
 import shutil
@@ -82,6 +83,204 @@ def extract_codex_usage(event: dict[str, Any]) -> TokenUsage:
         completion_tokens=output_tokens,
         estimated_cost_usd=round(cost, 6),
     )
+
+
+class _UnsupportedCodexSchemaError(Exception):
+    """Raised internally when a JSON Schema cannot be represented faithfully in OpenAI strict mode."""
+
+
+def _resolve_local_json_pointer(root: dict[str, Any], ref: str) -> dict[str, Any] | None:
+    """Resolve an internal JSON Pointer (`#/...`) within `root`."""
+    if not ref.startswith("#/"):
+        return None
+    current: Any = root
+    for raw_part in ref[2:].split("/"):
+        part = raw_part.replace("~1", "/").replace("~0", "~")
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current if isinstance(current, dict) else None
+
+
+def _is_object_schema(node: dict[str, Any]) -> bool:
+    """Return True if a JSON Schema node describes an object (including nullable object types)."""
+    if "properties" in node or "patternProperties" in node or "additionalProperties" in node:
+        return True
+    schema_type = node.get("type")
+    if schema_type == "object":
+        return True
+    return isinstance(schema_type, list) and "object" in schema_type
+
+
+def _normalize_codex_schema_node(
+    node: dict[str, Any],
+    *,
+    root: dict[str, Any],
+    resolving_refs: frozenset[str] = frozenset(),
+) -> dict[str, Any]:
+    """Recursively normalize one JSON Schema node for OpenAI Structured Outputs (`strict: true`)."""
+    # Strip JSON Schema defaults (not used in OpenAI strict structured outputs;
+    # every property is required and optionality is represented via nullable unions).
+    node.pop("default", None)
+
+    # Unwrap single-entry `allOf` (often emitted by Pydantic when attaching metadata to `$ref`).
+    if "allOf" in node:
+        all_of = node.get("allOf")
+        if isinstance(all_of, list) and len(all_of) == 1 and isinstance(all_of[0], dict):
+            merged = copy.deepcopy(all_of[0])
+            for k, v in node.items():
+                if k != "allOf":
+                    merged[k] = v
+            return _normalize_codex_schema_node(
+                merged,
+                root=root,
+                resolving_refs=resolving_refs,
+            )
+        raise _UnsupportedCodexSchemaError("multi-branch allOf is unsupported in OpenAI strict mode")
+
+    # OpenAI strict mode forbids sibling keywords alongside `$ref`.
+    if "$ref" in node:
+        ref = node["$ref"]
+        if not isinstance(ref, str):
+            raise _UnsupportedCodexSchemaError("non-string $ref")
+        if len(node) == 1:
+            return node
+        if ref in resolving_refs:
+            return {"$ref": ref}
+        resolved = _resolve_local_json_pointer(root, ref)
+        if resolved is None:
+            raise _UnsupportedCodexSchemaError(f"unresolvable $ref: {ref}")
+        merged = copy.deepcopy(resolved)
+        for k, v in node.items():
+            if k != "$ref":
+                merged[k] = v
+        return _normalize_codex_schema_node(
+            merged,
+            root=root,
+            resolving_refs=resolving_refs | {ref},
+        )
+
+    # Normalize definition tables if present on this node.
+    for defs_key in ("$defs", "definitions"):
+        defs = node.get(defs_key)
+        if isinstance(defs, dict):
+            node[defs_key] = {
+                def_name: _normalize_codex_schema_node(
+                    def_schema,
+                    root=root,
+                    resolving_refs=resolving_refs,
+                )
+                if isinstance(def_schema, dict)
+                else def_schema
+                for def_name, def_schema in defs.items()
+            }
+
+    # OpenAI strict mode supports `anyOf` (including nullable unions) but rejects `oneOf`.
+    if "oneOf" in node:
+        if "anyOf" in node:
+            raise _UnsupportedCodexSchemaError("schema has both oneOf and anyOf")
+        one_of = node.pop("oneOf")
+        if not isinstance(one_of, list):
+            raise _UnsupportedCodexSchemaError("invalid oneOf")
+        node["anyOf"] = one_of
+
+    if "anyOf" in node:
+        any_of = node["anyOf"]
+        if not isinstance(any_of, list):
+            raise _UnsupportedCodexSchemaError("invalid anyOf")
+        node["anyOf"] = [
+            _normalize_codex_schema_node(variant, root=root, resolving_refs=resolving_refs)
+            if isinstance(variant, dict)
+            else variant
+            for variant in any_of
+        ]
+
+    # Arrays
+    if "items" in node:
+        items = node["items"]
+        if isinstance(items, dict):
+            node["items"] = _normalize_codex_schema_node(
+                items,
+                root=root,
+                resolving_refs=resolving_refs,
+            )
+        elif isinstance(items, list):
+            node["items"] = [
+                _normalize_codex_schema_node(entry, root=root, resolving_refs=resolving_refs)
+                if isinstance(entry, dict)
+                else entry
+                for entry in items
+            ]
+
+    if "prefixItems" in node and isinstance(node["prefixItems"], list):
+        node["prefixItems"] = [
+            _normalize_codex_schema_node(entry, root=root, resolving_refs=resolving_refs)
+            if isinstance(entry, dict)
+            else entry
+            for entry in node["prefixItems"]
+        ]
+
+    # Objects: close typed objects and detect open-ended dictionaries deliberately.
+    if _is_object_schema(node):
+        if "patternProperties" in node:
+            raise _UnsupportedCodexSchemaError("patternProperties is open-ended")
+        if "additionalProperties" in node and node["additionalProperties"] is not False:
+            raise _UnsupportedCodexSchemaError("open-ended dictionary additionalProperties")
+
+        raw_props = node.get("properties")
+        if raw_props is None:
+            if node.get("additionalProperties") is False:
+                raw_props = {}
+            else:
+                raise _UnsupportedCodexSchemaError("open-ended object without properties")
+        if not isinstance(raw_props, dict):
+            raise _UnsupportedCodexSchemaError("non-dict properties")
+
+        normalized_props: dict[str, Any] = {}
+        for prop_name, prop_schema in raw_props.items():
+            if not isinstance(prop_schema, dict):
+                raise _UnsupportedCodexSchemaError(f"non-dict property schema for {prop_name}")
+            normalized_props[prop_name] = _normalize_codex_schema_node(
+                prop_schema,
+                root=root,
+                resolving_refs=resolving_refs,
+            )
+
+        if "type" not in node:
+            node["type"] = "object"
+        node["properties"] = normalized_props
+        node["required"] = list(normalized_props.keys())
+        node["additionalProperties"] = False
+
+    return node
+
+
+def normalize_codex_output_schema(schema: dict[str, Any]) -> dict[str, Any] | None:
+    """Return a deep-copied OpenAI strict-mode JSON Schema for `codex exec --output-schema`.
+
+    OpenAI Structured Outputs (`strict: true`, enforced by `codex exec --output-schema`) requires:
+      - A root schema with `"type": "object"`
+      - `"additionalProperties": false` on every object schema
+      - Every key in `"properties"` listed in `"required"`
+      - No sibling keywords alongside `"$ref"` and no `"default"` keywords
+
+    Open-ended dictionaries (e.g. `dict[str, str]` with `"additionalProperties": {"type": "string"}`,
+    `dict[str, Any]` with `"additionalProperties": true`, or bare `{"type": "object"}` without
+    `"properties"`) cannot be represented faithfully in strict mode without forcing them to `{}`.
+    When such a construct (or a non-object root) is encountered, this returns `None` so callers
+    can deliberately omit `--output-schema` and rely on the schema embedded in the prompt plus
+    standard response validation.
+    """
+    if not isinstance(schema, dict) or not schema:
+        return None
+    cloned = copy.deepcopy(schema)
+    try:
+        normalized = _normalize_codex_schema_node(cloned, root=cloned)
+    except _UnsupportedCodexSchemaError:
+        return None
+    if normalized.get("type") != "object":
+        return None
+    return normalized
 
 
 def build_codex_cli_command(
@@ -373,11 +572,13 @@ class CodexFrontierProvider(FrontierProvider):
 
         schema_path: Path | None = None
         if request.json_schema is not None:
-            with tempfile.NamedTemporaryFile(
-                mode="w", suffix=".json", prefix="sf_codex_schema_", delete=False, encoding="utf-8"
-            ) as sf:
-                json.dump(request.json_schema, sf, indent=2)
-                schema_path = Path(sf.name)
+            codex_schema = normalize_codex_output_schema(request.json_schema)
+            if codex_schema is not None:
+                with tempfile.NamedTemporaryFile(
+                    mode="w", suffix=".json", prefix="sf_codex_schema_", delete=False, encoding="utf-8"
+                ) as sf:
+                    json.dump(codex_schema, sf, indent=2)
+                    schema_path = Path(sf.name)
 
         with tempfile.NamedTemporaryFile(
             mode="w", suffix=".txt", prefix="sf_codex_last_", delete=False, encoding="utf-8"
