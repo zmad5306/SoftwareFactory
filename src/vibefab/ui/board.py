@@ -151,7 +151,11 @@ def build_board_payload(
                 and "rescoped" in (latest_run.reason or "").lower()
             )
             if issue.number not in referenced_closed and (
-                is_superseded_rescope or (status_label is None and latest_run is None)
+                is_superseded_rescope
+                or (
+                    status_label in {None, StatusLabel.BACKLOG.value}
+                    and latest_run is None
+                )
             ):
                 continue
             bucket = "done"

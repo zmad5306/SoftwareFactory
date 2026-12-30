@@ -90,6 +90,13 @@ def cmd_run(
     rework: Annotated[
         bool, typer.Option("--rework", help="Force rework mode (re-enter at Plan)")
     ] = False,
+    allow_unready: Annotated[
+        bool,
+        typer.Option(
+            "--allow-unready",
+            help="Explicitly override readiness guard to run status:backlog or unlabeled issues",
+        ),
+    ] = False,
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Override active model profile")
     ] = None,
@@ -128,15 +135,20 @@ def cmd_run(
     orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
     summary: RunSummary | None
     if issue is not None:
-        summary = orchestrator.run_issue(
-            issue,
-            force_rework=rework,
-            skip_external_uat=skip_external_uat,
-            uat_provider_name=uat_provider,
-            uat_model=uat_model,
-            uat_effort=uat_effort,
-            uat_skill=uat_skill,
-        )
+        try:
+            summary = orchestrator.run_issue(
+                issue,
+                force_rework=rework,
+                allow_unready=allow_unready,
+                skip_external_uat=skip_external_uat,
+                uat_provider_name=uat_provider,
+                uat_model=uat_model,
+                uat_effort=uat_effort,
+                uat_skill=uat_skill,
+            )
+        except ValueError as exc:
+            console.print(f"[red]Error:[/red] {exc}")
+            raise typer.Exit(code=1) from exc
     else:
         summary = orchestrator.run_next()
         if summary is None:

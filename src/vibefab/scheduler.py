@@ -79,6 +79,8 @@ def build_queue_snapshot(
         if issue.has_label(StatusLabel.NEEDS_HUMAN.value):
             snapshot.needs_human.append(issue.number)
             continue
+        if issue.has_label(StatusLabel.BACKLOG.value):
+            continue
 
         meta = parse_issue_metadata(issue)
 
@@ -116,6 +118,41 @@ def build_queue_snapshot(
     snapshot.needs_rescope.sort()
     snapshot.needs_human.sort()
     return snapshot
+
+
+def validate_direct_run_eligibility(
+    issue: GitHubIssue,
+    *,
+    allow_unready: bool = False,
+) -> None:
+    """Validate whether an issue may be dispatched directly via ``run_issue``.
+
+    Blocks pull requests, closed issues, ``status:backlog`` stories, and unlabeled
+    (untracked) open issues by default. Backlog and unlabeled issues require
+    ``allow_unready=True`` to override. Preserves valid ready (including waiting
+    on dependencies), rework (``status:changes-requested``), and retry flows.
+    """
+    if issue.is_pull_request:
+        raise ValueError(f"#{issue.number} is a pull request, not an issue.")
+    if issue.state != "open":
+        raise ValueError(f"Issue #{issue.number} is {issue.state} and cannot be run.")
+    if allow_unready:
+        return
+
+    if issue.has_label(StatusLabel.BACKLOG.value):
+        raise ValueError(
+            f"Issue #{issue.number} is labeled '{StatusLabel.BACKLOG.value}' and is not ready "
+            "for implementation. Replace 'status:backlog' with 'status:ready' (or click "
+            "Mark ready in the UI) before running, or pass --allow-unready to override."
+        )
+
+    managed_values = StatusLabel.all_managed_values()
+    if not any(lbl.lower() in managed_values for lbl in issue.labels):
+        raise ValueError(
+            f"Issue #{issue.number} has no factory status label and is not ready for "
+            "implementation. Add 'status:ready' (or click Mark ready in the UI) before "
+            "running, or pass --allow-unready to override."
+        )
 
 
 def select_next_work_item(

@@ -303,16 +303,27 @@ export function tierTone(tier?: string | null, role?: string | null): string {
   return 'emerald'
 }
 
+export function isIssueBacklog(statusLabel: string | null | undefined, labels?: string[]): boolean {
+  if (statusLabel?.toLowerCase() === 'status:backlog') return true
+  return Boolean(labels?.some((l) => l.toLowerCase() === 'status:backlog'))
+}
+
+export function isIssueUnready(statusLabel: string | null | undefined, labels?: string[]): boolean {
+  return isIssueBacklog(statusLabel, labels) || !statusLabel
+}
+
 export function formatStatusLabel(status: string | null): string {
   if (!status) return 'Untracked'
   const clean = status.replace(/^status:/, '')
   const map: Record<string, string> = {
+    backlog: 'Backlog',
     ready: 'Ready',
     'in-progress': 'In progress',
     'ready-for-merge': 'Ready to merge',
     'ready-for-uat': 'Ready to merge',
     'changes-requested': 'Changes requested',
     blocked: 'Blocked',
+    'needs-rescope': 'Needs rescope',
     'needs-human': 'Needs human',
     done: 'Done',
   }

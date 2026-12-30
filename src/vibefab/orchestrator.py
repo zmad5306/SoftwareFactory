@@ -41,7 +41,11 @@ from vibefab.notifications import NotificationService
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.executor import execute_rescope
 from vibefab.safety import CostBudgetTracker
-from vibefab.scheduler import QueueSnapshot, build_queue_snapshot
+from vibefab.scheduler import (
+    QueueSnapshot,
+    build_queue_snapshot,
+    validate_direct_run_eligibility,
+)
 from vibefab.skills import (
     ONBOARD_BRANCH_NAME,
     SkillGateError,
@@ -405,6 +409,7 @@ class FactoryOrchestrator:
         issue_number: int,
         force_rework: bool = False,
         *,
+        allow_unready: bool = False,
         skip_external_uat: bool = False,
         uat_provider_name: str | None = None,
         uat_model: str | None = None,
@@ -413,6 +418,7 @@ class FactoryOrchestrator:
     ) -> RunSummary:
         """Execute the pipeline directly for a specific GitHub issue."""
         issue = self.github.get_issue(issue_number)
+        validate_direct_run_eligibility(issue, allow_unready=allow_unready)
         metadata = parse_issue_metadata(issue)
         existing_pr = self.github.find_open_pr_for_issue(issue_number)
         is_rework = force_rework or issue.has_label(StatusLabel.CHANGES_REQUESTED.value)
