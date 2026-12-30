@@ -111,6 +111,16 @@ function runningStageToStepNumber(activeStageRunning: string | null | undefined)
   return null
 }
 
+function hasCompletedColdDorAudit(report: GroomingSession['dor_report'] | undefined): boolean {
+  if (!report) return false
+  const auditorModel = (report.auditor_model || '').trim().toLowerCase()
+  if (auditorModel === 'deterministic') return false
+  if (auditorModel !== '') return true
+  return report.stories.some((story) =>
+    story.gates.some((gate) => gate.source === 'auditor' || gate.source === 'hybrid'),
+  )
+}
+
 function runningStageDefaultLabel(activeStageRunning: string): string {
   switch (activeStageRunning) {
     case 'grounding':
@@ -798,7 +808,7 @@ export function GroomingStudioView({
         }
       }
     } catch (err) {
-      if (!activeSession.dor_report) {
+      if (!hasCompletedColdDorAudit(activeSession.dor_report)) {
         setActiveStep(prevStep)
       }
       setErrorMsg(err instanceof Error ? err.message : 'DoR audit failed')
@@ -1057,6 +1067,10 @@ export function GroomingStudioView({
   }
 
   const isGrillMode = activeSession ? activeSession.grill_enabled : grillEnabled
+  const hasColdDorAudit = hasCompletedColdDorAudit(activeSession?.dor_report)
+  const isAutoFixingDor =
+    activeSession?.active_stage_running === 'auto_fix_dor' ||
+    (busyStep === 5 && Boolean(busyLabel?.startsWith('Auto-fixing')))
   const stagesForView = STAGES.map((st) =>
     st.id === 3 && isGrillMode
       ? { ...st, label: '3. Grill Me & ADR', skill: 'vibefab-grill-me' }
@@ -1067,7 +1081,7 @@ export function GroomingStudioView({
     (activeStep === 2 && !activeSession?.grounding) ||
     (activeStep === 3 && !activeSession?.refinement) ||
     (activeStep === 4 && !activeSession?.draft) ||
-    (activeStep === 5 && !activeSession?.dor_report)
+    (activeStep === 5 && !hasColdDorAudit)
   const activeStageProgressCopy =
     activeStep === 3 && isGrillMode
       ? {
@@ -1076,14 +1090,39 @@ export function GroomingStudioView({
             'Exploring the codebase and preparing the next high-leverage design-tree question via vibefab-grill-me.',
           backLabel: '← View Stage 2 (Grounding)',
         }
-      : STAGE_PROGRESS_COPY[activeStep]
+      : activeStep === 5 && isAutoFixingDor
+        ? {
+            title: 'Stage 5 · Auto-Fixing DoR Gates & Re-Auditing',
+            subtitle:
+              'Repairing flagged DoR findings on drafted stories and re-running deterministic + cold-context 10-Point DoR auditing.',
+            backLabel: '← View Stage 4 (Stories)',
+          }
+        : STAGE_PROGRESS_COPY[activeStep]
+  const showStageProgressView =
+    runningStep === activeStep &&
+    Boolean(activeStageProgressCopy) &&
+    (activeStep === 5 || activeStageMissingData)
   const activeStageMeta = stagesForView.find((s) => s.id === activeStep)
-  const runningStageActivities =
-    liveActivities.length > 0
-      ? liveActivities.slice(-6)
-      : (activeSession?.activities ?? [])
-          .filter((act) => act.stage === activeStageMeta?.key)
-          .slice(-6)
+  const runningStageActivities = (() => {
+    if (liveActivities.length > 0) return liveActivities.slice(-6)
+    const serverRunningStep = runningStageToStepNumber(activeSession?.active_stage_running)
+    if (activeStep === 5 && serverRunningStep !== 5) return []
+    const stageKeys =
+      activeStep === 5
+        ? new Set(['dor_audit', 'auto_fix_dor'])
+        : new Set(activeStageMeta?.key ? [activeStageMeta.key] : [])
+    const matched = (activeSession?.activities ?? []).filter((act) => stageKeys.has(act.stage))
+    if (matched.length === 0) return []
+    let startIdx = 0
+    for (let i = matched.length - 1; i >= 0; i -= 1) {
+      if (matched[i].kind === 'stage' && matched[i].status === 'running') {
+        startIdx = i
+        break
+      }
+    }
+    const slice = matched.slice(startIdx)
+    return (activeStep === 5 ? slice.filter((act) => act.kind !== 'check') : slice).slice(-6)
+  })()
 
   return (
     <div className="groom-root">
@@ -1160,7 +1199,8 @@ export function GroomingStudioView({
           const isDone =
             (Boolean(activeSession) || runningStep !== null) &&
             !isRunning &&
-            (st.id < highestReachedStep || activeSession?.stage === 'published')
+            (activeSession?.stage === 'published' ||
+              (st.id < highestReachedStep && !(st.id === 5 && !hasColdDorAudit)))
           const blockedByRunningStage = runningStep !== null && st.id > runningStep
           const canJump =
             !blockedByRunningStage &&
@@ -1194,22 +1234,28 @@ export function GroomingStudioView({
                 <span className="groom-step-copy">
                   <span className="groom-step-title">
                     {st.label}
-                    {st.id === 5 && dorFails > 0 && (
+                    {st.id === 5 && !isRunning && hasColdDorAudit && dorFails > 0 && (
                       <span className="groom-badge error" title={`${dorFails} failing gate(s)`}>
                         {dorFails}
                       </span>
                     )}
-                    {st.id === 5 && dorFails === 0 && dorWarns > 0 && (
-                      <span className="groom-badge warn" title={`${dorWarns} warning(s)`}>
-                        {dorWarns}
-                      </span>
-                    )}
+                    {st.id === 5 &&
+                      !isRunning &&
+                      hasColdDorAudit &&
+                      dorFails === 0 &&
+                      dorWarns > 0 && (
+                        <span className="groom-badge warn" title={`${dorWarns} warning(s)`}>
+                          {dorWarns}
+                        </span>
+                      )}
                   </span>
                   <span className="groom-step-skill mono">{st.skill}</span>
                 </span>
               </button>
               {idx < STAGES.length - 1 && (
-                <div className={`groom-step-line ${st.id < highestReachedStep ? 'done' : ''}`} />
+                <div
+                  className={`groom-step-line ${st.id < highestReachedStep && !(runningStep !== null && st.id >= runningStep) ? 'done' : ''}`}
+                />
               )}
             </div>
           )
@@ -1404,8 +1450,8 @@ export function GroomingStudioView({
 
         {/* Right Active Stage Workspace */}
         <div className="groom-workspace">
-          {/* IN-PROGRESS STAGE VIEW (when advancing into a stage that is still running) */}
-          {activeStageMissingData && runningStep === activeStep && activeStageProgressCopy && (
+          {/* IN-PROGRESS STAGE VIEW (when advancing into a stage that is still running, or while Stage 5 is auditing) */}
+          {showStageProgressView && activeStageProgressCopy && (
             <section className="panel">
               <div className="panel-header">
                 <div>
@@ -1414,7 +1460,7 @@ export function GroomingStudioView({
                 </div>
                 <span className="groom-pill running mono">
                   <Loader2 size={12} className="spin" />
-                  <span>Running</span>
+                  <span>{activeStep === 5 ? 'Auditing...' : 'Running'}</span>
                 </span>
               </div>
               <div className="panel-body groom-stage-body">
@@ -1426,7 +1472,10 @@ export function GroomingStudioView({
                         {effectiveBusyLabel ?? `Running Stage ${activeStep}...`}
                       </div>
                       <div className="groom-muted mono" style={{ fontSize: 12, marginTop: 2 }}>
-                        {activeStageMeta?.skill} · {provider}/{model} ({effort}) ·{' '}
+                        {activeStep === 5 && isAutoFixingDor
+                          ? 'vibefab-story-slicer → vibefab-dor-auditor'
+                          : activeStageMeta?.skill}{' '}
+                        · {provider}/{model} ({effort}) ·{' '}
                         {activeSession?.repo_full_name ?? activeRepo}
                       </div>
                     </div>
@@ -1466,9 +1515,9 @@ export function GroomingStudioView({
             </section>
           )}
 
-          {/* STAGE 5 READY-TO-AUDIT FALLBACK (when jumping to Stage 5 before first audit) */}
+          {/* STAGE 5 READY-TO-AUDIT (before first cold-context audit or after draft edits) */}
           {activeStep === 5 &&
-            !activeSession?.dor_report &&
+            !hasColdDorAudit &&
             runningStep !== 5 &&
             activeSession?.draft && (
               <section className="panel">
@@ -1480,14 +1529,35 @@ export function GroomingStudioView({
                       {activeSession.draft.stories.length} drafted story card(s).
                     </p>
                   </div>
+                  <span className="groom-pill mono">Pending Audit</span>
                 </div>
                 <div className="panel-body groom-stage-body">
+                  <div className="groom-subcard">
+                    <div className="groom-collision-head">
+                      <strong>Cold-Context 10-Point DoR Audit Not Run Yet</strong>
+                      {activeSession.dor_report && (dorFails > 0 || dorWarns > 0) && (
+                        <span className={`groom-sev-pill ${dorFails > 0 ? 'st-fail' : 'st-warn'}`}>
+                          {dorFails > 0
+                            ? `${dorFails} pre-check failure${dorFails === 1 ? '' : 's'}`
+                            : `${dorWarns} pre-check warning${dorWarns === 1 ? '' : 's'}`}
+                        </span>
+                      )}
+                    </div>
+                    <p className="groom-muted" style={{ margin: 0, fontSize: 13 }}>
+                      {activeSession.dor_report
+                        ? dorFails > 0 || dorWarns > 0
+                          ? `Fast structural pre-checks already flagged ${dorFails} failure(s) and ${dorWarns} warning(s) on the current draft. Run the cold-context auditor to evaluate all 10 gates across every story.`
+                          : 'Fast structural pre-checks found no syntax issues, but the cold-context 10-Point DoR Auditor has not evaluated the current draft yet. Run the audit to verify all 10 gates.'
+                        : 'The cold-context 10-Point DoR Auditor has not evaluated the current draft yet. Run the audit to verify all 10 gates.'}
+                    </p>
+                  </div>
                   <div className="groom-footer-bar">
                     <button type="button" className="btn" onClick={() => setActiveStep(4)}>
                       ← Back to Story Workbench
                     </button>
                     <button
                       type="button"
+                      id="btn-run-dor-stage5"
                       className="btn btn-primary"
                       disabled={isBusy}
                       onClick={() => void handleRunDorAudit()}
@@ -2626,22 +2696,17 @@ export function GroomingStudioView({
           )}
 
           {/* STAGE 5: 10-POINT DEFINITION-OF-READY MATRIX */}
-          {activeStep === 5 && activeSession?.dor_report && (
+          {activeStep === 5 && runningStep !== 5 && hasColdDorAudit && activeSession?.dor_report && (
             <section className="panel">
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
                   <p className="groom-subtitle">
                     Hybrid gate: deterministic validator + cold-context{' '}
-                    <code>{activeSession.dor_report.auditor_model || 'factory-dor-auditor'}</code>.
+                    <code>{activeSession.dor_report.auditor_model || 'vibefab-dor-auditor'}</code>.
                   </p>
                 </div>
-                {runningStep === 5 ? (
-                  <span className="groom-pill running mono">
-                    <Loader2 size={12} className="spin" />
-                    <span>Auditing...</span>
-                  </span>
-                ) : dorFails > 0 ? (
+                {dorFails > 0 ? (
                   <button
                     type="button"
                     id="btn-auto-fix-dor"
