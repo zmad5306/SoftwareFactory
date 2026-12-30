@@ -5,7 +5,24 @@
 
 ---
 
-## 1. Vision & Hybrid Local + Frontier Model Strategy
+## 1. Guiding Principle & Hybrid Local + Frontier Model Strategy
+
+### 1.1 Guiding Principle: English as Source Code
+
+Software engineering has moved up successive layers of abstraction—from machine code and assembly to high-level languages, and now to **natural language specifications**. VibeFab treats this shift as its core architectural principle:
+
+> **An AI agent is a worker; a software factory is the deterministic compiler and assembly line that turns probabilistic agent output into verified software.**
+
+Because natural language is inherently ambiguous and LLMs are probabilistic, VibeFab never relies on an unconstrained agent loop alone. Instead, every part of the architecture maps onto a disciplined compilation model:
+
+| Compilation Concept | VibeFab Equivalent | Role |
+|---|---|---|
+| **Source Code** | Raw feature requests, bug reports, and architecture ideas | Captures human intent in plain English. |
+| **Syntax & Type System** | Grooming Studio (10-point DoR), structured Acceptance Criteria, `depends_on` DAGs, and `AGENTS.md` invariants | Eliminates ambiguity and enforces repository constraints before implementation begins. |
+| **Compiler Errors** | Deterministic `.vibefab.yml` build, lint, test, and audit gates + scope/budget guardrails | Forces probabilistic local/frontier workers to converge on a valid, green artifact. |
+| **Verification & Sign-off** | Fresh-context **Review** (Code / Security / UX), **Accept**, and independent **Merge** gates | Verifies that the compiled diff actually fulfills the stated English intent. |
+
+### 1.2 Hybrid Local + Frontier Model Strategy
 
 VibeFab separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 

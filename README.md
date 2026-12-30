@@ -4,6 +4,20 @@ An autonomous, GitHub-driven **8-phase software factory** (`Spec → Plan → Bu
 
 Hand it structured GitHub Issues (planned by a frontier model or human), and VibeFab schedules work by priority and dependency order, specs and plans changes, builds and tests them in isolated git worktrees, runs fresh-context internal reviews and acceptance checks, publishes Pull Requests (`status:ready-for-merge`), and executes the final Merge gate—automatically reworking feedback and resolving merge conflicts without human intervention.
 
+## Guiding Principle: Writing Software in English
+
+Computing has climbed a steady ladder of abstraction:
+
+`Machine code → Assembly → C → High-level languages → Natural language + Specs`
+
+VibeFab is built around the premise that **English is the next source language—and a software factory is its compiler**.
+
+Unlike traditional compilers, however, LLMs are probabilistic and natural language is inherently ambiguous. An individual AI agent is just a *worker*; **VibeFab is the deterministic assembly line and verification harness around those workers** that turns English intent into verified, shippable software:
+
+- **Structured specs, Acceptance Criteria, and `AGENTS.md` invariants** act as the **syntax and type system**, removing ambiguity before code is written.
+- **Deterministic checks** (`.vibefab.yml` builds, linters, tests, and security audits) act as **compiler errors**, forcing probabilistic generation to converge on a deterministic artifact.
+- **Fresh-context Review, Accept, and Merge gates** act as **intent verification**, confirming the compiled code faithfully satisfies the original specification.
+
 ## Key Highlights
 
 - **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles four high-leverage touchpoints: **Grooming Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
