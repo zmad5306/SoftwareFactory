@@ -319,6 +319,8 @@ def test_pipeline_strict_gate_and_auto_onboard_with_build_brief(
     assert "Repository Phase Skill: `vibefab-code-review`" in seen_system_prompts[RoleName.CODE_REVIEW]
     assert "Issue-Specific Build Brief (Compiled by Plan)" in seen_build_user_prompt
     assert "Reuse pure integer signature from calculator.py::add" in seen_build_user_prompt
+    assert seen_build_user_prompt.count("Reuse pure integer signature from calculator.py::add") == 1
+    assert '"build_brief"' not in seen_build_user_prompt
 
 
 def test_cli_skills_contract_check_and_onboard(tmp_path: Path) -> None:
