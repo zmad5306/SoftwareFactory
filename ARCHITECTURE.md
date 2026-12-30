@@ -284,6 +284,16 @@ sandbox:
     capture_screenshots: true
 ```
 
+### 7.2 Phase Skill Interface & Frontier Onboarding (`skills:`)
+
+VibeFab defines a versioned **Phase Skill Interface (`contract_version: "1.0"`)** so participating repositories supply tailored checklists for every phase while VibeFab retains ownership of the immutable core protocol envelope (tool permissions, safety rails, KV-cache-friendly prompt framing, and strict JSON output schemas):
+
+- **Core Phase Skills:** `spec`, `plan`, `build` (compact micro-skill for fixed inner-loop/pre-handoff mechanics only; open-ended reasoning stays driven by the model + Plan's compiled `build_brief`), `test`, `code_review`, and `accept`.
+- **Smart Conditional Skills:** `security_review` (required when `protected_paths` are present), `ux_ui_review` (required only when web/desktop UI surfaces or `ui_verification` are detected), and `merge` (required when `merge.enabled` is true). Conditional phases may be explicitly opted out via `.vibefab.yml` `skills.phases.<phase>: disabled`.
+- **Plan → Build `build_brief`:** `Plan` synthesizes a concise, issue-specific `build_brief` (exact helpers to reuse, fast targeted test command, subsystem-only pitfalls) injected into Build's user prompt, keeping Build's system prompt lean and static.
+- **Interactive Grill Me + Frontier Onboarding (`vibefab skills onboard --interactive` & Web UI Wizard):** When a repo lacks required phase skills or `AGENTS.md` (including greenfield repos without a detected stack yet), VibeFab runs a one-branch-at-a-time Grill Me interview and invokes the configured Frontier CLI (`antigravity`, `claude`, `codex`, `command`, or `mock`) to author valid `.agents/skills/vibefab-<phase>/SKILL.md` files and `AGENTS.md` (locally or via a `vibefab/onboard-phase-skills` Pull Request).
+- **Configurable Gate (`skills.gate_mode`):** `auto_onboard` (default in `vibefab.example.yml`: auto-onboards missing skills via Frontier in-memory and optionally opens an onboarding PR), `warn`, or `strict` (hard gate failing closed with `SkillGateError`).
+
 ---
 
 ## 8. Observability & Safety Guardrails

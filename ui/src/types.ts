@@ -1071,4 +1071,113 @@ export interface SystemStatsSnapshot {
   gpu_probes: GpuProbes
 }
 
+export interface PhaseSkillStatus {
+  phase: string
+  canonical_skill_name: string
+  expected_path: string
+  requirement: 'core' | 'conditional' | 'optional'
+  required: boolean
+  status: 'ok' | 'missing' | 'invalid' | 'disabled' | 'optional_missing'
+  reason: string
+  skill_name: string | null
+  skill_path: string | null
+  source: string | null
+  contract_version: string | null
+  char_count: number
+  max_chars: number
+  errors: string[]
+  warnings: string[]
+}
+
+export interface RepoSkillValidationReport {
+  ready: boolean
+  contract_version: string
+  repo_path: string
+  detected_stack: string
+  has_agents_md: boolean
+  agents_md_path: string | null
+  is_greenfield: boolean
+  has_ui_surfaces: boolean
+  has_security_surfaces: boolean
+  merge_enabled: boolean
+  phases: PhaseSkillStatus[]
+  missing_required: string[]
+  invalid_required: string[]
+  warnings: string[]
+}
+
+export interface SkillsStatusPayload {
+  repo_full_name: string
+  repo_found: boolean
+  local_path: string | null
+  gate_mode: 'auto_onboard' | 'warn' | 'strict'
+  onboard_provider: string
+  onboard_model: string
+  onboard_effort: string
+  auto_onboard_open_pr: boolean
+  available_providers: string[]
+  demo_mode: boolean
+  report: RepoSkillValidationReport
+  summary_line: string
+}
+
+export interface OnboardingInterviewOption {
+  id: string
+  label: string
+  description: string
+  recommended: boolean
+}
+
+export interface OnboardingInterviewExchange {
+  question: string
+  topic: string
+  why_it_matters: string
+  answer: string
+  selected_option_id: string | null
+  options: OnboardingInterviewOption[]
+}
+
+export interface OnboardingInterviewTurn {
+  done: boolean
+  provider: string
+  model: string
+  effort: string
+  summary: string
+  question: string
+  topic: string
+  why_it_matters: string
+  options: OnboardingInterviewOption[]
+  recommended_option_id: string | null
+  decisions_locked: string[]
+  turn_number: number
+  max_turns: number
+}
+
+export interface GeneratedSkillPreview {
+  phase: string
+  name: string
+  path: string
+  char_count: number
+  max_chars: number
+  markdown: string
+}
+
+export interface SkillsOnboardPayload {
+  provider: string
+  model: string
+  effort: string
+  used_frontier: boolean
+  dry_run: boolean
+  summary: string
+  written_paths: string[]
+  generated_agents_md: string
+  generated_skills: Record<string, GeneratedSkillPreview>
+  pr_url: string
+  pr_number: number | null
+  branch_name: string
+  warnings: string[]
+  status: SkillsStatusPayload
+}
+
+
 

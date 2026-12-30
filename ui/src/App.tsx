@@ -26,6 +26,7 @@ import { NotificationsModal } from './components/NotificationsModal'
 import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
 import { CompactServerStatsStrip } from './components/ServerStatsPanel'
+import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { TopBar } from './components/TopBar'
 import { formatStatusLabel } from './format'
 import type {
@@ -43,6 +44,7 @@ import type {
   ReposPayload,
   RunSummary,
   RuntimeState,
+  SkillsStatusPayload,
   StreamEvent,
   SystemStatsSnapshot,
 } from './types'
@@ -104,6 +106,8 @@ export function App() {
   const [reposData, setReposData] = useState<ReposPayload | null>(null)
   const [repoModalOpen, setRepoModalOpen] = useState<boolean>(false)
   const [githubModalOpen, setGithubModalOpen] = useState<boolean>(initialCallback.openModal)
+  const [skillsModalOpen, setSkillsModalOpen] = useState<boolean>(false)
+  const [skillsStatus, setSkillsStatus] = useState<SkillsStatusPayload | null>(null)
   const [notificationsModalOpen, setNotificationsModalOpen] = useState<boolean>(false)
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0)
@@ -181,13 +185,18 @@ export function App() {
         selectedIssue === null &&
         !repoModalOpen &&
         !githubModalOpen &&
+        !skillsModalOpen &&
         !notificationsModalOpen,
     )
-  }, [view, selectedIssue, repoModalOpen, githubModalOpen, notificationsModalOpen])
+  }, [view, selectedIssue, repoModalOpen, githubModalOpen, skillsModalOpen, notificationsModalOpen])
 
   useEffect(() => {
     const overlayOpen =
-      githubModalOpen || repoModalOpen || notificationsModalOpen || selectedIssue !== null
+      githubModalOpen ||
+      repoModalOpen ||
+      skillsModalOpen ||
+      notificationsModalOpen ||
+      selectedIssue !== null
     if (!overlayOpen) return
 
     const html = document.documentElement
@@ -207,6 +216,8 @@ export function App() {
       if (e.key !== 'Escape') return
       if (notificationsModalOpen) {
         setNotificationsModalOpen(false)
+      } else if (skillsModalOpen) {
+        setSkillsModalOpen(false)
       } else if (githubModalOpen) {
         setGithubModalOpen(false)
       } else if (repoModalOpen) {
@@ -223,12 +234,16 @@ export function App() {
       body.style.paddingRight = prevBodyPaddingRight
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [notificationsModalOpen, githubModalOpen, repoModalOpen, selectedIssue])
+  }, [notificationsModalOpen, skillsModalOpen, githubModalOpen, repoModalOpen, selectedIssue])
 
   useEffect(() => {
     window.__sfHandleBack = () => {
       if (notificationsModalOpen) {
         setNotificationsModalOpen(false)
+        return true
+      }
+      if (skillsModalOpen) {
+        setSkillsModalOpen(false)
         return true
       }
       if (githubModalOpen) {
@@ -252,7 +267,7 @@ export function App() {
     return () => {
       delete window.__sfHandleBack
     }
-  }, [notificationsModalOpen, githubModalOpen, repoModalOpen, selectedIssue, view])
+  }, [notificationsModalOpen, skillsModalOpen, githubModalOpen, repoModalOpen, selectedIssue, view])
 
   const loadNotifications = useCallback(async () => {
     try {
@@ -289,6 +304,23 @@ export function App() {
     [runScope],
   )
 
+  const loadSkillsStatus = useCallback(async (promptIfMissing = false) => {
+    try {
+      const next = await api.getSkillsStatus()
+      setSkillsStatus(next)
+      if (promptIfMissing && (!next.report.ready || !next.report.has_agents_md)) {
+        setBanner({
+          kind: 'info',
+          message: `${next.repo_full_name}: ${next.summary_line}`,
+          actionLabel: 'Open Onboarding Wizard',
+          onAction: () => setSkillsModalOpen(true),
+        })
+      }
+    } catch {
+      // ignore transient skills probe errors
+    }
+  }, [])
+
   const reloadOverviewAndRepos = useCallback(async () => {
     try {
       const [ov, repos] = await Promise.all([api.getOverview(), api.listRepos()])
@@ -299,13 +331,14 @@ export function App() {
       if (typeof ov.runtime?.unread_notifications === 'number') {
         setUnreadNotifications(ov.runtime.unread_notifications)
       }
+      void loadSkillsStatus(false)
     } catch (err) {
       setBanner({
         kind: 'error',
         message: err instanceof Error ? err.message : 'Failed to load workspace overview',
       })
     }
-  }, [])
+  }, [loadSkillsStatus])
 
   const handleOpenIssueFromNotification = useCallback(
     async (issueNumber: number, targetRepo?: string | null, notificationId?: number | null) => {
@@ -890,6 +923,7 @@ export function App() {
         message: `Switched repository to ${updated.active_repo}`,
       })
       void loadBoardAndRuns(true)
+      void loadSkillsStatus(true)
     }
   }
 
@@ -967,6 +1001,7 @@ export function App() {
       <TopBar
         overview={overview}
         runtime={runtime}
+        skillsStatus={skillsStatus}
         connected={connected}
         selectedProfile={selectedProfile}
         onProfileChange={handleProfileChange}
@@ -982,6 +1017,10 @@ export function App() {
             )
             .catch(() => {})
           setGithubModalOpen(true)
+        }}
+        onOpenSkillsModal={() => {
+          void loadSkillsStatus(false)
+          setSkillsModalOpen(true)
         }}
         onOpenNotifications={() => {
           void loadNotifications()
@@ -1259,7 +1298,16 @@ export function App() {
           onAuthChanged={(updated) => {
             setOverview((prev) => (prev ? { ...prev, github_auth: updated } : prev))
             void loadBoardAndRuns(true)
+            void loadSkillsStatus(true)
           }}
+        />
+      )}
+
+      {skillsModalOpen && overview && (
+        <SkillsOnboardingModal
+          skillsStatus={skillsStatus}
+          onClose={() => setSkillsModalOpen(false)}
+          onStatusUpdated={(updated) => setSkillsStatus(updated)}
         />
       )}
 

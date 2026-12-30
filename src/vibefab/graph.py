@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from typing import Any, Literal, TypedDict
 
@@ -51,6 +51,7 @@ from vibefab.safety import (
     compute_diff_fingerprint,
     compute_failure_fingerprint,
 )
+from vibefab.skills import RepoSkillValidationReport, ResolvedPhaseSkill
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
 from vibefab.uat.executor import execute_external_uat
 from vibefab.ui_verification import format_ui_verification_summary
@@ -142,6 +143,8 @@ class PipelineContext:
     uat_effort: str | None = None
     uat_skill: str | None = None
     sandbox_config: ResolvedSandboxConfig | None = None
+    phase_skills: dict[str, ResolvedPhaseSkill] = field(default_factory=dict)
+    skill_report: RepoSkillValidationReport | None = None
 
 
 def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
@@ -448,6 +451,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 metadata=ctx.metadata,
                 budget=ctx.budget,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                phase_skill=ctx.phase_skills.get("spec"),
             )
             _record_role_step(
                 ctx,
@@ -527,6 +531,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                phase_skill=ctx.phase_skills.get("plan"),
             )
             _record_role_step(
                 ctx,
@@ -637,6 +642,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                phase_skill=ctx.phase_skills.get("build"),
             )
             # Re-detect target stack if repo started empty/generic and Build scaffolded build files.
             if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
@@ -754,6 +760,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 architect_output=arch_out,
                 audit=ctx.audit,
                 run_id=state["run_id"],
+                phase_skill=ctx.phase_skills.get("test"),
             )
             _record_role_step(
                 ctx,
@@ -875,6 +882,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     trigger_reason=routing.reasons.get(reviewer_role.value, ""),
                     ui_verification=ui_ver,
                     on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    phase_skill=ctx.phase_skills.get(reviewer_role.value),
                 )
                 _record_role_step(
                     ctx,
@@ -972,6 +980,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 existing_pr=ctx.existing_pr,
                 budget=ctx.budget,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                phase_skill=ctx.phase_skills.get("accept"),
             )
             _record_role_step(
                 ctx,

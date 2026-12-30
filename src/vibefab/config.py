@@ -284,6 +284,35 @@ class ExternalUATConfig(BaseModel):
         return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
 
 
+class SkillsConfig(BaseModel):
+    """Configuration for the Phase Skill Interface gate and Frontier-powered repo onboarding."""
+
+    gate_mode: Literal["auto_onboard", "warn", "strict"] = "warn"
+    onboard_provider: str = DEFAULT_UAT_PROVIDER
+    onboard_model: str = DEFAULT_UAT_MODEL
+    onboard_effort: str = DEFAULT_UAT_EFFORT
+    onboard_timeout_seconds: int = 600
+    auto_onboard_open_pr: bool = True
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_rescope_providers)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        provider = data.get("onboard_provider")
+        raw_model = data.get("onboard_model")
+        if provider and (raw_model is None or not str(raw_model).strip()):
+            data["onboard_model"] = default_model_for_provider(str(provider))
+        return data
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in read-only defaults."""
+        return _merge_provider_options(_default_rescope_providers(), self.providers, provider_name)
+
+
+
 def _default_grooming_providers() -> dict[str, dict[str, Any]]:
     return {
         "antigravity": {
@@ -967,6 +996,7 @@ class FactoryConfig(BaseModel):
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     grooming: GroomingConfig = Field(default_factory=GroomingConfig)
+    skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     target_repo_config_override: Path | None = None
@@ -1159,6 +1189,13 @@ class TargetRepoGroomingConfig(BaseModel):
         return self.skill_path or self.skill
 
 
+class TargetRepoSkillsConfig(BaseModel):
+    """Optional `.vibefab.yml` / `.factory.yml` overrides for repository phase skills."""
+
+    # Map of canonical phase key -> skill name/relative path, or "disabled" for conditional phases.
+    phases: dict[str, str] = Field(default_factory=dict)
+
+
 class TargetRepoConfig(BaseModel):
     """Contract loaded from `.factory.yml` or auto-detected from repository files."""
 
@@ -1168,6 +1205,7 @@ class TargetRepoConfig(BaseModel):
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     grooming: TargetRepoGroomingConfig = Field(default_factory=TargetRepoGroomingConfig)
+    skills: TargetRepoSkillsConfig = Field(default_factory=TargetRepoSkillsConfig)
     sandbox: TargetRepoSandboxConfig | None = None
     source: str = "auto-detected"
 

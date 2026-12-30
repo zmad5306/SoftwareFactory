@@ -11,12 +11,16 @@ import type {
   NotificationItem,
   NotificationSettings,
   NotificationsPayload,
+  OnboardingInterviewExchange,
+  OnboardingInterviewTurn,
   OverviewPayload,
   PublishResult,
   ReposPayload,
   RoleEventArtifact,
   RunDetailPayload,
   RunsListPayload,
+  SkillsOnboardPayload,
+  SkillsStatusPayload,
   StreamEvent,
   SystemStatsSnapshot,
   TestNotificationResponse,
@@ -401,6 +405,35 @@ export const api = {
         body: JSON.stringify({ open_pr: openPr }),
       },
     ),
+  getSkillsStatus: () => requestJson<SkillsStatusPayload>('/api/skills/status'),
+  runSkillsInterview: (params: {
+    exchanges: OnboardingInterviewExchange[]
+    use_frontier?: boolean
+    provider?: string | null
+    model?: string | null
+    effort?: string | null
+    max_turns?: number
+  }) =>
+    requestJson<OnboardingInterviewTurn>('/api/skills/interview', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
+  onboardSkills: (params: {
+    phases?: string[] | null
+    force?: boolean
+    use_frontier?: boolean
+    include_agents_md?: boolean | null
+    interview_exchanges?: OnboardingInterviewExchange[]
+    provider?: string | null
+    model?: string | null
+    effort?: string | null
+    dry_run?: boolean
+    open_pr?: boolean
+  }) =>
+    requestJson<SkillsOnboardPayload>('/api/skills/onboard', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    }),
 }
 
 export function subscribeEvents(

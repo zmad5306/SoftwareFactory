@@ -13,22 +13,25 @@ import {
   Server,
   ShieldAlert,
   ShieldCheck,
+  Sparkles,
   Square,
   Sun,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
-import type { OverviewPayload, RuntimeState } from '../types'
+import type { OverviewPayload, RuntimeState, SkillsStatusPayload } from '../types'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface TopBarProps {
   overview: OverviewPayload | null
   runtime: RuntimeState | null
+  skillsStatus: SkillsStatusPayload | null
   connected: boolean
   selectedProfile: string
   onProfileChange: (profile: string) => void
   onOpenRepoModal: () => void
   onOpenGitHubModal: () => void
+  onOpenSkillsModal: () => void
   onOpenNotifications: () => void
   unreadNotifications: number
   onRunNext: () => void
@@ -43,11 +46,13 @@ interface TopBarProps {
 export function TopBar({
   overview,
   runtime,
+  skillsStatus,
   connected,
   selectedProfile,
   onProfileChange,
   onOpenRepoModal,
   onOpenGitHubModal,
+  onOpenSkillsModal,
   onOpenNotifications,
   unreadNotifications,
   onRunNext,
@@ -155,6 +160,32 @@ export function TopBar({
                   : ghAuth?.mode === 'token'
                     ? 'Token auth'
                     : 'Connect GitHub App'}
+            </span>
+          </button>
+        )}
+
+        {overview && skillsStatus && (
+          <button
+            id="btn-skills-status"
+            type="button"
+            className={`auth-status-btn ${
+              skillsStatus.report.ready && skillsStatus.report.has_agents_md
+                ? 'is-app'
+                : 'is-token'
+            }`}
+            onClick={onOpenSkillsModal}
+            title={skillsStatus.summary_line}
+          >
+            <Sparkles size={13} />
+            <span>
+              {skillsStatus.report.ready && skillsStatus.report.has_agents_md
+                ? 'Skills: Ready'
+                : skillsStatus.report.ready
+                  ? 'Add AGENTS.md'
+                  : `Onboard (${
+                      skillsStatus.report.missing_required.length +
+                      skillsStatus.report.invalid_required.length
+                    })`}
             </span>
           </button>
         )}

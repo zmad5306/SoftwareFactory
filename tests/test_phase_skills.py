@@ -1,0 +1,400 @@
+"""Tests for Phase Skill Interface contracts, Plan build_brief, Grill Me onboarding, CLI, and UI API."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from typing import Any
+
+import pytest
+from conftest import ScriptedGateway, json_response
+from fastapi.testclient import TestClient
+from typer.testing import CliRunner
+
+from vibefab.cli import app as cli_app
+from vibefab.config import FactoryConfig, GuardrailsConfig, SkillsConfig
+from vibefab.github_client import InMemoryGitHubControlPlane
+from vibefab.models import RoleName
+from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.skills import (
+    ONBOARD_BRANCH_NAME,
+    PHASE_SKILL_CONTRACTS,
+    SKILL_CONTRACT_VERSION,
+    OnboardingInterviewExchange,
+    SkillGateError,
+    compose_phase_system_prompt,
+    onboard_repo_and_open_pr,
+    onboard_repo_skills,
+    run_onboarding_interview_turn,
+    scaffold_phase_skills,
+    validate_repo_skills,
+)
+from vibefab.ui.runtime import FactoryRuntimeManager
+from vibefab.ui.server import create_app
+
+
+def _write_valid_skill(repo: Path, phase: str, body: str = "# Checklist\n- Follow repo rules.") -> Path:
+    contract = PHASE_SKILL_CONTRACTS[phase]
+    dest = repo / contract.default_rel_path
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(
+        f"---\nname: {contract.canonical_skill_name}\n"
+        f"description: Test skill for {phase}\n"
+        f"vibefab_phase: {phase}\n"
+        f'contract_version: "{SKILL_CONTRACT_VERSION}"\n'
+        f"---\n\n{body}\n",
+        encoding="utf-8",
+    )
+    return dest
+
+
+def test_validate_repo_skills_greenfield_and_smart_conditionals(tmp_path: Path) -> None:
+    # Empty directory -> greenfield, no AGENTS.md, no UI surfaces
+    report = validate_repo_skills(tmp_path)
+    assert not report.ready
+    assert report.is_greenfield is True
+    assert report.has_agents_md is False
+    assert report.has_ui_surfaces is False
+    assert "ux_ui_review" not in report.missing_required
+    assert "spec" in report.missing_required
+    assert "plan" in report.missing_required
+    assert "build" in report.missing_required
+    assert "security_review" in report.missing_required  # default protected_paths exist
+
+    # Add a frontend component -> ux_ui_review becomes required automatically
+    (tmp_path / "ui" / "App.tsx").parent.mkdir(parents=True, exist_ok=True)
+    (tmp_path / "ui" / "App.tsx").write_text("export const App = () => <div />;\n", encoding="utf-8")
+    report_ui = validate_repo_skills(tmp_path)
+    assert report_ui.has_ui_surfaces is True
+    assert "ux_ui_review" in report_ui.missing_required
+
+    # Explicitly disable ux_ui_review in .vibefab.yml
+    (tmp_path / ".vibefab.yml").write_text(
+        "stack: node\nskills:\n  phases:\n    ux_ui_review: disabled\n",
+        encoding="utf-8",
+    )
+    report_disabled = validate_repo_skills(tmp_path)
+    ux_status = next(p for p in report_disabled.phases if p.phase == "ux_ui_review")
+    assert ux_status.status == "disabled"
+    assert ux_status.required is False
+
+
+def test_validate_repo_skills_rejects_bad_frontmatter_and_oversized_body(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("# Agent Guidelines\n", encoding="utf-8")
+    for phase in ("spec", "plan", "build", "test", "code_review", "security_review", "accept"):
+        _write_valid_skill(tmp_path, phase)
+    assert validate_repo_skills(tmp_path).ready is True
+
+    # Wrong vibefab_phase
+    spec_path = tmp_path / PHASE_SKILL_CONTRACTS["spec"].default_rel_path
+    spec_path.write_text(
+        '---\nname: vibefab-spec\nvibefab_phase: plan\ncontract_version: "1.0"\n---\n\n# Wrong\n',
+        encoding="utf-8",
+    )
+    bad_phase = validate_repo_skills(tmp_path)
+    assert not bad_phase.ready
+    assert "spec" in bad_phase.invalid_required
+
+    # Exceeding max_chars budget
+    _write_valid_skill(tmp_path, "spec", body="x" * (PHASE_SKILL_CONTRACTS["spec"].max_chars + 100))
+    too_big = validate_repo_skills(tmp_path)
+    assert not too_big.ready
+    assert "spec" in too_big.invalid_required
+
+
+def test_compose_phase_system_prompt_preserves_core_envelope(tmp_path: Path) -> None:
+    _write_valid_skill(tmp_path, "security_review", body="## Veil Checks\n- Reject raw key logging.")
+    report = validate_repo_skills(tmp_path)
+    skill = report.resolved_skills["security_review"]
+    composed = compose_phase_system_prompt(RoleName.SECURITY_REVIEW, skill)
+    assert "Security Review specialist in VibeFab" in composed
+    assert "Repository Phase Skill: `vibefab-security-review`" in composed
+    assert "Reject raw key logging." in composed
+    assert "Never violate VibeFab's tool permissions" in composed
+
+
+def test_grill_me_interview_greenfield_and_scaffold_onboarding(tmp_path: Path) -> None:
+    # Turn 1 on greenfield repo asks Stack & Language first
+    turn1 = run_onboarding_interview_turn(tmp_path, use_frontier=False)
+    assert turn1.done is False
+    assert "Stack" in turn1.topic
+    assert len(turn1.options) >= 2
+
+    exchanges = [
+        OnboardingInterviewExchange(
+            question=turn1.question,
+            topic=turn1.topic,
+            answer="Rust Workspace: cargo fmt, clippy -D warnings, and cargo test.",
+            selected_option_id="rust",
+        )
+    ]
+    # Turn 2 asks about AGENTS.md because AGENTS.md is missing
+    turn2 = run_onboarding_interview_turn(tmp_path, exchanges=exchanges, use_frontier=False)
+    assert turn2.done is False
+    assert "AGENTS.md" in turn2.topic
+
+    exchanges.append(
+        OnboardingInterviewExchange(
+            question=turn2.question,
+            topic=turn2.topic,
+            answer="Fail-closed security & explicit errors",
+            selected_option_id="fail_closed",
+        )
+    )
+
+    # Onboard with offline scaffolding + interview decisions
+    res = scaffold_phase_skills(
+        tmp_path,
+        interview_exchanges=exchanges,
+        write_files=True,
+    )
+    assert res.validation_after.ready is True
+    assert res.validation_after.has_agents_md is True
+    assert "AGENTS.md" in res.written_paths
+    agents_text = (tmp_path / "AGENTS.md").read_text(encoding="utf-8")
+    assert "Rust Workspace" in agents_text
+    assert "Fail-closed security" in agents_text
+
+
+def test_frontier_mock_onboarding_and_pr_creation(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _seed = disposable_repo
+    cfg = FactoryConfig(
+        target_repo="sandbox/calculator",
+        default_branch="main",
+        state_dir=tmp_path / ".factory-state",
+        repo_clone_url=str(origin),
+        skills=SkillsConfig(
+            gate_mode="auto_onboard",
+            onboard_provider="mock",
+            auto_onboard_open_pr=True,
+        ),
+    )
+    gh = InMemoryGitHubControlPlane(repo="sandbox/calculator")
+    orch = FactoryOrchestrator(cfg, github=gh)
+
+    result = onboard_repo_and_open_pr(
+        config=cfg,
+        workspace=orch.workspace,
+        github=gh,
+        provider_name="mock",
+    )
+    assert result.used_frontier is True
+    assert result.validation_after.ready is True
+    assert result.validation_after.has_agents_md is True
+    assert result.branch_name == ONBOARD_BRANCH_NAME
+    assert result.pr_number is not None
+    assert "AGENTS.md" in result.written_paths
+    assert len(gh.list_open_prs()) == 1
+
+
+def test_pipeline_strict_gate_and_auto_onboard_with_build_brief(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _seed = disposable_repo
+
+    # 1. Strict gate blocks before calling LLM
+    strict_cfg = FactoryConfig(
+        target_repo="sandbox/calculator",
+        default_branch="main",
+        state_dir=tmp_path / ".state-strict",
+        repo_clone_url=str(origin),
+        skills=SkillsConfig(gate_mode="strict"),
+        guardrails=GuardrailsConfig(max_rework_cycles=1),
+    )
+    gh_strict = InMemoryGitHubControlPlane(repo="sandbox/calculator")
+    gh_strict.create_issue(
+        number=1,
+        title="Add subtract helper",
+        body="## Acceptance Criteria\n- [ ] Add `subtract(a, b)` to calculator.py\n",
+        labels=["status:ready", "priority:P1"],
+    )
+    called_strict = False
+
+    def _never_called(role: RoleName, msgs: list[dict[str, Any]], idx: int) -> Any:
+        nonlocal called_strict
+        called_strict = True
+        return json_response({})
+
+    orch_strict = FactoryOrchestrator(
+        strict_cfg,
+        github=gh_strict,
+        gateway=ScriptedGateway(_never_called),
+    )
+    with pytest.raises(SkillGateError):
+        orch_strict.run_issue(1)
+    assert called_strict is False
+
+    # 2. Auto-onboard mode generates skills in-memory and injects them + Plan's build_brief into Build
+    auto_cfg = FactoryConfig(
+        target_repo="sandbox/calculator",
+        default_branch="main",
+        state_dir=tmp_path / ".state-auto",
+        repo_clone_url=str(origin),
+        skills=SkillsConfig(
+            gate_mode="auto_onboard",
+            onboard_provider="mock",
+            auto_onboard_open_pr=False,
+        ),
+        guardrails=GuardrailsConfig(max_rework_cycles=1),
+    )
+    gh_auto = InMemoryGitHubControlPlane(repo="sandbox/calculator")
+    gh_auto.create_issue(
+        number=1,
+        title="Add subtract helper",
+        body="## Acceptance Criteria\n- [ ] Add `subtract(a, b)` to calculator.py\n",
+        labels=["status:ready", "priority:P1"],
+    )
+    seen_system_prompts: dict[RoleName, str] = {}
+    seen_build_user_prompt = ""
+
+    def _scripted(role: RoleName, msgs: list[dict[str, Any]], idx: int) -> Any:
+        nonlocal seen_build_user_prompt
+        seen_system_prompts[role] = str(msgs[0].get("content") or "")
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add subtract helper",
+                    "acceptance_criteria": ["Add subtract(a, b) to calculator.py"],
+                    "out_of_scope": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add subtract helper",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["test_subtract"],
+                    "build_brief": [
+                        "Reuse pure integer signature from calculator.py::add",
+                        "Run `pytest -q test_calculator.py` for fast iteration",
+                    ],
+                    "risk_surfaces": [],
+                }
+            )
+        if role == RoleName.BUILD:
+            seen_build_user_prompt = str(msgs[1].get("content") or "")
+            return json_response(
+                {
+                    "summary": "Verified calculator",
+                    "files_changed": [],
+                    "conflicts_resolved": False,
+                    "local_checks_passed": True,
+                    "notes": "",
+                }
+            )
+        if role == RoleName.TEST:
+            return json_response(
+                {"decision": "pass", "summary": "Tests pass", "failures": [], "notes": ""}
+            )
+        if role == RoleName.CODE_REVIEW:
+            return json_response({"decision": "approve", "summary": "Looks good", "findings": []})
+        if role == RoleName.ACCEPT:
+            return json_response(
+                {
+                    "decision": "accept",
+                    "summary": "Accepted",
+                    "criteria_results": [
+                        {"criterion": "Add subtract(a, b)", "passed": True, "evidence": "ok"}
+                    ],
+                    "feedback": "",
+                }
+            )
+        return json_response({})
+
+    orch_auto = FactoryOrchestrator(
+        auto_cfg,
+        github=gh_auto,
+        gateway=ScriptedGateway(_scripted),
+    )
+    summary = orch_auto.run_issue(1)
+    assert summary.final_status.value == "status:ready-for-merge"
+    assert "Repository Phase Skill: `vibefab-spec`" in seen_system_prompts[RoleName.SPEC]
+    assert "Repository Phase Skill: `vibefab-plan`" in seen_system_prompts[RoleName.PLAN]
+    assert "Repository Phase Skill: `vibefab-build`" in seen_system_prompts[RoleName.BUILD]
+    assert "Repository Phase Skill: `vibefab-code-review`" in seen_system_prompts[RoleName.CODE_REVIEW]
+    assert "Issue-Specific Build Brief (Compiled by Plan)" in seen_build_user_prompt
+    assert "Reuse pure integer signature from calculator.py::add" in seen_build_user_prompt
+
+
+def test_cli_skills_contract_check_and_onboard(tmp_path: Path) -> None:
+    runner = CliRunner()
+
+    contract_res = runner.invoke(cli_app, ["skills", "contract"])
+    assert contract_res.exit_code == 0
+    assert "contract_version: 1.0" in contract_res.stdout
+    assert "plan" in contract_res.stdout
+    assert "build" in contract_res.stdout
+
+    # Check fails before onboarding
+    check_before = runner.invoke(cli_app, ["skills", "check", "--repo-path", str(tmp_path)])
+    assert check_before.exit_code == 1
+
+    # Onboard offline templates
+    onboard_res = runner.invoke(
+        cli_app,
+        ["skills", "onboard", "--repo-path", str(tmp_path), "--no-frontier"],
+    )
+    assert onboard_res.exit_code == 0
+    assert (tmp_path / "AGENTS.md").is_file()
+
+    # Check passes after onboarding
+    check_after = runner.invoke(cli_app, ["skills", "check", "--repo-path", str(tmp_path)])
+    assert check_after.exit_code == 0
+
+
+def test_ui_api_skills_status_interview_and_onboard_demo_mode(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        target_repo="demo/app",
+        state_dir=tmp_path / ".demo-state",
+    )
+    runtime = FactoryRuntimeManager(cfg, demo_mode=True)
+    client = TestClient(create_app(runtime))
+
+    st_resp = client.get("/api/skills/status")
+    assert st_resp.status_code == 200
+    st = st_resp.json()
+    assert st["demo_mode"] is True
+    assert st["report"]["ready"] is False
+
+    iv_resp = client.post("/api/skills/interview", json={"exchanges": [], "use_frontier": False})
+    assert iv_resp.status_code == 200
+    iv = iv_resp.json()
+    assert iv["done"] is False
+    assert iv["question"]
+
+    ob_resp = client.post(
+        "/api/skills/onboard",
+        json={
+            "use_frontier": False,
+            "include_agents_md": True,
+            "dry_run": False,
+            "interview_exchanges": [
+                {"question": iv["question"], "topic": iv["topic"], "answer": "Strict lints"}
+            ],
+        },
+    )
+    assert ob_resp.status_code == 200
+    ob = ob_resp.json()
+    assert ob["status"]["report"]["ready"] is True
+    assert ob["generated_agents_md"]
+    assert "Strict lints" in ob["generated_agents_md"]
+
+
+def test_onboard_repo_skills_with_mock_frontier_writes_valid_files(tmp_path: Path) -> None:
+    (tmp_path / "pyproject.toml").write_text("[project]\nname='demo'\n", encoding="utf-8")
+    res = onboard_repo_skills(
+        tmp_path,
+        provider_name="mock",
+        use_frontier=True,
+        write_files=True,
+    )
+    assert res.used_frontier is True
+    assert res.validation_after.ready is True
+    assert res.validation_after.has_agents_md is True
+    assert (tmp_path / "AGENTS.md").is_file()
+    assert (tmp_path / ".agents/skills/vibefab-plan/SKILL.md").is_file()
