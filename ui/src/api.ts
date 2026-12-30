@@ -27,6 +27,7 @@ import type {
   TestNotificationResponse,
   UIVerificationReport,
 } from './types'
+import { createSseSubscription, type EventSubscription } from './sseClient'
 
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {}
@@ -439,30 +440,17 @@ export const api = {
     }),
 }
 
+export type { EventSubscription } from './sseClient'
+
 export function subscribeEvents(
   onEvent: (event: StreamEvent) => void,
   onStatusChange?: (connected: boolean) => void,
-): () => void {
-  const source = new EventSource('/api/stream')
-
-  source.onopen = () => {
-    onStatusChange?.(true)
-  }
-
-  source.onmessage = (msg) => {
-    try {
-      const parsed = JSON.parse(msg.data) as StreamEvent
-      onEvent(parsed)
-    } catch {
-      // ignore malformed messages
-    }
-  }
-
-  source.onerror = () => {
-    onStatusChange?.(false)
-  }
-
-  return () => {
-    source.close()
-  }
+  onReconnect?: (reason: string) => void,
+): EventSubscription {
+  return createSseSubscription({
+    url: '/api/stream',
+    onEvent,
+    onStatusChange,
+    onReconnect,
+  })
 }

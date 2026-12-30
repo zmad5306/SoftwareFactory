@@ -1348,3 +1348,55 @@ def test_demo_issue_lifecycle_endpoint() -> None:
         assert lc3["runs"][0]["final_status"] == "status:changes-requested"
     finally:
         runtime.close()
+
+
+def test_sse_stream_retry_snapshot_heartbeat_and_clean_shutdown() -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    # Keep system_stats quiet so the idle heartbeat path is exercised deterministically.
+    runtime._stats_interval_seconds = 60.0
+    app = create_app(runtime, sse_heartbeat_interval_seconds=0.05)
+
+    async def _exercise() -> tuple[str, list[str], list[dict[str, object]]]:
+        async def _close_after_heartbeat() -> None:
+            # Allow initial snapshot + at least one 50ms heartbeat before shutting down.
+            await asyncio.sleep(0.18)
+            runtime.close()
+
+        transport = httpx.ASGITransport(app=app)
+        closer = asyncio.create_task(_close_after_heartbeat())
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                resp = await client.get("/api/stream")
+                assert resp.status_code == 200
+                cache_control = resp.headers.get("cache-control", "")
+                raw_lines = [line for line in resp.text.splitlines() if line]
+        finally:
+            await closer
+
+        events = [
+            json.loads(line[len("data: ") :])
+            for line in raw_lines
+            if line.startswith("data: ")
+        ]
+        return cache_control, raw_lines, events
+
+    try:
+        cache_control, lines, events = asyncio.run(_exercise())
+        assert "no-cache" in cache_control
+        assert "no-transform" in cache_control
+        assert "retry: 2000" in lines
+        event_types = [str(ev.get("type")) for ev in events]
+        assert event_types[0] == "snapshot"
+        assert "heartbeat" in event_types
+        assert "_shutdown" not in event_types
+        assert runtime._subscribers == []
+    finally:
+        runtime.close()
+

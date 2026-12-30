@@ -10,7 +10,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { api } from '../api'
 import {
   formatRelativeTime,
@@ -35,6 +35,7 @@ interface IssueDrawerProps {
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string, eventId?: number | null) => void
   onGroomIssue?: (issueNumber: number) => void
+  reconnectEpoch?: number
 }
 
 export function IssueDrawer({
@@ -49,26 +50,34 @@ export function IssueDrawer({
   onDemoMergePr,
   onInspectRun,
   onGroomIssue,
+  reconnectEpoch = 0,
 }: IssueDrawerProps) {
   const [detail, setDetail] = useState<IssueDetail | null>(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [forceRework, setForceRework] = useState(false)
+  const loadedIssueNumberRef = useRef<number | null>(null)
 
   useEffect(() => {
     let active = true
-    setLoading(true)
+    const isSameIssueRefresh = loadedIssueNumberRef.current === issueNumber
+    if (!isSameIssueRefresh) {
+      setLoading(true)
+    }
     setError(null)
     api
       .getIssueDetail(issueNumber)
       .then((data) => {
         if (!active) return
+        loadedIssueNumberRef.current = data.number
         setDetail(data)
         setForceRework(data.status_label === 'status:changes-requested')
       })
       .catch((err: Error) => {
         if (!active) return
-        setError(err.message)
+        if (!isSameIssueRefresh) {
+          setError(err.message)
+        }
       })
       .finally(() => {
         if (active) setLoading(false)
@@ -76,7 +85,7 @@ export function IssueDrawer({
     return () => {
       active = false
     }
-  }, [issueNumber])
+  }, [issueNumber, reconnectEpoch])
 
   return (
     <div className="drawer-backdrop" onClick={onClose} role="dialog" aria-modal="true">

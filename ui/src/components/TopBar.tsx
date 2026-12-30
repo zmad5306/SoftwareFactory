@@ -34,6 +34,7 @@ interface TopBarProps {
   onOpenGitHubModal: () => void
   onOpenSkillsModal: () => void
   onOpenMonitor?: () => void
+  onReconnect?: () => void
   onOpenNotifications: () => void
   unreadNotifications: number
   onRunNext: () => void
@@ -56,6 +57,7 @@ export function TopBar({
   onOpenGitHubModal,
   onOpenSkillsModal,
   onOpenMonitor,
+  onReconnect,
   onOpenNotifications,
   unreadNotifications,
   onRunNext,
@@ -208,7 +210,9 @@ export function TopBar({
         : 'Idle'
 
   const statusTitle = !connected
-    ? 'Disconnected — reconnecting to live updates...'
+    ? onReconnect
+      ? 'Disconnected — click to reconnect now'
+      : 'Disconnected — reconnecting to live updates...'
     : isRunning
       ? `Issue #${runtime?.active_run?.issue_number ?? ''} is running — click to open Live monitor`
       : daemonRunning
@@ -412,13 +416,19 @@ export function TopBar({
       </div>
 
       <div className="topbar-controls">
-        {onOpenMonitor ? (
+        {onOpenMonitor || onReconnect ? (
           <button
             type="button"
             className={`repo-pill status-pill is-interactive ${
               !connected ? 'is-offline' : isRunning ? 'is-running' : ''
             }`}
-            onClick={onOpenMonitor}
+            onClick={() => {
+              if (!connected && onReconnect) {
+                onReconnect()
+              } else {
+                onOpenMonitor?.()
+              }
+            }}
             title={statusTitle}
           >
             <span
