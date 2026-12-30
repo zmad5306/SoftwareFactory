@@ -4,17 +4,18 @@
     android:height="108dp"
     android:viewportWidth="108"
     android:viewportHeight="108">
-    <!-- Factory silhouette scaled cleanly inside the 66dp adaptive safe zone -->
+    <!-- VibeFab pulse mark scaled cleanly inside the 66dp adaptive safe zone -->
     <group
-        android:scaleX="2.1"
-        android:scaleY="2.1"
-        android:translateX="20.4"
-        android:translateY="20.4">
+        android:scaleX="2"
+        android:scaleY="2"
+        android:translateX="30"
+        android:translateY="30">
         <path
-            android:fillColor="#F6F5F1"
-            android:pathData="M8,22V13.5L14,17V12.5L20,16V10H24V22H8Z" />
-        <path
-            android:fillColor="#10B981"
-            android:pathData="M22,5.5A2,2 0 1,1 22,9.5A2,2 0 1,1 22,5.5Z" />
+            android:fillColor="@android:color/transparent"
+            android:pathData="M22,12h-2.48a2,2 0 0,0 -1.93,1.46l-2.35,8.36a0.25,0.25 0 0,1 -0.48,0L9.24,2.18a0.25,0.25 0 0,0 -0.48,0l-2.35,8.36A2,2 0 0,1 4.49,12H2"
+            android:strokeWidth="2.4"
+            android:strokeColor="#FFFFFF"
+            android:strokeLineCap="round"
+            android:strokeLineJoin="round" />
     </group>
 </vector>
