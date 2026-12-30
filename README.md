@@ -101,6 +101,8 @@ flowchart TD
 
 ## Quickstart
 
+> **Setting up a new repository?** Follow the step-by-step **[Getting Started Guide (`GETTING_STARTED.md`)](./GETTING_STARTED.md)** for complete instructions on wiring GitHub, authoring/onboarding `AGENTS.md`, `.vibefab.yml`, and all required Phase Skills, and preparing a DoR-verified backlog.
+
 ```bash
 python3 -m venv .venv
 source .venv/bin/activate
@@ -334,5 +336,6 @@ python scripts/run_sandbox_e2e.py
 
 ## Documentation & Prompts
 
+- New repository onboarding, skills, `AGENTS.md`, `.vibefab.yml`, and backlog setup: [`GETTING_STARTED.md`](./GETTING_STARTED.md)
 - Full v1 engineering specification: [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 - Upstream Prompt Kit (issue planner & out-of-band UAT reviewer): [`prompts/upstream/README.md`](./prompts/upstream/README.md)
