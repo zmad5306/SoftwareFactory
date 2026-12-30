@@ -3073,6 +3073,14 @@ body {
   font-weight: 600;
 }
 
+.groom-session-error {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  color: var(--tone-crimson-fg);
+  font-weight: 600;
+}
+
 .groom-running-card {
   display: flex;
   flex-direction: column;

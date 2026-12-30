@@ -2820,6 +2820,11 @@ class FactoryRuntimeManager:
     ) -> dict[str, Any]:
         if not async_run:
             existing = self.grooming_store.get_session(session_id)
+            if existing is not None and self.grooming_engine.is_session_running(session_id):
+                running = existing.active_stage_running or "another stage"
+                raise RuntimeError(
+                    f"Session '{session_id}' is already running '{running}'."
+                )
             if existing is not None:
                 running_preview = existing.model_copy(
                     update={"active_stage_running": stage_name, "last_error": None}
@@ -2839,9 +2844,10 @@ class FactoryRuntimeManager:
         existing = self.grooming_store.get_session(session_id)
         if existing is None:
             raise KeyError(f"Grooming session '{session_id}' not found.")
-        if existing.active_stage_running:
+        if existing.active_stage_running or self.grooming_engine.is_session_running(session_id):
+            running = existing.active_stage_running or "another stage"
             raise RuntimeError(
-                f"Session '{session_id}' is already running '{existing.active_stage_running}'."
+                f"Session '{session_id}' is already running '{running}'."
             )
         existing.active_stage_running = stage_name
         existing.last_error = None
@@ -3071,13 +3077,32 @@ class FactoryRuntimeManager:
         dry_run: bool = False,
         allow_dor_override: bool = False,
     ) -> dict[str, Any]:
-        session, result = self.grooming_engine.publish_session(
-            session_id,
-            queue_label=queue_label,
-            adr_mode=adr_mode,
-            dry_run=dry_run,
-            allow_dor_override=allow_dor_override,
-        )
+        if not dry_run:
+            existing = self.grooming_store.get_session(session_id)
+            if existing is not None and self.grooming_engine.is_session_running(session_id):
+                running = existing.active_stage_running or "another stage"
+                raise RuntimeError(
+                    f"Session '{session_id}' is already running '{running}'."
+                )
+            if existing is not None:
+                running_preview = existing.model_copy(
+                    update={"active_stage_running": "publishing", "last_error": None}
+                )
+                self._broadcast_grooming_session(running_preview.model_dump(mode="json"))
+        try:
+            session, result = self.grooming_engine.publish_session(
+                session_id,
+                queue_label=queue_label,
+                adr_mode=adr_mode,
+                dry_run=dry_run,
+                allow_dor_override=allow_dor_override,
+            )
+        except Exception:
+            if not dry_run:
+                latest = self.grooming_store.get_session(session_id)
+                if latest is not None:
+                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+            raise
         if not dry_run:
             self.invalidate_board_cache()
             self.broadcast({"type": "board_updated", "source": "grooming_publish", "timestamp": datetime.now(UTC).isoformat()})

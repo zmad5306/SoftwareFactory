@@ -127,10 +127,14 @@ export function App() {
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
   const [groomIssueNumber, setGroomIssueNumber] = useState<number | null>(null)
-  const [liveGroomSession, setLiveGroomSession] = useState<GroomingSession | null>(null)
-  const [liveGroomEvent, setLiveGroomEvent] = useState<
-    (GroomingActivity & { session_id?: string }) | null
-  >(null)
+  const [liveGroomSessionsById, setLiveGroomSessionsById] = useState<
+    Record<string, GroomingSession>
+  >({})
+  const [liveGroomActivitiesById, setLiveGroomActivitiesById] = useState<
+    Record<string, GroomingActivity[]>
+  >({})
+  const [liveGroomStartedAtById, setLiveGroomStartedAtById] = useState<Record<string, number>>({})
+  const prevGroomStageByIdRef = useRef<Record<string, string | null>>({})
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
@@ -428,19 +432,49 @@ export function App() {
         }
 
         if (type === 'grooming_session_updated' && ev.session) {
-          setLiveGroomSession(ev.session as GroomingSession)
+          const sess = ev.session as GroomingSession
+          const prevStage = prevGroomStageByIdRef.current[sess.id] ?? null
+          const nextStage = sess.active_stage_running ?? null
+          prevGroomStageByIdRef.current[sess.id] = nextStage
+
+          setLiveGroomSessionsById((prev) => ({ ...prev, [sess.id]: sess }))
+          if (nextStage && nextStage !== prevStage) {
+            const startedAt = Date.now()
+            setLiveGroomStartedAtById((prev) => ({ ...prev, [sess.id]: startedAt }))
+            setLiveGroomActivitiesById((prev) => ({ ...prev, [sess.id]: [] }))
+          } else if (!nextStage && prevStage) {
+            setLiveGroomStartedAtById((prev) => {
+              if (!(sess.id in prev)) return prev
+              const next = { ...prev }
+              delete next[sess.id]
+              return next
+            })
+            setLiveGroomActivitiesById((prev) => {
+              if (!(sess.id in prev)) return prev
+              const next = { ...prev }
+              delete next[sess.id]
+              return next
+            })
+          }
           return
         }
 
         if (type === 'grooming_event') {
-          setLiveGroomEvent({
-            session_id: typeof ev.session_id === 'string' ? ev.session_id : undefined,
-            stage: typeof ev.stage === 'string' ? ev.stage : '',
-            kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
-            label: typeof ev.label === 'string' ? ev.label : 'activity',
-            status: typeof ev.status === 'string' ? ev.status : 'running',
-            timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
-          })
+          const sid = typeof ev.session_id === 'string' ? ev.session_id : ''
+          if (sid) {
+            const activity: GroomingActivity = {
+              stage: typeof ev.stage === 'string' ? ev.stage : '',
+              kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
+              label: typeof ev.label === 'string' ? ev.label : 'activity',
+              status: typeof ev.status === 'string' ? ev.status : 'running',
+              timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
+            }
+            setLiveGroomActivitiesById((prev) => {
+              const existing = prev[sid] ?? []
+              return { ...prev, [sid]: [...existing.slice(-24), activity] }
+            })
+            setLiveGroomStartedAtById((prev) => (sid in prev ? prev : { ...prev, [sid]: Date.now() }))
+          }
           return
         }
 
@@ -492,6 +526,10 @@ export function App() {
           } else {
             void reloadOverviewAndRepos()
           }
+          prevGroomStageByIdRef.current = {}
+          setLiveGroomSessionsById({})
+          setLiveGroomActivitiesById({})
+          setLiveGroomStartedAtById({})
           setSelectedIssue(null)
           setInspectRunId(null)
           if (typeof ev.target_repo === 'string') {
@@ -718,6 +756,28 @@ export function App() {
     [handleRunIssue],
   )
 
+  const handleGroomSessionDeleted = useCallback((sessionId: string) => {
+    delete prevGroomStageByIdRef.current[sessionId]
+    setLiveGroomSessionsById((prev) => {
+      if (!(sessionId in prev)) return prev
+      const next = { ...prev }
+      delete next[sessionId]
+      return next
+    })
+    setLiveGroomActivitiesById((prev) => {
+      if (!(sessionId in prev)) return prev
+      const next = { ...prev }
+      delete next[sessionId]
+      return next
+    })
+    setLiveGroomStartedAtById((prev) => {
+      if (!(sessionId in prev)) return prev
+      const next = { ...prev }
+      delete next[sessionId]
+      return next
+    })
+  }, [])
+
   const handleRunUat = async (issueNumber: number) => {
     setBusyAction(true)
     setBanner(null)
@@ -819,6 +879,10 @@ export function App() {
         : prev,
     )
     if (switched) {
+      prevGroomStageByIdRef.current = {}
+      setLiveGroomSessionsById({})
+      setLiveGroomActivitiesById({})
+      setLiveGroomStartedAtById({})
       setSelectedIssue(null)
       setInspectRunId(null)
       setBanner({
@@ -948,6 +1012,20 @@ export function App() {
           >
             <Sparkles size={15} />
             <span>Groom</span>
+            {(() => {
+              const runningCount = Object.values(liveGroomSessionsById).filter(
+                (s) =>
+                  Boolean(s.active_stage_running) &&
+                  (!overview?.target_repo || s.repo_full_name === overview.target_repo),
+              ).length
+              if (runningCount <= 0) return null
+              return (
+                <>
+                  <span className="conn-dot running" />
+                  {runningCount > 1 && <span className="tab-count">{runningCount}</span>}
+                </>
+              )
+            })()}
           </button>
 
           <button
@@ -1081,8 +1159,10 @@ export function App() {
                 onClearInitialIssue={handleClearGroomIssue}
                 onNavigateBoard={handleNavigateBoardFromGroom}
                 onRunIssue={handleRunIssueFromGroom}
-                liveSessionUpdate={liveGroomSession}
-                liveGroomEvent={liveGroomEvent}
+                liveSessionsById={liveGroomSessionsById}
+                liveActivitiesById={liveGroomActivitiesById}
+                liveStageStartedAtById={liveGroomStartedAtById}
+                onSessionDeleted={handleGroomSessionDeleted}
               />
             )}
 

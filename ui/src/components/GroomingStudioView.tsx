@@ -49,8 +49,23 @@ interface GroomingStudioViewProps {
   onClearInitialIssue?: () => void
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
-  liveSessionUpdate?: GroomingSession | null
-  liveGroomEvent?: (GroomingActivity & { session_id?: string }) | null
+  liveSessionsById?: Record<string, GroomingSession>
+  liveActivitiesById?: Record<string, GroomingActivity[]>
+  liveStageStartedAtById?: Record<string, number>
+  onSessionDeleted?: (sessionId: string) => void
+}
+
+interface PendingStageState {
+  token: number
+  step: number
+  stageKey: string
+  label: string
+  startedAt: number
+}
+
+interface SessionNotice {
+  kind: 'info' | 'error'
+  message: string
 }
 
 const STAGES: { id: number; key: string; label: string; skill: string }[] = [
@@ -119,6 +134,48 @@ function hasCompletedColdDorAudit(report: GroomingSession['dor_report'] | undefi
   return report.stories.some((story) =>
     story.gates.some((gate) => gate.source === 'auditor' || gate.source === 'hybrid'),
   )
+}
+
+function parseRunningStageStartMs(session: GroomingSession | null): number | null {
+  if (!session?.active_stage_running) return null
+  const targetStage = session.active_stage_running
+  for (let i = session.activities.length - 1; i >= 0; i -= 1) {
+    const act = session.activities[i]
+    if (act.kind === 'stage' && act.status === 'running' && act.stage === targetStage) {
+      const parsed = Date.parse(act.timestamp)
+      if (Number.isFinite(parsed)) return parsed
+    }
+  }
+  const fallback = Date.parse(session.updated_at)
+  return Number.isFinite(fallback) ? fallback : null
+}
+
+function stageStepMissingData(session: GroomingSession | null, step: number): boolean {
+  if (step === 2) return !session?.grounding
+  if (step === 3) return !session?.refinement
+  if (step === 4) return !session?.draft
+  if (step === 5) return !hasCompletedColdDorAudit(session?.dor_report)
+  if (step === 6) return !session?.draft
+  return false
+}
+
+function mergeSessionUpdates(
+  prev: GroomingSession[],
+  changed: GroomingSession[],
+): GroomingSession[] {
+  const byId = new Map<string, GroomingSession>()
+  for (const updated of changed) {
+    byId.set(updated.id, updated)
+  }
+  const seen = new Set<string>()
+  const updatedExisting = prev.map((item) => {
+    const replacement = byId.get(item.id)
+    if (!replacement) return item
+    seen.add(item.id)
+    return replacement
+  })
+  const added = changed.filter((item) => !seen.has(item.id))
+  return added.length > 0 ? [...added, ...updatedExisting] : updatedExisting
 }
 
 function runningStageDefaultLabel(activeStageRunning: string): string {
@@ -224,20 +281,27 @@ export function GroomingStudioView({
   onClearInitialIssue,
   onNavigateBoard,
   onRunIssue,
-  liveSessionUpdate,
-  liveGroomEvent,
+  liveSessionsById,
+  liveActivitiesById,
+  liveStageStartedAtById,
+  onSessionDeleted,
 }: GroomingStudioViewProps) {
   const [context, setContext] = useState<GroomingContextPayload | null>(null)
   const [sessions, setSessions] = useState<GroomingSession[]>([])
   const [activeSession, setActiveSession] = useState<GroomingSession | null>(null)
   const [activeStep, setActiveStep] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(true)
-  const [busyLabel, setBusyLabel] = useState<string | null>(null)
-  const [busyStep, setBusyStep] = useState<number | null>(null)
-  const [liveActivities, setLiveActivities] = useState<GroomingActivity[]>([])
-  const [busyElapsedSec, setBusyElapsedSec] = useState<number>(0)
-  const [errorMsg, setErrorMsg] = useState<string | null>(null)
-  const [infoMsg, setInfoMsg] = useState<string | null>(null)
+  const [pendingStagesBySession, setPendingStagesBySession] = useState<
+    Record<string, PendingStageState>
+  >({})
+  const [creatingDraft, setCreatingDraft] = useState<{ token: number; startedAt: number } | null>(
+    null,
+  )
+  const [sessionNotices, setSessionNotices] = useState<Record<string, SessionNotice>>({})
+  const [dismissedServerErrors, setDismissedServerErrors] = useState<Record<string, string>>({})
+  const [draftErrorMsg, setDraftErrorMsg] = useState<string | null>(null)
+  const [globalBusyLabel, setGlobalBusyLabel] = useState<string | null>(null)
+  const [globalNotice, setGlobalNotice] = useState<SessionNotice | null>(null)
 
   // Intake composer state (used for brand-new session or editing Stage 1)
   const [intakeTitle, setIntakeTitle] = useState<string>('')
@@ -272,9 +336,14 @@ export function GroomingStudioView({
     gateId: 1,
   })
 
-  // Stage 6 Publish state
+  // Stage 6 Publish state (scoped to session_id so plans never bleed across sessions)
   const [queueLabel, setQueueLabel] = useState<'status:ready' | 'status:backlog'>('status:ready')
-  const [dryRunPlan, setDryRunPlan] = useState<PublishResult | null>(null)
+  const [dryRunState, setDryRunState] = useState<{
+    sessionId: string
+    plan: PublishResult
+  } | null>(null)
+  const dryRunPlan =
+    activeSession && dryRunState?.sessionId === activeSession.id ? dryRunState.plan : null
 
   // Lessons modal & Overlay scaffold preview
   const [lessonsOpen, setLessonsOpen] = useState<boolean>(false)
@@ -326,66 +395,142 @@ export function GroomingStudioView({
     activeSessionIdRef.current = activeSession?.id ?? null
   }, [activeSession?.id])
 
-  const lastLiveSessionRef = useRef<GroomingSession | null | undefined>(liveSessionUpdate)
-  const lastLiveEventRef = useRef<(GroomingActivity & { session_id?: string }) | null | undefined>(
-    liveGroomEvent,
+  const activeStepRef = useRef<number>(activeStep)
+  useEffect(() => {
+    activeStepRef.current = activeStep
+  }, [activeStep])
+
+  const stageTokenRef = useRef<number>(0)
+  const draftTokenRef = useRef<number>(0)
+
+  const liveSessionsByIdRef = useRef<Record<string, GroomingSession> | undefined>(liveSessionsById)
+  useEffect(() => {
+    liveSessionsByIdRef.current = liveSessionsById
+  }, [liveSessionsById])
+
+  const appliedLiveSessionsRef = useRef<Map<string, GroomingSession>>(new Map())
+
+  const beginPendingStage = useCallback(
+    (
+      sessionId: string,
+      step: number,
+      stageKey: string,
+      label: string,
+      startedAt = Date.now(),
+    ): number => {
+      const token = ++stageTokenRef.current
+      setPendingStagesBySession((prev) => ({
+        ...prev,
+        [sessionId]: { token, step, stageKey, label, startedAt },
+      }))
+      return token
+    },
+    [],
   )
 
-  const syncFromSession = useCallback((sess: GroomingSession) => {
-    activeSessionIdRef.current = sess.id
-    setActiveSession(sess)
-    setIntakeTitle(sess.title)
-    setIntakeBody(sess.raw_input)
-    setIntakeMode(sess.mode)
-    setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
-    setAdrPolicy(sess.adr_policy)
-    setSanitizationEnabled(sess.sanitization_enabled)
-    setGrillEnabled(Boolean(sess.grill_enabled))
-    setProvider(sess.provider)
-    setModel(sess.model)
-    setEffort(sess.effort)
-    setAdrMode(sess.adr_mode_selected)
+  const endPendingStage = useCallback((sessionId: string, token: number) => {
+    setPendingStagesBySession((prev) => {
+      if (prev[sessionId]?.token !== token) return prev
+      const next = { ...prev }
+      delete next[sessionId]
+      return next
+    })
+  }, [])
 
-    if (sess.refinement) {
-      const sel: Record<string, string> = {}
-      const cust: Record<string, string> = {}
-      for (const card of sess.refinement.decision_cards) {
-        if (card.selected_option_id) sel[card.id] = card.selected_option_id
-        else if (card.options.length > 0) {
-          const rec = card.options.find((o) => o.recommended) ?? card.options[0]
-          sel[card.id] = rec.id
-        }
-        if (card.custom_answer) cust[card.id] = card.custom_answer
+  const setSessionNotice = useCallback((sessionId: string, notice: SessionNotice) => {
+    setSessionNotices((prev) => ({ ...prev, [sessionId]: notice }))
+  }, [])
+
+  const clearSessionNotice = useCallback((sessionId: string) => {
+    setSessionNotices((prev) => {
+      if (!(sessionId in prev)) return prev
+      const next = { ...prev }
+      delete next[sessionId]
+      return next
+    })
+  }, [])
+
+  const syncFromSession = useCallback(
+    (sess: GroomingSession, opts?: { preserveFormEdits?: boolean }) => {
+      const isSameSession = activeSessionIdRef.current === sess.id
+      activeSessionIdRef.current = sess.id
+      setActiveSession(sess)
+
+      if (opts?.preserveFormEdits && isSameSession) {
+        return
       }
-      setDecisionSelections(sel)
-      setCustomAnswers(cust)
-      setAdrMarkdown(sess.refinement.adr_proposal.markdown || '')
 
-      const activeQ = sess.refinement.grill?.current_question
-      if (activeQ) {
-        const defaultOpt =
-          activeQ.selected_option_id ??
-          (activeQ.options.find((o) => o.recommended) ?? activeQ.options[0])?.id ??
-          ''
-        setGrillSelectedOption(defaultOpt)
-        setGrillCustomAnswer(activeQ.custom_answer || '')
+      setIntakeTitle(sess.title)
+      setIntakeBody(sess.raw_input)
+      setIntakeMode(sess.mode)
+      setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
+      setAdrPolicy(sess.adr_policy)
+      setSanitizationEnabled(sess.sanitization_enabled)
+      setGrillEnabled(Boolean(sess.grill_enabled))
+      setProvider(sess.provider)
+      setModel(sess.model)
+      setEffort(sess.effort)
+      setAdrMode(sess.adr_mode_selected)
+
+      if (!isSameSession) {
+        setGrillFollowUpTopic('')
+        setCustomRefinePrompt('')
+        setNewEdgeCaseText('')
+      }
+
+      if (sess.refinement) {
+        const sel: Record<string, string> = {}
+        const cust: Record<string, string> = {}
+        for (const card of sess.refinement.decision_cards) {
+          if (card.selected_option_id) sel[card.id] = card.selected_option_id
+          else if (card.options.length > 0) {
+            const rec = card.options.find((o) => o.recommended) ?? card.options[0]
+            sel[card.id] = rec.id
+          }
+          if (card.custom_answer) cust[card.id] = card.custom_answer
+        }
+        setDecisionSelections(sel)
+        setCustomAnswers(cust)
+        setAdrMarkdown(sess.refinement.adr_proposal.markdown || '')
+
+        const activeQ = sess.refinement.grill?.current_question
+        if (activeQ) {
+          const defaultOpt =
+            activeQ.selected_option_id ??
+            (activeQ.options.find((o) => o.recommended) ?? activeQ.options[0])?.id ??
+            ''
+          setGrillSelectedOption(defaultOpt)
+          setGrillCustomAnswer(activeQ.custom_answer || '')
+        } else {
+          setGrillSelectedOption('')
+          setGrillCustomAnswer('')
+        }
       } else {
+        setDecisionSelections({})
+        setCustomAnswers({})
+        setAdrMarkdown('')
         setGrillSelectedOption('')
         setGrillCustomAnswer('')
       }
-    }
 
-    if (sess.draft && sess.draft.stories.length > 0) {
-      setSelectedStoryKey((prev) =>
-        sess.draft?.stories.some((s) => s.key === prev) ? prev : sess.draft!.stories[0].key,
-      )
-      setSelectedDorCell((prev) =>
-        sess.draft?.stories.some((s) => s.key === prev.storyKey)
-          ? prev
-          : { storyKey: sess.draft!.stories[0].key, gateId: 1 },
-      )
-    }
-  }, [])
+      if (sess.draft && sess.draft.stories.length > 0) {
+        setSelectedStoryKey((prev) =>
+          isSameSession && sess.draft?.stories.some((s) => s.key === prev)
+            ? prev
+            : sess.draft!.stories[0].key,
+        )
+        setSelectedDorCell((prev) =>
+          isSameSession && sess.draft?.stories.some((s) => s.key === prev.storyKey)
+            ? prev
+            : { storyKey: sess.draft!.stories[0].key, gateId: 1 },
+        )
+      } else {
+        setSelectedStoryKey('')
+        setSelectedDorCell({ storyKey: '', gateId: 1 })
+      }
+    },
+    [],
+  )
 
   // Load repo context, sessions, and lessons only on mount or when activeRepo changes
   useEffect(() => {
@@ -394,7 +539,14 @@ export function GroomingStudioView({
 
     const loadRepoContext = async () => {
       setLoading(true)
-      setErrorMsg(null)
+      setGlobalNotice(null)
+      setPendingStagesBySession({})
+      setCreatingDraft(null)
+      setSessionNotices({})
+      setDismissedServerErrors({})
+      setDraftErrorMsg(null)
+      setDryRunState(null)
+      appliedLiveSessionsRef.current = new Map()
       try {
         const [ctx, sessRes, lesRes] = await Promise.all([
           api.getGroomingContext(),
@@ -402,8 +554,35 @@ export function GroomingStudioView({
           api.listGroomingLessons(),
         ])
         if (canceled) return
+
+        // Merge any fresher SSE snapshots cached in App while tab was unmounted
+        const cachedLive = liveSessionsByIdRef.current ?? {}
+        const mergedById = new Map<string, GroomingSession>()
+        for (const sess of sessRes.sessions) {
+          mergedById.set(sess.id, sess)
+        }
+        for (const liveSess of Object.values(cachedLive)) {
+          appliedLiveSessionsRef.current.set(liveSess.id, liveSess)
+          if (liveSess.repo_full_name && liveSess.repo_full_name !== activeRepo) {
+            continue
+          }
+          const existing = mergedById.get(liveSess.id)
+          if (
+            !existing ||
+            liveSess.updated_at > existing.updated_at ||
+            (liveSess.updated_at === existing.updated_at &&
+              Boolean(liveSess.active_stage_running) &&
+              !existing.active_stage_running)
+          ) {
+            mergedById.set(liveSess.id, liveSess)
+          }
+        }
+        const mergedSessions = Array.from(mergedById.values()).sort((a, b) =>
+          b.updated_at.localeCompare(a.updated_at),
+        )
+
         setContext(ctx)
-        setSessions(sessRes.sessions)
+        setSessions(mergedSessions)
         setLessons(lesRes.lessons)
         setProvider(ctx.default_provider)
         setModel(ctx.default_model)
@@ -415,8 +594,8 @@ export function GroomingStudioView({
           return
         }
 
-        if (sessRes.sessions.length > 0) {
-          const first = sessRes.sessions[0]
+        if (mergedSessions.length > 0) {
+          const first = mergedSessions[0]
           syncFromSession(first)
           setActiveStep(
             runningStageToStepNumber(first.active_stage_running) ?? stageToStepNumber(first.stage),
@@ -428,7 +607,10 @@ export function GroomingStudioView({
         }
       } catch (err) {
         if (!canceled) {
-          setErrorMsg(err instanceof Error ? err.message : 'Failed to load Grooming Studio context')
+          setGlobalNotice({
+            kind: 'error',
+            message: err instanceof Error ? err.message : 'Failed to load Grooming Studio context',
+          })
         }
       } finally {
         if (!canceled) {
@@ -446,6 +628,7 @@ export function GroomingStudioView({
   // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
   useEffect(() => {
     if (!initialIssueNumber) return
+    draftTokenRef.current += 1
     activeSessionIdRef.current = null
     setActiveSession(null)
     setIntakeMode('existing_issue')
@@ -453,94 +636,111 @@ export function GroomingStudioView({
     setIntakeIssueNum(String(initialIssueNumber))
     setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
     setIntakeBody('')
+    setDecisionSelections({})
+    setCustomAnswers({})
+    setAdrMarkdown('')
+    setGrillSelectedOption('')
+    setGrillCustomAnswer('')
+    setGrillFollowUpTopic('')
+    setSelectedStoryKey('')
+    setSelectedDorCell({ storyKey: '', gateId: 1 })
+    setCustomRefinePrompt('')
+    setNewEdgeCaseText('')
+    setDraftErrorMsg(null)
     setActiveStep(1)
     onClearInitialIssueRef.current?.()
   }, [initialIssueNumber])
 
-  // Apply live SSE session updates seamlessly without re-applying stale snapshots
+  // Apply live SSE session updates for EVERY changed session without cross-session hijacking
   useEffect(() => {
-    if (!liveSessionUpdate || liveSessionUpdate === lastLiveSessionRef.current) return
-    lastLiveSessionRef.current = liveSessionUpdate
-    if (
-      liveSessionUpdate.repo_full_name &&
-      liveSessionUpdate.repo_full_name !== activeRepoRef.current
-    ) {
-      return
+    if (!liveSessionsById) return
+    const changed: GroomingSession[] = []
+    for (const sess of Object.values(liveSessionsById)) {
+      if (appliedLiveSessionsRef.current.get(sess.id) === sess) continue
+      appliedLiveSessionsRef.current.set(sess.id, sess)
+      if (sess.repo_full_name && sess.repo_full_name !== activeRepoRef.current) {
+        continue
+      }
+      changed.push(sess)
     }
-    setSessions((prev) => {
-      const exists = prev.some((s) => s.id === liveSessionUpdate.id)
-      if (!exists) return [liveSessionUpdate, ...prev]
-      return prev.map((s) => (s.id === liveSessionUpdate.id ? liveSessionUpdate : s))
-    })
-    if (activeSessionIdRef.current && liveSessionUpdate.id === activeSessionIdRef.current) {
-      syncFromSession(liveSessionUpdate)
-    }
-  }, [liveSessionUpdate, syncFromSession])
+    if (changed.length === 0) return
 
-  // Stream live frontier tool calls & status updates during active grooming stages
-  useEffect(() => {
-    if (!liveGroomEvent || liveGroomEvent === lastLiveEventRef.current) return
-    lastLiveEventRef.current = liveGroomEvent
-    if (
-      activeSessionIdRef.current &&
-      liveGroomEvent.session_id &&
-      liveGroomEvent.session_id !== activeSessionIdRef.current
-    ) {
-      return
-    }
-    setLiveActivities((prev) => [...prev.slice(-19), liveGroomEvent])
-  }, [liveGroomEvent])
+    setSessions((prev) => mergeSessionUpdates(prev, changed))
 
-  // Track elapsed wall-clock seconds while a grooming stage is running
-  const busyRunKey = busyLabel ?? activeSession?.active_stage_running ?? null
-  useEffect(() => {
-    if (!busyRunKey) {
-      setBusyElapsedSec(0)
-      setLiveActivities([])
-      return
+    for (const updated of changed) {
+      if (activeSessionIdRef.current && updated.id === activeSessionIdRef.current) {
+        syncFromSession(updated, { preserveFormEdits: Boolean(updated.active_stage_running) })
+        if (
+          !updated.active_stage_running &&
+          updated.last_error &&
+          stageStepMissingData(updated, activeStepRef.current)
+        ) {
+          setActiveStep(stageToStepNumber(updated.stage))
+        }
+      }
     }
-    const startedAt = Date.now()
-    setBusyElapsedSec(0)
+  }, [liveSessionsById, syncFromSession])
+
+  // Tick elapsed seconds once per second while any grooming session is running
+  const hasAnyRunningSession = useMemo(
+    () =>
+      Boolean(creatingDraft) ||
+      Object.keys(pendingStagesBySession).length > 0 ||
+      sessions.some((s) => Boolean(s.active_stage_running)),
+    [creatingDraft, pendingStagesBySession, sessions],
+  )
+  const [nowMs, setNowMs] = useState<number>(() => Date.now())
+  useEffect(() => {
+    if (!hasAnyRunningSession) return
+    setNowMs(Date.now())
     const id = window.setInterval(() => {
-      setBusyElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
+      setNowMs(Date.now())
     }, 1000)
     return () => window.clearInterval(id)
-  }, [busyRunKey])
+  }, [hasAnyRunningSession])
 
   // Automatically fetch dry-run publish manifest when entering Stage 6
   useEffect(() => {
     if (activeStep !== 6 || !activeSession?.draft || activeSession.publish_result) return
+    const targetId = activeSession.id
     let canceled = false
     void api
-      .publishGroomingSession(activeSession.id, {
+      .publishGroomingSession(targetId, {
         queue_label: queueLabel,
         adr_mode: adrMode,
         dry_run: true,
       })
       .then((res) => {
-        if (!canceled) setDryRunPlan(res.publish_result)
+        if (!canceled) {
+          setDryRunState({ sessionId: targetId, plan: res.publish_result })
+        }
       })
       .catch(() => {
-        if (!canceled) setDryRunPlan(null)
+        if (!canceled) {
+          setDryRunState((prev) => (prev?.sessionId === targetId ? null : prev))
+        }
       })
     return () => {
       canceled = true
     }
   }, [activeStep, activeSession?.id, activeSession?.draft, activeSession?.publish_result, queueLabel, adrMode])
 
-  const upsertSessionList = useCallback(
-    (updated: GroomingSession) => {
+  const upsertSessionInList = useCallback(
+    (updated: GroomingSession, syncIfActive: boolean) => {
       setSessions((prev) => {
         const exists = prev.some((s) => s.id === updated.id)
         if (!exists) return [updated, ...prev]
         return prev.map((s) => (s.id === updated.id ? updated : s))
       })
-      syncFromSession(updated)
+      if (syncIfActive) {
+        syncFromSession(updated)
+      }
     },
     [syncFromSession],
   )
 
   const handleNewDraft = () => {
+    draftTokenRef.current += 1
     activeSessionIdRef.current = null
     setActiveSession(null)
     setActiveStep(1)
@@ -549,22 +749,39 @@ export function GroomingStudioView({
     setIntakeMode('idea')
     setGrillEnabled(true)
     setIntakeIssueNum('')
+    setDecisionSelections({})
+    setCustomAnswers({})
+    setAdrMarkdown('')
     setGrillSelectedOption('')
     setGrillCustomAnswer('')
     setGrillFollowUpTopic('')
-    setDryRunPlan(null)
-    setErrorMsg(null)
-    setInfoMsg(null)
+    setSelectedStoryKey('')
+    setSelectedDorCell({ storyKey: '', gateId: 1 })
+    setCustomRefinePrompt('')
+    setNewEdgeCaseText('')
+    setDraftErrorMsg(null)
   }
 
   const handleStartGrounding = async () => {
     const prevStep = activeStep
-    setErrorMsg(null)
-    setInfoMsg(null)
-    setBusyStep(2)
-    setBusyLabel('Running Stage 2: Live Repo Grounding & Collision Radar...')
+    const existingSess = activeSession
+    const myDraftToken = existingSess ? null : ++draftTokenRef.current
+    const startedAt = Date.now()
+    const stageLabel = 'Running Stage 2: Live Repo Grounding & Collision Radar...'
+
     setActiveStep(2)
-    let sess = activeSession
+    let targetSessionId: string | null = existingSess?.id ?? null
+    let stageToken: number | null = null
+
+    if (existingSess) {
+      clearSessionNotice(existingSess.id)
+      stageToken = beginPendingStage(existingSess.id, 2, 'grounding', stageLabel, startedAt)
+    } else {
+      setDraftErrorMsg(null)
+      setCreatingDraft({ token: myDraftToken!, startedAt })
+    }
+
+    let sess = existingSess
     try {
       const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
       if (!sess) {
@@ -580,6 +797,12 @@ export function GroomingStudioView({
           model,
           effort,
         })
+        targetSessionId = sess.id
+        stageToken = beginPendingStage(sess.id, 2, 'grounding', stageLabel, startedAt)
+        setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
+        const stillOnThisDraft =
+          activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
+        upsertSessionInList(sess, stillOnThisDraft)
       } else {
         sess = await api.updateGroomingSession(sess.id, {
           title: intakeTitle.trim() || sess.title,
@@ -592,251 +815,358 @@ export function GroomingStudioView({
           model,
           effort,
         })
+        upsertSessionInList(sess, activeSessionIdRef.current === sess.id)
       }
-      upsertSessionList(sess)
+
       const grounded = await api.groundGroomingSession(sess.id, false)
-      upsertSessionList(grounded)
-      setActiveStep(2)
-      setInfoMsg('Grounded initiative against live repository & open PRs.')
-    } catch (err) {
-      if (!sess?.grounding) {
-        setActiveStep(prevStep)
+      const stillViewing = activeSessionIdRef.current === grounded.id
+      upsertSessionInList(grounded, stillViewing)
+      if (stillViewing) {
+        setActiveStep(2)
       }
-      setErrorMsg(err instanceof Error ? err.message : 'Repo grounding failed')
+      setSessionNotice(grounded.id, {
+        kind: 'info',
+        message: 'Grounded initiative against live repository & open PRs.',
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Repo grounding failed'
+      if (targetSessionId) {
+        if (activeSessionIdRef.current === targetSessionId && !sess?.grounding) {
+          setActiveStep(prevStep)
+        }
+        setSessionNotice(targetSessionId, { kind: 'error', message: msg })
+      } else if (activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken) {
+        setActiveStep(prevStep)
+        setDraftErrorMsg(msg)
+      }
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      if (myDraftToken !== null) {
+        setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
+      }
+      if (targetSessionId && stageToken !== null) {
+        endPendingStage(targetSessionId, stageToken)
+      }
     }
   }
 
   const handleToggleCollisionPin = async (prNumber: number) => {
     if (!activeSession?.grounding) return
+    const targetSessionId = activeSession.id
     const updatedCollisions = activeSession.grounding.open_pr_collisions.map((c) =>
       c.pr_number === prNumber ? { ...c, pinned_dependency: !c.pinned_dependency } : c,
     )
     try {
-      const updated = await api.updateGroomingSession(activeSession.id, {
+      const updated = await api.updateGroomingSession(targetSessionId, {
         grounding: { ...activeSession.grounding, open_pr_collisions: updatedCollisions },
       })
-      upsertSessionList(updated)
+      upsertSessionInList(updated, activeSessionIdRef.current === targetSessionId)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to update collision pin')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to update collision pin',
+      })
     }
   }
 
   const handleRunClarify = async () => {
     if (!activeSession) return
+    const targetSession = activeSession
+    const targetSessionId = targetSession.id
     const prevStep = activeStep
-    setErrorMsg(null)
-    setInfoMsg(null)
-    setBusyStep(3)
-    setBusyLabel(
-      activeSession.grill_enabled
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      3,
+      'clarifying',
+      targetSession.grill_enabled
         ? 'Running Stage 3: Starting Grill Me interview (vibefab-grill-me)...'
         : 'Running Stage 3: Identifying architectural forks & ADR gate...',
     )
     setActiveStep(3)
     try {
-      const updated = await api.clarifyGroomingSession(activeSession.id, false)
-      upsertSessionList(updated)
-      setActiveStep(3)
+      const updated = await api.clarifyGroomingSession(targetSessionId, false)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setActiveStep(3)
+      }
     } catch (err) {
-      if (!activeSession.refinement) {
+      if (activeSessionIdRef.current === targetSessionId && !targetSession.refinement) {
         setActiveStep(prevStep)
       }
-      setErrorMsg(err instanceof Error ? err.message : 'Clarification stage failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Clarification stage failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleAnswerGrill = async (finishEarly = false) => {
     if (!activeSession) return
-    setErrorMsg(null)
-    setInfoMsg(null)
-    setBusyStep(3)
-    setBusyLabel(
+    const targetSessionId = activeSession.id
+    const selectedOpt = grillSelectedOption
+    const customAns = grillCustomAnswer
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      3,
+      'clarifying',
       finishEarly
         ? 'Wrapping up Grill Me interview & locking decisions...'
         : 'Recording decision & walking next branch of the design tree (vibefab-grill-me)...',
     )
     try {
       const updated = await api.answerGroomingGrill(
-        activeSession.id,
+        targetSessionId,
         {
-          selected_option_id: grillSelectedOption || null,
-          custom_answer: grillCustomAnswer,
+          selected_option_id: selectedOpt || null,
+          custom_answer: customAns,
           finish_early: finishEarly,
         },
         false,
       )
-      upsertSessionList(updated)
-      setActiveStep(3)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setActiveStep(3)
+      }
       if (updated.refinement?.grill?.completed) {
-        setInfoMsg(
-          finishEarly
+        setSessionNotice(targetSessionId, {
+          kind: 'info',
+          message: finishEarly
             ? `Wrapped up Grill Me with ${updated.refinement.grill.exchanges.length} locked decision(s). Review and slice when ready.`
             : `Shared understanding reached after ${updated.refinement.grill.exchanges.length} question(s)! Confirm and slice into Stories.`,
-        )
+        })
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Grill Me turn failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Grill Me turn failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleGrillFollowUp = async () => {
     if (!activeSession || !grillFollowUpTopic.trim()) return
-    setErrorMsg(null)
-    setInfoMsg(null)
-    setBusyStep(3)
-    setBusyLabel('Probing follow-up angle with vibefab-grill-me...')
+    const targetSessionId = activeSession.id
+    const followUp = grillFollowUpTopic.trim()
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      3,
+      'clarifying',
+      'Probing follow-up angle with vibefab-grill-me...',
+    )
     try {
       const updated = await api.answerGroomingGrill(
-        activeSession.id,
+        targetSessionId,
         {
-          custom_answer: grillFollowUpTopic.trim(),
+          custom_answer: followUp,
           finish_early: false,
         },
         false,
       )
-      upsertSessionList(updated)
-      setGrillFollowUpTopic('')
-      setActiveStep(3)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setGrillFollowUpTopic('')
+        setActiveStep(3)
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Follow-up Grill Me turn failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Follow-up Grill Me turn failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleLockDecisionsAndSlice = async () => {
     if (!activeSession) return
+    const targetSession = activeSession
+    const targetSessionId = targetSession.id
     const prevStep = activeStep
-    setErrorMsg(null)
-    setBusyStep(4)
-    setBusyLabel('Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...')
+    const selectionsSnapshot = decisionSelections
+    const customAnswersSnapshot = customAnswers
+    const adrModeSnapshot = adrMode
+    const adrMarkdownSnapshot = adrMarkdown
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      4,
+      'slicing',
+      'Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...',
+    )
     setActiveStep(4)
     try {
-      await api.submitGroomingDecisions(activeSession.id, {
-        selections: decisionSelections,
-        custom_answers: customAnswers,
-        adr_mode_selected: adrMode,
-        adr_markdown: adrMarkdown,
+      await api.submitGroomingDecisions(targetSessionId, {
+        selections: selectionsSnapshot,
+        custom_answers: customAnswersSnapshot,
+        adr_mode_selected: adrModeSnapshot,
+        adr_markdown: adrMarkdownSnapshot,
       })
-      const sliced = await api.sliceGroomingSession(activeSession.id, false)
-      upsertSessionList(sliced)
-      setActiveStep(4)
-      setInfoMsg(`Sliced into ${sliced.draft?.stories.length ?? 0} atomic stories with acyclic DAG.`)
+      const sliced = await api.sliceGroomingSession(targetSessionId, false)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(sliced, stillViewing)
+      if (stillViewing) {
+        setActiveStep(4)
+      }
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message: `Sliced into ${sliced.draft?.stories.length ?? 0} atomic stories with acyclic DAG.`,
+      })
     } catch (err) {
-      if (!activeSession.draft) {
+      if (activeSessionIdRef.current === targetSessionId && !targetSession.draft) {
         setActiveStep(prevStep)
       }
-      setErrorMsg(err instanceof Error ? err.message : 'Story slicing failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Story slicing failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleSurgicalRefine = async (action: string, instruction = '') => {
     if (!activeSession || !selectedStoryKey) return
-    setErrorMsg(null)
-    setBusyStep(4)
-    setBusyLabel(`Refining ${selectedStoryKey} (${action})...`)
+    const targetSessionId = activeSession.id
+    const targetStoryKey = selectedStoryKey
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      4,
+      `refine:${targetStoryKey}`,
+      `Refining ${targetStoryKey} (${action})...`,
+    )
     try {
       const updated = await api.refineGroomingStory(
-        activeSession.id,
-        selectedStoryKey,
+        targetSessionId,
+        targetStoryKey,
         action,
         instruction,
         false,
       )
-      upsertSessionList(updated)
-      setCustomRefinePrompt('')
-      setInfoMsg(`Updated ${selectedStoryKey} via ${action}.`)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setCustomRefinePrompt('')
+      }
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message: `Updated ${targetStoryKey} via ${action}.`,
+      })
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Story refinement failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Story refinement failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleAddEdgeCaseInline = async () => {
     if (!activeSession?.draft || !selectedStoryKey || !newEdgeCaseText.trim()) return
+    const targetSessionId = activeSession.id
     const updatedStories = activeSession.draft.stories.map((st) =>
       st.key === selectedStoryKey
         ? { ...st, adversarial_edge_cases: [...st.adversarial_edge_cases, newEdgeCaseText.trim()] }
         : st,
     )
     try {
-      const updated = await api.updateGroomingSession(activeSession.id, {
+      const updated = await api.updateGroomingSession(targetSessionId, {
         draft: { ...activeSession.draft, stories: updatedStories },
       })
-      upsertSessionList(updated)
-      setNewEdgeCaseText('')
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setNewEdgeCaseText('')
+      }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to save adversarial edge case')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save adversarial edge case',
+      })
     }
   }
 
   const handleRunDorAudit = async () => {
     if (!activeSession) return
+    const targetSession = activeSession
+    const targetSessionId = targetSession.id
     const prevStep = activeStep
-    setErrorMsg(null)
-    setBusyStep(5)
-    setBusyLabel('Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...')
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      5,
+      'dor_audit',
+      'Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...',
+    )
     setActiveStep(5)
     try {
-      const updated = await api.dorAuditGroomingSession(activeSession.id, false)
-      upsertSessionList(updated)
-      setActiveStep(5)
-      if (updated.dor_report) {
-        const allCells = updated.dor_report.stories.flatMap((s) =>
-          s.gates.map((g) => ({ storyKey: s.story_key, g })),
-        )
-        const firstIssue =
-          allCells.find((item) => item.g.status === 'fail') ??
-          allCells.find((item) => item.g.status === 'warn')
-        if (firstIssue) {
-          setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
+      const updated = await api.dorAuditGroomingSession(targetSessionId, false)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        setActiveStep(5)
+        if (updated.dor_report) {
+          const allCells = updated.dor_report.stories.flatMap((s) =>
+            s.gates.map((g) => ({ storyKey: s.story_key, g })),
+          )
+          const firstIssue =
+            allCells.find((item) => item.g.status === 'fail') ??
+            allCells.find((item) => item.g.status === 'warn')
+          if (firstIssue) {
+            setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
+          }
         }
       }
     } catch (err) {
-      if (!hasCompletedColdDorAudit(activeSession.dor_report)) {
+      if (
+        activeSessionIdRef.current === targetSessionId &&
+        !hasCompletedColdDorAudit(targetSession.dor_report)
+      ) {
         setActiveStep(prevStep)
       }
-      setErrorMsg(err instanceof Error ? err.message : 'DoR audit failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'DoR audit failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleAutoFixDor = async () => {
     if (!activeSession) return
+    const targetSession = activeSession
+    const targetSessionId = targetSession.id
     const fixingOnlyWarnings =
-      (activeSession.dor_report?.failing_gate_count ?? 0) === 0 &&
-      (activeSession.dor_report?.warning_gate_count ?? 0) > 0
-    setErrorMsg(null)
-    setBusyStep(5)
-    setBusyLabel(
+      (targetSession.dor_report?.failing_gate_count ?? 0) === 0 &&
+      (targetSession.dor_report?.warning_gate_count ?? 0) > 0
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      5,
+      'auto_fix_dor',
       fixingOnlyWarnings
         ? 'Auto-fixing DoR warnings & re-running cold auditor...'
         : 'Auto-fixing failing DoR gates & re-running cold auditor...',
     )
     setActiveStep(5)
     try {
-      const updated = await api.autoFixGroomingSession(activeSession.id, false)
-      upsertSessionList(updated)
+      const updated = await api.autoFixGroomingSession(targetSessionId, false)
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
       const remainingFails = updated.dor_report?.failing_gate_count ?? 0
       const remainingWarns = updated.dor_report?.warning_gate_count ?? 0
-      if (updated.dor_report) {
+      if (stillViewing && updated.dor_report) {
         const allCells = updated.dor_report.stories.flatMap((s) =>
           s.gates.map((g) => ({ storyKey: s.story_key, g })),
         )
@@ -847,58 +1177,90 @@ export function GroomingStudioView({
           setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
         }
       }
-      setInfoMsg(
-        updated.dor_report?.overall_passed
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message: updated.dor_report?.overall_passed
           ? remainingWarns > 0
             ? `0 failing gates (${remainingWarns} non-blocking warning${remainingWarns === 1 ? '' : 's'} remaining) — ready to publish.`
             : 'All 10 DoR gates passed cleanly across every story! Ready to publish.'
           : `Auto-fix completed with ${remainingFails} failing gate${remainingFails === 1 ? '' : 's'} remaining; review findings below.`,
-      )
+      })
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Auto-fix failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Auto-fix failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handlePublish = async () => {
     if (!activeSession) return
-    setErrorMsg(null)
-    setBusyStep(6)
-    setBusyLabel(`Publishing Epic & Stories to ${activeSession.repo_full_name}...`)
+    const targetSession = activeSession
+    const targetSessionId = targetSession.id
+    const selectedQueueLabel = queueLabel
+    const selectedAdrMode = adrMode
+    clearSessionNotice(targetSessionId)
+    const stageToken = beginPendingStage(
+      targetSessionId,
+      6,
+      'publishing',
+      `Publishing Epic & Stories to ${targetSession.repo_full_name}...`,
+    )
     setActiveStep(6)
     try {
-      const res = await api.publishGroomingSession(activeSession.id, {
-        queue_label: queueLabel,
-        adr_mode: adrMode,
+      const res = await api.publishGroomingSession(targetSessionId, {
+        queue_label: selectedQueueLabel,
+        adr_mode: selectedAdrMode,
         dry_run: false,
       })
-      upsertSessionList(res.session)
-      setDryRunPlan(res.publish_result)
-      setInfoMsg(
-        `Published ${res.publish_result.story_issues.length} stories` +
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(res.session, stillViewing)
+      if (stillViewing) {
+        setDryRunState({ sessionId: targetSessionId, plan: res.publish_result })
+      }
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message:
+          `Published ${res.publish_result.story_issues.length} stories` +
           (res.publish_result.epic_issue ? ` under Epic #${res.publish_result.epic_issue.number}` : '') +
           '!',
-      )
+      })
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Publish failed')
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Publish failed',
+      })
     } finally {
-      setBusyLabel(null)
-      setBusyStep(null)
+      endPendingStage(targetSessionId, stageToken)
     }
   }
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
       await api.deleteGroomingSession(sessionId)
+      onSessionDeleted?.(sessionId)
+      appliedLiveSessionsRef.current.delete(sessionId)
+      setPendingStagesBySession((prev) => {
+        if (!(sessionId in prev)) return prev
+        const next = { ...prev }
+        delete next[sessionId]
+        return next
+      })
+      clearSessionNotice(sessionId)
+      setDryRunState((prev) => (prev?.sessionId === sessionId ? null : prev))
+
       const next = sessions.filter((s) => s.id !== sessionId)
       setSessions(next)
       if (activeSession?.id === sessionId) {
         if (next.length > 0) {
           syncFromSession(next[0])
+          const nextPending = pendingStagesBySession[next[0].id]
+          const nextRunningStage = nextPending?.stageKey ?? next[0].active_stage_running
           setActiveStep(
-            runningStageToStepNumber(next[0].active_stage_running) ??
+            nextPending?.step ??
+              runningStageToStepNumber(nextRunningStage) ??
               stageToStepNumber(next[0].stage),
           )
         } else {
@@ -906,7 +1268,10 @@ export function GroomingStudioView({
         }
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to delete session')
+      setGlobalNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to delete session',
+      })
     }
   }
 
@@ -914,7 +1279,7 @@ export function GroomingStudioView({
     setHarvestingLessons(true)
     setLessonError(null)
     setLessonNotice(null)
-    setBusyLabel('Scanning recent runs with factory-lesson-harvester...')
+    setGlobalBusyLabel('Scanning recent runs with factory-lesson-harvester...')
     try {
       const res = await api.harvestGroomingLessons()
       setLessons(res.lessons)
@@ -922,14 +1287,14 @@ export function GroomingStudioView({
         res.lessons.length === 1 ? 'lesson' : 'lessons'
       } tracked.`
       setLessonNotice(msg)
-      setInfoMsg(msg)
+      setGlobalNotice({ kind: 'info', message: msg })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Lesson harvest failed'
       setLessonError(msg)
-      setErrorMsg(msg)
+      setGlobalNotice({ kind: 'error', message: msg })
     } finally {
       setHarvestingLessons(false)
-      setBusyLabel(null)
+      setGlobalBusyLabel(null)
     }
   }
 
@@ -942,11 +1307,11 @@ export function GroomingStudioView({
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
       const msg = `Promoted "${res.lesson.title}" into repository invariants.`
       setLessonNotice(msg)
-      setInfoMsg(msg)
+      setGlobalNotice({ kind: 'info', message: msg })
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to promote lesson'
       setLessonError(msg)
-      setErrorMsg(msg)
+      setGlobalNotice({ kind: 'error', message: msg })
     } finally {
       setLessonActionId(null)
     }
@@ -963,24 +1328,29 @@ export function GroomingStudioView({
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Failed to dismiss lesson'
       setLessonError(msg)
-      setErrorMsg(msg)
+      setGlobalNotice({ kind: 'error', message: msg })
     } finally {
       setLessonActionId(null)
     }
   }
 
   const handleScaffoldOverlay = async (openPr = false) => {
-    setBusyLabel(openPr ? 'Opening Repo Overlay PR...' : 'Scaffolding starter repo overlay...')
+    setGlobalBusyLabel(
+      openPr ? 'Opening Repo Overlay PR...' : 'Scaffolding starter repo overlay...',
+    )
     try {
       const res = await api.scaffoldGroomingOverlay(openPr)
       setScaffoldPreview({ path: res.path, content: res.content, pr_url: res.pr_url })
       if (res.pr_url) {
-        setInfoMsg(`Opened Repo Overlay PR: ${res.pr_url}`)
+        setGlobalNotice({ kind: 'info', message: `Opened Repo Overlay PR: ${res.pr_url}` })
       }
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Overlay scaffold failed')
+      setGlobalNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Overlay scaffold failed',
+      })
     } finally {
-      setBusyLabel(null)
+      setGlobalBusyLabel(null)
     }
   }
 
@@ -1004,13 +1374,69 @@ export function GroomingStudioView({
     [lessons, lessonFilter],
   )
 
-  const runningStep = busyStep ?? runningStageToStepNumber(activeSession?.active_stage_running)
+  const activeSessionId = activeSession?.id ?? null
+  const activePendingStage: PendingStageState | null = activeSessionId
+    ? (pendingStagesBySession[activeSessionId] ?? null)
+    : creatingDraft
+      ? {
+          token: creatingDraft.token,
+          step: 2,
+          stageKey: 'grounding',
+          label: 'Running Stage 2: Live Repo Grounding & Collision Radar...',
+          startedAt: creatingDraft.startedAt,
+        }
+      : null
+
+  const serverRunningStage = activeSession?.active_stage_running ?? null
+  const activeRunningStageKey = activePendingStage?.stageKey ?? serverRunningStage
+  const runningStep =
+    activePendingStage?.step ?? runningStageToStepNumber(serverRunningStage)
   const effectiveBusyLabel =
-    busyLabel ??
-    (activeSession?.active_stage_running
-      ? runningStageDefaultLabel(activeSession.active_stage_running)
-      : null)
+    activePendingStage?.label ??
+    (serverRunningStage ? runningStageDefaultLabel(serverRunningStage) : null)
   const isBusy = effectiveBusyLabel !== null
+
+  const activeStartedAt =
+    activePendingStage?.startedAt ??
+    (activeSessionId ? liveStageStartedAtById?.[activeSessionId] : undefined) ??
+    parseRunningStageStartMs(activeSession)
+  const busyElapsedSec =
+    isBusy && activeStartedAt !== null && activeStartedAt !== undefined
+      ? Math.max(0, Math.floor((nowMs - activeStartedAt) / 1000))
+      : 0
+
+  const activeLiveActivities = useMemo(() => {
+    if (!activeSessionId) return []
+    const items = liveActivitiesById?.[activeSessionId] ?? []
+    if (!activeRunningStageKey) return items
+    const expectedStages =
+      activeRunningStageKey === 'auto_fix_dor'
+        ? new Set(['auto_fix_dor', 'dor_audit'])
+        : new Set([activeRunningStageKey])
+    return items.filter((act) => !act.stage || expectedStages.has(act.stage))
+  }, [activeSessionId, activeRunningStageKey, liveActivitiesById])
+
+  const activeNotice: SessionNotice | null = activeSessionId
+    ? (sessionNotices[activeSessionId] ?? null)
+    : draftErrorMsg
+      ? { kind: 'error', message: draftErrorMsg }
+      : null
+
+  const activeServerError =
+    activeSession?.last_error &&
+    !isBusy &&
+    dismissedServerErrors[activeSession.id] !== activeSession.last_error &&
+    !(activeNotice?.kind === 'error' && activeNotice.message === activeSession.last_error)
+      ? activeSession.last_error
+      : null
+
+  const runningSessionCount = useMemo(
+    () =>
+      sessions.filter(
+        (s) => Boolean(pendingStagesBySession[s.id] || s.active_stage_running),
+      ).length + (creatingDraft ? 1 : 0),
+    [sessions, pendingStagesBySession, creatingDraft],
+  )
 
   const dorFails = activeSession?.dor_report?.failing_gate_count ?? 0
   const dorWarns = activeSession?.dor_report?.warning_gate_count ?? 0
@@ -1068,9 +1494,7 @@ export function GroomingStudioView({
 
   const isGrillMode = activeSession ? activeSession.grill_enabled : grillEnabled
   const hasColdDorAudit = hasCompletedColdDorAudit(activeSession?.dor_report)
-  const isAutoFixingDor =
-    activeSession?.active_stage_running === 'auto_fix_dor' ||
-    (busyStep === 5 && Boolean(busyLabel?.startsWith('Auto-fixing')))
+  const isAutoFixingDor = activeRunningStageKey === 'auto_fix_dor'
   const stagesForView = STAGES.map((st) =>
     st.id === 3 && isGrillMode
       ? { ...st, label: '3. Grill Me & ADR', skill: 'vibefab-grill-me' }
@@ -1104,13 +1528,16 @@ export function GroomingStudioView({
     (activeStep === 5 || activeStageMissingData)
   const activeStageMeta = stagesForView.find((s) => s.id === activeStep)
   const runningStageActivities = (() => {
-    if (liveActivities.length > 0) return liveActivities.slice(-6)
-    const serverRunningStep = runningStageToStepNumber(activeSession?.active_stage_running)
-    if (activeStep === 5 && serverRunningStep !== 5) return []
     const stageKeys =
       activeStep === 5
         ? new Set(['dor_audit', 'auto_fix_dor'])
         : new Set(activeStageMeta?.key ? [activeStageMeta.key] : [])
+    const filteredLive = activeLiveActivities.filter(
+      (act) => !act.stage || stageKeys.size === 0 || stageKeys.has(act.stage),
+    )
+    if (filteredLive.length > 0) return filteredLive.slice(-6)
+    const serverRunningStep = runningStageToStepNumber(activeSession?.active_stage_running)
+    if (activeStep === 5 && serverRunningStep !== 5) return []
     const matched = (activeSession?.activities ?? []).filter((act) => stageKeys.has(act.stage))
     if (matched.length === 0) return []
     let startIdx = 0
@@ -1155,7 +1582,7 @@ export function GroomingStudioView({
               type="button"
               className="btn btn-sm"
               onClick={() => void handleScaffoldOverlay(false)}
-              disabled={isBusy}
+              disabled={globalBusyLabel !== null}
             >
               <Wand2 size={12} />
               <span>Scaffold Overlay</span>
@@ -1263,6 +1690,14 @@ export function GroomingStudioView({
       </nav>
 
       {/* Banners */}
+      {globalBusyLabel && (
+        <div className="alert-banner info" role="status">
+          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <Loader2 size={14} className="spin" />
+            <span>{globalBusyLabel}</span>
+          </span>
+        </div>
+      )}
       {effectiveBusyLabel && (
         <div
           className="alert-banner info"
@@ -1287,7 +1722,7 @@ export function GroomingStudioView({
               </button>
             )}
           </div>
-          {liveActivities.length > 0 && (
+          {activeLiveActivities.length > 0 && (
             <div
               className="mono"
               style={{
@@ -1301,7 +1736,7 @@ export function GroomingStudioView({
                 gap: 2,
               }}
             >
-              {liveActivities.slice(-5).map((act, i) => (
+              {activeLiveActivities.slice(-5).map((act, i) => (
                 <div
                   key={`${act.timestamp}-${i}`}
                   style={{
@@ -1317,27 +1752,57 @@ export function GroomingStudioView({
           )}
         </div>
       )}
-      {errorMsg && (
-        <div className="alert-banner error" role="alert">
-          <span>{errorMsg}</span>
+      {globalNotice && (
+        <div
+          className={`alert-banner ${globalNotice.kind === 'error' ? 'error' : 'info'}`}
+          role={globalNotice.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span>{globalNotice.message}</span>
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            onClick={() => setErrorMsg(null)}
-            aria-label="Dismiss error"
+            onClick={() => setGlobalNotice(null)}
+            aria-label="Dismiss notification"
           >
             <X size={13} />
           </button>
         </div>
       )}
-      {infoMsg && (
-        <div className="alert-banner info" role="status">
-          <span>{infoMsg}</span>
+      {activeNotice && (
+        <div
+          className={`alert-banner ${activeNotice.kind === 'error' ? 'error' : 'info'}`}
+          role={activeNotice.kind === 'error' ? 'alert' : 'status'}
+        >
+          <span>{activeNotice.message}</span>
           <button
             type="button"
             className="btn btn-sm btn-ghost"
-            onClick={() => setInfoMsg(null)}
-            aria-label="Dismiss notice"
+            onClick={() => {
+              if (activeSessionId) {
+                clearSessionNotice(activeSessionId)
+              } else {
+                setDraftErrorMsg(null)
+              }
+            }}
+            aria-label={activeNotice.kind === 'error' ? 'Dismiss error' : 'Dismiss notice'}
+          >
+            <X size={13} />
+          </button>
+        </div>
+      )}
+      {activeServerError && activeSession && (
+        <div className="alert-banner error" role="alert">
+          <span>{activeServerError}</span>
+          <button
+            type="button"
+            className="btn btn-sm btn-ghost"
+            onClick={() =>
+              setDismissedServerErrors((prev) => ({
+                ...prev,
+                [activeSession.id]: activeServerError,
+              }))
+            }
+            aria-label="Dismiss error"
           >
             <X size={13} />
           </button>
@@ -1349,7 +1814,14 @@ export function GroomingStudioView({
         {/* Left Session Rail */}
         <aside className="groom-rail panel">
           <div className="panel-header" style={{ padding: '12px 14px' }}>
-            <span className="panel-title">Sessions ({sessions.length})</span>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
+              <span className="panel-title">Sessions ({sessions.length})</span>
+              {runningSessionCount > 0 && (
+                <span className="groom-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                  {runningSessionCount} running
+                </span>
+              )}
+            </div>
             <button
               type="button"
               id="btn-new-groom-session"
@@ -1368,11 +1840,15 @@ export function GroomingStudioView({
             ) : (
               sessions.map((sess) => {
                 const isSel = activeSession?.id === sess.id
-                const sessRunningStage =
-                  sess.active_stage_running ??
-                  (isSel && busyStep ? (STAGES.find((s) => s.id === busyStep)?.key ?? null) : null)
+                const sessPending = pendingStagesBySession[sess.id] ?? null
+                const sessRunningStage = sessPending?.stageKey ?? sess.active_stage_running ?? null
+                const sessHasError =
+                  !sessRunningStage &&
+                  (sessionNotices[sess.id]?.kind === 'error' || Boolean(sess.last_error))
                 const targetStep =
-                  runningStageToStepNumber(sessRunningStage) ?? stageToStepNumber(sess.stage)
+                  sessPending?.step ??
+                  runningStageToStepNumber(sessRunningStage) ??
+                  stageToStepNumber(sess.stage)
                 return (
                   <div
                     key={sess.id}
@@ -1410,6 +1886,11 @@ export function GroomingStudioView({
                         <span className="groom-session-running">
                           <Loader2 size={10} className="spin" />
                           <span>{sessRunningStage}…</span>
+                        </span>
+                      ) : sessHasError ? (
+                        <span className="groom-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Stage failed'}>
+                          <AlertTriangle size={10} />
+                          <span>{sess.stage} · error</span>
                         </span>
                       ) : (
                         <span>{sess.stage}</span>
@@ -3110,7 +3591,7 @@ export function GroomingStudioView({
                   id="btn-scan-recent-runs"
                   type="button"
                   className="btn btn-sm"
-                  disabled={harvestingLessons || isBusy}
+                  disabled={harvestingLessons || globalBusyLabel !== null}
                   onClick={() => void handleHarvestLessons()}
                 >
                   {harvestingLessons ? (
@@ -3142,7 +3623,7 @@ export function GroomingStudioView({
                       <button
                         type="button"
                         className="btn btn-sm btn-primary"
-                        disabled={harvestingLessons || isBusy}
+                        disabled={harvestingLessons || globalBusyLabel !== null}
                         onClick={() => void handleHarvestLessons()}
                       >
                         {harvestingLessons ? (
