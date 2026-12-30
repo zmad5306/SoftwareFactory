@@ -1010,6 +1010,9 @@ export interface GpuStats {
   memory_total_mb: number | null
   vram_percent: number | null
   temperature_c: number | null
+  temperature_sensor?: string | null
+  temperature_edge_c?: number | null
+  temperature_memory_c?: number | null
   power_draw_w: number | null
   power_limit_w: number | null
   fan_speed_percent: number | null

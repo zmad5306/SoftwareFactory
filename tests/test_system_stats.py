@@ -106,6 +106,65 @@ def test_read_linux_cpu_temperature_prefers_package_hwmon_and_falls_back(tmp_pat
     assert sensor2 == "x86_pkg_temp"
 
 
+def test_read_linux_cpu_temperature_prefers_tdie_over_offset_tctl_and_pkg_over_acpitz(
+    tmp_path: Path,
+) -> None:
+    # 1. k10temp exposing both Tctl (+20C offset) and Tdie (real die temp) must prefer Tdie
+    hwmon_tdie = tmp_path / "hwmon_tdie"
+    hw_k10 = hwmon_tdie / "hwmon0"
+    hw_k10.mkdir(parents=True)
+    (hw_k10 / "name").write_text("k10temp\n", encoding="utf-8")
+    (hw_k10 / "temp1_label").write_text("Tctl\n", encoding="utf-8")
+    (hw_k10 / "temp1_input").write_text("82500\n", encoding="utf-8")
+    (hw_k10 / "temp2_label").write_text("Tdie\n", encoding="utf-8")
+    (hw_k10 / "temp2_input").write_text("62500\n", encoding="utf-8")
+    (hw_k10 / "temp3_label").write_text("Tccd1\n", encoding="utf-8")
+    (hw_k10 / "temp3_input").write_text("60000\n", encoding="utf-8")
+
+    temp, sensor = read_linux_cpu_temperature(
+        hwmon_root=hwmon_tdie,
+        thermal_root=tmp_path / "no_thermal",
+    )
+    assert temp == 62.5
+    assert sensor == "k10temp · Tdie"
+
+    # 2. x86_pkg_temp in thermal_zone must outrank hwmon acpitz
+    hwmon_acpi = tmp_path / "hwmon_acpi"
+    hw_acpi = hwmon_acpi / "hwmon0"
+    hw_acpi.mkdir(parents=True)
+    (hw_acpi / "name").write_text("acpitz\n", encoding="utf-8")
+    (hw_acpi / "temp1_input").write_text("27800\n", encoding="utf-8")
+
+    thermal_pkg = tmp_path / "thermal_pkg"
+    tz = thermal_pkg / "thermal_zone0"
+    tz.mkdir(parents=True)
+    (tz / "type").write_text("x86_pkg_temp\n", encoding="utf-8")
+    (tz / "temp").write_text("68000\n", encoding="utf-8")
+
+    temp2, sensor2 = read_linux_cpu_temperature(hwmon_root=hwmon_acpi, thermal_root=thermal_pkg)
+    assert temp2 == 68.0
+    assert sensor2 == "x86_pkg_temp"
+
+    # 3. Super-I/O (nct6799) must reject PCH_CHIP_CPU_MAX_TEMP and prefer PECI/TSI0 over CPUTIN
+    hwmon_sio = tmp_path / "hwmon_sio"
+    hw_nct = hwmon_sio / "hwmon0"
+    hw_nct.mkdir(parents=True)
+    (hw_nct / "name").write_text("nct6799\n", encoding="utf-8")
+    (hw_nct / "temp1_label").write_text("PCH_CHIP_CPU_MAX_TEMP\n", encoding="utf-8")
+    (hw_nct / "temp1_input").write_text("88000\n", encoding="utf-8")
+    (hw_nct / "temp2_label").write_text("CPUTIN\n", encoding="utf-8")
+    (hw_nct / "temp2_input").write_text("47000\n", encoding="utf-8")
+    (hw_nct / "temp3_label").write_text("PECI Agent 0\n", encoding="utf-8")
+    (hw_nct / "temp3_input").write_text("59500\n", encoding="utf-8")
+
+    temp3, sensor3 = read_linux_cpu_temperature(
+        hwmon_root=hwmon_sio,
+        thermal_root=tmp_path / "no_thermal_2",
+    )
+    assert temp3 == 59.5
+    assert sensor3 == "nct6799 · PECI Agent 0"
+
+
 def test_parse_nvidia_smi_csv_multi_gpu_and_na_fields() -> None:
     stdout = (
         "0, NVIDIA GeForce RTX 4090, 74, 51, 16384, 24576, 66, 312.45, 450.00, 58, 2520\n"
@@ -125,6 +184,7 @@ def test_parse_nvidia_smi_csv_multi_gpu_and_na_fields() -> None:
     assert g0["memory_total_mb"] == 24576.0
     assert g0["vram_percent"] == 66.7
     assert g0["temperature_c"] == 66.0
+    assert g0["temperature_sensor"] == "gpu"
     assert g0["power_draw_w"] == 312.4
     assert g0["power_limit_w"] == 450.0
     assert g0["fan_speed_percent"] == 58.0
@@ -158,8 +218,9 @@ def test_parse_amd_smi_json_with_static_metadata() -> None:
                         "umc_activity": {"value": 44, "unit": "%"},
                     },
                     "temperature": {
-                        "edge": {"value": 63, "unit": "C"},
-                        "hotspot": {"value": 76, "unit": "C"},
+                        "edge": {"value": 71, "unit": "C"},
+                        "hotspot": {"value": 93, "unit": "C"},
+                        "mem": {"value": 74, "unit": "C"},
                     },
                     "power": {"socket_power": {"value": 289.5, "unit": "W"}},
                     "mem_usage": {
@@ -185,11 +246,36 @@ def test_parse_amd_smi_json_with_static_metadata() -> None:
     assert g["memory_used_mb"] == 12288.0
     assert g["memory_total_mb"] == 24576.0
     assert g["vram_percent"] == 50.0
-    assert g["temperature_c"] == 63.0
+    assert g["temperature_c"] == 93.0
+    assert g["temperature_sensor"] == "hotspot"
+    assert g["temperature_edge_c"] == 71.0
+    assert g["temperature_memory_c"] == 74.0
     assert g["power_draw_w"] == 289.5
     assert g["power_limit_w"] == 355.0
     assert g["fan_speed_percent"] == 48.0
     assert g["clock_mhz"] == 2380.0
+
+    # Fallback to edge when hotspot is unavailable or invalid (e.g. N/A or 0)
+    fallback_metric = json.dumps(
+        {
+            "gpu_data": [
+                {
+                    "gpu": 0,
+                    "temperature": {
+                        "edge": {"value": 63, "unit": "C"},
+                        "hotspot": {"value": 0, "unit": "C"},
+                        "mem": "N/A",
+                    },
+                }
+            ]
+        }
+    )
+    fallback_gpus = parse_amd_smi_json(fallback_metric)
+    assert len(fallback_gpus) == 1
+    assert fallback_gpus[0]["temperature_c"] == 63.0
+    assert fallback_gpus[0]["temperature_sensor"] == "edge"
+    assert fallback_gpus[0]["temperature_edge_c"] == 63.0
+    assert fallback_gpus[0]["temperature_memory_c"] is None
 
 
 def test_parse_rocm_smi_json() -> None:
@@ -216,11 +302,31 @@ def test_parse_rocm_smi_json() -> None:
     assert g["name"] == "AMD Instinct MI250X"
     assert g["utilization_percent"] == 67.0
     assert g["temperature_c"] == 54.0
+    assert g["temperature_sensor"] == "edge"
+    assert g["temperature_edge_c"] == 54.0
     assert g["vram_percent"] == 50.0
     assert g["power_draw_w"] == 215.5
     assert g["power_limit_w"] == 500.0
     assert g["fan_speed_percent"] is None
     assert g["clock_mhz"] == 1700.0
+
+    # When both edge and junction are present, prefer junction (hotspot)
+    with_junction = json.dumps(
+        {
+            "card0": {
+                "Card series": "AMD Radeon AI PRO R9700",
+                "Temperature (Sensor edge) (C)": "71.0",
+                "Temperature (Sensor junction) (C)": "93.0",
+                "Temperature (Sensor memory) (C)": "74.0",
+            }
+        }
+    )
+    gpus_j = parse_rocm_smi_json(with_junction)
+    assert len(gpus_j) == 1
+    assert gpus_j[0]["temperature_c"] == 93.0
+    assert gpus_j[0]["temperature_sensor"] == "junction"
+    assert gpus_j[0]["temperature_edge_c"] == 71.0
+    assert gpus_j[0]["temperature_memory_c"] == 74.0
 
 
 def test_read_amd_sysfs_gpus(tmp_path: Path) -> None:
@@ -230,7 +336,7 @@ def test_read_amd_sysfs_gpus(tmp_path: Path) -> None:
     intel_dev.mkdir(parents=True)
     (intel_dev / "vendor").write_text("0x8086\n", encoding="utf-8")
 
-    # AMD card
+    # AMD card with unlabeled temp1_input (fallback)
     amd_dev = drm / "card1" / "device"
     hw = amd_dev / "hwmon" / "hwmon3"
     hw.mkdir(parents=True)
@@ -246,11 +352,24 @@ def test_read_amd_sysfs_gpus(tmp_path: Path) -> None:
     (hw / "pwm1_max").write_text("255\n", encoding="utf-8")
     (hw / "freq1_input").write_text("2124000000\n", encoding="utf-8")
 
+    # AMD card with labeled edge, junction, and mem sensors must prefer junction
+    amd_dev2 = drm / "card2" / "device"
+    hw2 = amd_dev2 / "hwmon" / "hwmon4"
+    hw2.mkdir(parents=True)
+    (amd_dev2 / "vendor").write_text("0x1002\n", encoding="utf-8")
+    (amd_dev2 / "product_name").write_text("AMD Radeon AI PRO R9700\n", encoding="utf-8")
+    (hw2 / "temp1_label").write_text("edge\n", encoding="utf-8")
+    (hw2 / "temp1_input").write_text("71000\n", encoding="utf-8")
+    (hw2 / "temp2_label").write_text("junction\n", encoding="utf-8")
+    (hw2 / "temp2_input").write_text("93000\n", encoding="utf-8")
+    (hw2 / "temp3_label").write_text("mem\n", encoding="utf-8")
+    (hw2 / "temp3_input").write_text("74000\n", encoding="utf-8")
+
     # Connector symlink directory like card1-DP-1 must be ignored
     (drm / "card1-DP-1").mkdir()
 
     gpus = read_amd_sysfs_gpus(drm_root=drm)
-    assert len(gpus) == 1
+    assert len(gpus) == 2
     g = gpus[0]
     assert g["id"] == "amd:1"
     assert g["source"] == "sysfs"
@@ -258,10 +377,18 @@ def test_read_amd_sysfs_gpus(tmp_path: Path) -> None:
     assert g["utilization_percent"] == 45.0
     assert g["vram_percent"] == 50.0
     assert g["temperature_c"] == 58.0
+    assert g["temperature_sensor"] == "gpu"
     assert g["power_draw_w"] == 142.0
     assert g["power_limit_w"] == 263.0
     assert g["fan_speed_percent"] == 50.2
     assert g["clock_mhz"] == 2124.0
+
+    g2 = gpus[1]
+    assert g2["id"] == "amd:2"
+    assert g2["temperature_c"] == 93.0
+    assert g2["temperature_sensor"] == "junction"
+    assert g2["temperature_edge_c"] == 71.0
+    assert g2["temperature_memory_c"] == 74.0
 
 
 def test_collector_real_host_and_demo_history() -> None:

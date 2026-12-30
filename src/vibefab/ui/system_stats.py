@@ -41,21 +41,26 @@ _NVIDIA_QUERY_FIELDS = (
 _CARD_NAME_RE = re.compile(r"^card(\d+)$")
 _MHZ_RE = re.compile(r"(\d+(?:\.\d+)?)\s*mhz", re.IGNORECASE)
 
-# Lower rank = higher preference for CPU package temperature.
+# Lower rank = higher preference for CPU package/die temperature.
 _CPU_HWMON_DRIVERS: dict[str, int] = {
     "coretemp": 0,
     "k10temp": 0,
     "zenpower": 0,
     "zenpower3": 0,
+    "zenpower5": 0,
+    "k8temp": 0,
     "cpu_thermal": 1,
     "soc_thermal": 1,
     "arm_thermal": 1,
     "bcm2835_thermal": 1,
+    "sbtsi": 1,
     "thinkpad": 2,
     "dell_smm": 2,
     "asus-ec-sensors": 2,
     "asus_ec_sensors": 2,
     "gigabyte_waterforce": 3,
+    "nct6683": 3,
+    "nct6687": 3,
     "nct6775": 3,
     "nct6776": 3,
     "nct6779": 3,
@@ -66,9 +71,79 @@ _CPU_HWMON_DRIVERS: dict[str, int] = {
     "nct6796": 3,
     "nct6797": 3,
     "nct6798": 3,
+    "nct6799": 3,
+    "it8688": 3,
+    "it8689": 3,
     "it87": 3,
+    "it8792": 3,
     "acpitz": 4,
 }
+
+_SUPERIO_CPU_DRIVERS: frozenset[str] = frozenset(
+    {
+        "gigabyte_waterforce",
+        "nct6683",
+        "nct6687",
+        "nct6775",
+        "nct6776",
+        "nct6779",
+        "nct6791",
+        "nct6792",
+        "nct6793",
+        "nct6795",
+        "nct6796",
+        "nct6797",
+        "nct6798",
+        "nct6799",
+        "it8688",
+        "it8689",
+        "it87",
+        "it8792",
+    }
+)
+
+_BOARD_EC_CPU_DRIVERS: frozenset[str] = frozenset(
+    {
+        "thinkpad",
+        "dell_smm",
+        "asus-ec-sensors",
+        "asus_ec_sensors",
+    }
+)
+
+_CPU_EXCLUDED_LABEL_TOKENS: tuple[str, ...] = (
+    "pch",
+    "chipset",
+    "vrm",
+    "motherboard",
+    "systin",
+    "auxtin",
+    "water",
+    "coolant",
+    "ambient",
+    "dimm",
+    "gpu",
+    "nvme",
+    "ssd",
+    "t_sensor",
+    "cpu_opt",
+    "cpu opt",
+    "chassis",
+    "case",
+)
+
+_CPU_INCLUDED_LABEL_TOKENS: tuple[str, ...] = (
+    "tdie",
+    "package",
+    "pkg",
+    "tctl",
+    "peci",
+    "tsi0",
+    "tccd",
+    "core",
+    "cputin",
+    "cpu",
+)
 
 
 def _safe_float(value: Any) -> float | None:
@@ -97,6 +172,42 @@ def _safe_float(value: Any) -> float | None:
         except ValueError:
             return None
     return None
+
+
+def _valid_temp_c(value: Any, *, min_c: float = 0.5, max_c: float = 150.0) -> float | None:
+    """Parse a Celsius reading and ignore invalid/sentinel values such as 0 or -1."""
+    val = _safe_float(value)
+    if val is None or not (min_c <= val <= max_c):
+        return None
+    return round(val, 1)
+
+
+def _cpu_label_priority(label_lower: str) -> int:
+    """Rank CPU thermal sensor labels (lower = closer to actual silicon die/package)."""
+    if any(k in label_lower for k in ("tdie", "package", "pkg")):
+        return 0
+    if any(k in label_lower for k in ("tctl", "peci", "tsi0")):
+        return 1
+    if any(k in label_lower for k in ("tccd", "core")):
+        return 2
+    if any(k in label_lower for k in ("cpu", "cputin")):
+        return 3
+    return 4
+
+
+def _is_valid_board_cpu_label(driver: str, label_lower: str) -> bool:
+    """Filter out chipset/VRM/ambient sensors on multi-sensor board and EC drivers."""
+    if driver in _SUPERIO_CPU_DRIVERS:
+        if not label_lower:
+            return False
+        if any(tok in label_lower for tok in _CPU_EXCLUDED_LABEL_TOKENS):
+            return False
+        return any(tok in label_lower for tok in _CPU_INCLUDED_LABEL_TOKENS)
+    if driver in _BOARD_EC_CPU_DRIVERS and label_lower:
+        if any(tok in label_lower for tok in _CPU_EXCLUDED_LABEL_TOKENS):
+            return False
+        return any(tok in label_lower for tok in _CPU_INCLUDED_LABEL_TOKENS)
+    return True
 
 
 def _extract_mb(value: Any) -> float | None:
@@ -210,8 +321,9 @@ def read_linux_cpu_temperature(
     hwmon_root: Path = _SYS_HWMON,
     thermal_root: Path = _SYS_THERMAL,
 ) -> tuple[float | None, str | None]:
-    """Read CPU package temperature in Celsius from Linux hwmon/thermal sysfs."""
-    # Candidates: (priority_rank, label_priority, temp_c, sensor_label)
+    """Read CPU package/die temperature in Celsius from Linux hwmon/thermal sysfs."""
+    # Unified candidates across hwmon and thermal_zone:
+    # (driver_rank, label_priority, temp_c, sensor_label)
     candidates: list[tuple[int, int, float, str]] = []
 
     if hwmon_root.is_dir():
@@ -244,28 +356,15 @@ def read_linux_cpu_temperature(
                 label = _read_text(hwmon_dir / f"{prefix}_label") or ""
                 label_lower = label.lower()
 
-                if driver in {"nct6775", "nct6776", "nct6779", "nct6791", "nct6792", "nct6793", "nct6795", "nct6796", "nct6797", "nct6798", "it87"} and (
-                    not label_lower or ("cpu" not in label_lower and "package" not in label_lower)
-                ):
+                if not _is_valid_board_cpu_label(driver, label_lower):
                     continue
 
-                if any(k in label_lower for k in ("package", "tctl", "tdie", "cpu")):
-                    label_prio = 0
-                elif "core" in label_lower:
-                    label_prio = 1
-                else:
-                    label_prio = 2
-
+                label_prio = _cpu_label_priority(label_lower)
                 sensor_desc = f"{driver} · {label}" if label else driver
                 candidates.append((rank, label_prio, round(temp_c, 1), sensor_desc))
 
-    if candidates:
-        candidates.sort(key=lambda item: (item[0], item[1], -item[2]))
-        _, _, best_temp, best_sensor = candidates[0]
-        return best_temp, best_sensor
-
-    # Fallback: /sys/class/thermal/thermal_zone*
-    thermal_candidates: list[tuple[int, float, str]] = []
+    # Also evaluate /sys/class/thermal/thermal_zone* in the same ranking so
+    # accurate zones (e.g. x86_pkg_temp) outrank low-priority hwmon acpitz.
     if thermal_root.is_dir():
         try:
             zones = sorted(thermal_root.glob("thermal_zone*"))
@@ -284,37 +383,53 @@ def read_linux_cpu_temperature(
             if not (0.5 <= temp_c <= 135.0):
                 continue
             if "x86_pkg_temp" in ztype_lower:
-                zrank = 0
-            elif any(k in ztype_lower for k in ("cpu", "tcpu", "soc", "core")):
-                zrank = 1
+                zrank, zlabel_prio = 1, 0
+            elif any(k in ztype_lower for k in ("cpu", "tcpu", "soc", "core")) and not any(
+                tok in ztype_lower for tok in _CPU_EXCLUDED_LABEL_TOKENS
+            ):
+                zrank, zlabel_prio = 1, 2
             elif "acpitz" in ztype_lower:
-                zrank = 2
+                zrank, zlabel_prio = 4, 4
             else:
                 continue
-            thermal_candidates.append((zrank, round(temp_c, 1), ztype or zone.name))
+            candidates.append((zrank, zlabel_prio, round(temp_c, 1), ztype or zone.name))
 
-    if thermal_candidates:
-        thermal_candidates.sort(key=lambda item: (item[0], -item[1]))
-        _, best_temp, best_sensor = thermal_candidates[0]
+    if candidates:
+        candidates.sort(key=lambda item: (item[0], item[1], -item[2]))
+        _, _, best_temp, best_sensor = candidates[0]
         return best_temp, best_sensor
 
-    # Optional psutil fallback (macOS / other Linux distributions)
-    try:
-        import psutil  # type: ignore[import-untyped]
+    # Optional psutil fallback (macOS / other Linux distributions) when querying host sysfs
+    if hwmon_root == _SYS_HWMON and thermal_root == _SYS_THERMAL:
+        try:
+            import psutil  # type: ignore[import-untyped]
 
-        sensors_fn = getattr(psutil, "sensors_temperatures", None)
-        if callable(sensors_fn):
-            temps = sensors_fn() or {}
-            for key in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "acpitz"):
-                entries = temps.get(key)
-                if entries:
-                    first = entries[0]
-                    cur = _safe_float(getattr(first, "current", None))
-                    if cur is not None and 0.5 <= cur <= 135.0:
-                        lbl = getattr(first, "label", "") or ""
-                        return round(cur, 1), f"{key} · {lbl}" if lbl else key
-    except Exception:  # noqa: BLE001
-        pass
+            sensors_fn = getattr(psutil, "sensors_temperatures", None)
+            if callable(sensors_fn):
+                temps = sensors_fn() or {}
+                psutil_candidates: list[tuple[int, int, float, str]] = []
+                for key, entries in temps.items():
+                    driver = str(key).lower()
+                    rank = _CPU_HWMON_DRIVERS.get(driver)
+                    if rank is None or not entries:
+                        continue
+                    for entry in entries:
+                        cur = _valid_temp_c(getattr(entry, "current", None), max_c=135.0)
+                        if cur is None:
+                            continue
+                        lbl = str(getattr(entry, "label", "") or "").strip()
+                        lbl_lower = lbl.lower()
+                        if not _is_valid_board_cpu_label(driver, lbl_lower):
+                            continue
+                        label_prio = _cpu_label_priority(lbl_lower)
+                        desc = f"{key} · {lbl}" if lbl else str(key)
+                        psutil_candidates.append((rank, label_prio, cur, desc))
+                if psutil_candidates:
+                    psutil_candidates.sort(key=lambda item: (item[0], item[1], -item[2]))
+                    _, _, best_temp, best_sensor = psutil_candidates[0]
+                    return best_temp, best_sensor
+        except Exception:  # noqa: BLE001
+            pass
 
     return None, None
 
@@ -334,7 +449,7 @@ def parse_nvidia_smi_csv(stdout: str) -> list[dict[str, Any]]:
         util_mem = _safe_float(cells[3])
         mem_used = _safe_float(cells[4])
         mem_total = _safe_float(cells[5])
-        temp_c = _safe_float(cells[6])
+        temp_c = _valid_temp_c(cells[6])
         power_draw = _safe_float(cells[7]) if len(cells) > 7 else None
         power_limit = _safe_float(cells[8]) if len(cells) > 8 else None
         fan_speed = _safe_float(cells[9]) if len(cells) > 9 else None
@@ -352,7 +467,10 @@ def parse_nvidia_smi_csv(stdout: str) -> list[dict[str, Any]]:
                 "memory_used_mb": round(mem_used, 1) if mem_used is not None else None,
                 "memory_total_mb": round(mem_total, 1) if mem_total is not None else None,
                 "vram_percent": _compute_vram_percent(mem_used, mem_total),
-                "temperature_c": round(temp_c, 1) if temp_c is not None else None,
+                "temperature_c": temp_c,
+                "temperature_sensor": "gpu" if temp_c is not None else None,
+                "temperature_edge_c": None,
+                "temperature_memory_c": None,
                 "power_draw_w": round(power_draw, 1) if power_draw is not None else None,
                 "power_limit_w": round(power_limit, 1) if power_limit is not None else None,
                 "fan_speed_percent": round(fan_speed, 1) if fan_speed is not None else None,
@@ -429,13 +547,40 @@ def parse_amd_smi_json(
             else usage.get("mm_activity")
         )
 
-        temp_block = _as_dict(entry.get("temperature"))
-        temp_c = None
-        for tkey in ("edge", "hotspot", "junction", "current", "soc"):
-            val = _safe_float(temp_block.get(tkey))
-            if val is not None:
-                temp_c = val
+        temp_block = {str(k).lower(): v for k, v in _as_dict(entry.get("temperature")).items()}
+        hotspot_c: float | None = None
+        for tkey in ("hotspot", "junction", "hotspot_temp", "junction_temp"):
+            hotspot_c = _valid_temp_c(temp_block.get(tkey))
+            if hotspot_c is not None:
                 break
+        edge_c: float | None = None
+        for tkey in ("edge", "edge_temp"):
+            edge_c = _valid_temp_c(temp_block.get(tkey))
+            if edge_c is not None:
+                break
+        mem_temp_c: float | None = None
+        for tkey in ("mem", "memory", "vram", "mem_temp", "hbm_0", "hbm"):
+            mem_temp_c = _valid_temp_c(temp_block.get(tkey))
+            if mem_temp_c is not None:
+                break
+
+        # Match `amd-smi monitor` GPU_T and AMD thermal throttling limits by
+        # preferring hotspot/junction temperature, falling back to edge.
+        temp_c: float | None = None
+        temp_sensor: str | None = None
+        if hotspot_c is not None:
+            temp_c = hotspot_c
+            temp_sensor = "hotspot"
+        elif edge_c is not None:
+            temp_c = edge_c
+            temp_sensor = "edge"
+        else:
+            for tkey in ("current", "soc", "gpu"):
+                val = _valid_temp_c(temp_block.get(tkey))
+                if val is not None:
+                    temp_c = val
+                    temp_sensor = tkey
+                    break
 
         power_block = _as_dict(entry.get("power"))
         power_draw = None
@@ -491,7 +636,10 @@ def parse_amd_smi_json(
                 "memory_used_mb": mem_used,
                 "memory_total_mb": mem_total,
                 "vram_percent": _compute_vram_percent(mem_used, mem_total),
-                "temperature_c": round(temp_c, 1) if temp_c is not None else None,
+                "temperature_c": temp_c,
+                "temperature_sensor": temp_sensor,
+                "temperature_edge_c": edge_c,
+                "temperature_memory_c": mem_temp_c,
                 "power_draw_w": round(power_draw, 1) if power_draw is not None else None,
                 "power_limit_w": round(power_limit, 1) if power_limit is not None else None,
                 "fan_speed_percent": round(fan_speed, 1) if fan_speed is not None else None,
@@ -539,16 +687,47 @@ def parse_rocm_smi_json(stdout: str) -> list[dict[str, Any]]:
         util_gpu = _safe_float(_find_by_substrings(("gpu use (%)", "gpu use")))
         util_mem = _safe_float(_find_by_substrings(("gpu memory allocated", "memory use")))
 
-        temp_c = _safe_float(
+        junction_c = _valid_temp_c(
             _find_by_substrings(
                 (
-                    "temperature (sensor edge)",
                     "temperature (sensor junction)",
-                    "temperature (sensor memory)",
-                    "temperature",
+                    "temperature (sensor hotspot)",
+                    "sensor junction",
+                    "sensor hotspot",
                 )
             )
         )
+        edge_c = _valid_temp_c(
+            _find_by_substrings(
+                (
+                    "temperature (sensor edge)",
+                    "sensor edge",
+                )
+            )
+        )
+        mem_temp_c = _valid_temp_c(
+            _find_by_substrings(
+                (
+                    "temperature (sensor memory)",
+                    "temperature (sensor hbm",
+                    "sensor memory",
+                )
+            )
+        )
+        temp_c: float | None = None
+        temp_sensor: str | None = None
+        if junction_c is not None:
+            temp_c = junction_c
+            temp_sensor = "junction"
+        elif edge_c is not None:
+            temp_c = edge_c
+            temp_sensor = "edge"
+        else:
+            fallback_temp = _valid_temp_c(_find_by_substrings(("temperature",)))
+            if fallback_temp is not None:
+                temp_c = fallback_temp
+                temp_sensor = "gpu"
+
         vram_used_b = _safe_float(_find_by_substrings(("vram total used memory (b)",)))
         vram_total_b = _safe_float(_find_by_substrings(("vram total memory (b)",)))
         mem_used = round(vram_used_b / (1024.0 * 1024.0), 1) if vram_used_b is not None else None
@@ -582,7 +761,10 @@ def parse_rocm_smi_json(stdout: str) -> list[dict[str, Any]]:
                 "memory_used_mb": mem_used,
                 "memory_total_mb": mem_total,
                 "vram_percent": _compute_vram_percent(mem_used, mem_total),
-                "temperature_c": round(temp_c, 1) if temp_c is not None else None,
+                "temperature_c": temp_c,
+                "temperature_sensor": temp_sensor,
+                "temperature_edge_c": edge_c,
+                "temperature_memory_c": mem_temp_c,
                 "power_draw_w": round(power_draw, 1) if power_draw is not None else None,
                 "power_limit_w": round(power_limit, 1) if power_limit is not None else None,
                 "fan_speed_percent": round(fan_speed, 1) if fan_speed is not None else None,
@@ -590,6 +772,11 @@ def parse_rocm_smi_json(stdout: str) -> list[dict[str, Any]]:
             }
         )
     return gpus
+
+
+def _hwmon_temp_sort_key(path: Path) -> tuple[int, str]:
+    match = re.search(r"(\d+)", path.name)
+    return (int(match.group(1)) if match else 9999, path.name)
 
 
 def read_amd_sysfs_gpus(drm_root: Path = _SYS_DRM) -> list[dict[str, Any]]:
@@ -620,6 +807,9 @@ def read_amd_sysfs_gpus(drm_root: Path = _SYS_DRM) -> list[dict[str, Any]]:
         mem_total = round(vram_total_b / (1024.0 * 1024.0), 1) if vram_total_b is not None else None
 
         temp_c: float | None = None
+        temp_sensor: str | None = None
+        edge_c: float | None = None
+        mem_temp_c: float | None = None
         power_draw: float | None = None
         power_limit: float | None = None
         fan_speed: float | None = None
@@ -633,11 +823,42 @@ def read_amd_sysfs_gpus(drm_root: Path = _SYS_DRM) -> list[dict[str, Any]]:
                 hwmons = []
             if hwmons:
                 hw = hwmons[0]
-                for tf in ("temp1_input", "temp2_input"):
-                    t_raw = _safe_float(_read_text(hw / tf))
-                    if t_raw is not None and 500 <= t_raw <= 135000:
-                        temp_c = round(t_raw / 1000.0, 1)
-                        break
+                labeled_temps: dict[str, float] = {}
+                unlabeled_temps: list[float] = []
+                try:
+                    temp_files = sorted(hw.glob("temp*_input"), key=_hwmon_temp_sort_key)
+                except OSError:
+                    temp_files = []
+                for tf in temp_files:
+                    t_raw = _safe_float(_read_text(tf))
+                    if t_raw is None or not (500.0 <= t_raw <= 150000.0):
+                        continue
+                    t_val = round(t_raw / 1000.0, 1)
+                    prefix = tf.name.replace("_input", "")
+                    lbl = (_read_text(hw / f"{prefix}_label") or "").strip().lower()
+                    if lbl:
+                        labeled_temps.setdefault(lbl, t_val)
+                    else:
+                        unlabeled_temps.append(t_val)
+
+                junction_c = labeled_temps.get("junction") or labeled_temps.get("hotspot")
+                edge_c = labeled_temps.get("edge")
+                mem_temp_c = (
+                    labeled_temps.get("mem")
+                    or labeled_temps.get("memory")
+                    or labeled_temps.get("vram")
+                )
+
+                if junction_c is not None:
+                    temp_c = junction_c
+                    temp_sensor = "junction"
+                elif edge_c is not None:
+                    temp_c = edge_c
+                    temp_sensor = "edge"
+                elif unlabeled_temps:
+                    temp_c = unlabeled_temps[0]
+                    temp_sensor = "gpu"
+
                 for pf in ("power1_average", "power1_input"):
                     p_raw = _safe_float(_read_text(hw / pf))
                     if p_raw is not None and p_raw >= 0:
@@ -667,6 +888,9 @@ def read_amd_sysfs_gpus(drm_root: Path = _SYS_DRM) -> list[dict[str, Any]]:
                 "memory_total_mb": mem_total,
                 "vram_percent": _compute_vram_percent(mem_used, mem_total),
                 "temperature_c": temp_c,
+                "temperature_sensor": temp_sensor,
+                "temperature_edge_c": edge_c,
+                "temperature_memory_c": mem_temp_c,
                 "power_draw_w": power_draw,
                 "power_limit_w": power_limit,
                 "fan_speed_percent": fan_speed,
@@ -1049,6 +1273,9 @@ class SystemStatsCollector:
                     "memory_total_mb": gpu_vram_total,
                     "vram_percent": _compute_vram_percent(gpu_vram_used, gpu_vram_total),
                     "temperature_c": gpu_temp,
+                    "temperature_sensor": "gpu",
+                    "temperature_edge_c": None,
+                    "temperature_memory_c": None,
                     "power_draw_w": gpu_power,
                     "power_limit_w": 450.0,
                     "fan_speed_percent": gpu_fan,

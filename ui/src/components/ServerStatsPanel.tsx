@@ -55,11 +55,33 @@ function usageTone(pct: number | null | undefined): 'emerald' | 'cobalt' | 'ambe
   return 'emerald'
 }
 
-function tempTone(tempC: number | null | undefined): 'emerald' | 'amber' | 'crimson' | 'slate' {
+function tempTone(
+  tempC: number | null | undefined,
+  sensor?: string | null,
+): 'emerald' | 'amber' | 'crimson' | 'slate' {
   if (tempC == null || !Number.isFinite(tempC)) return 'slate'
-  if (tempC >= 82) return 'crimson'
-  if (tempC >= 68) return 'amber'
+  const isHotspot = sensor === 'hotspot' || sensor === 'junction'
+  if (tempC >= (isHotspot ? 92 : 82)) return 'crimson'
+  if (tempC >= (isHotspot ? 78 : 68)) return 'amber'
   return 'emerald'
+}
+
+function formatGpuTempTooltip(gpu: GpuStats): string {
+  const parts: string[] = []
+  if (gpu.temperature_c != null) {
+    const primaryLabel =
+      gpu.temperature_sensor && gpu.temperature_sensor !== 'gpu'
+        ? `GPU ${gpu.temperature_sensor}`
+        : 'GPU temperature'
+    parts.push(`${primaryLabel}: ${gpu.temperature_c.toFixed(0)}°C`)
+  }
+  if (gpu.temperature_edge_c != null && gpu.temperature_sensor !== 'edge') {
+    parts.push(`edge: ${gpu.temperature_edge_c.toFixed(0)}°C`)
+  }
+  if (gpu.temperature_memory_c != null) {
+    parts.push(`mem: ${gpu.temperature_memory_c.toFixed(0)}°C`)
+  }
+  return parts.length > 0 ? parts.join(' · ') : 'GPU temperature'
 }
 
 function MetricSparkline({
@@ -106,7 +128,7 @@ function GpuTelemetryCard({ gpu }: { gpu: GpuStats }) {
   const util = gpu.utilization_percent
   const vramPct = gpu.vram_percent
   const vendorLabel = gpu.vendor === 'nvidia' ? 'NVIDIA' : gpu.vendor === 'amd' ? 'AMD' : gpu.vendor.toUpperCase()
-  const tTone = tempTone(gpu.temperature_c)
+  const tTone = tempTone(gpu.temperature_c, gpu.temperature_sensor)
   const uTone = usageTone(util)
   const vTone = usageTone(vramPct)
 
@@ -130,7 +152,7 @@ function GpuTelemetryCard({ gpu }: { gpu: GpuStats }) {
           {gpu.temperature_c != null && (
             <span
               className={`badge badge-${tTone} mono`}
-              title="GPU temperature"
+              title={formatGpuTempTooltip(gpu)}
             >
               <Thermometer size={11} />
               {gpu.temperature_c.toFixed(0)}°C
@@ -226,6 +248,16 @@ function GpuTelemetryCard({ gpu }: { gpu: GpuStats }) {
         {gpu.clock_mhz != null && (
           <span className="sys-gpu-chip" title="Current graphics clock">
             {Math.round(gpu.clock_mhz)} MHz
+          </span>
+        )}
+        {gpu.temperature_edge_c != null && gpu.temperature_sensor !== 'edge' && (
+          <span className="sys-gpu-chip" title="GPU die edge temperature">
+            Edge {gpu.temperature_edge_c.toFixed(0)}°C
+          </span>
+        )}
+        {gpu.temperature_memory_c != null && (
+          <span className="sys-gpu-chip" title="GPU memory temperature">
+            Mem {gpu.temperature_memory_c.toFixed(0)}°C
           </span>
         )}
       </div>
@@ -513,14 +545,32 @@ export function CompactServerStatsStrip({
 
   const tooltipParts = [
     `Host: ${stats.hostname}`,
-    cpuPct != null ? `CPU: ${cpuPct.toFixed(1)}%${cpuTemp != null ? ` (${cpuTemp.toFixed(0)}°C)` : ''}` : null,
+    cpuPct != null
+      ? `CPU: ${cpuPct.toFixed(1)}%${
+          cpuTemp != null
+            ? ` (${cpuTemp.toFixed(0)}°C${stats.cpu.temperature_sensor ? ` · ${stats.cpu.temperature_sensor}` : ''})`
+            : ''
+        }`
+      : null,
     memPct != null
       ? `RAM: ${formatBytesGiB(stats.memory.used_bytes, true)}/${formatBytesGiB(stats.memory.total_bytes, true)} (${memPct.toFixed(0)}%)`
       : null,
     primaryGpu
       ? `GPU: ${primaryGpu.name}${
           primaryGpu.utilization_percent != null ? ` ${primaryGpu.utilization_percent.toFixed(0)}%` : ''
-        }${primaryGpu.temperature_c != null ? ` · ${primaryGpu.temperature_c.toFixed(0)}°C` : ''}${
+        }${
+          primaryGpu.temperature_c != null
+            ? ` · ${primaryGpu.temperature_c.toFixed(0)}°C${
+                primaryGpu.temperature_sensor && primaryGpu.temperature_sensor !== 'gpu'
+                  ? ` ${primaryGpu.temperature_sensor}`
+                  : ''
+              }`
+            : ''
+        }${
+          primaryGpu.temperature_memory_c != null
+            ? ` / mem ${primaryGpu.temperature_memory_c.toFixed(0)}°C`
+            : ''
+        }${
           primaryGpu.memory_used_mb != null && primaryGpu.memory_total_mb != null
             ? ` · ${formatMbGiB(primaryGpu.memory_used_mb, true)}/${formatMbGiB(primaryGpu.memory_total_mb, true)}`
             : ''
@@ -566,7 +616,12 @@ export function CompactServerStatsStrip({
                 : '—'}
             </span>
             {primaryGpu.temperature_c != null && (
-              <span className={`compact-sys-temp tone-${tempTone(primaryGpu.temperature_c)}`}>
+              <span
+                className={`compact-sys-temp tone-${tempTone(
+                  primaryGpu.temperature_c,
+                  primaryGpu.temperature_sensor,
+                )}`}
+              >
                 {Math.round(primaryGpu.temperature_c)}°C
               </span>
             )}
