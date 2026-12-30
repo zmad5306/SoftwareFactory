@@ -22,6 +22,7 @@ from vibefab.frontier.codex import (
     CODEX_EFFORT_ALIASES,
     CODEX_MODEL_ALIASES,
     CodexFrontierProvider,
+    normalize_codex_output_schema,
 )
 from vibefab.frontier.context import (
     DiscoveredAgentFile,
@@ -94,4 +95,5 @@ __all__ = [
     "extract_json_object_from_payload",
     "extract_json_object_from_text",
     "load_bundled_core_skill",
+    "normalize_codex_output_schema",
 ]

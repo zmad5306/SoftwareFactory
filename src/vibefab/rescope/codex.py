@@ -18,6 +18,7 @@ from vibefab.frontier.codex import (
     build_codex_cli_command,
     normalize_codex_effort,
     normalize_codex_model,
+    normalize_codex_output_schema,
     parse_codex_jsonl_output,
     read_last_message_file,
 )
@@ -63,7 +64,7 @@ class CodexRescopeProvider(RescopeProvider):
         self,
         request: RescopeRequest,
         *,
-        schema_path: Path,
+        schema_path: Path | None,
         output_last_message_path: Path,
     ) -> tuple[list[str], str, str]:
         model = self.normalize_model(request.settings.model)
@@ -90,24 +91,26 @@ class CodexRescopeProvider(RescopeProvider):
         if not available:
             raise RescopeProviderError(detail)
 
-        with (
-            tempfile.NamedTemporaryFile(
+        schema_path: Path | None = None
+        codex_schema = normalize_codex_output_schema(request.json_schema)
+        if codex_schema is not None:
+            with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=".json",
                 prefix="sf_codex_rescope_schema_",
                 delete=False,
                 encoding="utf-8",
-            ) as sf,
-            tempfile.NamedTemporaryFile(
-                mode="w",
-                suffix=".txt",
-                prefix="sf_codex_rescope_last_",
-                delete=False,
-                encoding="utf-8",
-            ) as lf,
-        ):
-            json.dump(request.json_schema, sf, indent=2)
-            schema_path = Path(sf.name)
+            ) as sf:
+                json.dump(codex_schema, sf, indent=2)
+                schema_path = Path(sf.name)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".txt",
+            prefix="sf_codex_rescope_last_",
+            delete=False,
+            encoding="utf-8",
+        ) as lf:
             last_msg_path = Path(lf.name)
 
         try:
@@ -193,6 +196,8 @@ class CodexRescopeProvider(RescopeProvider):
                 skill_used=skill_name,
             )
         finally:
+            if schema_path is not None:
+                with contextlib.suppress(OSError):
+                    schema_path.unlink(missing_ok=True)
             with contextlib.suppress(OSError):
-                schema_path.unlink(missing_ok=True)
                 last_msg_path.unlink(missing_ok=True)

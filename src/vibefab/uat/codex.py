@@ -18,6 +18,7 @@ from vibefab.frontier.codex import (
     build_codex_cli_command,
     normalize_codex_effort,
     normalize_codex_model,
+    normalize_codex_output_schema,
     parse_codex_jsonl_output,
     read_last_message_file,
 )
@@ -61,7 +62,7 @@ class CodexCLIProvider(ExternalUATProvider):
         self,
         request: ExternalUATRequest,
         *,
-        schema_path: Path,
+        schema_path: Path | None,
         output_last_message_path: Path,
     ) -> tuple[list[str], str, str]:
         """Build the headless `codex exec` CLI command along with normalized `(model, effort)`."""
@@ -117,24 +118,26 @@ class CodexCLIProvider(ExternalUATProvider):
         if not available:
             raise UATProviderError(reason)
 
-        with (
-            tempfile.NamedTemporaryFile(
+        schema_path: Path | None = None
+        codex_schema = normalize_codex_output_schema(request.json_schema)
+        if codex_schema is not None:
+            with tempfile.NamedTemporaryFile(
                 mode="w",
                 suffix=".json",
                 prefix="sf_codex_uat_schema_",
                 delete=False,
                 encoding="utf-8",
-            ) as schema_file,
-            tempfile.NamedTemporaryFile(
-                mode="w",
-                suffix=".txt",
-                prefix="sf_codex_uat_last_",
-                delete=False,
-                encoding="utf-8",
-            ) as last_file,
-        ):
-            json.dump(request.json_schema, schema_file, indent=2)
-            schema_path = Path(schema_file.name)
+            ) as schema_file:
+                json.dump(codex_schema, schema_file, indent=2)
+                schema_path = Path(schema_file.name)
+
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            suffix=".txt",
+            prefix="sf_codex_uat_last_",
+            delete=False,
+            encoding="utf-8",
+        ) as last_file:
             last_msg_path = Path(last_file.name)
 
         try:
@@ -214,6 +217,8 @@ class CodexCLIProvider(ExternalUATProvider):
                 metadata=meta,
             )
         finally:
+            if schema_path is not None:
+                with contextlib.suppress(OSError):
+                    schema_path.unlink(missing_ok=True)
             with contextlib.suppress(OSError):
-                schema_path.unlink(missing_ok=True)
                 last_msg_path.unlink(missing_ok=True)
