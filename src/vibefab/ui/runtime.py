@@ -40,11 +40,8 @@ from vibefab.github_auth import (
 )
 from vibefab.github_client import GitHubControlPlane, RestGitHubClient
 from vibefab.grooming import (
-    GroomingDraft,
     GroomingEngine,
     GroomingStore,
-    GroundingReport,
-    RefinementPlan,
 )
 from vibefab.models import RoleName, RunSummary
 from vibefab.notifications import (
@@ -2911,47 +2908,7 @@ class FactoryRuntimeManager:
         return out
 
     def update_grooming_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-        session = self.grooming_store.get_session(session_id)
-        if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
-        for field in (
-            "title",
-            "raw_input",
-            "mode",
-            "adr_policy",
-            "sanitization_enabled",
-            "grill_enabled",
-            "provider",
-            "model",
-            "effort",
-            "overlay_skill",
-            "adr_mode_selected",
-        ):
-            if field in patch and patch[field] is not None:
-                setattr(session, field, patch[field])
-        if "grounding" in patch and isinstance(patch["grounding"], dict):
-            session.grounding = GroundingReport.model_validate(patch["grounding"])
-        if "refinement" in patch and isinstance(patch["refinement"], dict):
-            session.refinement = RefinementPlan.model_validate(patch["refinement"])
-        if "draft" in patch and isinstance(patch["draft"], dict):
-            session.draft = GroomingDraft.model_validate(patch["draft"])
-            # Refresh deterministic DoR immediately on manual draft edit
-            from vibefab.grooming.deterministic import (
-                run_deterministic_dor_checks,
-                toposort_draft_stories,
-            )
-
-            ordered, _ = toposort_draft_stories(session.draft.stories)
-            session.draft.stories = ordered
-            repo_path, repo_ctx = self.grooming_engine._load_repo_context(session)
-            session.dor_report = run_deterministic_dor_checks(
-                draft=session.draft,
-                grounding=session.grounding,
-                repo_path=repo_path,
-                repo_context=repo_ctx,
-                sanitization_enabled=session.sanitization_enabled,
-            )
-        saved = self.grooming_store.save_session(session)
+        saved = self.grooming_engine.update_session(session_id, patch)
         out = saved.model_dump(mode="json")
         self._broadcast_grooming_session(out)
         return out
