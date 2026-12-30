@@ -2568,7 +2568,8 @@ class FactoryRuntimeManager:
 
     def _ensure_synced_grooming_worktree(self, base_clone: Path, safe_slug: str) -> Path:
         """Maintain a clean detached read-only worktree synced to `origin/<default_branch>`."""
-        groom_wt = self.config.grooming_worktrees_dir / safe_slug
+        base_clone = base_clone.resolve()
+        groom_wt = (self.config.grooming_worktrees_dir / safe_slug).resolve()
         default_branch = self.config.default_branch or "main"
 
         with self._grooming_sync_lock:

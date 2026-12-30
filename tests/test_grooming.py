@@ -530,7 +530,10 @@ def test_antigravity_stream_json_nested_events_and_interrupted_error(
     assert "GroundingReport" not in str(exc_info.value)
 
 
-def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(tmp_path: Path) -> None:
+def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
     import subprocess
 
     from vibefab.ui.runtime import FactoryRuntimeManager
@@ -550,7 +553,10 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(tmp_p
     subprocess.run(["git", "-C", str(seed), "commit", "-m", "init"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(seed), "push", "-u", "origin", "main"], check=True, capture_output=True)
 
-    state_dir = tmp_path / "state"
+    # Use a relative state_dir (just like real factory.yml `.factory-state`) to ensure
+    # `git -C <base_clone> worktree add` always resolves to an absolute path.
+    monkeypatch.chdir(tmp_path)
+    state_dir = Path(".factory-state")
     managed_clone = state_dir / "workspaces" / "owner_demo" / "repo"
     managed_clone.parent.mkdir(parents=True)
     subprocess.run(["git", "clone", str(origin), str(managed_clone)], check=True, capture_output=True)
@@ -571,6 +577,8 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(tmp_p
     try:
         resolved = runtime._resolve_local_repo_path("owner/demo")
         assert resolved is not None
+        assert resolved.is_absolute()
+        assert not (managed_clone / ".factory-state").exists()
         assert (resolved / "AGENTS.md").is_file()
         assert (resolved / ".vibefab.yml").is_file()
 
