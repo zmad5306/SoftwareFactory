@@ -176,6 +176,7 @@ class FactoryRuntimeManager:
             store=self.grooming_store,
             github_provider=lambda: self.github,
             repo_path_resolver=self._resolve_local_repo_path,
+            audit_store=self.audit,
             demo_mode=self.demo_mode,
         )
         self._injected_auth = auth is not None

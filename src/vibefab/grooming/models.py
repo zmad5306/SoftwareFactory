@@ -288,6 +288,7 @@ class PublishResult(BaseModel):
     labels_created: list[str] = Field(default_factory=list)
     updated_source_issue: int | None = None
     superseded_source_issue: int | None = None
+    rewired_dependents: list[int] = Field(default_factory=list)
 
 
 class GroomingLesson(BaseModel):

@@ -1222,6 +1222,7 @@ def cmd_groom(
 
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
     store = GroomingStore(db_path=cfg.audit_db_path)
     gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
     engine = GroomingEngine(
@@ -1229,6 +1230,7 @@ def cmd_groom(
         store=store,
         github_provider=lambda: gh,
         repo_path_resolver=lambda _: Path.cwd(),
+        audit_store=audit,
     )
 
     if not idea and issue is None:
@@ -1358,7 +1360,9 @@ def cmd_harvest_lessons(
     audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
     store = GroomingStore(db_path=cfg.audit_db_path)
     gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
-    engine = GroomingEngine(config=cfg, store=store, github_provider=lambda: gh)
+    engine = GroomingEngine(
+        config=cfg, store=store, github_provider=lambda: gh, audit_store=audit
+    )
     lessons = engine.harvest_lessons(audit, repo_full_name=cfg.target_repo)
     console.print(f"[green]Harvested {len(lessons)} lesson(s) for {cfg.target_repo}.[/green]")
     for les in lessons:

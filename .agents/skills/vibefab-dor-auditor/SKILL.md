@@ -14,7 +14,10 @@ You are executing in a **fresh, cold context** as an independent Principal Staff
 
 Evaluate **every** Story across all 10 gates (`gate_id: 1..10`) and assign `"pass"`, `"warn"`, or `"fail"` with crisp, actionable `evidence` and `fix_hint`:
 
-1. **Single PR sized?** Can it be cleanly reviewed and merged as one atomic green PR (~150–400 LOC, ≤1 DB migration, ≤2–3 subsystems)? Fail if multi-concern or leaves `main` broken.
+1. **Single PR sized?** Can it be cleanly implemented, verified, and merged by a local coding agent as one atomic green PR (~150–400 LOC, ≤1 DB migration, ≤2–3 subsystems)? **MUST return `"fail"` (NEVER merely `"warn"`)** if:
+   - the story is multi-concern or leaves `main` broken; OR
+   - `Prior Autonomous Execution Failure History` shows that a previous single-story run already failed due to token cap exhaustion, rework exhaustion, or incomplete deliverables/tests and the draft STILL keeps it as 1 oversized (>600 LOC) story — regardless of small file count or large legacy peer PRs on `main`; OR
+   - the story bundles >800 LOC of distinct concerns (such as a zero-dependency parser + full remote driver + stateful mock server + large conformance matrix) into one PR.
 2. **Dependencies explicit & acyclic?** Are all internal (`depends_on_keys`) and external (`depends_on_issues`) prerequisites declared with zero cycles and consistent sequence numbering?
 3. **Zero architectural ambiguity?** Are wire formats, error codes, HTTP statuses, lock ordering, retry/CAS semantics, and UX rules pinned down? Fail if two engineers could reasonably implement incompatible designs.
 4. **Exact target modules named?** Does the card point to real, verified crates/modules/files appropriate for the described responsibility?

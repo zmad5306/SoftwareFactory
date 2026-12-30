@@ -744,6 +744,198 @@ def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
     assert "depends_on: [#2]" in s2.body
 
 
+def test_publish_existing_issue_split_rewires_downstream_dependents(tmp_path: Path) -> None:
+    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
+    from vibefab.grooming.publisher import publish_grooming_session
+    from vibefab.issue_parser import parse_issue_metadata
+
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    src = gh.create_issue(
+        number=63,
+        title="[Story] Google Drive Monolith",
+        body="too big",
+        labels=["story", "area:storage", "status:needs-human", "priority:P1"],
+    )
+    downstream = gh.create_issue(
+        number=65,
+        title="[Story] Downstream Consumer",
+        body="<!-- vibefab-meta\ndepends_on: [#63]\n-->\n\nDepends on: #63\n",
+        labels=["story", "status:ready", "priority:P1"],
+    )
+
+    session = GroomingSession(
+        id="groom-rewire",
+        repo_full_name="owner/demo",
+        mode="existing_issue",
+        source_issue_number=src.number,
+        title="Split Issue #63",
+        draft=GroomingDraft(
+            epic=DraftEpic(create_epic=False, title="", summary=""),
+            stories=[
+                DraftStory(
+                    key="S1",
+                    title="[Story] Google Drive JSON & Config",
+                    priority="P1",
+                    labels=["area:storage"],
+                    problem_goal="Zero-dep JSON & config.",
+                    acceptance_criteria=["Unit tests pass"],
+                    verification_commands=["cargo test"],
+                ),
+                DraftStory(
+                    key="S2",
+                    title="[Story] Google Drive Backend & Conformance",
+                    priority="P1",
+                    labels=["area:storage"],
+                    depends_on_keys=["S1"],
+                    problem_goal="Backend and tests.",
+                    acceptance_criteria=["Conformance tests pass"],
+                    verification_commands=["cargo test"],
+                ),
+            ],
+        ),
+    )
+
+    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    assert result.superseded_source_issue == 63
+    assert result.rewired_dependents == [65]
+    terminal_num = result.story_issues[-1].number
+
+    refreshed_downstream = gh.get_issue(downstream.number)
+    assert parse_issue_metadata(refreshed_downstream).depends_on == [terminal_num]
+    assert f"Depends on: #{terminal_num}" in refreshed_downstream.body
+    old = gh.get_issue(63)
+    assert old.state == "closed"
+    assert f"#{terminal_num}" in old.comments[-1].body
+
+
+def test_grooming_existing_issue_injects_prior_failed_run_history_into_prompts(
+    tmp_path: Path,
+) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.frontier.base import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import RoleName, RunSummary, StatusLabel, TokenUsage
+
+    audit = AuditStore(db_path=tmp_path / "audit.sqlite", artifacts_dir=tmp_path / "runs")
+    run_id = "issue-63-failed-1"
+    audit.start_run(
+        run_id=run_id,
+        issue_number=63,
+        issue_title="[Story] Google Drive Driver",
+        is_rework=False,
+        branch_name="vibefab/issue-63",
+        target_repo="owner/demo",
+    )
+    audit.record_role_event(
+        run_id=run_id,
+        role=RoleName.QA_TESTER,
+        model="openai/qwen4:latest",
+        iteration=4,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=15000, cached_tokens=5000, completion_tokens=500),
+        transcript=[],
+        structured_output={
+            "decision": "fail",
+            "summary": "Missing tests/conformance_google_drive.rs; 0 of 10 conformance tests exist.",
+            "failures": ["AC #2 unmet: conformance_google_drive.rs does not exist."],
+        },
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id=run_id,
+            target_repo="owner/demo",
+            issue_number=63,
+            issue_title="[Story] Google Drive Driver",
+            branch_name="vibefab/issue-63",
+            is_rework=False,
+            final_status=StatusLabel.NEEDS_HUMAN,
+            rework_cycles=3,
+            reason="Token cap exceeded: 2000089 uncached tokens (9479074 total) > 2000000",
+            usage=TokenUsage(prompt_tokens=9361123, cached_tokens=7478985, completion_tokens=117951),
+        )
+    )
+
+    seen_prompts: dict[str, str] = {}
+
+    class _RecordingFrontier(FrontierProvider):
+        name = "recording"
+        default_model = "rec-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            seen_prompts[request.stage] = request.prompt
+            if request.stage == "grounding":
+                payload: dict[str, Any] = {
+                    "detected_stack": "rust",
+                    "candidate_modules": [{"path": "crates/veil-storage/src/lib.rs"}],
+                    "summary": "Grounded.",
+                }
+            elif request.stage == "clarifying":
+                payload = {"needs_human_input": False, "decision_cards": [], "inline_technical_decisions": []}
+            elif request.stage == "slicing":
+                payload = {
+                    "epic": {"create_epic": False, "title": "", "summary": ""},
+                    "stories": [
+                        {
+                            "key": "S1",
+                            "title": "[Story] Part 1 JSON",
+                            "priority": "P1",
+                            "labels": ["story"],
+                            "target_modules": ["crates/veil-storage/src/lib.rs"],
+                            "acceptance_criteria": ["Parses JSON"],
+                            "verification_commands": ["cargo test"],
+                        }
+                    ],
+                }
+            else:
+                payload = {"overall_passed": False, "stories": [], "summary": "Gate 1 fail"}
+            return FrontierTurnResult(
+                provider=self.name, model="rec-model", effort="high", payload=payload
+            )
+
+    reg = FrontierProviderRegistry()
+    reg.register("recording", _RecordingFrontier)
+
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    gh.create_issue(
+        number=63,
+        title="[Story] Google Drive Driver",
+        body="Build Drive driver",
+        labels=["story", "status:needs-human"],
+    )
+    cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path)
+    cfg.grooming.provider = "recording"
+    cfg.grooming.model = "rec-model"
+    store = GroomingStore(db_path=tmp_path / "audit.sqlite")
+    engine = GroomingEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        audit_store=audit,
+        registry=reg,
+        demo_mode=False,
+    )
+    sess = engine.create_session(
+        title="Groom Issue #63",
+        raw_input="Build Drive driver",
+        mode="existing_issue",
+        source_issue_number=63,
+        grill_enabled=False,
+    )
+    engine.run_grounding(sess.id)
+    engine.run_clarify(sess.id)
+    engine.run_slice(sess.id)
+    engine.run_dor_audit(sess.id)
+
+    for stage in ("grounding", "clarifying", "slicing", "dor_audit"):
+        prompt = seen_prompts[stage]
+        assert "Prior Autonomous Execution Failure History (Issue #63)" in prompt
+        assert "Token cap exceeded: 2000089 uncached tokens" in prompt
+        assert "conformance_google_drive.rs" in prompt
+        assert "MANDATORY DECOMPOSITION REQUIREMENT" in prompt
+
+
 def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
     cfg = FactoryConfig(
         target_repo="zmad5306/VeilAITest",
