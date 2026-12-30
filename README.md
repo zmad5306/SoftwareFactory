@@ -127,6 +127,20 @@ vibefab daemon --config vibefab.yml
 # Inspect local SQLite audit trail & token/USD cost breakdown
 vibefab audit --config vibefab.yml
 
+# Groom raw ideas or existing issues into DoR-verified Epics & Stories entirely from the CLI
+vibefab groom context --config vibefab.yml
+vibefab groom "Add OAuth2 PKCE login" --config vibefab.yml         # end-to-end (Grill Me + Slice + DoR Audit)
+vibefab groom list --config vibefab.yml                            # list saved grooming sessions
+vibefab groom show <session-id> --markdown --config vibefab.yml    # inspect stories, DoR gates, or issue Markdown
+vibefab groom decide <session-id> --config vibefab.yml             # answer Decision Cards & ADR delivery mode
+vibefab groom refine <session-id> S1 --action split --config vibefab.yml
+vibefab groom edit <session-id> --story S1 --config vibefab.yml    # edit story JSON or --adr in $EDITOR
+vibefab groom fix <session-id> --config vibefab.yml                # auto-fix failing 10-point DoR gates + re-audit
+vibefab groom publish <session-id> --dry-run --config vibefab.yml  # preview GitHub mutations before publishing
+vibefab groom resume <session-id> --publish --config vibefab.yml   # resume from any stage through GitHub publish
+vibefab groom lessons list --config vibefab.yml                    # list/harvest/promote/dismiss standing lessons
+vibefab groom scaffold-overlay --write --config vibefab.yml        # scaffold .agents/skills/vibefab-grooming/SKILL.md
+
 # Launch the local Web UI dashboard (or add --demo to explore with zero API keys)
 vibefab ui --config vibefab.yml
 vibefab ui --demo

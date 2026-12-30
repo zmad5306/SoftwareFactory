@@ -988,6 +988,48 @@ class GroomingEngine:
         with self._lock:
             return session_id in self._cancel_events
 
+    def update_session(
+        self,
+        session_id: str,
+        patch: dict[str, Any],
+    ) -> GroomingSession:
+        """Update session metadata or structured artifacts, refreshing deterministic DoR on draft edits."""
+        session = self.store.get_session(session_id)
+        if session is None:
+            raise KeyError(f"Grooming session '{session_id}' not found.")
+        for field in (
+            "title",
+            "raw_input",
+            "mode",
+            "adr_policy",
+            "sanitization_enabled",
+            "grill_enabled",
+            "provider",
+            "model",
+            "effort",
+            "overlay_skill",
+            "adr_mode_selected",
+        ):
+            if field in patch and patch[field] is not None:
+                setattr(session, field, patch[field])
+        if "grounding" in patch and isinstance(patch["grounding"], dict):
+            session.grounding = GroundingReport.model_validate(patch["grounding"])
+        if "refinement" in patch and isinstance(patch["refinement"], dict):
+            session.refinement = RefinementPlan.model_validate(patch["refinement"])
+        if "draft" in patch and isinstance(patch["draft"], dict):
+            session.draft = GroomingDraft.model_validate(patch["draft"])
+            ordered, _ = toposort_draft_stories(session.draft.stories)
+            session.draft.stories = ordered
+            repo_path, repo_ctx = self._load_repo_context(session)
+            session.dor_report = run_deterministic_dor_checks(
+                draft=session.draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+        return self.store.save_session(session)
+
     def _begin_stage(self, session_id: str, stage_name: str) -> tuple[GroomingSession, threading.Event]:
         session = self.store.get_session(session_id)
         if session is None:
@@ -1036,11 +1078,16 @@ class GroomingEngine:
             )
         return self.store.save_session(session)
 
-    def cancel_session(self, session_id: str) -> bool:
+    def cancel_session(self, session_id: str, *, clear_stale: bool = False) -> bool:
         with self._lock:
             ev = self._cancel_events.get(session_id)
             if ev is not None:
                 ev.set()
+                return True
+        if clear_stale:
+            session = self.store.get_session(session_id)
+            if session is not None and session.active_stage_running:
+                self._finish_stage(session, error="Canceled by user.")
                 return True
         return False
 

@@ -1145,202 +1145,12 @@ def cmd_notify_test(
         raise typer.Exit(code=1)
 
 
-@app.command("groom")
-def cmd_groom(
-    idea: Annotated[
-        str | None,
-        typer.Argument(help="Raw idea, bug description, or feature request to groom"),
-    ] = None,
-    config: Annotated[
-        Path | None,
-        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
-    ] = None,
-    issue: Annotated[
-        int | None, typer.Option("--issue", "-i", help="Groom or re-slice an existing GitHub issue")
-    ] = None,
-    provider: Annotated[
-        str | None,
-        typer.Option(
-            "--provider",
-            help="Override frontier provider (antigravity/claude/codex/command/mock)",
-        ),
-    ] = None,
-    model: Annotated[str | None, typer.Option("--model", help="Override frontier model")] = None,
-    effort: Annotated[str | None, typer.Option("--effort", help="Override frontier effort")] = None,
-    grill: Annotated[
-        bool | None,
-        typer.Option(
-            "--grill/--no-grill",
-            help="Use the interactive Grill Me interview in Stage 3 (defaults to enabled for brand new features)",
-        ),
-    ] = None,
-    publish: Annotated[
-        bool,
-        typer.Option("--publish", help="Publish to GitHub immediately if 10-point DoR passes"),
-    ] = False,
-    queue_label: Annotated[
-        str,
-        typer.Option("--queue-label", help="Initial queue label (status:ready or status:backlog)"),
-    ] = "status:ready",
-    list_providers: Annotated[
-        bool,
-        typer.Option("--list-providers", help="List available frontier grooming providers and exit"),
-    ] = False,
-    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
-) -> None:
-    """Run the 6-stage frontier Grooming Studio pipeline from the CLI (idea -> DoR-verified stories)."""
-    import sys
+from vibefab.grooming.cli import (  # noqa: E402
+    _build_engine as _build_grooming_engine,
+)
+from vibefab.grooming.cli import groom_cli  # noqa: E402
 
-    from vibefab.frontier import default_frontier_registry
-    from vibefab.github_client import RestGitHubClient
-    from vibefab.grooming import GroomingEngine, GroomingStore
-    from vibefab.grooming.models import GroomingMode
-
-    if list_providers:
-        table = Table(title="Registered Frontier Grooming Providers")
-        table.add_column("Provider", style="cyan")
-        table.add_column("Default Model")
-        table.add_column("Resume")
-        table.add_column("Stream")
-        table.add_column("Availability")
-        for item in default_frontier_registry.describe_providers():
-            caps = item["capabilities"]
-            status_str = (
-                f"[green]available[/green] ({item['detail']})"
-                if item["available"]
-                else f"[yellow]unavailable[/yellow] ({item['detail']})"
-            )
-            table.add_row(
-                str(item["name"]),
-                str(item["default_model"]),
-                "yes" if caps["supports_session_resume"] else "no",
-                "yes" if caps["supports_stream_events"] else "no",
-                status_str,
-            )
-        console.print(table)
-        return
-
-    _configure_logging(verbose=verbose)
-    cfg = _load_config(config)
-    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
-    store = GroomingStore(db_path=cfg.audit_db_path)
-    gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
-    engine = GroomingEngine(
-        config=cfg,
-        store=store,
-        github_provider=lambda: gh,
-        repo_path_resolver=lambda _: Path.cwd(),
-        audit_store=audit,
-    )
-
-    if not idea and issue is None:
-        console.print("[red]Provide an IDEA string or --issue NUMBER (or use `vibefab ui` -> Groom tab).[/red]")
-        raise typer.Exit(code=1)
-
-    mode: GroomingMode = "existing_issue" if issue is not None else "idea"
-    session = engine.create_session(
-        title=(idea or f"Groom Issue #{issue}")[:100],
-        raw_input=idea or "",
-        mode=mode,
-        source_issue_number=issue,
-        grill_enabled=grill,
-        provider=provider,
-        model=model,
-        effort=effort,
-    )
-    console.print(f"[cyan]Created grooming session {session.id}[/cyan] — running Stage 2 (Repo Grounding)...")
-    session = engine.run_grounding(session.id)
-    if session.grill_enabled:
-        console.print("[cyan]Running Stage 3 (Grill Me Interview via vibefab-grill-me)...[/cyan]")
-    else:
-        console.print("[cyan]Running Stage 3 (Clarify & ADR)...[/cyan]")
-    session = engine.run_clarify(session.id)
-
-    if (
-        session.refinement is not None
-        and session.refinement.grill is not None
-        and session.refinement.grill.active
-        and not session.refinement.grill.completed
-    ):
-        is_tty = sys.stdin.isatty()
-        if is_tty:
-            while (
-                session.refinement is not None
-                and session.refinement.grill is not None
-                and not session.refinement.grill.completed
-                and session.refinement.grill.current_question is not None
-            ):
-                gr = session.refinement.grill
-                q = gr.current_question
-                assert q is not None
-                console.print(
-                    f"\n[bold magenta]Grill Me · Question {gr.turn_count}[/bold magenta] "
-                    f"[dim]({gr.current_branch or q.category})[/dim]"
-                )
-                if gr.current_codebase_context:
-                    console.print(f"[dim]Verified in codebase: {gr.current_codebase_context}[/dim]")
-                console.print(f"[bold]{q.question}[/bold]")
-                if q.why_it_matters:
-                    console.print(f"[dim]Why it matters: {q.why_it_matters}[/dim]")
-                default_idx = 1
-                for idx, opt in enumerate(q.options, start=1):
-                    if opt.recommended:
-                        default_idx = idx
-                    rec_tag = " [green](Recommended)[/green]" if opt.recommended else ""
-                    console.print(f"  [cyan]{idx}.[/cyan] {opt.label}{rec_tag}")
-                raw_reply = typer.prompt(
-                    f"Choose 1-{max(1, len(q.options))}, type a custom answer, or 'done' to wrap up",
-                    default=str(default_idx),
-                ).strip()
-                if raw_reply.lower() in {"done", "wrap", "wrap up", "stop", "skip"}:
-                    session = engine.answer_grill_question(session.id, finish_early=True)
-                    break
-                if raw_reply.isdigit() and 1 <= int(raw_reply) <= len(q.options):
-                    chosen_opt = q.options[int(raw_reply) - 1]
-                    session = engine.answer_grill_question(
-                        session.id,
-                        selected_option_id=chosen_opt.id,
-                    )
-                else:
-                    session = engine.answer_grill_question(
-                        session.id,
-                        selected_option_id="",
-                        custom_answer=raw_reply,
-                    )
-            if (
-                session.refinement is not None
-                and session.refinement.grill is not None
-                and session.refinement.grill.shared_understanding_summary
-            ):
-                console.print(
-                    f"\n[green]Shared Understanding:[/green]\n"
-                    f"{session.refinement.grill.shared_understanding_summary}\n"
-                )
-        else:
-            console.print(
-                "[yellow]Non-interactive terminal detected; locking recommended Grill Me default and wrapping up Stage 3.[/yellow]"
-            )
-            session = engine.answer_grill_question(session.id, finish_early=True)
-
-    console.print("[cyan]Running Stage 4 (Slice & Draft)...[/cyan]")
-    session = engine.run_slice(session.id)
-    console.print("[cyan]Running Stage 5 (Cold-Context 10-Point DoR Audit)...[/cyan]")
-    session = engine.run_dor_audit(session.id)
-
-    dor = session.dor_report
-    story_count = len(session.draft.stories) if session.draft else 0
-    console.print(
-        f"[bold]Session {session.id}:[/bold] {story_count} story/stories drafted | "
-        f"DoR={'[green]PASS[/green]' if (dor and dor.overall_passed) else '[yellow]NEEDS FIX[/yellow]'}"
-    )
-    if publish:
-        session, pub = engine.publish_session(session.id, queue_label=queue_label, dry_run=False)
-        console.print(
-            f"[green]Published {len(pub.story_issues)} stories[/green]"
-            + (f" under Epic #{pub.epic_issue.number}" if pub.epic_issue else "")
-        )
-    else:
-        console.print("Open `vibefab ui` -> Groom tab to inspect/edit visually or re-run with `--publish`.")
+app.add_typer(groom_cli, name="groom")
 
 
 @app.command("harvest-lessons")
@@ -1349,24 +1159,23 @@ def cmd_harvest_lessons(
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
     ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Local path to target repository checkout"),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Scan recent Merge rejections & needs-human runs and propose standing grooming invariants."""
-    from vibefab.github_client import RestGitHubClient
-    from vibefab.grooming import GroomingEngine, GroomingStore
-
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
-    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
-    store = GroomingStore(db_path=cfg.audit_db_path)
-    gh = RestGitHubClient(repo=cfg.target_repo, api_base=cfg.github.api_base)
-    engine = GroomingEngine(
-        config=cfg, store=store, github_provider=lambda: gh, audit_store=audit
-    )
-    lessons = engine.harvest_lessons(audit, repo_full_name=cfg.target_repo)
+    engine, _store, audit, close = _build_grooming_engine(cfg, repo_path=repo_path)
+    try:
+        lessons = engine.harvest_lessons(audit, repo_full_name=cfg.target_repo)
+    finally:
+        close()
     console.print(f"[green]Harvested {len(lessons)} lesson(s) for {cfg.target_repo}.[/green]")
     for les in lessons:
-        console.print(f"- [{les.status}] {les.title}: {les.rule_text}")
+        console.print(f"- [{les.status}] {les.id} {les.title}: {les.rule_text}")
 
 
 # ---------------------------------------------------------------------------
