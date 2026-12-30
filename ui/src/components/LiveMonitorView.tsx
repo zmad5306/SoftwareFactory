@@ -27,6 +27,8 @@ import {
   formatTokens,
   formatTps,
   formatUsd,
+  isIssueBacklog,
+  isIssueUnready,
   resolvePipelineStageStates,
   statusTone,
   totalTokens,
@@ -93,9 +95,17 @@ export function LiveMonitorView({
   onSelectIssue,
 }: LiveMonitorViewProps) {
   const openIssues = board.issues.filter((i) => i.state === 'open')
-  const [targetIssue, setTargetIssue] = useState<number>(
-    () => board.queue_order[0] ?? openIssues[0]?.number ?? 0,
+  const runnableOpenIssues = openIssues.filter(
+    (i) => i.bucket !== 'untracked' && !isIssueUnready(i.status_label, i.labels),
   )
+  const [targetIssue, setTargetIssue] = useState<number>(
+    () => board.queue_order[0] ?? runnableOpenIssues[0]?.number ?? openIssues[0]?.number ?? 0,
+  )
+  const selectedTarget = openIssues.find((i) => i.number === targetIssue) ?? null
+  const selectedTargetUnready = selectedTarget
+    ? selectedTarget.bucket === 'untracked' ||
+      isIssueUnready(selectedTarget.status_label, selectedTarget.labels)
+    : false
   const [forceRework, setForceRework] = useState(false)
   const [pollInterval, setPollInterval] = useState<number>(overview.poll_interval_seconds)
   const [autoScroll, setAutoScroll] = useState(true)
@@ -1006,31 +1016,60 @@ export function LiveMonitorView({
                     value={targetIssue}
                     onChange={(e) => setTargetIssue(Number(e.target.value))}
                   >
-                    {openIssues.map((i) => (
-                      <option key={i.number} value={i.number}>
-                        #{i.number} [{i.priority}] {i.title.slice(0, 38)}
-                      </option>
-                    ))}
+                    {openIssues.map((i) => {
+                      const unready =
+                        i.bucket === 'untracked' || isIssueUnready(i.status_label, i.labels)
+                      const suffix = unready
+                        ? isIssueBacklog(i.status_label, i.labels)
+                          ? ' (Backlog)'
+                          : ' (Untracked)'
+                        : ''
+                      return (
+                        <option key={i.number} value={i.number}>
+                          #{i.number} [{i.priority}] {i.title.slice(0, 38)}
+                          {suffix}
+                        </option>
+                      )
+                    })}
                   </select>
                 </div>
 
-                <div className="form-field">
-                  <label className="checkbox-row">
-                    <input
-                      type="checkbox"
-                      checked={forceRework}
-                      onChange={(e) => setForceRework(e.target.checked)}
-                    />
-                    <span>Force rework (start at Plan)</span>
-                  </label>
-                </div>
+                {selectedTargetUnready ? (
+                  <div
+                    style={{
+                      fontSize: 12,
+                      color: 'var(--text-muted)',
+                      lineHeight: 1.4,
+                      marginBottom: 8,
+                    }}
+                  >
+                    This issue is not ready yet. Open it on the Issue Board and click{' '}
+                    <strong>Mark ready</strong> to set <code className="mono">status:ready</code>.
+                  </div>
+                ) : (
+                  <div className="form-field">
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={forceRework}
+                        onChange={(e) => setForceRework(e.target.checked)}
+                      />
+                      <span>Force rework (start at Plan)</span>
+                    </label>
+                  </div>
+                )}
 
                 <button
                   id="monitor-btn-run-specific"
                   type="button"
                   className="btn"
                   style={{ width: '100%' }}
-                  disabled={isBusy || !targetIssue}
+                  disabled={isBusy || !targetIssue || selectedTargetUnready}
+                  title={
+                    selectedTargetUnready
+                      ? 'Mark this issue as status:ready from the Issue Board before running'
+                      : undefined
+                  }
                   onClick={() => onRunIssue(targetIssue, forceRework)}
                 >
                   <Play size={14} />

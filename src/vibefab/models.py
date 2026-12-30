@@ -16,6 +16,7 @@ LEGACY_STATUS_LABEL_ALIASES: dict[str, str] = {
 class StatusLabel(StrEnum):
     """GitHub label state machine values managed by VibeFab."""
 
+    BACKLOG = "status:backlog"
     READY = "status:ready"
     IN_PROGRESS = "status:in-progress"
     READY_FOR_MERGE = "status:ready-for-merge"

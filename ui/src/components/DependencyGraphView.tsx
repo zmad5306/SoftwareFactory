@@ -7,7 +7,7 @@ import {
   ZoomOut,
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import { BUCKET_META } from '../format'
+import { BUCKET_META, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 
 interface DependencyGraphViewProps {
@@ -736,7 +736,20 @@ export function DependencyGraphView({
 
                 {selectedIssue.state === 'open' &&
                   selectedIssue.bucket !== 'in_progress' &&
-                  selectedIssue.bucket !== 'ready_for_merge' && (
+                  selectedIssue.bucket !== 'ready_for_merge' &&
+                  (selectedIssue.bucket === 'untracked' ||
+                  isIssueUnready(selectedIssue.status_label, selectedIssue.labels) ? (
+                    <div
+                      style={{
+                        fontSize: 12,
+                        color: 'var(--text-muted)',
+                        lineHeight: 1.4,
+                      }}
+                    >
+                      Not ready to run. Open issue details to mark it{' '}
+                      <code className="mono">status:ready</code> first.
+                    </div>
+                  ) : (
                     <button
                       type="button"
                       className="btn btn-primary"
@@ -755,7 +768,7 @@ export function DependencyGraphView({
                           : 'Run issue'}
                       </span>
                     </button>
-                  )}
+                  ))}
               </div>
             </>
           ) : (

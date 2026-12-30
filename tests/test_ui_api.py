@@ -1400,3 +1400,130 @@ def test_sse_stream_retry_snapshot_heartbeat_and_clean_shutdown() -> None:
     finally:
         runtime.close()
 
+
+def test_api_run_issue_blocks_backlog_and_untracked_and_mark_ready_unblocks() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        github = runtime.github
+        assert isinstance(github, InMemoryGitHubControlPlane)
+
+        github.create_issue(
+            number=90,
+            title="Parked backlog story",
+            body="## Acceptance Criteria\n- [ ] Do thing\n",
+            labels=["story", "status:backlog", "priority:P2"],
+        )
+        github.create_issue(
+            number=91,
+            title="Unlabeled story",
+            body="## Acceptance Criteria\n- [ ] Do other thing\n",
+            labels=["story", "priority:P2"],
+        )
+        github.create_issue(
+            number=92,
+            title="Closed backlog story",
+            body="Closed without ever running",
+            state="closed",
+            labels=["story", "status:backlog"],
+        )
+
+        client = TestClient(create_app(runtime))
+
+        # Board & detail recognize status:backlog cleanly and exclude closed backlog from Done.
+        board = client.get("/api/board?refresh=true").json()
+        by_num = {item["number"]: item for item in board["issues"]}
+        assert by_num[90]["bucket"] == "untracked"
+        assert by_num[90]["status_label"] == "status:backlog"
+        assert by_num[91]["bucket"] == "untracked"
+        assert by_num[91]["status_label"] is None
+        assert 92 not in by_num
+
+        detail_90 = client.get("/api/issues/90").json()
+        assert detail_90["status_label"] == "status:backlog"
+
+        # Normal run-issue rejects both status:backlog and unlabeled issues synchronously (HTTP 400).
+        resp_backlog = client.post(
+            "/api/actions/run-issue",
+            json={"issue_number": 90, "force_rework": False},
+        )
+        assert resp_backlog.status_code == 400
+        assert "status:backlog" in resp_backlog.json()["detail"]
+        assert github.get_issue(90).labels == ["story", "status:backlog", "priority:P2"]
+        assert runtime.get_runtime_state()["worker_state"] == "idle"
+
+        resp_unlabeled = client.post(
+            "/api/actions/run-issue",
+            json={"issue_number": 91, "force_rework": False},
+        )
+        assert resp_unlabeled.status_code == 400
+        assert "no factory status label" in resp_unlabeled.json()["detail"]
+        assert github.get_issue(91).labels == ["story", "priority:P2"]
+
+        # Closed issue cannot be marked ready.
+        resp_closed_mark = client.post("/api/issues/92/mark-ready")
+        assert resp_closed_mark.status_code == 400
+
+        # Mark ready promotes status:backlog -> status:ready (stripping status:backlog) and unblocks Run.
+        mark_90 = client.post("/api/issues/90/mark-ready")
+        assert mark_90.status_code == 200
+        assert mark_90.json()["status_label"] == "status:ready"
+        assert "status:ready" in github.get_issue(90).labels
+        assert "status:backlog" not in github.get_issue(90).labels
+
+        run_90 = client.post(
+            "/api/actions/run-issue",
+            json={"issue_number": 90, "force_rework": False, "profile": "local"},
+        )
+        assert run_90.status_code == 200
+        ov = _wait_for_idle(client)
+        assert ov["runtime"]["last_run"]["issue_number"] == 90
+
+        # Explicit allow_unready=True overrides the guard for an unlabeled issue.
+        run_91_override = client.post(
+            "/api/actions/run-issue",
+            json={
+                "issue_number": 91,
+                "force_rework": False,
+                "profile": "local",
+                "allow_unready": True,
+            },
+        )
+        assert run_91_override.status_code == 200
+        ov2 = _wait_for_idle(client)
+        assert ov2["runtime"]["last_run"]["issue_number"] == 91
+    finally:
+        runtime.close()
+
+
+def test_cli_run_issue_blocks_backlog_and_supports_allow_unready(monkeypatch: object) -> None:
+    from unittest.mock import Mock
+
+    from typer.testing import CliRunner
+
+    from vibefab import cli as cli_mod
+    from vibefab.models import GitHubIssue
+    from vibefab.orchestrator import FactoryOrchestrator
+
+    runner = CliRunner()
+    backlog_issue = GitHubIssue(number=70, title="Backlog story", labels=["story", "status:backlog"])
+
+    orch = object.__new__(FactoryOrchestrator)
+    orch.github = Mock()
+    orch.github.get_issue.return_value = backlog_issue
+    orch.github.find_open_pr_for_issue.return_value = None
+    orch._execute_work_item = Mock()  # type: ignore[method-assign]
+
+    monkeypatch.setattr(cli_mod, "_load_config", lambda *_a, **_kw: Mock())  # type: ignore[attr-defined]
+    monkeypatch.setattr(cli_mod, "FactoryOrchestrator", lambda *_a, **_kw: orch)  # type: ignore[attr-defined]
+
+    res = runner.invoke(cli_mod.app, ["run", "--issue", "70"])
+    assert res.exit_code == 1
+    assert "status:backlog" in res.output
+    orch._execute_work_item.assert_not_called()
+
+    monkeypatch.setattr(cli_mod, "_print_run_summary", lambda *_a, **_kw: None)  # type: ignore[attr-defined]
+    res_override = runner.invoke(cli_mod.app, ["run", "--issue", "70", "--allow-unready"])
+    assert res_override.exit_code == 0
+    orch._execute_work_item.assert_called_once()
+
+
