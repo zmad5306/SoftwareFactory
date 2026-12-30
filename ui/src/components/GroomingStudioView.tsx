@@ -7,6 +7,7 @@ import {
   ChevronRight,
   Code2,
   Cpu,
+  ExternalLink,
   FileCode2,
   GitBranch,
   GitPullRequest,
@@ -28,6 +29,7 @@ import {
 } from 'lucide-react'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
+import { formatRelativeTime } from '../format'
 import type {
   ADRPolicyMode,
   DraftStory,
@@ -262,11 +264,32 @@ export function GroomingStudioView({
   // Lessons modal & Overlay scaffold preview
   const [lessonsOpen, setLessonsOpen] = useState<boolean>(false)
   const [lessons, setLessons] = useState<GroomingLesson[]>([])
+  const [lessonFilter, setLessonFilter] = useState<'all' | 'pending' | 'promoted' | 'dismissed'>('all')
+  const [harvestingLessons, setHarvestingLessons] = useState<boolean>(false)
+  const [lessonActionId, setLessonActionId] = useState<string | null>(null)
+  const [lessonNotice, setLessonNotice] = useState<string | null>(null)
+  const [lessonError, setLessonError] = useState<string | null>(null)
   const [scaffoldPreview, setScaffoldPreview] = useState<{
     path: string
     content: string
     pr_url: string
   } | null>(null)
+
+  useEffect(() => {
+    if (!lessonsOpen && !scaffoldPreview) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (scaffoldPreview) {
+        setScaffoldPreview(null)
+      } else if (lessonsOpen) {
+        setLessonsOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [lessonsOpen, scaffoldPreview])
 
   const onClearInitialIssueRef = useRef(onClearInitialIssue)
   useEffect(() => {
@@ -784,34 +807,61 @@ export function GroomingStudioView({
   }
 
   const handleHarvestLessons = async () => {
+    setHarvestingLessons(true)
+    setLessonError(null)
+    setLessonNotice(null)
     setBusyLabel('Scanning recent runs with factory-lesson-harvester...')
     try {
       const res = await api.harvestGroomingLessons()
       setLessons(res.lessons)
-      setInfoMsg(`Scanned runs — ${res.lessons.length} total lesson(s) tracked.`)
+      const msg = `Scanned recent runs — ${res.lessons.length} total ${
+        res.lessons.length === 1 ? 'lesson' : 'lessons'
+      } tracked.`
+      setLessonNotice(msg)
+      setInfoMsg(msg)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Lesson harvest failed')
+      const msg = err instanceof Error ? err.message : 'Lesson harvest failed'
+      setLessonError(msg)
+      setErrorMsg(msg)
     } finally {
+      setHarvestingLessons(false)
       setBusyLabel(null)
     }
   }
 
   const handlePromoteLesson = async (lessonId: string) => {
+    setLessonActionId(lessonId)
+    setLessonError(null)
+    setLessonNotice(null)
     try {
       const res = await api.promoteGroomingLesson(lessonId, true)
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
-      setInfoMsg(`Promoted "${res.lesson.title}" into repository invariants.`)
+      const msg = `Promoted "${res.lesson.title}" into repository invariants.`
+      setLessonNotice(msg)
+      setInfoMsg(msg)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to promote lesson')
+      const msg = err instanceof Error ? err.message : 'Failed to promote lesson'
+      setLessonError(msg)
+      setErrorMsg(msg)
+    } finally {
+      setLessonActionId(null)
     }
   }
 
   const handleDismissLesson = async (lessonId: string) => {
+    setLessonActionId(lessonId)
+    setLessonError(null)
+    setLessonNotice(null)
     try {
       const res = await api.dismissGroomingLesson(lessonId)
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
+      setLessonNotice(`Dismissed "${res.lesson.title}".`)
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to dismiss lesson')
+      const msg = err instanceof Error ? err.message : 'Failed to dismiss lesson'
+      setLessonError(msg)
+      setErrorMsg(msg)
+    } finally {
+      setLessonActionId(null)
     }
   }
 
@@ -830,9 +880,24 @@ export function GroomingStudioView({
     }
   }
 
-  const pendingLessonsCount = useMemo(
-    () => lessons.filter((l) => l.status === 'pending').length,
-    [lessons],
+  const lessonCounts = useMemo(() => {
+    let pending = 0
+    let promoted = 0
+    let dismissed = 0
+    for (const l of lessons) {
+      if (l.status === 'pending') pending += 1
+      else if (l.status === 'promoted') promoted += 1
+      else if (l.status === 'dismissed') dismissed += 1
+    }
+    return { all: lessons.length, pending, promoted, dismissed }
+  }, [lessons])
+
+  const pendingLessonsCount = lessonCounts.pending
+
+  const visibleLessons = useMemo(
+    () =>
+      lessonFilter === 'all' ? lessons : lessons.filter((l) => l.status === lessonFilter),
+    [lessons, lessonFilter],
   )
 
   const runningStep = busyStep ?? runningStageToStepNumber(activeSession?.active_stage_running)
@@ -2476,89 +2541,270 @@ export function GroomingStudioView({
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Continuous Grooming Lessons"
-          onClick={() => setLessonsOpen(false)}
+          aria-labelledby="lessons-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setLessonsOpen(false)
+          }}
         >
-          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-panel lessons-modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div>
-                <h3 className="modal-title">Continuous Grooming Loop · Harvested Lessons</h3>
-                <p className="groom-subtitle">
-                  Promote recurring Merge gate &amp; review findings into standing repository
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <BookOpen size={17} />
+                  <h2 id="lessons-modal-title" className="panel-title">
+                    Harvested Lessons
+                  </h2>
+                  {pendingLessonsCount > 0 && (
+                    <span className="badge badge-amber">{pendingLessonsCount} pending</span>
+                  )}
+                </div>
+                <p className="modal-subtitle">
+                  Promote recurring Merge gate and review findings into standing repository
                   invariants.
                 </p>
               </div>
               <button
+                id="btn-close-lessons-header"
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm modal-close-btn"
                 onClick={() => setLessonsOpen(false)}
+                aria-label="Close lessons"
+                title="Close (Esc)"
               >
-                <X size={14} />
+                <X size={15} />
+                <span>Close</span>
               </button>
             </div>
-            <div className="modal-body groom-stage-body">
-              <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
+
+            <div className="modal-body">
+              {lessonError && (
+                <div className="alert-banner error" role="alert">
+                  <span>{lessonError}</span>
+                </div>
+              )}
+              {lessonNotice && (
+                <div className="alert-banner info" role="status">
+                  <span>{lessonNotice}</span>
+                </div>
+              )}
+
+              <div className="lessons-toolbar">
+                <div className="lessons-filter-group" role="group" aria-label="Filter lessons by status">
+                  {(
+                    [
+                      ['all', `All (${lessonCounts.all})`],
+                      ['pending', `Pending (${lessonCounts.pending})`],
+                      ['promoted', `Promoted (${lessonCounts.promoted})`],
+                      ['dismissed', `Dismissed (${lessonCounts.dismissed})`],
+                    ] as const
+                  ).map(([key, label]) => (
+                    <button
+                      key={key}
+                      id={`btn-lessons-filter-${key}`}
+                      type="button"
+                      className={`btn btn-sm ${lessonFilter === key ? 'btn-primary' : ''}`}
+                      onClick={() => setLessonFilter(key)}
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+
                 <button
+                  id="btn-scan-recent-runs"
                   type="button"
                   className="btn btn-sm"
-                  disabled={isBusy}
+                  disabled={harvestingLessons || isBusy}
                   onClick={() => void handleHarvestLessons()}
                 >
-                  <RefreshCw size={12} />
-                  <span>Scan Recent Runs</span>
+                  {harvestingLessons ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <RefreshCw size={13} />
+                  )}
+                  <span>{harvestingLessons ? 'Scanning runs…' : 'Scan Recent Runs'}</span>
                 </button>
               </div>
-              {lessons.length === 0 ? (
-                <div className="groom-muted">No recurring defect lessons detected yet.</div>
-              ) : (
-                lessons.map((les) => (
-                  <div key={les.id} className="groom-subcard">
-                    <div className="groom-collision-head">
-                      <strong>{les.title}</strong>
-                      <span className="groom-pill mono">
-                        {les.occurrences}× · {les.status}
-                      </span>
-                    </div>
-                    <div className="groom-muted" style={{ fontSize: 12 }}>
-                      {les.evidence_summary}
-                    </div>
-                    <p style={{ margin: 0, fontSize: 13 }}>{les.rule_text}</p>
-                    <div className="groom-collision-head">
-                      <span className="mono groom-muted" style={{ fontSize: 11 }}>
-                        Target: {les.promoted_target}
-                      </span>
-                      {les.status === 'pending' ? (
-                        <div style={{ display: 'flex', gap: 6 }}>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost"
-                            onClick={() => void handleDismissLesson(les.id)}
-                          >
-                            Dismiss
-                          </button>
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-primary"
-                            onClick={() => void handlePromoteLesson(les.id)}
-                          >
-                            Promote to Repo Invariants
-                          </button>
-                        </div>
-                      ) : les.promoted_pr_url ? (
-                        <a
-                          href={les.promoted_pr_url}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="mono"
-                          style={{ fontSize: 12 }}
-                        >
-                          View PR ↗
-                        </a>
-                      ) : null}
-                    </div>
+
+              {visibleLessons.length === 0 ? (
+                <div className="lessons-empty">
+                  <div className="lessons-empty-icon">
+                    <BookOpen size={18} />
                   </div>
-                ))
+                  <p className="lessons-empty-title">
+                    {lessons.length === 0
+                      ? 'No recurring defect lessons detected yet'
+                      : `No ${lessonFilter} lessons`}
+                  </p>
+                  <p className="lessons-empty-desc">
+                    {lessons.length === 0
+                      ? 'Scan recent factory runs to harvest recurring Merge gate rejections, review findings, and needs-human escalations into reusable invariants.'
+                      : 'Switch filters to inspect lessons in other states, or scan recent runs for newly harvested findings.'}
+                  </p>
+                  <div style={{ display: 'flex', gap: 8, marginTop: 4, flexWrap: 'wrap', justifyContent: 'center' }}>
+                    {lessons.length === 0 ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-primary"
+                        disabled={harvestingLessons || isBusy}
+                        onClick={() => void handleHarvestLessons()}
+                      >
+                        {harvestingLessons ? (
+                          <Loader2 size={13} className="spin" />
+                        ) : (
+                          <RefreshCw size={13} />
+                        )}
+                        <span>{harvestingLessons ? 'Scanning runs…' : 'Scan Recent Runs'}</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => setLessonFilter('all')}
+                      >
+                        Show all lessons ({lessons.length})
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="lessons-list">
+                  {visibleLessons.map((les) => {
+                    const acting = lessonActionId === les.id
+                    const statusBadgeClass =
+                      les.status === 'promoted'
+                        ? 'badge-emerald'
+                        : les.status === 'pending'
+                          ? 'badge-amber'
+                          : 'badge-slate'
+                    const statusLabel =
+                      les.status === 'promoted'
+                        ? 'Promoted'
+                        : les.status === 'pending'
+                          ? 'Pending review'
+                          : 'Dismissed'
+                    return (
+                      <div key={les.id} className={`lesson-card is-${les.status}`}>
+                        <div className="lesson-card-top">
+                          <div className="lesson-card-badges">
+                            <span className={`badge ${statusBadgeClass}`}>{statusLabel}</span>
+                            <span className="badge badge-slate mono">
+                              {les.occurrences}× {les.occurrences === 1 ? 'run' : 'runs'}
+                            </span>
+                            {les.promoted_target && (
+                              <span className="badge badge-teal mono">{les.promoted_target}</span>
+                            )}
+                          </div>
+                          {les.created_at && (
+                            <span
+                              className="mono"
+                              style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
+                            >
+                              {formatRelativeTime(les.created_at)}
+                            </span>
+                          )}
+                        </div>
+
+                        <h3 className="lesson-card-title">{les.title}</h3>
+
+                        <div className="lesson-rule-box">
+                          <span className="lesson-rule-label">
+                            {les.status === 'promoted' ? 'Standing Invariant' : 'Proposed Invariant'}
+                          </span>
+                          <p className="lesson-rule-text">{les.rule_text}</p>
+                        </div>
+
+                        {les.evidence_summary && (
+                          <div className="lesson-evidence">{les.evidence_summary}</div>
+                        )}
+
+                        {les.applies_to_globs && les.applies_to_globs.length > 0 && (
+                          <div className="lesson-globs">
+                            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                              Scope:
+                            </span>
+                            {les.applies_to_globs.map((glob) => (
+                              <span key={glob} className="groom-pill mono">
+                                {glob}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {les.adversarial_test_template && (
+                          <details className="lesson-test-details">
+                            <summary>Adversarial test template</summary>
+                            <pre className="mono">{les.adversarial_test_template}</pre>
+                          </details>
+                        )}
+
+                        <div className="lesson-card-footer">
+                          <span className="mono groom-muted" style={{ fontSize: 11.5 }}>
+                            {les.evidence_run_ids && les.evidence_run_ids.length > 0
+                              ? `Evidence: ${les.evidence_run_ids.length} ${
+                                  les.evidence_run_ids.length === 1 ? 'run' : 'runs'
+                                }`
+                              : `Target: ${les.promoted_target || 'AGENTS.md'}`}
+                          </span>
+                          <div className="lesson-card-actions">
+                            {les.status === 'pending' ? (
+                              <>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  disabled={acting || harvestingLessons}
+                                  onClick={() => void handleDismissLesson(les.id)}
+                                >
+                                  Dismiss
+                                </button>
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-primary"
+                                  disabled={acting || harvestingLessons}
+                                  onClick={() => void handlePromoteLesson(les.id)}
+                                >
+                                  {acting ? (
+                                    <Loader2 size={13} className="spin" />
+                                  ) : (
+                                    <Check size={13} />
+                                  )}
+                                  <span>
+                                    {acting ? 'Promoting…' : 'Promote to Repo Invariants'}
+                                  </span>
+                                </button>
+                              </>
+                            ) : les.promoted_pr_url ? (
+                              <a
+                                href={les.promoted_pr_url}
+                                target="_blank"
+                                rel="noreferrer"
+                                className="btn btn-sm"
+                              >
+                                <ExternalLink size={12} />
+                                <span>View PR</span>
+                              </a>
+                            ) : null}
+                          </div>
+                        </div>
+                      </div>
+                    )
+                  })}
+                </div>
               )}
+            </div>
+
+            <div className="modal-footer">
+              <span className="modal-footer-hint">Press Esc or click outside to close</span>
+              <div className="modal-footer-actions">
+                <button
+                  id="btn-close-lessons-footer"
+                  type="button"
+                  className="btn"
+                  onClick={() => setLessonsOpen(false)}
+                >
+                  Close
+                </button>
+              </div>
             </div>
           </div>
         </div>
@@ -2570,26 +2816,40 @@ export function GroomingStudioView({
           className="modal-backdrop"
           role="dialog"
           aria-modal="true"
-          aria-label="Scaffold Repo Grooming Overlay"
-          onClick={() => setScaffoldPreview(null)}
+          aria-labelledby="scaffold-modal-title"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setScaffoldPreview(null)
+          }}
         >
-          <div className="modal-card" style={{ maxWidth: 680 }} onClick={(e) => e.stopPropagation()}>
+          <div className="modal-panel" onClick={(e) => e.stopPropagation()}>
             <div className="modal-header">
-              <div>
-                <h3 className="modal-title">Starter Repo Grooming Overlay</h3>
-                <p className="groom-subtitle mono">{scaffoldPreview.path}</p>
+              <div style={{ minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <FileCode2 size={17} />
+                  <h2 id="scaffold-modal-title" className="panel-title">
+                    Starter Repo Grooming Overlay
+                  </h2>
+                </div>
+                <p className="modal-subtitle mono">{scaffoldPreview.path}</p>
               </div>
               <button
+                id="btn-close-scaffold-header"
                 type="button"
-                className="btn btn-sm btn-ghost"
+                className="btn btn-sm modal-close-btn"
                 onClick={() => setScaffoldPreview(null)}
+                aria-label="Close overlay scaffold preview"
+                title="Close (Esc)"
               >
-                <X size={14} />
+                <X size={15} />
+                <span>Close</span>
               </button>
             </div>
-            <div className="modal-body groom-stage-body">
+            <div className="modal-body">
               <pre className="groom-code-block mono">{scaffoldPreview.content}</pre>
-              <div className="groom-footer-bar">
+            </div>
+            <div className="modal-footer">
+              <span className="modal-footer-hint">Press Esc or click outside to close</span>
+              <div className="modal-footer-actions">
                 <button type="button" className="btn" onClick={() => setScaffoldPreview(null)}>
                   Close
                 </button>
