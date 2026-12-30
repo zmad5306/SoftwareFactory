@@ -658,21 +658,40 @@ export function App() {
     }
   }
 
-  const handleRunIssue = async (issueNumber: number, forceRework: boolean) => {
-    setBusyAction(true)
-    setBanner(null)
-    try {
-      await api.runIssue(issueNumber, forceRework, selectedProfile)
-      setView('monitor')
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        message: err instanceof Error ? err.message : `Failed to run issue #${issueNumber}`,
-      })
-    } finally {
-      setBusyAction(false)
-    }
-  }
+  const handleRunIssue = useCallback(
+    async (issueNumber: number, forceRework: boolean) => {
+      setBusyAction(true)
+      setBanner(null)
+      try {
+        await api.runIssue(issueNumber, forceRework, selectedProfile)
+        setView('monitor')
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message: err instanceof Error ? err.message : `Failed to run issue #${issueNumber}`,
+        })
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [selectedProfile],
+  )
+
+  const handleClearGroomIssue = useCallback(() => {
+    setGroomIssueNumber(null)
+  }, [])
+
+  const handleNavigateBoardFromGroom = useCallback(() => {
+    void loadBoardAndRuns(true)
+    setView('board')
+  }, [loadBoardAndRuns])
+
+  const handleRunIssueFromGroom = useCallback(
+    (issueNum: number, rework?: boolean) => {
+      void handleRunIssue(issueNum, Boolean(rework))
+    },
+    [handleRunIssue],
+  )
 
   const handleRunUat = async (issueNumber: number) => {
     setBusyAction(true)
@@ -1023,12 +1042,9 @@ export function App() {
                 activeRepo={overview.target_repo}
                 demoMode={overview.demo_mode}
                 initialIssueNumber={groomIssueNumber}
-                onClearInitialIssue={() => setGroomIssueNumber(null)}
-                onNavigateBoard={() => {
-                  void loadBoardAndRuns(true)
-                  setView('board')
-                }}
-                onRunIssue={(issueNum, rework) => void handleRunIssue(issueNum, Boolean(rework))}
+                onClearInitialIssue={handleClearGroomIssue}
+                onNavigateBoard={handleNavigateBoardFromGroom}
+                onRunIssue={handleRunIssueFromGroom}
                 liveSessionUpdate={liveGroomSession}
                 liveGroomEvent={liveGroomEvent}
               />

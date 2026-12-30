@@ -26,7 +26,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import type {
   ADRPolicyMode,
@@ -268,7 +268,33 @@ export function GroomingStudioView({
     pr_url: string
   } | null>(null)
 
+  const onClearInitialIssueRef = useRef(onClearInitialIssue)
+  useEffect(() => {
+    onClearInitialIssueRef.current = onClearInitialIssue
+  }, [onClearInitialIssue])
+
+  const initialIssueRef = useRef<number | null>(initialIssueNumber ?? null)
+  useEffect(() => {
+    initialIssueRef.current = initialIssueNumber ?? null
+  }, [initialIssueNumber])
+
+  const activeRepoRef = useRef<string>(activeRepo)
+  useEffect(() => {
+    activeRepoRef.current = activeRepo
+  }, [activeRepo])
+
+  const activeSessionIdRef = useRef<string | null>(null)
+  useEffect(() => {
+    activeSessionIdRef.current = activeSession?.id ?? null
+  }, [activeSession?.id])
+
+  const lastLiveSessionRef = useRef<GroomingSession | null | undefined>(liveSessionUpdate)
+  const lastLiveEventRef = useRef<(GroomingActivity & { session_id?: string }) | null | undefined>(
+    liveGroomEvent,
+  )
+
   const syncFromSession = useCallback((sess: GroomingSession) => {
+    activeSessionIdRef.current = sess.id
     setActiveSession(sess)
     setIntakeTitle(sess.title)
     setIntakeBody(sess.raw_input)
@@ -309,78 +335,108 @@ export function GroomingStudioView({
     }
   }, [])
 
-  const loadAll = useCallback(async () => {
-    setLoading(true)
-    setErrorMsg(null)
-    try {
-      const [ctx, sessRes, lesRes] = await Promise.all([
-        api.getGroomingContext(),
-        api.listGroomingSessions(50),
-        api.listGroomingLessons(),
-      ])
-      setContext(ctx)
-      setSessions(sessRes.sessions)
-      setLessons(lesRes.lessons)
-      setProvider(ctx.default_provider)
-      setModel(ctx.default_model)
-      setEffort(ctx.default_effort)
-      setAdrMode(ctx.adr_default_mode)
-      setQueueLabel(ctx.default_queue_label)
+  // Load repo context, sessions, and lessons only on mount or when activeRepo changes
+  useEffect(() => {
+    let canceled = false
+    const launchedWithIssue = initialIssueRef.current != null
 
-      if (initialIssueNumber) {
-        setActiveSession(null)
-        setIntakeMode('existing_issue')
-        setIntakeIssueNum(String(initialIssueNumber))
-        setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
-        setIntakeBody('')
-        setActiveStep(1)
-        onClearInitialIssue?.()
-      } else if (sessRes.sessions.length > 0) {
-        const first = sessRes.sessions[0]
-        syncFromSession(first)
-        setActiveStep(
-          runningStageToStepNumber(first.active_stage_running) ?? stageToStepNumber(first.stage),
-        )
-      } else {
-        setActiveSession(null)
-        setActiveStep(1)
+    const loadRepoContext = async () => {
+      setLoading(true)
+      setErrorMsg(null)
+      try {
+        const [ctx, sessRes, lesRes] = await Promise.all([
+          api.getGroomingContext(),
+          api.listGroomingSessions(50),
+          api.listGroomingLessons(),
+        ])
+        if (canceled) return
+        setContext(ctx)
+        setSessions(sessRes.sessions)
+        setLessons(lesRes.lessons)
+        setProvider(ctx.default_provider)
+        setModel(ctx.default_model)
+        setEffort(ctx.default_effort)
+        setAdrMode(ctx.adr_default_mode)
+        setQueueLabel(ctx.default_queue_label)
+
+        if (launchedWithIssue) {
+          return
+        }
+
+        if (sessRes.sessions.length > 0) {
+          const first = sessRes.sessions[0]
+          syncFromSession(first)
+          setActiveStep(
+            runningStageToStepNumber(first.active_stage_running) ?? stageToStepNumber(first.stage),
+          )
+        } else {
+          activeSessionIdRef.current = null
+          setActiveSession(null)
+          setActiveStep(1)
+        }
+      } catch (err) {
+        if (!canceled) {
+          setErrorMsg(err instanceof Error ? err.message : 'Failed to load Grooming Studio context')
+        }
+      } finally {
+        if (!canceled) {
+          setLoading(false)
+        }
       }
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Failed to load Grooming Studio context')
-    } finally {
-      setLoading(false)
     }
-  }, [initialIssueNumber, onClearInitialIssue, syncFromSession])
 
-  useEffect(() => {
-    void loadAll()
-  }, [activeRepo, loadAll])
+    void loadRepoContext()
+    return () => {
+      canceled = true
+    }
+  }, [activeRepo, syncFromSession])
 
-  // Apply live SSE session updates seamlessly
+  // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
   useEffect(() => {
-    if (!liveSessionUpdate) return
+    if (!initialIssueNumber) return
+    activeSessionIdRef.current = null
+    setActiveSession(null)
+    setIntakeMode('existing_issue')
+    setIntakeIssueNum(String(initialIssueNumber))
+    setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
+    setIntakeBody('')
+    setActiveStep(1)
+    onClearInitialIssueRef.current?.()
+  }, [initialIssueNumber])
+
+  // Apply live SSE session updates seamlessly without re-applying stale snapshots
+  useEffect(() => {
+    if (!liveSessionUpdate || liveSessionUpdate === lastLiveSessionRef.current) return
+    lastLiveSessionRef.current = liveSessionUpdate
+    if (
+      liveSessionUpdate.repo_full_name &&
+      liveSessionUpdate.repo_full_name !== activeRepoRef.current
+    ) {
+      return
+    }
     setSessions((prev) => {
       const exists = prev.some((s) => s.id === liveSessionUpdate.id)
       if (!exists) return [liveSessionUpdate, ...prev]
       return prev.map((s) => (s.id === liveSessionUpdate.id ? liveSessionUpdate : s))
     })
-    if (
-      activeSession &&
-      liveSessionUpdate.id === activeSession.id &&
-      activeSession !== liveSessionUpdate
-    ) {
+    if (activeSessionIdRef.current && liveSessionUpdate.id === activeSessionIdRef.current) {
       syncFromSession(liveSessionUpdate)
     }
-  }, [liveSessionUpdate, activeSession, syncFromSession])
+  }, [liveSessionUpdate, syncFromSession])
 
   // Stream live frontier tool calls & status updates during active grooming stages
   useEffect(() => {
-    if (!liveGroomEvent) return
-    if (activeSession && liveGroomEvent.session_id && liveGroomEvent.session_id !== activeSession.id) {
+    if (!liveGroomEvent || liveGroomEvent === lastLiveEventRef.current) return
+    lastLiveEventRef.current = liveGroomEvent
+    if (
+      activeSessionIdRef.current &&
+      liveGroomEvent.session_id &&
+      liveGroomEvent.session_id !== activeSessionIdRef.current
+    ) {
       return
     }
     setLiveActivities((prev) => [...prev.slice(-19), liveGroomEvent])
-  }, [liveGroomEvent, activeSession])
+  }, [liveGroomEvent])
 
   // Track elapsed wall-clock seconds while a grooming stage is running
   const busyRunKey = busyLabel ?? activeSession?.active_stage_running ?? null
@@ -432,6 +488,7 @@ export function GroomingStudioView({
   )
 
   const handleNewDraft = () => {
+    activeSessionIdRef.current = null
     setActiveSession(null)
     setActiveStep(1)
     setIntakeTitle('')
