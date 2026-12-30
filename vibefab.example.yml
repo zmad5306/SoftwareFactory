@@ -325,6 +325,19 @@ grooming:
       skip_git_repo_check: false
       extra_args: []
 
+# Phase Skill Interface & Frontier-Powered Repo Onboarding.
+# Each participating repository defines phase skills (`.agents/skills/vibefab-<phase>/SKILL.md`)
+# conforming to `contract_version: "1.0"`. Missing skills (and `AGENTS.md` on greenfield repos)
+# can be authored interactively via Grill Me + Frontier onboarding (`vibefab skills onboard --interactive`
+# or the Web UI Onboarding Wizard).
+skills:
+  gate_mode: "auto_onboard"          # auto_onboard | warn | strict
+  onboard_provider: "antigravity"    # antigravity | claude | codex | command | mock
+  onboard_model: "gemini-4-neon"
+  onboard_effort: "high"
+  onboard_timeout_seconds: 600
+  auto_onboard_open_pr: true         # When auto_onboard runs, also open a PR on vibefab/onboard-phase-skills
+
 # Human-in-the-loop notifications (in-app inbox, browser notifications, Android app alerts,
 # and optional external mobile/chat push channels). Can also be configured in the Web UI.
 notifications:

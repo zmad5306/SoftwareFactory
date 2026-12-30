@@ -1520,5 +1520,316 @@ def cmd_sandbox_smoke(
             active_runner.stop_container(handle)
 
 
+skills_cli = typer.Typer(
+    name="skills",
+    help="Inspect, validate, and onboard repository Phase Skills and AGENTS.md.",
+    no_args_is_help=True,
+)
+app.add_typer(skills_cli, name="skills")
+
+
+@skills_cli.command("contract")
+def cmd_skills_contract(
+    phase: Annotated[
+        str | None,
+        typer.Option("--phase", help="Show contract details for a single phase"),
+    ] = None,
+) -> None:
+    """Display the VibeFab Phase Skill Interface specification."""
+    from vibefab.skills import (
+        ORDERED_PHASE_KEYS,
+        PHASE_SKILL_CONTRACTS,
+        SKILL_CONTRACT_VERSION,
+        normalize_phase_key,
+    )
+
+    keys = list(ORDERED_PHASE_KEYS)
+    if phase:
+        norm = normalize_phase_key(phase)
+        if norm not in PHASE_SKILL_CONTRACTS:
+            console.print(f"[red]Unknown phase:[/red] {phase}")
+            raise typer.Exit(code=1)
+        keys = [norm]
+
+    table = Table(title=f"VibeFab Phase Skill Interface (contract_version: {SKILL_CONTRACT_VERSION})")
+    table.add_column("Phase", style="cyan")
+    table.add_column("Requirement")
+    table.add_column("Default Path")
+    table.add_column("Mode")
+    table.add_column("Max Chars", justify="right")
+    table.add_column("Purpose")
+    for key in keys:
+        c = PHASE_SKILL_CONTRACTS[key]
+        table.add_row(
+            c.phase,
+            c.requirement,
+            c.default_rel_path,
+            "read-only" if c.read_only else "write/exec",
+            str(c.max_chars),
+            c.summary,
+        )
+    console.print(table)
+
+
+def _print_skills_report(report: Any) -> None:
+    status_tag = "[green]READY[/green]" if report.ready else "[yellow]ONBOARDING NEEDED[/yellow]"
+    agents_tag = (
+        f"[green]{report.agents_md_path}[/green]"
+        if report.has_agents_md
+        else "[yellow]missing[/yellow]"
+    )
+    console.print(
+        f"Phase Skills Status: {status_tag}  "
+        f"(stack={report.detected_stack}, AGENTS.md={agents_tag}, "
+        f"ui_surfaces={report.has_ui_surfaces}, security_surfaces={report.has_security_surfaces})"
+    )
+    table = Table(title=f"Phase Skills — {report.repo_path}")
+    table.add_column("Phase", style="cyan")
+    table.add_column("Required")
+    table.add_column("Status")
+    table.add_column("Skill Path")
+    table.add_column("Size / Budget", justify="right")
+    table.add_column("Notes")
+    for p in report.phases:
+        if p.status == "ok":
+            badge = "[green]OK[/green]"
+        elif p.status == "missing":
+            badge = "[red]MISSING[/red]"
+        elif p.status == "invalid":
+            badge = "[red]INVALID[/red]"
+        elif p.status == "disabled":
+            badge = "[dim]DISABLED[/dim]"
+        else:
+            badge = "[dim]OPTIONAL[/dim]"
+        notes = "; ".join(p.errors) if p.errors else ("; ".join(p.warnings) if p.warnings else p.reason)
+        size_str = f"{p.char_count} / {p.max_chars}" if p.char_count else f"— / {p.max_chars}"
+        table.add_row(
+            p.phase,
+            "yes" if p.required else "no",
+            badge,
+            p.skill_path or p.expected_path,
+            size_str,
+            notes,
+        )
+    console.print(table)
+
+
+@skills_cli.command("check")
+def cmd_skills_check(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to vibefab.yml"),
+    ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Local repository checkout path (defaults to cwd)"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON report"),
+    ] = False,
+) -> None:
+    """Validate repository phase skills and AGENTS.md against the VibeFab Phase Skill Interface."""
+    import json as _json
+
+    from vibefab.skills import validate_repo_skills
+
+    cfg: FactoryConfig | None = None
+    if config is not None:
+        cfg = _load_config(config)
+    target_path = (repo_path or Path.cwd()).resolve()
+    report = validate_repo_skills(target_path, factory_config=cfg)
+    if as_json:
+        console.print(_json.dumps(report.model_dump(exclude={"resolved_skills"}), indent=2))
+    else:
+        _print_skills_report(report)
+    if not report.ready:
+        if not as_json:
+            console.print(
+                "[yellow]Tip:[/yellow] Run `vibefab skills onboard --repo-path "
+                f"{target_path} --interactive` to onboard with Grill Me + Frontier."
+            )
+        raise typer.Exit(code=1)
+
+
+@skills_cli.command("onboard")
+def cmd_skills_onboard(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional path to vibefab.yml"),
+    ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Local repository checkout path (defaults to cwd)"),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Frontier provider (antigravity, claude, codex, command, mock)"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Frontier model override"),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="Frontier effort override"),
+    ] = None,
+    phase: Annotated[
+        list[str] | None,
+        typer.Option("--phase", help="Specific phase(s) to generate (repeatable)"),
+    ] = None,
+    interactive: Annotated[
+        bool,
+        typer.Option("--interactive", "-I", help="Run a Grill Me interview before generating skills & AGENTS.md"),
+    ] = False,
+    no_frontier: Annotated[
+        bool,
+        typer.Option("--no-frontier", help="Use deterministic offline templates instead of a frontier CLI"),
+    ] = False,
+    force: Annotated[
+        bool,
+        typer.Option("--force", help="Regenerate even already-valid skills"),
+    ] = False,
+    include_agents_md: Annotated[
+        bool | None,
+        typer.Option(
+            "--include-agents-md/--no-agents-md",
+            help="Generate AGENTS.md when missing (or overwrite with --force)",
+        ),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview generated files without writing to disk"),
+    ] = False,
+    open_pr: Annotated[
+        bool,
+        typer.Option("--open-pr", help="Onboard target_repo from vibefab.yml on a branch and open a PR"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Onboard a repository by generating phase skills (and AGENTS.md if missing) via Grill Me + Frontier."""
+    from vibefab.frontier import FrontierProviderError
+    from vibefab.skills import (
+        OnboardingInterviewExchange,
+        onboard_repo_and_open_pr,
+        onboard_repo_skills,
+        run_onboarding_interview_turn,
+    )
+
+    _configure_logging(verbose=verbose)
+    cfg: FactoryConfig | None = None
+    if config is not None or open_pr:
+        cfg = _load_config(config)
+
+    target_path = (repo_path or Path.cwd()).resolve()
+    exchanges: list[OnboardingInterviewExchange] = []
+
+    if interactive:
+        console.print("[bold cyan]VibeFab Grill Me — Repository Onboarding Interview[/bold cyan]")
+        while True:
+            turn = run_onboarding_interview_turn(
+                target_path,
+                exchanges=exchanges,
+                factory_config=cfg,
+                use_frontier=not no_frontier,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+            )
+            if turn.done:
+                console.print(f"[green]{turn.summary}[/green]")
+                break
+            console.print(f"\n[bold]{turn.topic or 'Question'}[/bold] ({turn.turn_number}/{turn.max_turns})")
+            console.print(turn.question)
+            if turn.why_it_matters:
+                console.print(f"[dim]{turn.why_it_matters}[/dim]")
+            default_choice = ""
+            for idx, opt in enumerate(turn.options, start=1):
+                rec = " [green](Recommended)[/green]" if opt.recommended else ""
+                desc = f" — {opt.description}" if opt.description else ""
+                console.print(f"  {idx}. {opt.label}{rec}{desc}")
+                if opt.recommended and not default_choice:
+                    default_choice = str(idx)
+            raw_ans = typer.prompt(
+                "Choose option number, type a custom answer, or 'skip' to generate now",
+                default=default_choice or "1",
+            ).strip()
+            if raw_ans.lower() in {"skip", "done", "finish"}:
+                break
+            selected_id: str | None = None
+            answer_text = raw_ans
+            if raw_ans.isdigit():
+                idx_num = int(raw_ans) - 1
+                if 0 <= idx_num < len(turn.options):
+                    chosen = turn.options[idx_num]
+                    selected_id = chosen.id
+                    answer_text = (
+                        f"{chosen.label}: {chosen.description}" if chosen.description else chosen.label
+                    )
+            exchanges.append(
+                OnboardingInterviewExchange(
+                    question=turn.question,
+                    topic=turn.topic,
+                    why_it_matters=turn.why_it_matters,
+                    answer=answer_text,
+                    selected_option_id=selected_id,
+                    options=turn.options,
+                )
+            )
+
+    try:
+        if open_pr:
+            assert cfg is not None
+            orchestrator = FactoryOrchestrator(cfg)
+            result = onboard_repo_and_open_pr(
+                config=cfg,
+                workspace=orchestrator.workspace,
+                github=orchestrator.github,
+                phases=phase,
+                force=force,
+                use_frontier=not no_frontier,
+                include_agents_md=include_agents_md,
+                interview_exchanges=exchanges or None,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+            )
+        else:
+            result = onboard_repo_skills(
+                target_path,
+                factory_config=cfg,
+                phases=phase,
+                force=force,
+                use_frontier=not no_frontier,
+                write_files=not dry_run,
+                include_agents_md=include_agents_md,
+                interview_exchanges=exchanges or None,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+            )
+    except (FrontierProviderError, ValueError) as exc:
+        console.print(f"[red]Onboarding failed:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+
+    console.print(f"[green]{result.summary}[/green]")
+    if result.written_paths:
+        console.print("Written files:")
+        for p in result.written_paths:
+            console.print(f"  - {p}")
+    elif dry_run and (result.generated_skills or result.generated_agents_md):
+        console.print("[cyan]Dry run — would generate:[/cyan]")
+        if result.generated_agents_md:
+            console.print(f"  - AGENTS.md ({len(result.generated_agents_md)} chars)")
+        for sk in result.generated_skills.values():
+            console.print(f"  - {sk.path} ({sk.char_count}/{sk.max_chars} chars)")
+    if result.pr_url:
+        console.print(f"[bold green]Opened onboarding PR:[/bold green] {result.pr_url}")
+    if result.warnings:
+        for w in result.warnings:
+            console.print(f"[yellow]Warning:[/yellow] {w}")
+    _print_skills_report(result.validation_after)
+
+
 if __name__ == "__main__":
     app()

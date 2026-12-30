@@ -289,6 +289,7 @@ class ArchitectOutput(BaseModel):
     plan_summary: str = ""
     files_to_modify: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
+    build_brief: list[str] = Field(default_factory=list)
     risk_surfaces: list[Literal["security", "ui"]] = Field(default_factory=list)
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""

@@ -1405,6 +1405,13 @@ class FactoryRuntimeManager:
                     "merge_method": ext_uat.merge_method,
                     "available_providers": default_uat_registry.list_providers(),
                 },
+                "skills": {
+                    "gate_mode": self.config.skills.gate_mode,
+                    "onboard_provider": self.config.skills.onboard_provider,
+                    "onboard_model": self.config.skills.onboard_model,
+                    "onboard_effort": self.config.skills.onboard_effort,
+                    "auto_onboard_open_pr": self.config.skills.auto_onboard_open_pr,
+                },
                 "roles": roles_summary,
                 "provenance_summary": self.audit.get_aggregate_provenance(
                     limit=60, target_repo=self.config.target_repo
@@ -3105,3 +3112,406 @@ class FactoryRuntimeManager:
             repo_full_name=self.config.target_repo,
             open_pr=open_pr,
         )
+
+    # ------------------------------------------------------------------
+    # Phase Skill Interface Readiness & Interactive Onboarding Wizard
+    # ------------------------------------------------------------------
+
+    def _demo_skills_report(self) -> dict[str, Any]:
+        from vibefab.skills import (
+            ORDERED_PHASE_KEYS,
+            PHASE_SKILL_CONTRACTS,
+            SKILL_CONTRACT_VERSION,
+            PhaseSkillStatus,
+            RepoSkillValidationReport,
+        )
+
+        demo_onboarded = getattr(self, "_demo_skills_onboarded", False)
+        phases: list[PhaseSkillStatus] = []
+        missing_req: list[str] = []
+        for key in ORDERED_PHASE_KEYS:
+            c = PHASE_SKILL_CONTRACTS[key]
+            required = c.requirement == "core" or key in {"security_review", "ux_ui_review"}
+            if demo_onboarded or key in {"spec", "plan", "test", "code_review"}:
+                status_val = "ok"
+                char_count = min(1400, c.max_chars // 2)
+                skill_path: str | None = c.default_rel_path
+                skill_name: str | None = c.canonical_skill_name
+            elif required:
+                status_val = "missing"
+                char_count = 0
+                skill_path = None
+                skill_name = None
+                missing_req.append(key)
+            else:
+                status_val = "optional_missing"
+                char_count = 0
+                skill_path = None
+                skill_name = None
+            phases.append(
+                PhaseSkillStatus(
+                    phase=key,
+                    canonical_skill_name=c.canonical_skill_name,
+                    expected_path=c.default_rel_path,
+                    requirement=c.requirement,
+                    required=required,
+                    status=status_val,  # type: ignore[arg-type]
+                    reason="Demo repository" if required else "Optional / disabled in demo",
+                    skill_name=skill_name,
+                    skill_path=skill_path,
+                    source="convention" if status_val == "ok" else None,
+                    contract_version=SKILL_CONTRACT_VERSION if status_val == "ok" else None,
+                    char_count=char_count,
+                    max_chars=c.max_chars,
+                )
+            )
+        report = RepoSkillValidationReport(
+            ready=not missing_req,
+            contract_version=SKILL_CONTRACT_VERSION,
+            repo_path=f"demo://{self.config.target_repo}",
+            detected_stack="python",
+            has_agents_md=demo_onboarded,
+            agents_md_path="AGENTS.md" if demo_onboarded else None,
+            is_greenfield=False,
+            has_ui_surfaces=True,
+            has_security_surfaces=True,
+            merge_enabled=False,
+            phases=phases,
+            missing_required=missing_req,
+        )
+        return report.model_dump(mode="json", exclude={"resolved_skills"})
+
+    def get_skills_status(self) -> dict[str, Any]:
+        from vibefab.frontier import default_frontier_registry
+        from vibefab.skills import (
+            ORDERED_PHASE_KEYS,
+            PHASE_SKILL_CONTRACTS,
+            SKILL_CONTRACT_VERSION,
+            PhaseSkillStatus,
+            RepoSkillValidationReport,
+            validate_repo_skills,
+        )
+
+        with self._lock:
+            repo_full_name = self.config.target_repo
+            skills_cfg = self.config.skills
+            demo_mode = self.demo_mode
+            cfg_snapshot = self.config
+
+        meta = {
+            "repo_full_name": repo_full_name,
+            "gate_mode": skills_cfg.gate_mode,
+            "onboard_provider": skills_cfg.onboard_provider,
+            "onboard_model": skills_cfg.onboard_model,
+            "onboard_effort": skills_cfg.onboard_effort,
+            "auto_onboard_open_pr": skills_cfg.auto_onboard_open_pr,
+            "available_providers": default_frontier_registry.list_providers(),
+            "demo_mode": demo_mode,
+        }
+
+        if demo_mode:
+            report_dict = self._demo_skills_report()
+            return {
+                **meta,
+                "repo_found": True,
+                "local_path": None,
+                "report": report_dict,
+                "summary_line": (
+                    "Ready (all required demo skills valid)"
+                    if report_dict["ready"]
+                    else f"Onboarding needed ({len(report_dict['missing_required'])} missing, no AGENTS.md)"
+                ),
+            }
+
+        local_path = self._resolve_local_repo_path(repo_full_name)
+        if local_path is not None and local_path.is_dir():
+            report = validate_repo_skills(local_path, factory_config=cfg_snapshot)
+            return {
+                **meta,
+                "repo_found": True,
+                "local_path": str(local_path),
+                "report": report.model_dump(mode="json", exclude={"resolved_skills"}),
+                "summary_line": report.summary_line(),
+            }
+
+        # Repo is not cloned locally yet — surface a clean placeholder so the user can onboard via PR.
+        phases = [
+            PhaseSkillStatus(
+                phase=key,
+                canonical_skill_name=PHASE_SKILL_CONTRACTS[key].canonical_skill_name,
+                expected_path=PHASE_SKILL_CONTRACTS[key].default_rel_path,
+                requirement=PHASE_SKILL_CONTRACTS[key].requirement,
+                required=PHASE_SKILL_CONTRACTS[key].requirement == "core",
+                status="missing" if PHASE_SKILL_CONTRACTS[key].requirement == "core" else "optional_missing",
+                reason="Repository not cloned locally yet — onboard via PR or set Local repositories folder",
+                max_chars=PHASE_SKILL_CONTRACTS[key].max_chars,
+            )
+            for key in ORDERED_PHASE_KEYS
+        ]
+        missing = [p.phase for p in phases if p.required]
+        placeholder = RepoSkillValidationReport(
+            ready=False,
+            contract_version=SKILL_CONTRACT_VERSION,
+            repo_path=repo_full_name,
+            detected_stack="generic",
+            has_agents_md=False,
+            is_greenfield=True,
+            has_ui_surfaces=False,
+            has_security_surfaces=True,
+            merge_enabled=cfg_snapshot.external_uat.enabled,
+            phases=phases,
+            missing_required=missing,
+        )
+        return {
+            **meta,
+            "repo_found": False,
+            "local_path": None,
+            "report": placeholder.model_dump(mode="json", exclude={"resolved_skills"}),
+            "summary_line": "Repository checkout not found locally — use Onboarding Wizard to inspect & open a PR",
+        }
+
+    def run_skills_interview_turn(
+        self,
+        *,
+        exchanges: list[dict[str, Any]] | None = None,
+        use_frontier: bool = True,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        max_turns: int = 5,
+    ) -> dict[str, Any]:
+        from vibefab.config import TargetRepoConfig
+        from vibefab.skills import (
+            OnboardingInterviewExchange,
+            RepoSkillValidationReport,
+            _offline_interview_bank,
+            run_onboarding_interview_turn,
+        )
+
+        parsed_exchanges = [
+            OnboardingInterviewExchange.model_validate(item) for item in (exchanges or [])
+        ]
+
+        with self._lock:
+            repo_full_name = self.config.target_repo
+            demo_mode = self.demo_mode
+            cfg_snapshot = self.config
+
+        local_path = None if demo_mode else self._resolve_local_repo_path(repo_full_name)
+        if local_path is not None and local_path.is_dir():
+            turn = run_onboarding_interview_turn(
+                local_path,
+                exchanges=parsed_exchanges,
+                factory_config=cfg_snapshot,
+                use_frontier=use_frontier,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+                max_turns=max_turns,
+            )
+            return turn.model_dump(mode="json")
+
+        # Demo mode or uncloned remote repo: run guided deterministic Grill Me bank.
+        status_payload = self.get_skills_status()
+        report = RepoSkillValidationReport.model_validate(status_payload["report"])
+        bank = _offline_interview_bank(report, TargetRepoConfig(stack=report.detected_stack))
+        turn_num = len(parsed_exchanges) + 1
+        locked = [
+            f"{(ex.topic + ': ') if ex.topic else ''}{ex.answer.strip()}"
+            for ex in parsed_exchanges
+            if ex.answer.strip()
+        ]
+        if len(parsed_exchanges) >= min(max_turns, len(bank)):
+            return {
+                "done": True,
+                "provider": "guided",
+                "model": "deterministic-grill",
+                "effort": "none",
+                "summary": "All key onboarding decisions are locked. Ready to generate AGENTS.md and phase skills.",
+                "question": "",
+                "topic": "",
+                "why_it_matters": "",
+                "options": [],
+                "recommended_option_id": None,
+                "decisions_locked": locked,
+                "turn_number": turn_num,
+                "max_turns": min(max_turns, len(bank)),
+            }
+        q = bank[len(parsed_exchanges)]
+        return {
+            "done": False,
+            "provider": "guided",
+            "model": "deterministic-grill",
+            "effort": "none",
+            "summary": f"Question {turn_num} of {min(max_turns, len(bank))}: resolving {q['topic']}.",
+            "question": q["question"],
+            "topic": q["topic"],
+            "why_it_matters": q.get("why_it_matters", ""),
+            "options": q.get("options", []),
+            "recommended_option_id": q.get("recommended_option_id"),
+            "decisions_locked": locked,
+            "turn_number": turn_num,
+            "max_turns": min(max_turns, len(bank)),
+        }
+
+    def onboard_skills(
+        self,
+        *,
+        phases: list[str] | None = None,
+        force: bool = False,
+        use_frontier: bool = True,
+        include_agents_md: bool | None = None,
+        interview_exchanges: list[dict[str, Any]] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        dry_run: bool = False,
+        open_pr: bool = False,
+    ) -> dict[str, Any]:
+        from vibefab.skills import (
+            PHASE_SKILL_CONTRACTS,
+            OnboardingInterviewExchange,
+            _build_scaffold_agents_md,
+            _build_scaffold_body,
+            _format_skill_markdown,
+            onboard_repo_and_open_pr,
+            onboard_repo_skills,
+        )
+
+        parsed_exchanges = [
+            OnboardingInterviewExchange.model_validate(item) for item in (interview_exchanges or [])
+        ]
+
+        with self._lock:
+            repo_full_name = self.config.target_repo
+            demo_mode = self.demo_mode
+            cfg_snapshot = self.config
+
+        if demo_mode:
+            from vibefab.config import TargetRepoConfig
+
+            demo_cfg = TargetRepoConfig(stack="python")
+            demo_before = self.get_skills_status()["report"]
+            missing = phases or list(demo_before.get("missing_required") or ["build", "accept", "security_review", "ux_ui_review"])
+            previews: dict[str, dict[str, Any]] = {}
+            for key in missing:
+                c = PHASE_SKILL_CONTRACTS.get(key)
+                if c is None:
+                    continue
+                body = _build_scaffold_body(c, demo_cfg, "AGENTS.md")
+                md = _format_skill_markdown(contract=c, description=c.summary, body=body)
+                previews[key] = {
+                    "phase": key,
+                    "name": c.canonical_skill_name,
+                    "path": c.default_rel_path,
+                    "char_count": len(body),
+                    "max_chars": c.max_chars,
+                    "markdown": md,
+                }
+            agents_md = _build_scaffold_agents_md(
+                repo_name=repo_full_name,
+                target_config=demo_cfg,
+                exchanges=parsed_exchanges,
+            )
+            if not dry_run:
+                self._demo_skills_onboarded = True
+            updated_status = self.get_skills_status()
+            return {
+                "provider": provider or ("guided-demo" if use_frontier else "scaffold"),
+                "model": model or "demo",
+                "effort": effort or "high",
+                "used_frontier": use_frontier,
+                "dry_run": dry_run,
+                "summary": (
+                    f"{'Previewed' if dry_run else 'Generated'} {len(previews)} phase skill(s) and AGENTS.md in demo mode."
+                ),
+                "written_paths": [] if dry_run else ["AGENTS.md", *[p["path"] for p in previews.values()]],
+                "generated_agents_md": agents_md,
+                "generated_skills": previews,
+                "pr_url": "",
+                "pr_number": None,
+                "branch_name": "",
+                "warnings": [],
+                "status": updated_status,
+            }
+
+        if open_pr and not dry_run:
+            orchestrator = FactoryOrchestrator(cfg_snapshot)
+            result = onboard_repo_and_open_pr(
+                config=cfg_snapshot,
+                workspace=orchestrator.workspace,
+                github=orchestrator.github,
+                phases=phases,
+                force=force,
+                use_frontier=use_frontier,
+                include_agents_md=include_agents_md,
+                interview_exchanges=parsed_exchanges or None,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+            )
+        else:
+            local_path = self._resolve_local_repo_path(repo_full_name)
+            if local_path is None or not local_path.is_dir():
+                raise ValueError(
+                    f"No local checkout found for '{repo_full_name}'. "
+                    "Enable 'Open Pull Request' to onboard remotely or configure your Local repositories folder."
+                )
+            result = onboard_repo_skills(
+                local_path,
+                factory_config=cfg_snapshot,
+                phases=phases,
+                force=force,
+                use_frontier=use_frontier,
+                write_files=not dry_run,
+                include_agents_md=include_agents_md,
+                interview_exchanges=parsed_exchanges or None,
+                provider_name=provider,
+                model=model,
+                effort=effort,
+            )
+
+        previews_out: dict[str, dict[str, Any]] = {}
+        for phase_key, skill in result.generated_skills.items():
+            c = PHASE_SKILL_CONTRACTS[phase_key]
+            full_md = _format_skill_markdown(
+                contract=c,
+                description=skill.description,
+                body=skill.instructions,
+            )
+            previews_out[phase_key] = {
+                "phase": phase_key,
+                "name": skill.name,
+                "path": skill.path or c.default_rel_path,
+                "char_count": skill.char_count,
+                "max_chars": skill.max_chars,
+                "markdown": full_md,
+            }
+
+        updated_status = self.get_skills_status()
+        if not dry_run:
+            self.broadcast(
+                {
+                    "type": "skills_updated",
+                    "repo": repo_full_name,
+                    "ready": updated_status["report"]["ready"],
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+        return {
+            "provider": result.provider,
+            "model": result.model,
+            "effort": result.effort,
+            "used_frontier": result.used_frontier,
+            "dry_run": dry_run,
+            "summary": result.summary,
+            "written_paths": result.written_paths,
+            "generated_agents_md": result.generated_agents_md,
+            "generated_skills": previews_out,
+            "pr_url": result.pr_url,
+            "pr_number": result.pr_number,
+            "branch_name": result.branch_name,
+            "warnings": result.warnings,
+            "status": updated_status,
+        }
+

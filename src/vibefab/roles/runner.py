@@ -37,7 +37,6 @@ from vibefab.models import (
     TokenUsage,
     UIVerificationReport,
 )
-from vibefab.roles.prompts import ROLE_SYSTEM_PROMPTS
 from vibefab.safety import (
     CostBudgetTracker,
     EnvironmentToolchainError,
@@ -45,6 +44,7 @@ from vibefab.safety import (
     compute_failure_fingerprint,
     detect_environment_toolchain_error,
 )
+from vibefab.skills import ResolvedPhaseSkill, compose_phase_system_prompt
 from vibefab.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
 from vibefab.ui_verification import (
     format_ui_verification_summary,
@@ -183,6 +183,7 @@ def run_product_owner(
     metadata: ParsedIssueMetadata,
     budget: CostBudgetTracker,
     on_event: ProgressCallback | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[ProductOwnerOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.PRODUCT_OWNER
     toolbox = WorkspaceToolbox(
@@ -205,7 +206,7 @@ def run_product_owner(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=ProductOwnerOutput,
@@ -233,6 +234,7 @@ def run_architect(
     repo_instructions_source: str = "",
     repo_instructions: str = "",
     on_event: ProgressCallback | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.ARCHITECT
     toolbox = WorkspaceToolbox(
@@ -270,7 +272,7 @@ def run_architect(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=ArchitectOutput,
@@ -329,6 +331,7 @@ def run_developer(
     on_event: ProgressCallback | None = None,
     dev_retry_cycle: int = 0,
     previous_developer_output: DeveloperOutput | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     timeout = min(
@@ -371,6 +374,14 @@ def run_developer(
         if is_continuation
         else ""
     )
+    build_brief_lines = [b.strip() for b in architect_output.build_brief if b and b.strip()]
+    build_brief_block = (
+        "## Issue-Specific Build Brief (Compiled by Plan)\n"
+        + "\n".join(f"- {item}" for item in build_brief_lines)
+        + "\n\n"
+        if build_brief_lines
+        else ""
+    )
     closing_instruction = (
         "Inspect the existing worktree changes, make targeted fixes to address every item in "
         "the feedback above without rewriting already-working code from scratch, run verification "
@@ -385,6 +396,7 @@ def run_developer(
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
         + existing_worktree_block
+        + build_brief_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
@@ -529,7 +541,7 @@ def run_developer(
         gateway=gateway,
         role=role,
         model_config=dev_model_cfg,
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=DeveloperOutput,
@@ -562,6 +574,7 @@ def run_qa_tester(
     architect_output: ArchitectOutput | None = None,
     audit: AuditStore | None = None,
     run_id: str | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[QATestOutput, list[dict[str, Any]], TokenUsage]:
     """Pre-review verification gate: runs deterministic checks + optional headless UI verification first."""
     role = RoleName.QA_TESTER
@@ -678,7 +691,7 @@ def run_qa_tester(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=QATestOutput,
@@ -706,6 +719,7 @@ def run_specialist_reviewer(
     trigger_reason: str = "",
     ui_verification: UIVerificationReport | None = None,
     on_event: ProgressCallback | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a fresh-context specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer)."""
     toolbox = WorkspaceToolbox(
@@ -743,7 +757,7 @@ def run_specialist_reviewer(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=CodeReviewOutput,
@@ -768,6 +782,7 @@ def run_code_reviewer(
     po_output: ProductOwnerOutput | None,
     architect_output: ArchitectOutput,
     budget: CostBudgetTracker,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Convenience wrapper for running the core Code Quality Reviewer."""
     return run_specialist_reviewer(
@@ -780,6 +795,7 @@ def run_code_reviewer(
         po_output=po_output,
         architect_output=architect_output,
         budget=budget,
+        phase_skill=phase_skill,
     )
 
 
@@ -795,6 +811,7 @@ def run_internal_uat(
     existing_pr: PullRequestInfo | None,
     budget: CostBudgetTracker,
     on_event: ProgressCallback | None = None,
+    phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -847,7 +864,7 @@ def run_internal_uat(
         gateway=gateway,
         role=role,
         model_config=config.role_config(role),
-        system_prompt=ROLE_SYSTEM_PROMPTS[role],
+        system_prompt=compose_phase_system_prompt(role, phase_skill),
         user_prompt=user_prompt,
         budget=budget,
         schema_cls=InternalUATOutput,

@@ -96,6 +96,28 @@ class TestNotificationRequest(BaseModel):
     issue_number: int | None = None
 
 
+class SkillsInterviewRequest(BaseModel):
+    exchanges: list[dict[str, Any]] = []
+    use_frontier: bool = True
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    max_turns: int = 5
+
+
+class SkillsOnboardRequest(BaseModel):
+    phases: list[str] | None = None
+    force: bool = False
+    use_frontier: bool = True
+    include_agents_md: bool | None = None
+    interview_exchanges: list[dict[str, Any]] | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    dry_run: bool = False
+    open_pr: bool = False
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -875,6 +897,56 @@ def create_app(
             runtime.scaffold_grooming_overlay,
             open_pr=bool(raw.get("open_pr", False)),
         )
+
+    # ------------------------------------------------------------------
+    # Phase Skill Interface Readiness & Interactive Onboarding Wizard
+    # ------------------------------------------------------------------
+
+    @app.get("/api/skills/status")
+    async def api_skills_status() -> dict[str, Any]:
+        return await asyncio.to_thread(runtime.get_skills_status)
+
+    @app.post("/api/skills/interview")
+    async def api_skills_interview(body: SkillsInterviewRequest | None = None) -> dict[str, Any]:
+        req = body or SkillsInterviewRequest()
+        try:
+            return await asyncio.to_thread(
+                runtime.run_skills_interview_turn,
+                exchanges=req.exchanges,
+                use_frontier=req.use_frontier,
+                provider=req.provider,
+                model=req.model,
+                effort=req.effort,
+                max_turns=req.max_turns,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/skills/onboard")
+    async def api_skills_onboard(body: SkillsOnboardRequest | None = None) -> dict[str, Any]:
+        req = body or SkillsOnboardRequest()
+        try:
+            return await asyncio.to_thread(
+                runtime.onboard_skills,
+                phases=req.phases,
+                force=req.force,
+                use_frontier=req.use_frontier,
+                include_agents_md=req.include_agents_md,
+                interview_exchanges=req.interview_exchanges,
+                provider=req.provider,
+                model=req.model,
+                effort=req.effort,
+                dry_run=req.dry_run,
+                open_pr=req.open_pr,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
 
     # ------------------------------------------------------------------
     # Real-Time Server-Sent Events (SSE) Stream

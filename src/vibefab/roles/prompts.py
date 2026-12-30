@@ -37,6 +37,7 @@ Responsibilities:
 3. On rework (`status:changes-requested`), review the merge-gate/human review feedback and current branch diff, and update the implementation plan accordingly.
 4. If git merge conflicts are present from syncing `main`, design a concrete conflict_resolution_strategy so the Build phase resolves every conflict autonomously without losing either branch's intent.
 5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling.
+6. Synthesize `build_brief`: 3-6 concise, issue-specific implementation directives for the Build phase (exact existing helpers/patterns to reuse, fast targeted test command to iterate with, and concrete invariants or pitfalls relevant ONLY to the files touched by this issue). Keep Build focused without repeating unrelated repo rules.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
@@ -44,6 +45,7 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "plan_summary": "concise architecture & implementation approach",
   "files_to_modify": ["path/to/file.py"],
   "test_plan": ["specific unit/integration test case"],
+  "build_brief": ["concise issue-specific directive or fast test command for Build"],
   "risk_surfaces": ["security", "ui"],
   "conflict_resolution_strategy": "empty unless merge conflicts exist",
   "blocked_reason": "empty unless blocked",

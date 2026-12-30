@@ -42,6 +42,13 @@ from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.executor import execute_rescope
 from vibefab.safety import CostBudgetTracker
 from vibefab.scheduler import QueueSnapshot, build_queue_snapshot
+from vibefab.skills import (
+    ONBOARD_BRANCH_NAME,
+    SkillGateError,
+    onboard_repo_and_open_pr,
+    onboard_repo_skills,
+    validate_repo_skills,
+)
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
 from vibefab.uat.executor import execute_external_uat
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
@@ -245,6 +252,84 @@ class FactoryOrchestrator:
             instructions_source, instructions_text = load_repo_agent_instructions(
                 handle.worktree_path
             )
+            skill_report = validate_repo_skills(
+                handle.worktree_path,
+                target_config,
+                factory_config=self.config,
+            )
+            phase_skills = dict(skill_report.resolved_skills)
+            gate_mode = self.config.skills.gate_mode
+            if not skill_report.ready:
+                missing_list = skill_report.missing_required + skill_report.invalid_required
+                if gate_mode == "strict":
+                    raise SkillGateError(
+                        f"Repository '{self.config.target_repo}' failed the Phase Skill Gate "
+                        f"({skill_report.summary_line()}; missing/invalid: {', '.join(missing_list)}). "
+                        "Run `vibefab skills onboard` (or use the Web UI Onboarding Wizard) to create them.",
+                        report=skill_report,
+                    )
+                if gate_mode == "auto_onboard":
+                    logger.info(
+                        "Auto-onboarding missing phase skills (%s) for %s via frontier provider '%s'...",
+                        ", ".join(missing_list),
+                        self.config.target_repo,
+                        self.config.skills.onboard_provider,
+                    )
+                    self._emit(
+                        "workspace_prep",
+                        run_id=run_id,
+                        issue_number=issue.number,
+                        issue_title=issue.title,
+                        branch_name=branch_name,
+                        phase="onboarding_skills",
+                        message=(
+                            f"Onboarding missing phase skills ({', '.join(missing_list)}) "
+                            f"with {self.config.skills.onboard_provider}..."
+                        ),
+                    )
+                    try:
+                        onboard_res = onboard_repo_skills(
+                            handle.worktree_path,
+                            target_config=target_config,
+                            factory_config=self.config,
+                            write_files=False,
+                        )
+                        phase_skills.update(onboard_res.generated_skills)
+                        skill_report = onboard_res.validation_after
+                        if onboard_res.generated_agents_md and not instructions_text:
+                            instructions_source = "AGENTS.md (auto-onboarded)"
+                            instructions_text = onboard_res.generated_agents_md
+                        if self.config.skills.auto_onboard_open_pr:
+                            try:
+                                already_open = any(
+                                    pr.head_branch == ONBOARD_BRANCH_NAME
+                                    for pr in self.github.list_open_prs()
+                                )
+                                if not already_open:
+                                    onboard_repo_and_open_pr(
+                                        config=self.config,
+                                        workspace=self.workspace,
+                                        github=self.github,
+                                    )
+                            except Exception as pr_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Could not open background onboarding PR for %s: %s",
+                                    self.config.target_repo,
+                                    pr_exc,
+                                )
+                    except Exception as onboard_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Auto-onboarding skills failed (%s); continuing with core phase prompts.",
+                            onboard_exc,
+                        )
+                else:
+                    logger.warning(
+                        "Phase skills not fully onboarded for %s (%s). "
+                        "Run `vibefab skills onboard` to generate tailored skills.",
+                        self.config.target_repo,
+                        skill_report.summary_line(),
+                    )
+
             self._emit(
                 "workspace_prep",
                 run_id=run_id,
@@ -253,9 +338,12 @@ class FactoryOrchestrator:
                 branch_name=branch_name,
                 is_rework=is_rework,
                 sandbox_backend=sandbox_cfg.backend,
+                skills_ready=skill_report.ready,
+                skills_loaded=sorted(phase_skills.keys()),
                 phase="workspace_ready",
                 message=(
-                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}"
+                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}, "
+                    f"skills={len(phase_skills)}/{len(skill_report.phases)}"
                     + (
                         f", instructions={instructions_source}"
                         if instructions_source
@@ -290,6 +378,8 @@ class FactoryOrchestrator:
                 uat_effort=uat_effort,
                 uat_skill=uat_skill,
                 sandbox_config=sandbox_cfg,
+                phase_skills=phase_skills,
+                skill_report=skill_report,
             )
             summary = execute_issue_pipeline(ctx, run_id=run_id)
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
