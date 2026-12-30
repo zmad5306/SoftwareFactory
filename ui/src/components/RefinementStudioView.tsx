@@ -3512,23 +3512,36 @@ export function RefinementStudioView({
                         </div>
                       )}
                       <div className="refine-list">
-                        {activeSession.publish_result.story_issues.map((si) => (
-                          <div key={si.number} className="refine-collision-head">
-                            <span className="mono" style={{ fontSize: 12 }}>
-                              <strong>#{si.number}</strong> [{si.key}] {si.title}
-                            </span>
-                            {onRunIssue && (
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => onRunIssue(si.number, false)}
-                              >
-                                <Play size={11} />
-                                <span>Run Now</span>
-                              </button>
-                            )}
-                          </div>
-                        ))}
+                        {activeSession.publish_result.story_issues.map((si) => {
+                          const publishedToBacklog =
+                            activeSession.publish_result?.queue_label === 'status:backlog'
+                          return (
+                            <div key={si.number} className="refine-collision-head">
+                              <span className="mono" style={{ fontSize: 12 }}>
+                                <strong>#{si.number}</strong> [{si.key}] {si.title}
+                              </span>
+                              {publishedToBacklog ? (
+                                <span
+                                  className="badge badge-slate mono"
+                                  title="Parked in backlog — mark ready on the Issue Board before running"
+                                >
+                                  status:backlog
+                                </span>
+                              ) : (
+                                onRunIssue && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => onRunIssue(si.number, false)}
+                                  >
+                                    <Play size={11} />
+                                    <span>Run Now</span>
+                                  </button>
+                                )
+                              )}
+                            </div>
+                          )
+                        })}
                       </div>
                     </div>
 

@@ -28,11 +28,20 @@ from vibefab.frontier import (
     FrontierProviderError,
     FrontierTurnRequest,
     default_frontier_registry,
+    normalize_codex_output_schema,
 )
 from vibefab.github_client import InMemoryGitHubControlPlane
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import GitHubIssue, PullRequestInfo
 from vibefab.refinement import RefinementEngine, RefinementStore
+from vibefab.refinement.models import (
+    DoRAuditReport,
+    GrillTurnResponse,
+    GroundingReport,
+    LessonHarvestReport,
+    RefinementDraft,
+    RefinementPlan,
+)
 from vibefab.rescope import (
     ClaudeRescopeProvider,
     CodexRescopeProvider,
@@ -772,3 +781,572 @@ def test_cli_list_providers_includes_claude_and_codex() -> None:
         assert "antigravity" in result.output
         assert "claude" in result.output
         assert "codex" in result.output
+
+
+# ---------------------------------------------------------------------------
+# 7. Codex strict JSON Schema normalization (Issue #71)
+# ---------------------------------------------------------------------------
+
+
+def _assert_openai_strict_schema(node: dict[str, object], path: str = "root") -> None:
+    """Assert that a JSON Schema satisfies OpenAI Structured Outputs (`strict: true`) rules."""
+    assert isinstance(node, dict), f"{path}: expected dict"
+    assert "default" not in node, f"{path}: default keyword must be stripped"
+    assert "allOf" not in node, f"{path}: allOf must be unwrapped"
+    assert "oneOf" not in node, f"{path}: oneOf is unsupported in strict mode"
+
+    if "$ref" in node:
+        assert set(node.keys()) == {"$ref"}, f"{path}: $ref cannot have sibling keys: {set(node)}"
+        return
+
+    for defs_key in ("$defs", "definitions"):
+        defs = node.get(defs_key)
+        if isinstance(defs, dict):
+            for def_name, def_schema in defs.items():
+                assert isinstance(def_schema, dict)
+                _assert_openai_strict_schema(def_schema, f"{path}.{defs_key}.{def_name}")
+
+    any_of = node.get("anyOf")
+    if isinstance(any_of, list):
+        for idx, variant in enumerate(any_of):
+            assert isinstance(variant, dict)
+            _assert_openai_strict_schema(variant, f"{path}.anyOf[{idx}]")
+
+    items = node.get("items")
+    if isinstance(items, dict):
+        _assert_openai_strict_schema(items, f"{path}.items")
+
+    typ = node.get("type")
+    is_obj = (
+        typ == "object"
+        or (isinstance(typ, list) and "object" in typ)
+        or "properties" in node
+        or "additionalProperties" in node
+    )
+    if is_obj:
+        assert node.get("additionalProperties") is False, (
+            f"{path}: additionalProperties must be False, got {node.get('additionalProperties')!r}"
+        )
+        props = node.get("properties")
+        assert isinstance(props, dict), f"{path}: object missing properties dict"
+        req = node.get("required")
+        assert isinstance(req, list), f"{path}: object missing required list"
+        assert set(req) == set(props.keys()), (
+            f"{path}: required {req!r} must include every property {list(props.keys())!r}"
+        )
+        for prop_name, prop_schema in props.items():
+            assert isinstance(prop_schema, dict)
+            _assert_openai_strict_schema(prop_schema, f"{path}.properties.{prop_name}")
+
+
+def test_normalize_codex_output_schema_nested_arrays_optionals_and_immutability() -> None:
+    raw = {
+        "$defs": {
+            "Tag": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "default": {"type": "string", "default": "fallback"},
+                },
+                "required": ["name"],
+            },
+            "Meta": {
+                "type": "object",
+                "properties": {
+                    "owner": {
+                        "anyOf": [{"type": "string"}, {"type": "null"}],
+                        "default": None,
+                    }
+                },
+            },
+        },
+        "type": "object",
+        "properties": {
+            "title": {"type": "string", "default": "Untitled"},
+            "nullable_count": {"type": ["integer", "null"], "default": None},
+            "tags": {
+                "type": "array",
+                "items": {"$ref": "#/$defs/Tag", "default": {"name": "a"}},
+            },
+            "nested_inline": {
+                "type": "object",
+                "properties": {
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "flag": {"type": "boolean", "default": False},
+                            },
+                        },
+                    },
+                    "maybe_obj": {
+                        "anyOf": [
+                            {
+                                "type": "object",
+                                "properties": {"note": {"type": "string", "default": ""}},
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                    },
+                },
+            },
+            "meta_with_desc": {
+                "$ref": "#/$defs/Meta",
+                "description": "Metadata with sibling description",
+            },
+            "wrapped_allof": {
+                "allOf": [{"$ref": "#/$defs/Meta"}],
+                "description": "Single-entry allOf wrapper",
+            },
+        },
+        "required": ["title"],
+    }
+    snapshot = json.dumps(raw, sort_keys=True)
+
+    normalized = normalize_codex_output_schema(raw)
+    # Input schema must never be mutated.
+    assert json.dumps(raw, sort_keys=True) == snapshot
+    assert normalized is not None
+    assert normalized["type"] == "object"
+    _assert_openai_strict_schema(normalized)
+
+    # Property literally named "default" must survive while its JSON Schema `default` keyword is removed.
+    tag_def = normalized["$defs"]["Tag"]
+    assert "default" in tag_def["properties"]
+    assert "default" in tag_def["required"]
+    assert "default" not in tag_def["properties"]["default"]
+
+    # Nullable types are preserved in both `type: [..., "null"]` and `anyOf` forms.
+    assert normalized["properties"]["nullable_count"] == {"type": ["integer", "null"]}
+    maybe_obj = normalized["properties"]["nested_inline"]["properties"]["maybe_obj"]
+    assert any(v == {"type": "null"} for v in maybe_obj["anyOf"])
+
+    # `$ref` with only `default` stripped stays a clean `$ref`; `$ref` with sibling description is unwrapped.
+    assert normalized["properties"]["tags"]["items"] == {"$ref": "#/$defs/Tag"}
+    meta_desc = normalized["properties"]["meta_with_desc"]
+    assert "$ref" not in meta_desc
+    assert meta_desc["description"] == "Metadata with sibling description"
+    assert meta_desc["additionalProperties"] is False
+    assert meta_desc["required"] == ["owner"]
+
+    # Single-entry `allOf` is unwrapped cleanly.
+    wrapped = normalized["properties"]["wrapped_allof"]
+    assert "allOf" not in wrapped
+    assert wrapped["additionalProperties"] is False
+    assert wrapped["required"] == ["owner"]
+
+
+def test_normalize_codex_output_schema_open_ended_dicts_and_closed_empty_objects() -> None:
+    # Open-ended dictionaries cannot be strictly constrained without forcing `{}`; return None deliberately.
+    assert normalize_codex_output_schema({"type": "object"}) is None
+    assert normalize_codex_output_schema({"type": "object", "additionalProperties": True}) is None
+    assert (
+        normalize_codex_output_schema(
+            {
+                "type": "object",
+                "properties": {
+                    "env": {"type": "object", "additionalProperties": {"type": "string"}},
+                },
+            }
+        )
+        is None
+    )
+    assert (
+        normalize_codex_output_schema(
+            {
+                "type": "object",
+                "properties": {"a": {"type": "string"}},
+                "additionalProperties": True,
+            }
+        )
+        is None
+    )
+    assert (
+        normalize_codex_output_schema(
+            {
+                "type": "object",
+                "properties": {
+                    "dynamic": {"type": "object", "patternProperties": {"^x-": {"type": "string"}}},
+                },
+            }
+        )
+        is None
+    )
+    assert normalize_codex_output_schema({"type": "array", "items": {"type": "string"}}) is None
+
+    # GroundingReport contains `verification_commands: dict[str, str]` (open-ended dictionary).
+    assert normalize_codex_output_schema(GroundingReport.model_json_schema()) is None
+
+    # Explicitly closed empty objects ARE valid strict schemas.
+    empty_props = normalize_codex_output_schema({"type": "object", "properties": {}})
+    assert empty_props == {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
+    closed_empty = normalize_codex_output_schema({"type": "object", "additionalProperties": False})
+    assert closed_empty == {
+        "type": "object",
+        "properties": {},
+        "required": [],
+        "additionalProperties": False,
+    }
+
+
+def test_normalize_codex_output_schema_covers_all_closed_vibefab_schemas() -> None:
+    from vibefab.rescope.models import RescopePlan
+    from vibefab.skills import onboarding_interview_json_schema, onboarding_output_json_schema
+    from vibefab.uat.models import uat_verdict_json_schema
+
+    for name, raw in (
+        ("RefinementDraft", RefinementDraft.model_json_schema()),
+        ("DoRAuditReport", DoRAuditReport.model_json_schema()),
+        ("GrillTurnResponse", GrillTurnResponse.model_json_schema()),
+        ("RefinementPlan", RefinementPlan.model_json_schema()),
+        ("LessonHarvestReport", LessonHarvestReport.model_json_schema()),
+        ("RescopePlan", RescopePlan.model_json_schema()),
+        ("UATVerdict", uat_verdict_json_schema()),
+        ("OnboardingInterview", onboarding_interview_json_schema()),
+        ("OnboardingOutput", onboarding_output_json_schema()),
+    ):
+        normalized = normalize_codex_output_schema(raw)
+        assert normalized is not None, f"{name} should normalize to a strict Codex schema"
+        assert normalized["type"] == "object", f"{name} root must be object"
+        _assert_openai_strict_schema(normalized, name)
+
+
+def test_codex_refinement_fresh_slice_dor_audit_and_grounding_regression(tmp_path: Path) -> None:
+    """Reproduce Issue #71 end-to-end: fresh slice, cold DoR audit, and open-dict grounding on Codex."""
+    repo = tmp_path / "sample-repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "app.py").write_text("def run() -> int:\n    return 1\n", encoding="utf-8")
+
+    capture_log = tmp_path / "codex_invocations.jsonl"
+    fake_codex = _write_exec_script(
+        tmp_path / "fake-codex-strict",
+        f"""
+import json, sys
+from pathlib import Path
+
+LOG_PATH = Path({json.dumps(str(capture_log))})
+
+def validate_strict(node, path="root"):
+    if not isinstance(node, dict):
+        raise ValueError(f"{{path}}: not object")
+    if "default" in node:
+        raise ValueError(f"{{path}}: default is not permitted")
+    if "$ref" in node:
+        if set(node.keys()) != {{"$ref"}}:
+            raise ValueError(f"{{path}}: $ref cannot have siblings {{sorted(node.keys())}}")
+        return
+    for dk in ("$defs", "definitions"):
+        if isinstance(node.get(dk), dict):
+            for k, v in node[dk].items():
+                validate_strict(v, f"{{path}}.{{dk}}.{{k}}")
+    if isinstance(node.get("anyOf"), list):
+        for i, v in enumerate(node["anyOf"]):
+            validate_strict(v, f"{{path}}.anyOf[{{i}}]")
+    if isinstance(node.get("items"), dict):
+        validate_strict(node["items"], f"{{path}}.items")
+    typ = node.get("type")
+    is_obj = typ == "object" or (isinstance(typ, list) and "object" in typ) or "properties" in node
+    if is_obj:
+        if node.get("additionalProperties") is not False:
+            raise ValueError(
+                f"Invalid schema for response_format 'codex_output_schema': "
+                f"In context={{path}}, 'additionalProperties' is required to be supplied and to be false when strict is true."
+            )
+        props = node.get("properties")
+        if not isinstance(props, dict):
+            raise ValueError(f"{{path}}: missing properties")
+        req = node.get("required")
+        if not isinstance(req, list) or set(req) != set(props.keys()):
+            missing = sorted(set(props.keys()) - set(req or []))
+            raise ValueError(
+                f"Invalid schema for response_format 'codex_output_schema': "
+                f"In context={{path}}, 'required' must include every key in properties. Missing {{missing}}"
+            )
+        for k, v in props.items():
+            validate_strict(v, f"{{path}}.properties.{{k}}")
+
+args = sys.argv[1:]
+prompt = sys.stdin.read()
+has_schema = "--output-schema" in args
+schema_title = None
+if has_schema:
+    schema_path = Path(args[args.index("--output-schema") + 1])
+    schema = json.loads(schema_path.read_text(encoding="utf-8"))
+    schema_title = schema.get("title")
+    try:
+        if schema.get("type") != "object":
+            raise ValueError("root type must be object")
+        validate_strict(schema)
+    except ValueError as exc:
+        print(json.dumps({{"type": "turn.failed", "error": {{"message": str(exc)}}}}), flush=True)
+        sys.exit(1)
+
+with LOG_PATH.open("a", encoding="utf-8") as fh:
+    fh.write(json.dumps({{"has_schema": has_schema, "schema_title": schema_title, "args": args}}) + "\\n")
+
+if schema_title == "RefinementDraft":
+    payload = {{
+        "epic": {{
+            "create_epic": False,
+            "title": "Fix Codex schema",
+            "summary": "Normalize structured schema for Codex",
+            "milestone": "",
+            "labels": ["epic"],
+            "adr_reference": "",
+        }},
+        "stories": [
+            {{
+                "key": "S1",
+                "title": "[Story] Normalize Codex strict output schema",
+                "layer": "Core",
+                "wave": 1,
+                "parallel_lane": "Main",
+                "depends_on_keys": [],
+                "depends_on_issues": [],
+                "reserved_sequence": "",
+                "priority": "P1",
+                "labels": ["story"],
+                "merge_model": None,
+                "merge_effort": None,
+                "estimated_scope": "Small",
+                "problem_goal": "Ensure Codex receives OpenAI strict-mode schemas.",
+                "target_modules": ["src/app.py"],
+                "contract_spec": "normalize_codex_output_schema returns strict dict or None.",
+                "invariants": ["Do not mutate caller schema."],
+                "non_goals": ["Do not modify Claude provider."],
+                "frozen_boundaries": ["pyproject.toml"],
+                "adversarial_edge_cases": [
+                    "Open-ended dict omits --output-schema",
+                    "Nullable union preserved",
+                    "Defaulted fields listed in required",
+                ],
+                "acceptance_criteria": ["pytest -q passes"],
+                "verification_commands": ["pytest -q"],
+            }}
+        ],
+        "rationale": "Single focused story.",
+    }}
+elif schema_title == "DoRAuditReport":
+    payload = {{
+        "overall_passed": True,
+        "failing_gate_count": 0,
+        "warning_gate_count": 0,
+        "stories": [
+            {{
+                "story_key": "S1",
+                "passed": True,
+                "gates": [
+                    {{
+                        "gate_id": gid,
+                        "status": "pass",
+                        "source": "auditor",
+                        "evidence": "Verified",
+                        "fix_hint": "",
+                    }}
+                    for gid in range(1, 11)
+                ],
+            }}
+        ],
+        "sanitization": {{"passed": True, "findings": []}},
+        "summary": "All 10 gates pass.",
+        "auditor_model": "default",
+    }}
+else:
+    # GroundingReport (open-ended verification_commands dict -> --output-schema deliberately omitted)
+    payload = {{
+        "base_sha": "abc123",
+        "detected_stack": "python",
+        "discovered_agent_files": [],
+        "overlay_skill": None,
+        "factory_yml_found": False,
+        "candidate_modules": [{{"path": "src/app.py", "role": "entry", "pattern_notes": "", "exists_on_main": True}}],
+        "sequence_counters": [],
+        "open_pr_collisions": [],
+        "frozen_boundaries": [],
+        "verification_commands": {{"lint": "ruff check .", "test": "pytest -q"}},
+        "adr_assessment": {{"recommended": False, "reasons": [], "suggested_adr_path": ""}},
+        "summary": "Grounded python repo.",
+    }}
+
+out_path = Path(args[args.index("-o") + 1])
+out_path.write_text(json.dumps(payload), encoding="utf-8")
+print(json.dumps({{"type": "thread.started", "thread_id": "codex-thread-issue71"}}), flush=True)
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "output_tokens": 60}}}}), flush=True)
+""",
+    )
+
+    gh = InMemoryGitHubControlPlane("owner/sample-repo")
+    src_issue = gh.create_issue(
+        title="Codex refinement fails on fresh slice",
+        body="Normalize schema for strict mode.",
+    )
+    cfg = FactoryConfig(
+        target_repo="owner/sample-repo",
+        repos_dir=tmp_path,
+        state_dir=tmp_path / "state",
+        refinement=RefinementConfig(
+            provider="codex",
+            model="default",
+            effort="high",
+            providers={"codex": {"binary": str(fake_codex), "sandbox": "read-only"}},
+        ),
+    )
+    store = RefinementStore(tmp_path / "refinement.sqlite3")
+    engine = RefinementEngine(config=cfg, store=store, github_provider=lambda: gh)
+
+    # 1. Fresh existing-issue session -> story slicing WITHOUT prior Codex conversation.
+    slice_session = engine.create_session(
+        title=src_issue.title,
+        raw_input=src_issue.body,
+        mode="existing_issue",
+        source_issue_number=src_issue.number,
+        provider="codex",
+    )
+    assert slice_session.frontier_conversation_id == ""
+    sliced = engine.run_slice(slice_session.id)
+    assert sliced.draft is not None
+    assert len(sliced.draft.stories) == 1
+    assert sliced.draft.stories[0].key == "S1"
+    assert sliced.draft.stories[0].merge_model is None
+    assert sliced.frontier_conversation_id == "codex-thread-issue71"
+
+    # 2. Cold readiness audit (always runs without resume_session -> passes --output-schema).
+    audited = engine.run_dor_audit(slice_session.id)
+    assert audited.dor_report is not None
+    assert len(audited.dor_report.stories) == 1
+    assert audited.dor_report.stories[0].story_key == "S1"
+
+    # 3. Fresh grounding session (GroundingReport has open-ended `verification_commands: dict[str, str]`).
+    ground_session = engine.create_session(
+        title="Ground repo with Codex",
+        raw_input="Check verification commands",
+        mode="idea",
+        provider="codex",
+    )
+    grounded = engine.run_grounding(ground_session.id)
+    assert grounded.grounding is not None
+    assert grounded.grounding.verification_commands == {"lint": "ruff check .", "test": "pytest -q"}
+
+    records = [
+        json.loads(line)
+        for line in capture_log.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+    assert len(records) == 3
+    assert records[0]["has_schema"] is True and records[0]["schema_title"] == "RefinementDraft"
+    assert records[1]["has_schema"] is True and records[1]["schema_title"] == "DoRAuditReport"
+    assert records[2]["has_schema"] is False
+
+
+def test_codex_uat_and_rescope_normalize_schema_while_claude_remains_unmodified(tmp_path: Path) -> None:
+    """Codex UAT & Rescope emit strict schemas; Claude still receives the original schema untouched."""
+    # Verify Claude frontier provider keeps original schema (e.g. without injecting additionalProperties).
+    original_schema = RefinementDraft.model_json_schema()
+    assert "additionalProperties" not in original_schema
+    claude_cmd, _, _ = ClaudeFrontierProvider({"binary": "claude"}).build_command(
+        FrontierTurnRequest(
+            prompt="Slice",
+            worktree_path=tmp_path,
+            json_schema=original_schema,
+        )
+    )
+    claude_schema_arg = json.loads(claude_cmd[claude_cmd.index("--json-schema") + 1])
+    assert claude_schema_arg == original_schema
+    assert "additionalProperties" not in claude_schema_arg
+
+    # Verify Codex UAT writes strict schema with every property (including checks_run, confidence, line) required.
+    captured_uat_schema = tmp_path / "uat_schema_seen.json"
+    fake_codex_uat = _write_exec_script(
+        tmp_path / "fake-codex-uat-schema",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text(encoding="utf-8"))
+Path({json.dumps(str(captured_uat_schema))}).write_text(json.dumps(schema), encoding="utf-8")
+_ = sys.stdin.read()
+verdict = {{
+    "decision": "approve",
+    "summary": "Looks good",
+    "feedback": "",
+    "criteria_results": [],
+    "findings": [],
+    "checks_run": ["pytest -q"],
+    "confidence": "high",
+}}
+Path(args[args.index("-o") + 1]).write_text(json.dumps(verdict), encoding="utf-8")
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
+""",
+    )
+    issue = GitHubIssue(number=71, title="Strict schema", body="## Acceptance Criteria\n- [ ] works")
+    pr = PullRequestInfo(number=72, title="Fix schema", head_branch="fix/codex-schema")
+    meta = parse_issue_metadata(issue)
+    target_cfg = TargetRepoConfig()
+    uat_req = ExternalUATRequest(
+        repo_name="owner/repo",
+        worktree_path=tmp_path,
+        issue=issue,
+        metadata=meta,
+        pr=pr,
+        diff_text="+pass\n",
+        changed_files=["src/vibefab/frontier/codex.py"],
+        target_config=target_cfg,
+        settings=resolve_uat_settings(
+            factory_uat=ExternalUATConfig(enabled=True, provider="codex"),
+            target_config=target_cfg,
+            issue_metadata=meta,
+            worktree_path=tmp_path,
+        ),
+        prompt="review",
+    )
+    uat_res = CodexCLIProvider({"binary": str(fake_codex_uat)}).run_uat(uat_req)
+    assert uat_res.verdict.decision == "approve"
+    seen_uat = json.loads(captured_uat_schema.read_text(encoding="utf-8"))
+    _assert_openai_strict_schema(seen_uat, "UATVerdict")
+    assert {"checks_run", "confidence"}.issubset(set(seen_uat["required"]))
+    assert "line" in seen_uat["properties"]["findings"]["items"]["required"]
+
+    # Verify Codex Rescope writes strict schema for RescopePlan.
+    captured_rescope_schema = tmp_path / "rescope_schema_seen.json"
+    fake_codex_rescope = _write_exec_script(
+        tmp_path / "fake-codex-rescope-schema",
+        f"""
+import json, sys
+from pathlib import Path
+args = sys.argv[1:]
+schema = json.loads(Path(args[args.index("--output-schema") + 1]).read_text(encoding="utf-8"))
+Path({json.dumps(str(captured_rescope_schema))}).write_text(json.dumps(schema), encoding="utf-8")
+_ = sys.stdin.read()
+plan = {{
+    "decision": "keep_as_is",
+    "rationale": "Already atomic",
+    "children": [],
+    "terminal_keys": [],
+    "confidence": "high",
+}}
+Path(args[args.index("-o") + 1]).write_text(json.dumps(plan), encoding="utf-8")
+print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 10, "output_tokens": 5}}}}))
+""",
+    )
+    rescope_req = RescopeRequest(
+        repo_name="owner/repo",
+        worktree_path=tmp_path,
+        issue=issue,
+        metadata=meta,
+        scope_issues=[],
+        suggested_splits=[],
+        prompt="check scope",
+        settings=ResolvedRescopeSettings(provider="codex", model="default", effort="high"),
+    )
+    rescope_res = CodexRescopeProvider({"binary": str(fake_codex_rescope)}).run_rescope(rescope_req)
+    assert rescope_res.plan.decision == "keep_as_is"
+    seen_rescope = json.loads(captured_rescope_schema.read_text(encoding="utf-8"))
+    _assert_openai_strict_schema(seen_rescope, "RescopePlan")
+

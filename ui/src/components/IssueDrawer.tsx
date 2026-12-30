@@ -17,6 +17,8 @@ import {
   formatStatusLabel,
   formatTokens,
   formatTps,
+  isIssueBacklog,
+  isIssueUnready,
   statusTone,
 } from '../format'
 import type { ExternalUATOverview, IssueDetail } from '../types'
@@ -31,6 +33,7 @@ interface IssueDrawerProps {
   onClose: () => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
+  onMarkReady?: (issueNumber: number) => Promise<IssueDetail | null>
   onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string, eventId?: number | null) => void
@@ -46,6 +49,7 @@ export function IssueDrawer({
   onClose,
   onSelectIssue,
   onRunIssue,
+  onMarkReady,
   onRunUat,
   onDemoMergePr,
   onInspectRun,
@@ -56,6 +60,7 @@ export function IssueDrawer({
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
   const [forceRework, setForceRework] = useState(false)
+  const [markingReady, setMarkingReady] = useState(false)
   const loadedIssueNumberRef = useRef<number | null>(null)
 
   useEffect(() => {
@@ -103,10 +108,20 @@ export function IssueDrawer({
                   </span>
                   <span
                     className={`badge badge-${statusTone(
-                      detail.state === 'closed' ? 'pass' : detail.status_label || 'slate',
+                      detail.state === 'closed'
+                        ? 'pass'
+                        : isIssueBacklog(detail.status_label, detail.labels)
+                          ? 'status:backlog'
+                          : detail.status_label || 'slate',
                     )}`}
                   >
-                    {detail.state === 'closed' ? 'Closed' : formatStatusLabel(detail.status_label)}
+                    {detail.state === 'closed'
+                      ? 'Closed'
+                      : formatStatusLabel(
+                          isIssueBacklog(detail.status_label, detail.labels)
+                            ? 'status:backlog'
+                            : detail.status_label,
+                        )}
                   </span>
                 </>
               )}
@@ -436,103 +451,169 @@ export function IssueDrawer({
           )}
         </div>
 
-        {detail && (
-          <div className="drawer-footer">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-              {detail.state === 'open' && (
-                <label className="checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={forceRework}
-                    onChange={(e) => setForceRework(e.target.checked)}
-                  />
-                  <span style={{ fontSize: 12.5 }}>Force rework (start at Plan)</span>
-                </label>
-              )}
-              {detail.html_url && (
-                <a
-                  href={detail.html_url}
-                  target="_blank"
-                  rel="noreferrer"
-                  className="btn btn-sm btn-ghost"
+        {detail && (() => {
+          const isBacklog = isIssueBacklog(detail.status_label, detail.labels)
+          const isUnready =
+            detail.state === 'open' && isIssueUnready(detail.status_label, detail.labels)
+          return (
+            <>
+              {isUnready && (
+                <div
+                  id="drawer-unready-notice"
+                  style={{
+                    padding: '10px 20px',
+                    borderTop: '1px solid var(--border-subtle)',
+                    background: 'var(--bg-subtle)',
+                    fontSize: 12.5,
+                    color: 'var(--text-secondary)',
+                    lineHeight: 1.45,
+                  }}
                 >
-                  <span>GitHub</span>
-                  <ExternalLink size={12} />
-                </a>
+                  {isBacklog ? (
+                    <>
+                      <strong>Not ready to run:</strong> This story is parked in{' '}
+                      <code className="mono">status:backlog</code>. Finish refining or click{' '}
+                      <strong>Mark ready</strong> to apply <code className="mono">status:ready</code>{' '}
+                      before starting implementation.
+                    </>
+                  ) : (
+                    <>
+                      <strong>Not ready to run:</strong> This issue has no factory status label.
+                      Click <strong>Mark ready</strong> to apply{' '}
+                      <code className="mono">status:ready</code> (or refine it first) before starting
+                      implementation.
+                    </>
+                  )}
+                </div>
               )}
-            </div>
+              <div className="drawer-footer">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
+                  {detail.state === 'open' && !isUnready && (
+                    <label className="checkbox-row">
+                      <input
+                        type="checkbox"
+                        checked={forceRework}
+                        onChange={(e) => setForceRework(e.target.checked)}
+                      />
+                      <span style={{ fontSize: 12.5 }}>Force rework (start at Plan)</span>
+                    </label>
+                  )}
+                  {detail.html_url && (
+                    <a
+                      href={detail.html_url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="btn btn-sm btn-ghost"
+                    >
+                      <span>GitHub</span>
+                      <ExternalLink size={12} />
+                    </a>
+                  )}
+                </div>
 
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-              {detail.state === 'open' && onRefineIssue && (
-                <button
-                  id="drawer-btn-refine-issue"
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    onRefineIssue(detail.number)
-                    onClose()
-                  }}
-                >
-                  <Sparkles size={14} />
-                  <span>Refine / Re-Slice</span>
-                </button>
-              )}
-              {detail.state === 'open' && detail.existing_pr && (
-                <button
-                  id="drawer-btn-run-uat"
-                  type="button"
-                  className="btn btn-emerald"
-                  disabled={workerBusy}
-                  title={`Run merge gate (${
-                    detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
-                  } / ${
-                    detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'
-                  }, effort=${
-                    detail.uat_overrides?.effort || externalUatDefaults?.effort || 'high'
-                  })`}
-                  onClick={() => {
-                    onRunUat(detail.number)
-                    onClose()
-                  }}
-                >
-                  <ShieldCheck size={14} />
-                  <span>Run merge gate</span>
-                </button>
-              )}
-              {demoMode &&
-                (detail.status_label === 'status:ready-for-merge' ||
-                  detail.status_label === 'status:ready-for-uat') &&
-                detail.state === 'open' && (
-                <button
-                  type="button"
-                  className="btn"
-                  onClick={() => {
-                    onDemoMergePr(detail.number)
-                    onClose()
-                  }}
-                >
-                  <GitMerge size={14} />
-                  <span>Simulate merge</span>
-                </button>
-              )}
-              {detail.state === 'open' && (
-                <button
-                  id="drawer-btn-run-issue"
-                  type="button"
-                  className="btn btn-primary"
-                  disabled={workerBusy}
-                  onClick={() => {
-                    onRunIssue(detail.number, forceRework)
-                    onClose()
-                  }}
-                >
-                  <Play size={14} />
-                  <span>{forceRework ? 'Run rework' : 'Run issue'}</span>
-                </button>
-              )}
-            </div>
-          </div>
-        )}
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
+                  {detail.state === 'open' && onRefineIssue && (
+                    <button
+                      id="drawer-btn-refine-issue"
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        onRefineIssue(detail.number)
+                        onClose()
+                      }}
+                    >
+                      <Sparkles size={14} />
+                      <span>Refine / Re-Slice</span>
+                    </button>
+                  )}
+                  {isUnready && onMarkReady && (
+                    <button
+                      id="drawer-btn-mark-ready"
+                      type="button"
+                      className="btn btn-emerald"
+                      disabled={markingReady}
+                      title="Set status:ready on GitHub so this issue can be run"
+                      onClick={async () => {
+                        setMarkingReady(true)
+                        try {
+                          const updated = await onMarkReady(detail.number)
+                          if (updated) {
+                            setDetail(updated)
+                          }
+                        } finally {
+                          setMarkingReady(false)
+                        }
+                      }}
+                    >
+                      <CheckCircle2 size={14} />
+                      <span>{markingReady ? 'Marking ready...' : 'Mark ready'}</span>
+                    </button>
+                  )}
+                  {detail.state === 'open' && detail.existing_pr && (
+                    <button
+                      id="drawer-btn-run-uat"
+                      type="button"
+                      className="btn btn-emerald"
+                      disabled={workerBusy}
+                      title={`Run merge gate (${
+                        detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
+                      } / ${
+                        detail.uat_overrides?.model || externalUatDefaults?.model || 'gemini-4-neon'
+                      }, effort=${
+                        detail.uat_overrides?.effort || externalUatDefaults?.effort || 'high'
+                      })`}
+                      onClick={() => {
+                        onRunUat(detail.number)
+                        onClose()
+                      }}
+                    >
+                      <ShieldCheck size={14} />
+                      <span>Run merge gate</span>
+                    </button>
+                  )}
+                  {demoMode &&
+                    (detail.status_label === 'status:ready-for-merge' ||
+                      detail.status_label === 'status:ready-for-uat') &&
+                    detail.state === 'open' && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => {
+                        onDemoMergePr(detail.number)
+                        onClose()
+                      }}
+                    >
+                      <GitMerge size={14} />
+                      <span>Simulate merge</span>
+                    </button>
+                  )}
+                  {detail.state === 'open' && (
+                    <button
+                      id="drawer-btn-run-issue"
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={workerBusy || isUnready || markingReady}
+                      title={
+                        isUnready
+                          ? isBacklog
+                            ? 'Mark this backlog story as status:ready before running'
+                            : 'Add status:ready (or click Mark ready) before running'
+                          : undefined
+                      }
+                      onClick={() => {
+                        onRunIssue(detail.number, forceRework)
+                        onClose()
+                      }}
+                    >
+                      <Play size={14} />
+                      <span>{forceRework ? 'Run rework' : 'Run issue'}</span>
+                    </button>
+                  )}
+                </div>
+              </div>
+            </>
+          )
+        })()}
       </div>
     </div>
   )

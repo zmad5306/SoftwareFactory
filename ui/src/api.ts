@@ -135,6 +135,10 @@ export const api = {
     requestJson<BoardPayload>(`/api/board${refresh ? '?refresh=true' : ''}`),
   getIssueDetail: (issueNumber: number) =>
     requestJson<IssueDetail>(`/api/issues/${issueNumber}`),
+  markIssueReady: (issueNumber: number) =>
+    requestJson<IssueDetail>(`/api/issues/${issueNumber}/mark-ready`, {
+      method: 'POST',
+    }),
   getIssueLifecycle: (issueNumber: number) =>
     requestJson<IssueLifecyclePayload>(`/api/issues/${issueNumber}/lifecycle`),
   runNext: (profile?: string) =>

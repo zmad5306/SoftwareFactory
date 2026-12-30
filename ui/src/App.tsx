@@ -856,6 +856,29 @@ export function App() {
     [selectedProfile],
   )
 
+  const handleMarkIssueReady = useCallback(
+    async (issueNumber: number) => {
+      setBanner(null)
+      try {
+        const updated = await api.markIssueReady(issueNumber)
+        setBanner({
+          kind: 'info',
+          message: `Marked issue #${issueNumber} as status:ready.`,
+        })
+        void loadBoardAndRuns(true)
+        return updated
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message:
+            err instanceof Error ? err.message : `Failed to mark issue #${issueNumber} ready`,
+        })
+        return null
+      }
+    },
+    [loadBoardAndRuns],
+  )
+
   const handleClearRefineIssue = useCallback(() => {
     setRefineIssueNumber(null)
   }, [])
@@ -1372,6 +1395,7 @@ export function App() {
           onClose={() => setSelectedIssue(null)}
           onSelectIssue={(num) => setSelectedIssue(num)}
           onRunIssue={handleRunIssue}
+          onMarkReady={handleMarkIssueReady}
           onRunUat={handleRunUat}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}

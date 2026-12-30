@@ -8,7 +8,7 @@ import {
   Search,
 } from 'lucide-react'
 import { useMemo, useState } from 'react'
-import { formatTokens, formatTps, formatUsd } from '../format'
+import { formatTokens, formatTps, formatUsd, isIssueBacklog, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 
 interface BoardViewProps {
@@ -104,10 +104,14 @@ export function BoardView({
 
   const renderCard = (issue: BoardIssue) => {
     const isWaiting = issue.bucket === 'waiting_on_dependencies'
+    const isUnready =
+      issue.bucket === 'untracked' || isIssueUnready(issue.status_label, issue.labels)
+    const isBacklog = isIssueBacklog(issue.status_label, issue.labels)
     const canRun =
       issue.state === 'open' &&
       issue.bucket !== 'in_progress' &&
-      issue.bucket !== 'done'
+      issue.bucket !== 'done' &&
+      !isUnready
     const isRework = issue.bucket === 'changes_requested'
 
     return (
@@ -137,6 +141,14 @@ export function BoardView({
           )}
           {issue.bucket === 'in_progress' && (
             <span className="badge badge-cobalt">Running</span>
+          )}
+          {issue.bucket === 'untracked' && (
+            <span
+              className="badge badge-slate"
+              title="Open issue details to mark ready before running"
+            >
+              {isBacklog ? 'Backlog' : 'Untracked'}
+            </span>
           )}
         </div>
 

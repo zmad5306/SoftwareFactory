@@ -61,6 +61,7 @@ from vibefab.refinement import (
     RefinementEngine,
     RefinementStore,
 )
+from vibefab.scheduler import validate_direct_run_eligibility
 from vibefab.ui.board import build_board_payload, build_issue_detail_payload
 from vibefab.ui.repos import (
     UISettingsStore,
@@ -1569,6 +1570,27 @@ class FactoryRuntimeManager:
             target_repo=self.config.target_repo,
         )
 
+    def mark_issue_ready(self, issue_number: int) -> dict[str, Any]:
+        """Transition an open backlog or unlabeled issue to `status:ready`."""
+        issue = self.github.get_issue(issue_number)
+        if issue.is_pull_request:
+            raise ValueError(f"#{issue_number} is a pull request, not an issue.")
+        if issue.state != "open":
+            raise ValueError(
+                f"Issue #{issue_number} is {issue.state} and cannot be marked ready."
+            )
+        if issue.has_label(StatusLabel.IN_PROGRESS.value):
+            raise RuntimeError(
+                f"Issue #{issue_number} is currently in progress and cannot be marked ready."
+            )
+        self.github.set_status_label(issue_number, StatusLabel.READY)
+        with self._lock:
+            self._invalidate_board_cache_unlocked()
+        self.broadcast(
+            {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
+        )
+        return self.get_issue_detail(issue_number)
+
     def _collect_refinement_events_for_issue(
         self,
         issue_number: int,
@@ -2584,6 +2606,8 @@ class FactoryRuntimeManager:
         issue_number: int | None,
         force_rework: bool,
         profile: str | None,
+        *,
+        allow_unready: bool = False,
     ) -> RunSummary | None:
         cfg = self._build_run_config(profile)
 
@@ -2610,7 +2634,11 @@ class FactoryRuntimeManager:
             )
 
         if issue_number is not None:
-            return orchestrator.run_issue(issue_number, force_rework=force_rework)
+            return orchestrator.run_issue(
+                issue_number,
+                force_rework=force_rework,
+                allow_unready=allow_unready,
+            )
         return orchestrator.run_next()
 
     def _launch_single_run(
@@ -2619,9 +2647,15 @@ class FactoryRuntimeManager:
         issue_number: int | None,
         force_rework: bool = False,
         profile: str | None = None,
+        allow_unready: bool = False,
     ) -> dict[str, Any]:
-        # Validate profile upfront before spawning thread.
+        # Validate profile and issue readiness upfront before spawning worker thread.
         cfg = self._build_run_config(profile)
+        if issue_number is not None and (
+            self._custom_runner is None or self._github_instance is not None
+        ):
+            issue = self.github.get_issue(issue_number)
+            validate_direct_run_eligibility(issue, allow_unready=allow_unready)
         with self._lock:
             if self._worker_running:
                 active = self._active_run
@@ -2648,6 +2682,7 @@ class FactoryRuntimeManager:
                     issue_number=issue_number,
                     force_rework=force_rework,
                     profile=cfg.active_profile,
+                    allow_unready=allow_unready,
                 )
                 if summary is None:
                     self.push_log(
@@ -2712,9 +2747,13 @@ class FactoryRuntimeManager:
         issue_number: int,
         force_rework: bool = False,
         profile: str | None = None,
+        allow_unready: bool = False,
     ) -> dict[str, Any]:
         return self._launch_single_run(
-            issue_number=issue_number, force_rework=force_rework, profile=profile
+            issue_number=issue_number,
+            force_rework=force_rework,
+            profile=profile,
+            allow_unready=allow_unready,
         )
 
     def start_run_uat(

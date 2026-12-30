@@ -35,6 +35,7 @@ class RunIssueRequest(BaseModel):
     issue_number: int
     force_rework: bool = False
     profile: str | None = None
+    allow_unready: bool = False
 
 
 class RunUATRequest(BaseModel):
@@ -349,6 +350,22 @@ def create_app(
                 detail=f"Failed to load lifecycle for issue #{issue_number}: {exc}",
             ) from exc
 
+    @app.post("/api/issues/{issue_number}/mark-ready")
+    def api_mark_issue_ready(issue_number: int) -> dict[str, Any]:
+        try:
+            return runtime.mark_issue_ready(issue_number)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to mark issue #{issue_number} ready: {exc}",
+            ) from exc
+
     # ------------------------------------------------------------------
     # Execution & Daemon Controls
     # ------------------------------------------------------------------
@@ -370,7 +387,10 @@ def create_app(
                 issue_number=body.issue_number,
                 force_rework=body.force_rework,
                 profile=body.profile,
+                allow_unready=body.allow_unready,
             )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
