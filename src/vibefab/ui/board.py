@@ -140,11 +140,18 @@ def build_board_payload(
         status_label = _extract_status_label(issue)
 
         # Include all open issues, plus closed issues that are factory-tracked or referenced as deps.
+        # Closed superseded/rescoped parents have `status:*` stripped and no shipped PR — keep
+        # them out of the Done column so splits do not inflate completed story counts.
         if issue.state == "closed":
-            if (
-                issue.number not in referenced_closed
-                and status_label is None
-                and issue.number not in latest_run_by_issue
+            latest_run = latest_run_by_issue.get(issue.number)
+            is_superseded_rescope = (
+                status_label is None
+                and latest_run is not None
+                and latest_run.pr_number is None
+                and "rescoped" in (latest_run.reason or "").lower()
+            )
+            if issue.number not in referenced_closed and (
+                is_superseded_rescope or (status_label is None and latest_run is None)
             ):
                 continue
             bucket = "done"

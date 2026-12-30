@@ -665,8 +665,16 @@ def execute_rescope(
             scope_issues=list(scope_issues or []),
         ),
     )
-    github.set_status_label(issue.number, StatusLabel.DONE)
-    github.update_issue(issue.number, state="closed")
+    # Strip active status:* labels (matching Grooming Studio split behavior) so
+    # superseded parent issues are closed cleanly without inflating `status:done`.
+    try:
+        current_issue = github.get_issue(issue.number)
+        cleaned_labels = [
+            lbl for lbl in current_issue.labels if not lbl.lower().startswith("status:")
+        ]
+    except Exception:  # noqa: BLE001
+        cleaned_labels = [lbl for lbl in issue.labels if not lbl.lower().startswith("status:")]
+    github.update_issue(issue.number, state="closed", labels=cleaned_labels)
 
     child_refs = ", ".join(f"#{c.number}" for c in created_issues)
     return RescopeExecutionOutcome(

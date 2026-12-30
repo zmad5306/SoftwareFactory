@@ -266,10 +266,26 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
     assert summary.final_status == StatusLabel.DONE
     assert "3 atomic child issue(s)" in summary.reason
 
-    # Parent #10 is closed with decomposition summary comment.
+    # Parent #10 is closed with status:* labels stripped (no status:done inflation)
+    # and a decomposition summary comment.
     parent = github.get_issue(10)
     assert parent.state == "closed"
+    assert not any(lbl.lower().startswith("status:") for lbl in parent.labels)
+    assert "area:crypto" in parent.labels
     assert any("Created Atomic Child Issues" in c.body for c in parent.comments)
+
+    # Board excludes the closed superseded parent #10 from Done, keeping real completed #9.
+    from vibefab.ui.board import build_board_payload
+
+    board = build_board_payload(
+        github.list_issues(state="all"),
+        open_prs=[],
+        audit=orch.audit,
+        target_repo=factory_config.target_repo,
+    )
+    done_nums = [i["number"] for i in board["issues"] if i["bucket"] == "done"]
+    assert 9 in done_nums
+    assert 10 not in done_nums
 
     # Children #12, #13, #14 created with proper DAG chaining and inherited labels.
     c1, c2, c3 = github.get_issue(12), github.get_issue(13), github.get_issue(14)
