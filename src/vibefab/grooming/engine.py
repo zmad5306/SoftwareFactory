@@ -984,25 +984,39 @@ class GroomingEngine:
         )
         return self.store.save_session(session)
 
+    def is_session_running(self, session_id: str) -> bool:
+        with self._lock:
+            return session_id in self._cancel_events
+
     def _begin_stage(self, session_id: str, stage_name: str) -> tuple[GroomingSession, threading.Event]:
         session = self.store.get_session(session_id)
         if session is None:
             raise KeyError(f"Grooming session '{session_id}' not found.")
         with self._lock:
+            if session_id in self._cancel_events:
+                running = session.active_stage_running or "another stage"
+                raise RuntimeError(
+                    f"Session '{session_id}' is already running '{running}'."
+                )
             cancel_ev = threading.Event()
             self._cancel_events[session_id] = cancel_ev
-        session.active_stage_running = stage_name
-        session.last_error = None
-        session.activities.append(
-            {
-                "stage": stage_name,
-                "kind": "stage",
-                "label": f"Started {stage_name}",
-                "status": "running",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        )
-        self.store.save_session(session)
+        try:
+            session.active_stage_running = stage_name
+            session.last_error = None
+            session.activities.append(
+                {
+                    "stage": stage_name,
+                    "kind": "stage",
+                    "label": f"Started {stage_name}",
+                    "status": "running",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            self.store.save_session(session)
+        except Exception:
+            with self._lock:
+                self._cancel_events.pop(session_id, None)
+            raise
         return session, cancel_ev
 
     def _finish_stage(self, session: GroomingSession, *, error: str | None = None) -> GroomingSession:
@@ -2252,27 +2266,32 @@ class GroomingEngine:
             )
             return session, plan
 
-        result = publish_grooming_session(
-            session,
-            self._github_provider(),
-            queue_label=eff_queue,
-            adr_mode=eff_adr_mode,
-            link_sub_issues=self.config.grooming.link_github_sub_issues,
-            dry_run=False,
-        )
-        session.publish_result = result
-        session.stage = "published"
-        session.activities.append(
-            {
-                "stage": "published",
-                "kind": "stage",
-                "label": f"Published {len(result.story_issues)} stories (+ Epic) to {session.repo_full_name}",
-                "status": "ok",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        )
-        self.store.save_session(session)
-        return session, result
+        session, _cancel_ev = self._begin_stage(session_id, "publishing")
+        try:
+            result = publish_grooming_session(
+                session,
+                self._github_provider(),
+                queue_label=eff_queue,
+                adr_mode=eff_adr_mode,
+                link_sub_issues=self.config.grooming.link_github_sub_issues,
+                dry_run=False,
+            )
+            session.publish_result = result
+            session.stage = "published"
+            session.activities.append(
+                {
+                    "stage": "published",
+                    "kind": "stage",
+                    "label": f"Published {len(result.story_issues)} stories (+ Epic) to {session.repo_full_name}",
+                    "status": "ok",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            self._finish_stage(session)
+            return session, result
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
 
     # ------------------------------------------------------------------
     # Stage 7: Continuous Grooming Loop (Lesson Harvester & Overlay Scaffold)

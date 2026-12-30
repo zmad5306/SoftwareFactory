@@ -1264,3 +1264,165 @@ def test_grooming_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path)
     assert reloaded is not None
     assert reloaded.grill_enabled is True
 
+
+def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: Path) -> None:
+    import threading
+
+    import pytest
+
+    from vibefab.audit import AuditStore
+    from vibefab.config import FactoryConfig
+    from vibefab.ui.demo import InMemoryGitHubControlPlane
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    cfg = FactoryConfig(
+        target_repo="zmad5306/VeilAITest",
+        state_dir=tmp_path / ".factory-state",
+    )
+    gh = InMemoryGitHubControlPlane("zmad5306/VeilAITest")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+
+    events: list[dict[str, object]] = []
+    events_lock = threading.Lock()
+    orig_broadcast = runtime.broadcast
+
+    def _capture(ev: dict[str, object]) -> None:
+        with events_lock:
+            events.append(ev)
+        orig_broadcast(ev)
+
+    runtime.broadcast = _capture  # type: ignore[method-assign]
+
+    sess_a_entered = threading.Event()
+    release_sess_a = threading.Event()
+    orig_load_ctx = runtime.grooming_engine._load_repo_context
+
+    def _gated_load_ctx(session, *, touched_subdirs=None):  # type: ignore[no-untyped-def]
+        if session.source_issue_number == 101:
+            sess_a_entered.set()
+            assert release_sess_a.wait(timeout=5.0)
+        return orig_load_ctx(session, touched_subdirs=touched_subdirs)
+
+    runtime.grooming_engine._load_repo_context = _gated_load_ctx  # type: ignore[method-assign]
+
+    try:
+        sess_a = runtime.create_grooming_session(
+            {
+                "title": "Groom Issue #101",
+                "raw_input": "Re-groom issue 101",
+                "mode": "existing_issue",
+                "source_issue_number": 101,
+            }
+        )
+        sess_b = runtime.create_grooming_session(
+            {
+                "title": "Groom Issue #102",
+                "raw_input": "Re-groom issue 102",
+                "mode": "existing_issue",
+                "source_issue_number": 102,
+            }
+        )
+        with events_lock:
+            events.clear()
+
+        result_a: dict[str, object] = {}
+        err_a: list[BaseException] = []
+
+        def _run_a() -> None:
+            try:
+                result_a.update(runtime.run_grooming_ground(sess_a["id"], async_run=False))
+            except BaseException as exc:  # noqa: BLE001
+                err_a.append(exc)
+
+        t_a = threading.Thread(target=_run_a, daemon=True)
+        t_a.start()
+        assert sess_a_entered.wait(timeout=5.0)
+
+        # Same-session concurrent stage must fail fast without overwriting running stage
+        with pytest.raises(RuntimeError, match="already running"):
+            runtime.run_grooming_clarify(sess_a["id"], async_run=False)
+
+        # Different session must run independently while Session A is still in-flight
+        res_b = runtime.run_grooming_ground(sess_b["id"], async_run=False)
+        assert res_b["id"] == sess_b["id"]
+        assert res_b["stage"] == "grounding"
+        assert res_b["active_stage_running"] is None
+
+        # Session A must STILL be marked running grounding in persistence
+        mid_a = runtime.get_grooming_session(sess_a["id"])
+        assert mid_a["active_stage_running"] == "grounding"
+
+        release_sess_a.set()
+        t_a.join(timeout=5.0)
+        assert not err_a
+        assert result_a["id"] == sess_a["id"]
+        assert result_a["stage"] == "grounding"
+        assert result_a["active_stage_running"] is None
+
+        with events_lock:
+            a_updates = [
+                e
+                for e in events
+                if e.get("type") == "grooming_session_updated" and e.get("session_id") == sess_a["id"]
+            ]
+            b_updates = [
+                e
+                for e in events
+                if e.get("type") == "grooming_session_updated" and e.get("session_id") == sess_b["id"]
+            ]
+        # Session A never received a bogus "clarifying" running preview
+        assert [e["active_stage_running"] for e in a_updates] == ["grounding", None]
+        assert [e["active_stage_running"] for e in b_updates] == ["grounding", None]
+    finally:
+        release_sess_a.set()
+        runtime.close()
+
+
+def test_publish_session_broadcasts_publishing_stage_and_clears_on_complete(tmp_path: Path) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.config import FactoryConfig
+    from vibefab.ui.demo import InMemoryGitHubControlPlane
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    cfg = FactoryConfig(
+        target_repo="zmad5306/VeilAITest",
+        state_dir=tmp_path / ".factory-state",
+    )
+    gh = InMemoryGitHubControlPlane("zmad5306/VeilAITest")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+
+    events: list[dict[str, object]] = []
+    orig_broadcast = runtime.broadcast
+
+    def _capture(ev: dict[str, object]) -> None:
+        events.append(ev)
+        orig_broadcast(ev)
+
+    runtime.broadcast = _capture  # type: ignore[method-assign]
+    try:
+        sess = runtime.create_grooming_session(
+            {"title": "Publish Stage Test", "raw_input": "Details", "mode": "bug", "grill_enabled": False}
+        )
+        sid = sess["id"]
+        runtime.run_grooming_ground(sid, async_run=False)
+        runtime.run_grooming_clarify(sid, async_run=False)
+        runtime.run_grooming_slice(sid, async_run=False)
+        runtime.run_grooming_dor_audit(sid, async_run=False)
+        events.clear()
+
+        published = runtime.publish_grooming_session(sid, queue_label="status:backlog", dry_run=False)
+        assert published["session"]["stage"] == "published"
+        assert published["session"]["active_stage_running"] is None
+
+        pub_updates = [
+            e
+            for e in events
+            if e.get("type") == "grooming_session_updated" and e.get("session_id") == sid
+        ]
+        assert [e["active_stage_running"] for e in pub_updates] == ["publishing", None]
+    finally:
+        runtime.close()
+
+

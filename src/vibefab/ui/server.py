@@ -699,7 +699,8 @@ def create_app(
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         sel = raw.get("selected_option_id")
         try:
-            return runtime.answer_grooming_grill(
+            return await asyncio.to_thread(
+                runtime.answer_grooming_grill,
                 session_id,
                 selected_option_id=str(sel) if sel is not None else None,
                 custom_answer=str(raw.get("custom_answer") or ""),
@@ -721,7 +722,8 @@ def create_app(
         if not isinstance(raw, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
-            return runtime.submit_grooming_decisions(
+            return await asyncio.to_thread(
+                runtime.submit_grooming_decisions,
                 session_id,
                 selections=dict(raw.get("selections") or {}),
                 custom_answers=dict(raw.get("custom_answers") or {}),
@@ -756,7 +758,8 @@ def create_app(
         if not isinstance(raw, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
-            return runtime.refine_grooming_story(
+            return await asyncio.to_thread(
+                runtime.refine_grooming_story,
                 session_id,
                 story_key,
                 action=str(raw.get("action") or "custom"),
@@ -807,7 +810,8 @@ def create_app(
             if isinstance(parsed, dict):
                 raw = parsed
         try:
-            return runtime.publish_grooming_session(
+            return await asyncio.to_thread(
+                runtime.publish_grooming_session,
                 session_id,
                 queue_label=raw.get("queue_label"),
                 adr_mode=raw.get("adr_mode"),
@@ -818,6 +822,8 @@ def create_app(
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
@@ -842,7 +848,8 @@ def create_app(
             if isinstance(parsed, dict):
                 raw = parsed
         try:
-            return runtime.promote_grooming_lesson(
+            return await asyncio.to_thread(
+                runtime.promote_grooming_lesson,
                 lesson_id,
                 open_pr=bool(raw.get("open_pr", True)),
             )
@@ -864,7 +871,10 @@ def create_app(
             parsed = json.loads(body_bytes)
             if isinstance(parsed, dict):
                 raw = parsed
-        return runtime.scaffold_grooming_overlay(open_pr=bool(raw.get("open_pr", False)))
+        return await asyncio.to_thread(
+            runtime.scaffold_grooming_overlay,
+            open_pr=bool(raw.get("open_pr", False)),
+        )
 
     # ------------------------------------------------------------------
     # Real-Time Server-Sent Events (SSE) Stream
