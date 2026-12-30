@@ -14,6 +14,8 @@ from vibefab.grooming.models import (
     render_epic_markdown,
     render_story_markdown,
 )
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.rescope.executor import rewrite_issue_depends_on
 
 _TAXONOMY_LABEL_COLORS: dict[str, tuple[str, str]] = {
     "epic": ("1d4ed8", "Parent tracking epic"),
@@ -394,8 +396,39 @@ def publish_grooming_session(
         )
         github.update_issue(epic_ref.number, body=final_epic_body)
 
-    # 7. When splitting an existing issue into multiple stories/epic, close & supersede the original
+    # 7. When splitting an existing issue into multiple stories/epic, rewire downstream
+    # open dependents onto the terminal child story(ies) and close & supersede the original.
+    rewired_dependents: list[int] = []
     if source_num is not None and not in_place_refinement:
+        depended_on_keys: set[str] = set()
+        for st in ordered:
+            depended_on_keys.update(st.depends_on_keys)
+        terminal_numbers = [
+            key_to_number[st.key]
+            for st in ordered
+            if st.key not in depended_on_keys and st.key in key_to_number
+        ]
+        if not terminal_numbers and created_stories:
+            terminal_numbers = [created_stories[-1].number]
+
+        created_num_set = {ref.number for ref in created_stories}
+        if epic_ref is not None:
+            created_num_set.add(epic_ref.number)
+        if terminal_numbers and hasattr(github, "list_issues"):
+            try:
+                for other in github.list_issues(state="open"):
+                    if other.number == source_num or other.number in created_num_set:
+                        continue
+                    other_meta = parse_issue_metadata(other)
+                    if source_num not in other_meta.depends_on:
+                        continue
+                    new_body = rewrite_issue_depends_on(other.body, source_num, terminal_numbers)
+                    if new_body != other.body:
+                        github.update_issue(other.number, body=new_body)
+                        rewired_dependents.append(other.number)
+            except Exception:  # noqa: BLE001
+                pass
+
         cleaned_labels: list[str] | None = None
         if hasattr(github, "get_issue"):
             try:
@@ -415,6 +448,13 @@ def publish_grooming_session(
             lines.append("### Replacement Stories")
             for ref in created_stories:
                 lines.append(f"- #{ref.number} — {ref.title}")
+            if rewired_dependents:
+                rewired_str = ", ".join(f"#{n}" for n in sorted(rewired_dependents))
+                term_str = ", ".join(f"#{n}" for n in terminal_numbers)
+                lines.append("")
+                lines.append(
+                    f"- **Rewired Downstream Dependents:** {rewired_str} (now depend on {term_str})"
+                )
             github.add_issue_comment(source_num, "\n".join(lines))
         github.update_issue(source_num, state="closed", labels=cleaned_labels)
         superseded_source_issue = source_num
@@ -433,4 +473,5 @@ def publish_grooming_session(
         labels_created=labels_created,
         updated_source_issue=updated_source_issue,
         superseded_source_issue=superseded_source_issue,
+        rewired_dependents=rewired_dependents,
     )

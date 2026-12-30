@@ -20,9 +20,11 @@ Decompose the grounded, decision-locked specification into a clean **Epic → St
      4. Frontend / desktop IPC & UI + E2E tests
      5. Platform-specific OS hardening / CI gates
    - *Vertical-Slice Exception:* Self-contained UX fixes or tiny full-stack features (1 small endpoint + 1 modal) may be groomed as a single atomic vertical-slice Story.
-3. **Strict Scope Ceiling:**
+3. **Strict Scope Ceiling & Prior-Failure Decomposition Rule:**
    - Target **~150–400 LOC** across **2–5 focused files**.
-   - Split any Story that introduces **more than 1 database migration**, modifies **more than 2–3 major subsystems**, or mixes unrelated concerns (e.g., refactoring + new feature, or multiple independent cloud/storage drivers).
+   - Split any Story that introduces **more than 1 database migration**, modifies **more than 2–3 major subsystems**, or mixes unrelated concerns (e.g., refactoring + new feature, custom zero-dependency parser + HTTP/API client + full mock server + 20-test matrix, or multiple independent cloud/storage drivers).
+   - **Small file count does NOT mean small scope:** 2–3 files totaling 1,500–2,000+ LOC (e.g. a zero-dep parser + full driver + stateful mock HTTP server + conformance suite) will exhaust local coding agents' turn and token budgets even if large legacy peer PRs exist on `main`.
+   - **Mandatory Split on Prior Failure:** Whenever `Prior Autonomous Execution Failure History` shows that an existing issue ALREADY failed autonomous execution (token cap exceeded, repeated `Test` rejections for missing deliverables/tests, or rework exhaustion), you **MUST** split it into **2 to 4 independently green, mergeable stories (~250–500 LOC each)** chained via `depends_on_keys` (e.g. S1: config/types/parser + unit tests -> S2: core driver/service -> S3: mock server & full conformance/integration test suite). Do NOT keep it as 1 monolith story.
 4. **Explicit Acyclic Dependency Graph & Parallel Lanes:**
    - Assign every story a short stable `key` (`S1`, `S2`, ...) and express intra-epic dependencies via `depends_on_keys` plus external open issue/PR dependencies via `depends_on_issues`.
    - Flag disjoint stories that share no files or sequence counters with the same `wave` and distinct `parallel_lane` labels so factory workers can run safely without merge conflicts.

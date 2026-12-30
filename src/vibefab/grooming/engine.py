@@ -803,6 +803,7 @@ class GroomingEngine:
         store: GroomingStore,
         github_provider: Callable[[], Any],
         repo_path_resolver: Callable[[str], Path | None] | None = None,
+        audit_store: AuditStore | None = None,
         registry: FrontierProviderRegistry | None = None,
         demo_mode: bool = False,
     ) -> None:
@@ -810,6 +811,7 @@ class GroomingEngine:
         self.store = store
         self._github_provider = github_provider
         self._repo_path_resolver = repo_path_resolver
+        self.audit_store = audit_store
         self.registry = registry or default_frontier_registry
         self.demo_mode = demo_mode
         self._cancel_events: dict[str, threading.Event] = {}
@@ -1129,6 +1131,145 @@ class GroomingEngine:
         )
         return result
 
+    def _extract_transcript_failure_snippet(self, transcript_path: str) -> str:
+        """Read a concise failure summary from a saved role event transcript JSON if available."""
+        if not transcript_path:
+            return ""
+        candidates = [Path(transcript_path)]
+        if self.audit_store is not None and not Path(transcript_path).is_absolute():
+            candidates.append(self.audit_store.db_path.parent.parent / transcript_path)
+        for cand in candidates:
+            if not cand.is_file():
+                continue
+            try:
+                data = json.loads(cand.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, json.JSONDecodeError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            so = data.get("structured_output")
+            if not isinstance(so, dict):
+                continue
+            parts: list[str] = []
+            summary = str(so.get("summary") or "").strip()
+            if summary:
+                parts.append(summary[:320])
+            for key in ("failures", "failing_checks", "findings", "blocking_issues"):
+                items = so.get(key)
+                if isinstance(items, list) and items:
+                    for item in items[:2]:
+                        if isinstance(item, dict):
+                            desc = str(
+                                item.get("description")
+                                or item.get("message")
+                                or item.get("title")
+                                or item
+                            ).strip()
+                        else:
+                            desc = str(item).strip()
+                        if desc:
+                            parts.append(desc[:220])
+                    break
+            if parts:
+                return " | ".join(parts)[:520]
+        return ""
+
+    def _build_prior_run_history_markdown(self, session: GroomingSession) -> str:
+        """Build a concise diagnostic block of prior failed runs when re-grooming an existing issue."""
+        if session.mode != "existing_issue" or session.source_issue_number is None:
+            return ""
+        issue_num = session.source_issue_number
+        bullet_lines: list[str] = []
+        failed_count = 0
+
+        if self.audit_store is not None:
+            try:
+                runs = [
+                    r
+                    for r in self.audit_store.list_runs(
+                        limit=100, target_repo=session.repo_full_name
+                    )
+                    if r.issue_number == issue_num
+                ]
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not query audit runs for issue #%s: %s", issue_num, exc)
+                runs = []
+
+            failed_runs = [
+                r
+                for r in runs
+                if r.final_status.value != "status:done" or (r.rework_cycles > 0 and not r.pr_number)
+            ]
+            failed_count = len(failed_runs)
+            for run in failed_runs[:4]:
+                uncached = max(
+                    0, run.usage.prompt_tokens - run.usage.cached_tokens
+                ) + run.usage.completion_tokens
+                reason = (run.reason or "Unknown failure").strip().replace("\n", " ")[:320]
+                bullet_lines.append(
+                    f"- **Run `{run.run_id}`** (`{run.final_status.value}`, "
+                    f"`rework_cycles={run.rework_cycles}`, `{uncached:,}` uncached / "
+                    f"`{run.usage.total_tokens:,}` total tokens): {reason}"
+                )
+                try:
+                    role_events = self.audit_store.get_role_events(run.run_id)
+                except Exception:  # noqa: BLE001
+                    role_events = []
+                failing_evs = [
+                    ev
+                    for ev in role_events
+                    if str(ev.get("decision") or "").lower()
+                    in {"fail", "reject", "request_changes", "blocked", "error"}
+                ]
+                for ev in failing_evs[-2:]:
+                    snippet = self._extract_transcript_failure_snippet(
+                        str(ev.get("transcript_path") or "")
+                    )
+                    if snippet:
+                        bullet_lines.append(
+                            f"  - Failing `{ev.get('role')}` (iter {ev.get('iteration')}): {snippet}"
+                        )
+
+        if not bullet_lines:
+            try:
+                issue = self._github_provider().get_issue(issue_num)
+                for comment in reversed(issue.comments):
+                    body = comment.body or ""
+                    if (
+                        "<!-- vibefab-status -->" in body
+                        or "<!-- software-factory-status -->" in body
+                    ) and (
+                        "Escalation Diagnostic" in body
+                        or "status:needs-human" in body
+                        or "status:blocked" in body
+                    ):
+                        snippet = " ".join(body.strip().splitlines())[:420]
+                        bullet_lines.append(f"- **GitHub Status Diagnostic:** {snippet}")
+                        failed_count = max(failed_count, 1)
+                        break
+            except Exception:  # noqa: BLE001
+                pass
+
+        if not bullet_lines:
+            return ""
+
+        return (
+            f"\n### Prior Autonomous Execution Failure History (Issue #{issue_num})\n"
+            f"This existing issue already has **{failed_count} failed/escalated run(s)** on the "
+            "autonomous coding worker:\n"
+            + "\n".join(bullet_lines)
+            + "\n\n"
+            "**MANDATORY DECOMPOSITION REQUIREMENT:** Because single-shot autonomous execution of "
+            f"Issue #{issue_num} has ALREADY FAILED empirically (token exhaustion, step-budget "
+            "exhaustion, or incomplete deliverables/tests), do **NOT** keep it as 1 oversized "
+            "story — even if it only touches 2–3 files or if large peer PRs exist on `main`. "
+            "Split it into **2 to 4 smaller, independently green, mergeable stories (~250–500 LOC "
+            "each)** chained cleanly via `depends_on_keys` (e.g. types/config/parser + unit tests "
+            "-> core driver/service -> mock harness & conformance tests). Cold-context DoR Gate 1 "
+            "MUST **FAIL** (not merely warn) if a previously failed >600 LOC issue is still kept "
+            "as a single monolith story.\n"
+        )
+
     def _fetch_open_prs_with_files(self) -> list[tuple[PullRequestInfo, list[str]]]:
         result: list[tuple[PullRequestInfo, list[str]]] = []
         try:
@@ -1193,12 +1334,14 @@ class GroomingEngine:
                     {"pr_number": pr.number, "title": pr.title, "head_branch": pr.head_branch, "files": files[:40]}
                     for pr, files in open_prs[:25]
                 ]
+                prior_history = self._build_prior_run_history_markdown(session)
                 task_body = (
                     f"## Initiative To Ground\n"
                     f"- **Repository:** `{session.repo_full_name}` (branch `{session.base_branch}`)\n"
                     f"- **Mode:** `{session.mode}`\n"
                     f"- **Title:** {session.title}\n\n"
-                    f"### Raw Requirements\n{session.raw_input or '(none)'}\n\n"
+                    f"### Raw Requirements\n{session.raw_input or '(none)'}\n"
+                    f"{prior_history}\n"
                     f"### Pre-Fetched Active Open PRs ({len(open_prs_summary)})\n"
                     f"```json\n{json.dumps(open_prs_summary, indent=2)}\n```\n\n"
                     f"### Pre-Probed Sequence Counters\n"
@@ -1225,7 +1368,9 @@ class GroomingEngine:
                 if repo_ctx:
                     report.discovered_agent_files = [a.path for a in repo_ctx.agent_files]
                     report.overlay_skill = repo_ctx.overlay_skill.path if repo_ctx.overlay_skill else None
-                    report.factory_yml_found = repo_ctx.target_config.source.startswith(".factory")
+                    report.factory_yml_found = repo_ctx.target_config.source.startswith(
+                        (".vibefab", ".factory")
+                    )
                     if not report.verification_commands:
                         report.verification_commands = dict(
                             repo_ctx.target_config.commands.ordered_verification_steps()
@@ -1427,11 +1572,13 @@ class GroomingEngine:
                     }
                 )
             else:
+                prior_history = self._build_prior_run_history_markdown(session)
                 task_body = (
                     f"## Initiative & Grounding Context\n"
                     f"- **Title:** {session.title}\n"
                     f"- **ADR Policy:** `{session.adr_policy}`\n\n"
-                    f"### Raw Requirements\n{session.raw_input}\n\n"
+                    f"### Raw Requirements\n{session.raw_input}\n"
+                    f"{prior_history}\n"
                     f"### Grounding Report\n"
                     f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n"
                 )
@@ -1715,11 +1862,13 @@ class GroomingEngine:
                         f"{gr.shared_understanding_summary or '(none)'}\n\n"
                         f"{qa_lines}\n"
                     )
+                prior_history = self._build_prior_run_history_markdown(session)
                 task_body = (
                     f"## Slice & Author Canonical Story Cards\n"
                     f"- **Title:** {session.title}\n"
                     f"- **Max Stories:** {self.config.grooming.max_stories_per_epic}\n\n"
-                    f"### Raw Requirements\n{session.raw_input}\n\n"
+                    f"### Raw Requirements\n{session.raw_input}\n"
+                    f"{prior_history}\n"
                     f"### Grounding Report (Live Repo + Pinned Open PR Collisions)\n"
                     f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n"
                     f"{grill_section}\n"
@@ -1914,9 +2063,11 @@ class GroomingEngine:
                     TokenUsage(prompt_tokens=2900, completion_tokens=900, estimated_cost_usd=0.03),
                 )
             else:
+                prior_history = self._build_prior_run_history_markdown(session)
                 task_body = (
                     "## Cold-Context 10-Point Definition-of-Ready Audit\n"
-                    "Evaluate every Story independently across gates 1..10.\n\n"
+                    "Evaluate every Story independently across gates 1..10.\n"
+                    f"{prior_history}\n"
                     f"### Grounding Report\n```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n\n"
                     f"### Drafted Epic & Stories\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
                     f"### Deterministic Pre-Check Findings\n```json\n{json.dumps(det_report.model_dump(), indent=2)}\n```\n"
@@ -2033,9 +2184,11 @@ class GroomingEngine:
                     for sr in current_dor.stories
                     if any(g.status in ("fail", "warn") for g in sr.gates)
                 ]
+                prior_history = self._build_prior_run_history_markdown(session)
                 task_body = (
                     "## Auto-Fix Failing 10-Point DoR Gates\n"
-                    "Repair every failing/warning gate below while keeping all passing stories intact.\n\n"
+                    "Repair every failing/warning gate below while keeping all passing stories intact.\n"
+                    f"{prior_history}\n"
                     f"### Failing Gates\n```json\n{json.dumps(failing_summary, indent=2)}\n```\n\n"
                     f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n"
                 )
