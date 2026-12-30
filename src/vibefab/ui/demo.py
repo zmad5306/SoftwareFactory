@@ -14,8 +14,6 @@ from typing import Any
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, GuardrailsConfig
 from vibefab.github_client import STATUS_COMMENT_MARKER, InMemoryGitHubControlPlane
-from vibefab.grooming.models import CreatedIssueRef, GroomingSession, PublishResult
-from vibefab.grooming.store import GroomingStore
 from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
 from vibefab.models import (
     RoleName,
@@ -24,6 +22,8 @@ from vibefab.models import (
     ThroughputStats,
     TokenUsage,
 )
+from vibefab.refinement.models import CreatedIssueRef, PublishResult, RefinementSession
+from vibefab.refinement.store import RefinementStore
 from vibefab.scheduler import select_next_work_item
 from vibefab.ui.runtime import FactoryRuntimeManager
 
@@ -717,7 +717,7 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     )
 
     # --- Issue #2 Rich Multi-Run Lifecycle Fixture ---
-    # Groomed -> Run #1 (Security Review loopback + Fallback Unblock + PR opened -> Merge Gate request_changes)
+    # Refined -> Run #1 (Security Review loopback + Fallback Unblock + PR opened -> Merge Gate request_changes)
     # -> Run #2 Rework -> Merge Gate approve & PR Merged
     pr_2 = next(
         (p for p in github._prs.values() if "issue-2-" in p.head_branch),
@@ -1234,15 +1234,15 @@ def _seed_demo_audit_history(audit: AuditStore, github: InMemoryGitHubControlPla
     )
 
 
-def _seed_demo_grooming_history(
-    grooming_store: GroomingStore,
+def _seed_demo_refinement_history(
+    refinement_store: RefinementStore,
     github: InMemoryGitHubControlPlane,
 ) -> None:
     now = datetime.now(UTC)
     created_ts = (now - timedelta(hours=4, minutes=10)).isoformat()
     updated_ts = (now - timedelta(hours=3, minutes=55)).isoformat()
-    session = GroomingSession(
-        id="groom-demo-auth-foundation",
+    session = RefinementSession(
+        id="refine-demo-auth-foundation",
         repo_full_name=github.repo,
         base_branch="main",
         base_sha="8f3a1c2",
@@ -1274,7 +1274,7 @@ def _seed_demo_grooming_history(
         created_at=created_ts,
         updated_at=updated_ts,
     )
-    grooming_store.save_session(session)
+    refinement_store.save_session(session)
 
 
 def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManager:
@@ -1295,10 +1295,10 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
     )
     github = InMemoryGitHubControlPlane(repo=config.target_repo)
     audit = AuditStore(db_path=config.audit_db_path, artifacts_dir=config.audit_artifacts_dir)
-    grooming_store = GroomingStore(db_path=audit.db_path)
+    refinement_store = RefinementStore(db_path=audit.db_path)
     _seed_demo_issues(github)
     _seed_demo_audit_history(audit, github)
-    _seed_demo_grooming_history(grooming_store, github)
+    _seed_demo_refinement_history(refinement_store, github)
 
     def _sleep(mult: float = 1.0) -> None:
         if step_delay_seconds > 0:

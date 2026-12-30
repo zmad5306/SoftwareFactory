@@ -1,12 +1,12 @@
 ---
 name: vibefab-arch-refiner
-description: Stage 3 Grooming skill that identifies architectural ambiguities, generates interactive human Decision Cards, locks inline technical decisions, and drafts Design-Only ADRs for high-risk or cross-cutting initiatives.
-vibefab_role: grooming_refiner
+description: Stage 3 Refinement skill that identifies architectural ambiguities, generates interactive human Decision Cards, locks inline technical decisions, and drafts Design-Only ADRs for high-risk or cross-cutting initiatives.
+vibefab_role: refinement_arch_refiner
 ---
 
 # VibeFab — Architectural Refinement & ADR Gate (`vibefab-arch-refiner`)
 
-Before writing Story cards, identify **every design fork where two reasonable engineers (or two autonomous coding runs) would make incompatible choices** and resolve them explicitly. (For brand new features in `idea` mode, Grooming Studio defaults to the iterative `vibefab-grill-me` interview skill instead of a single-shot card dump.)
+Before writing Story cards, identify **every design fork where two reasonable engineers (or two autonomous coding runs) would make incompatible choices** and resolve them explicitly. (For brand new features in `idea` mode, Refinement Studio defaults to the iterative `vibefab-grill-me` interview skill instead of a single-shot card dump.)
 
 ## Procedure
 

@@ -1,4 +1,4 @@
-"""Comprehensive CLI tests for Grooming Studio (`vibefab groom ...`) parity."""
+"""Comprehensive CLI tests for Refinement Studio (`vibefab refine ...`) parity."""
 
 from __future__ import annotations
 
@@ -14,8 +14,8 @@ from vibefab.audit import AuditStore
 from vibefab.cli import app
 from vibefab.config import FactoryConfig
 from vibefab.github_client import InMemoryGitHubControlPlane
-from vibefab.grooming.store import GroomingStore
 from vibefab.models import RunSummary, StatusLabel
+from vibefab.refinement.store import RefinementStore
 
 runner = CliRunner()
 
@@ -48,7 +48,7 @@ def _write_config(tmp_path: Path, *, repo: str = "owner/demo") -> Path:
         f"target_repo: '{repo}'\n"
         f"default_branch: 'main'\n"
         f"state_dir: '{tmp_path / 'state'}'\n"
-        f"grooming:\n"
+        f"refinement:\n"
         f"  provider: 'mock'\n"
         f"  model: 'mock-frontier'\n",
         encoding="utf-8",
@@ -65,11 +65,11 @@ def _patch_in_memory_github(
     def _fake_rest_client(*args: Any, **kwargs: Any) -> InMemoryGitHubControlPlane:
         return gh
 
-    monkeypatch.setattr("vibefab.grooming.cli.RestGitHubClient", _fake_rest_client)
+    monkeypatch.setattr("vibefab.refinement.cli.RestGitHubClient", _fake_rest_client)
     return gh
 
 
-def test_groom_help_and_providers_and_legacy_shorthand(
+def test_refine_help_and_providers_and_legacy_shorthand(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -78,27 +78,27 @@ def test_groom_help_and_providers_and_legacy_shorthand(
     cfg_path = _write_config(tmp_path)
     _patch_in_memory_github(monkeypatch)
 
-    help_res = runner.invoke(app, ["groom", "--help"])
+    help_res = runner.invoke(app, ["refine", "--help"])
     assert help_res.exit_code == 0, help_res.output
-    for sub in ("context", "providers", "new", "run", "resume", "list", "show", "decide", "refine", "fix", "publish", "lessons", "scaffold-overlay"):
+    for sub in ("context", "providers", "new", "run", "resume", "list", "show", "decide", "story", "fix", "publish", "lessons", "scaffold-overlay"):
         assert sub in help_res.output
 
-    # Legacy shorthand `vibefab groom --list-providers`
-    legacy_prov = runner.invoke(app, ["groom", "--list-providers", "--config", str(cfg_path)])
+    # Legacy shorthand `vibefab refine --list-providers`
+    legacy_prov = runner.invoke(app, ["refine", "--list-providers", "--config", str(cfg_path)])
     assert legacy_prov.exit_code == 0, legacy_prov.output
     assert "mock" in legacy_prov.output
 
-    # Subcommand `vibefab groom providers --json`
-    prov_json = runner.invoke(app, ["groom", "providers", "--config", str(cfg_path), "--json"])
+    # Subcommand `vibefab refine providers --json`
+    prov_json = runner.invoke(app, ["refine", "providers", "--config", str(cfg_path), "--json"])
     assert prov_json.exit_code == 0, prov_json.output
     parsed_providers = json.loads(prov_json.output)
     assert any(p["name"] == "mock" for p in parsed_providers)
 
-    # Legacy shorthand `vibefab groom "IDEA" ...` routes to `run`
+    # Legacy shorthand `vibefab refine "IDEA" ...` routes to `run`
     shorthand_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "Add OAuth2 PKCE login flow",
             "--config",
             str(cfg_path),
@@ -116,7 +116,7 @@ def test_groom_help_and_providers_and_legacy_shorthand(
     assert len(payload["publish_result"]["mutations"]) >= 3
 
 
-def test_groom_context_inspects_local_repo(
+def test_refine_context_inspects_local_repo(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -127,7 +127,7 @@ def test_groom_context_inspects_local_repo(
 
     res = runner.invoke(
         app,
-        ["groom", "context", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "context", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert res.exit_code == 0, res.output
     ctx = json.loads(res.output)
@@ -137,7 +137,7 @@ def test_groom_context_inspects_local_repo(
     assert "AGENTS.md" in ctx["agent_files"]
 
 
-def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
+def test_refine_full_stage_by_stage_lifecycle_edit_story_fix_and_publish(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -153,7 +153,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     new_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "new",
             "--title",
             "Gateway commit race fix",
@@ -175,14 +175,14 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     assert new_res.exit_code == 0, new_res.output
     session_data = json.loads(new_res.output)
     session_id = session_data["id"]
-    prefix = session_id.removeprefix("groom-")[:6]
+    prefix = session_id.removeprefix("refine-")[:6]
     assert session_data["mode"] == "bug"
     assert session_data["adr_policy"] == "adr_pr_first"
     assert session_data["sanitization_enabled"] is True
     assert session_data["grill_enabled"] is False
 
     # 2. List sessions
-    list_res = runner.invoke(app, ["groom", "list", "--config", str(cfg_path), "--json"])
+    list_res = runner.invoke(app, ["refine", "list", "--config", str(cfg_path), "--json"])
     assert list_res.exit_code == 0, list_res.output
     listed = json.loads(list_res.output)
     assert any(s["id"] == session_id for s in listed)
@@ -190,7 +190,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     # 3. Ground using unique prefix
     ground_res = runner.invoke(
         app,
-        ["groom", "ground", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "ground", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
     assert ground_res.exit_code == 0, ground_res.output
     assert "Stage 2 Grounding" in ground_res.output
@@ -199,7 +199,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     clarify_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "clarify",
             prefix,
             "--no-interactive",
@@ -223,7 +223,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     decide_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "decide",
             prefix,
             "--select",
@@ -246,7 +246,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     # 6. Slice & inspect show (--story, --markdown)
     slice_res = runner.invoke(
         app,
-        ["groom", "slice", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "slice", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert slice_res.exit_code == 0, slice_res.output
     sliced = json.loads(slice_res.output)
@@ -256,14 +256,14 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
 
     show_story = runner.invoke(
         app,
-        ["groom", "show", prefix, "--story", first_key, "--config", str(cfg_path)],
+        ["refine", "show", prefix, "--story", first_key, "--config", str(cfg_path)],
     )
     assert show_story.exit_code == 0, show_story.output
     assert f"Story [{first_key}]" in show_story.output
 
     show_md = runner.invoke(
         app,
-        ["groom", "show", prefix, "--story", first_key, "--markdown", "--config", str(cfg_path)],
+        ["refine", "show", prefix, "--story", first_key, "--markdown", "--config", str(cfg_path)],
     )
     assert show_md.exit_code == 0, show_md.output
     assert "<!-- vibefab-meta" in show_md.output
@@ -273,8 +273,8 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     refine_res = runner.invoke(
         app,
         [
-            "groom",
             "refine",
+            "story",
             prefix,
             first_key,
             "--action",
@@ -294,10 +294,10 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     def _bad_editor(text: str | None = None, **kwargs: Any) -> str:
         return "{not-valid-json"
 
-    monkeypatch.setattr("vibefab.grooming.cli.click.edit", _bad_editor)
+    monkeypatch.setattr("vibefab.refinement.cli.click.edit", _bad_editor)
     bad_edit = runner.invoke(
         app,
-        ["groom", "edit", prefix, "--story", first_key, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "edit", prefix, "--story", first_key, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
     assert bad_edit.exit_code == 1
     assert "Invalid DraftStory JSON" in bad_edit.output
@@ -308,24 +308,24 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
         data["adversarial_edge_cases"] = []  # triggers DoR gate 6 failure
         return json.dumps(data, indent=2)
 
-    monkeypatch.setattr("vibefab.grooming.cli.click.edit", _break_dor_editor)
+    monkeypatch.setattr("vibefab.refinement.cli.click.edit", _break_dor_editor)
     ok_edit = runner.invoke(
         app,
-        ["groom", "edit", prefix, "--story", first_key, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "edit", prefix, "--story", first_key, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
     assert ok_edit.exit_code == 0, ok_edit.output
 
     # 9. Update metadata + run Stage 5 DoR Audit (should fail because edge cases were wiped)
     upd_res = runner.invoke(
         app,
-        ["groom", "update", prefix, "--title", "Updated Race Fix", "--config", str(cfg_path), "--json"],
+        ["refine", "update", prefix, "--title", "Updated Race Fix", "--config", str(cfg_path), "--json"],
     )
     assert upd_res.exit_code == 0, upd_res.output
     assert json.loads(upd_res.output)["title"] == "Updated Race Fix"
 
     audit_res = runner.invoke(
         app,
-        ["groom", "audit", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "audit", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert audit_res.exit_code == 0, audit_res.output
     audited = json.loads(audit_res.output)
@@ -334,7 +334,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     # Publishing as status:ready must fail closed before fix
     blocked_pub = runner.invoke(
         app,
-        ["groom", "publish", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "publish", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
     assert blocked_pub.exit_code == 1
     assert "DoR Gate blocked" in blocked_pub.output
@@ -342,7 +342,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     # 10. Auto-Fix DoR gates -> passes DoR!
     fix_res = runner.invoke(
         app,
-        ["groom", "fix", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "fix", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert fix_res.exit_code == 0, fix_res.output
     fixed = json.loads(fix_res.output)
@@ -352,7 +352,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     # 11. Dry-run publish then real publish
     dry_pub = runner.invoke(
         app,
-        ["groom", "publish", prefix, "--dry-run", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "publish", prefix, "--dry-run", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert dry_pub.exit_code == 0, dry_pub.output
     assert json.loads(dry_pub.output)["publish_result"]["dry_run"] is True
@@ -360,7 +360,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
 
     live_pub = runner.invoke(
         app,
-        ["groom", "publish", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "publish", prefix, "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert live_pub.exit_code == 0, live_pub.output
     pub_payload = json.loads(live_pub.output)
@@ -369,7 +369,7 @@ def test_groom_full_stage_by_stage_lifecycle_edit_refine_fix_and_publish(
     assert len(gh.list_issues()) >= len(refined["draft"]["stories"])
 
 
-def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
+def test_refine_grill_step_by_step_and_interactive_resume_cancel_delete(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -382,7 +382,7 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     new_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "new",
             "Add webhook retries with dead-letter queue",
             "--mode",
@@ -399,12 +399,12 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     sid = json.loads(new_res.output)["id"]
 
     assert runner.invoke(
-        app, ["groom", "ground", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)]
+        app, ["refine", "ground", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)]
     ).exit_code == 0
 
     cl_res = runner.invoke(
         app,
-        ["groom", "clarify", sid, "--no-interactive", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "clarify", sid, "--no-interactive", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert cl_res.exit_code == 0, cl_res.output
     cl_data = json.loads(cl_res.output)
@@ -415,7 +415,7 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     g1 = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "grill",
             sid,
             "--answer",
@@ -434,7 +434,7 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     g2 = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "grill",
             sid,
             "--finish-early",
@@ -450,7 +450,7 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
 
     # Simulate a stale running lock and verify cancel / --force behavior
     cfg_loaded = FactoryConfig.from_yaml(cfg_path)
-    store = GroomingStore(db_path=cfg_loaded.audit_db_path)
+    store = RefinementStore(db_path=cfg_loaded.audit_db_path)
     sess = store.get_session(sid)
     assert sess is not None
     sess.active_stage_running = "slicing"
@@ -458,12 +458,12 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
 
     blocked_resume = runner.invoke(
         app,
-        ["groom", "resume", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "resume", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
     assert blocked_resume.exit_code == 1
     assert "marked as running" in blocked_resume.output
 
-    cancel_res = runner.invoke(app, ["groom", "cancel", sid, "--config", str(cfg_path)])
+    cancel_res = runner.invoke(app, ["refine", "cancel", sid, "--config", str(cfg_path)])
     assert cancel_res.exit_code == 0, cancel_res.output
     assert "Cleared active stage lock" in cancel_res.output
 
@@ -471,7 +471,7 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     resume_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "resume",
             sid,
             "--auto-fix",
@@ -489,13 +489,13 @@ def test_groom_grill_step_by_step_and_interactive_resume_cancel_delete(
     assert resumed["publish_result"]["dry_run"] is True
 
     # Delete session
-    del_res = runner.invoke(app, ["groom", "delete", sid, "--yes", "--config", str(cfg_path)])
+    del_res = runner.invoke(app, ["refine", "delete", sid, "--yes", "--config", str(cfg_path)])
     assert del_res.exit_code == 0, del_res.output
-    missing = runner.invoke(app, ["groom", "show", sid, "--config", str(cfg_path)])
+    missing = runner.invoke(app, ["refine", "show", sid, "--config", str(cfg_path)])
     assert missing.exit_code == 1
 
 
-def test_groom_interactive_tty_decision_cards_and_grill(
+def test_refine_interactive_tty_decision_cards_and_grill(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -503,13 +503,13 @@ def test_groom_interactive_tty_decision_cards_and_grill(
     _init_sample_repo(repo_dir)
     cfg_path = _write_config(tmp_path)
     _patch_in_memory_github(monkeypatch)
-    monkeypatch.setattr("vibefab.grooming.cli._is_interactive_tty", lambda: True)
+    monkeypatch.setattr("vibefab.refinement.cli._is_interactive_tty", lambda: True)
 
     # Interactive Decision Cards prompt (with --no-grill)
     new_res = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "new",
             "Design protocol architecture for sync",
             "--mode",
@@ -525,21 +525,21 @@ def test_groom_interactive_tty_decision_cards_and_grill(
         ],
     )
     sid = json.loads(new_res.output)["id"]
-    runner.invoke(app, ["groom", "ground", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)])
+    runner.invoke(app, ["refine", "ground", sid, "--config", str(cfg_path), "--repo-path", str(repo_dir)])
     runner.invoke(
         app,
-        ["groom", "clarify", sid, "--no-interactive", "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "clarify", sid, "--no-interactive", "--config", str(cfg_path), "--repo-path", str(repo_dir)],
     )
 
     # Provide answers for decision cards + ADR mode + "n" to edit ADR
     decide_tty = runner.invoke(
         app,
-        ["groom", "decide", sid, "--config", str(cfg_path)],
+        ["refine", "decide", sid, "--config", str(cfg_path)],
         input="1\nCustom invariant note\ninline_with_stories\nn\n",
     )
     assert decide_tty.exit_code == 0, decide_tty.output
     cfg_loaded = FactoryConfig.from_yaml(cfg_path)
-    store = GroomingStore(db_path=cfg_loaded.audit_db_path)
+    store = RefinementStore(db_path=cfg_loaded.audit_db_path)
     updated = store.get_session(sid)
     assert updated is not None
     assert updated.adr_mode_selected == "inline_with_stories"
@@ -548,7 +548,7 @@ def test_groom_interactive_tty_decision_cards_and_grill(
     grill_new = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "new",
             "Build interactive CLI sync",
             "--mode",
@@ -562,10 +562,10 @@ def test_groom_interactive_tty_decision_cards_and_grill(
         ],
     )
     gsid = json.loads(grill_new.output)["id"]
-    runner.invoke(app, ["groom", "ground", gsid, "--config", str(cfg_path), "--repo-path", str(repo_dir)])
+    runner.invoke(app, ["refine", "ground", gsid, "--config", str(cfg_path), "--repo-path", str(repo_dir)])
     grill_tty = runner.invoke(
         app,
-        ["groom", "clarify", gsid, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
+        ["refine", "clarify", gsid, "--config", str(cfg_path), "--repo-path", str(repo_dir)],
         input="1\ndone\n",
     )
     assert grill_tty.exit_code == 0, grill_tty.output
@@ -576,7 +576,7 @@ def test_groom_interactive_tty_decision_cards_and_grill(
     assert gsess.refinement.grill.completed is True
 
 
-def test_groom_lessons_and_scaffold_overlay_cli(
+def test_refine_lessons_and_scaffold_overlay_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -613,10 +613,10 @@ def test_groom_lessons_and_scaffold_overlay_cli(
         )
     )
 
-    # Harvest via `vibefab groom lessons harvest`
+    # Harvest via `vibefab refine lessons harvest`
     harv = runner.invoke(
         app,
-        ["groom", "lessons", "harvest", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
+        ["refine", "lessons", "harvest", "--config", str(cfg_path), "--repo-path", str(repo_dir), "--json"],
     )
     assert harv.exit_code == 0, harv.output
     lessons = json.loads(harv.output)
@@ -635,7 +635,7 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     # List pending lessons
     list_pending = runner.invoke(
         app,
-        ["groom", "lessons", "list", "--status", "pending", "--config", str(cfg_path), "--json"],
+        ["refine", "lessons", "list", "--status", "pending", "--config", str(cfg_path), "--json"],
     )
     assert list_pending.exit_code == 0, list_pending.output
     assert any(item["id"] == les_id for item in json.loads(list_pending.output))
@@ -644,7 +644,7 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     prom = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "lessons",
             "promote",
             les_prefix,
@@ -664,7 +664,7 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     # Dismiss lesson
     dism = runner.invoke(
         app,
-        ["groom", "lessons", "dismiss", les_prefix, "--config", str(cfg_path), "--json"],
+        ["refine", "lessons", "dismiss", les_prefix, "--config", str(cfg_path), "--json"],
     )
     assert dism.exit_code == 0, dism.output
     assert json.loads(dism.output)["status"] == "dismissed"
@@ -673,7 +673,7 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     scaf_write = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "scaffold-overlay",
             "--write",
             "--config",
@@ -683,14 +683,14 @@ def test_groom_lessons_and_scaffold_overlay_cli(
         ],
     )
     assert scaf_write.exit_code == 0, scaf_write.output
-    overlay_file = repo_dir / ".agents" / "skills" / "vibefab-grooming" / "SKILL.md"
+    overlay_file = repo_dir / ".agents" / "skills" / "vibefab-refinement" / "SKILL.md"
     assert overlay_file.is_file()
-    assert "vibefab-grooming" in overlay_file.read_text(encoding="utf-8")
+    assert "vibefab-refinement" in overlay_file.read_text(encoding="utf-8")
 
     scaf_conflict = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "scaffold-overlay",
             "--write",
             "--config",
@@ -705,7 +705,7 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     scaf_pr = runner.invoke(
         app,
         [
-            "groom",
+            "refine",
             "scaffold-overlay",
             "--write",
             "--force",
@@ -723,22 +723,22 @@ def test_groom_lessons_and_scaffold_overlay_cli(
     assert scaf_data["written_path"] == str(overlay_file.resolve())
 
 
-def test_groom_cli_validation_errors(tmp_path: Path) -> None:
+def test_refine_cli_validation_errors(tmp_path: Path) -> None:
     cfg_path = _write_config(tmp_path)
 
     bad_mode = runner.invoke(
-        app, ["groom", "new", "Idea", "--mode", "bogus", "--config", str(cfg_path)]
+        app, ["refine", "new", "Idea", "--mode", "bogus", "--config", str(cfg_path)]
     )
     assert bad_mode.exit_code == 2
     assert "Invalid mode" in bad_mode.output
 
     bad_flags = runner.invoke(
-        app, ["groom", "run", "Idea", "--dry-run", "--publish", "--config", str(cfg_path)]
+        app, ["refine", "run", "Idea", "--dry-run", "--publish", "--config", str(cfg_path)]
     )
     assert bad_flags.exit_code == 2
 
     bad_refine = runner.invoke(
-        app, ["groom", "refine", "groom-missing", "S1", "--action", "custom", "--config", str(cfg_path)]
+        app, ["refine", "story", "refine-missing", "S1", "--action", "custom", "--config", str(cfg_path)]
     )
     assert bad_refine.exit_code == 2
     assert "--instruction" in bad_refine.output

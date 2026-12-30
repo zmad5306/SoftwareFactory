@@ -940,12 +940,12 @@ def test_ui_verification_endpoints_and_path_traversal_rejection(
         runtime.close()
 
 
-def test_issue_lifecycle_multi_run_loopbacks_grooming_and_live_overlay(
+def test_issue_lifecycle_multi_run_loopbacks_refinement_and_live_overlay(
     tmp_path: Any,
 ) -> None:
     from vibefab.audit import AuditStore
-    from vibefab.grooming.models import CreatedIssueRef, GroomingSession, PublishResult
     from vibefab.models import RunSummary, StatusLabel, ThroughputStats, TokenUsage
+    from vibefab.refinement.models import CreatedIssueRef, PublishResult, RefinementSession
     from vibefab.ui.runtime import FactoryRuntimeManager
 
     config = FactoryConfig(
@@ -982,10 +982,10 @@ def test_issue_lifecycle_multi_run_loopbacks_grooming_and_live_overlay(
     audit = AuditStore(db_path=config.audit_db_path, artifacts_dir=config.audit_artifacts_dir)
     runtime = FactoryRuntimeManager(config=config, github=github, audit=audit)
     try:
-        # 1. Seed a Grooming Studio session that split #12 into #42
-        runtime.grooming_store.save_session(
-            GroomingSession(
-                id="groom-sess-42",
+        # 1. Seed a Refinement Studio session that split #12 into #42
+        runtime.refinement_store.save_session(
+            RefinementSession(
+                id="refine-sess-42",
                 repo_full_name="acme/lifecycle-app",
                 title="Split OAuth hardening stories",
                 mode="existing_issue",
@@ -1233,9 +1233,9 @@ def test_issue_lifecycle_multi_run_loopbacks_grooming_and_live_overlay(
         assert data["provenance"]["used_frontier_merge"] is True
         assert data["usage"]["prompt_tokens"] == 13800 + 1800 + 900
 
-        # Grooming & rescope lineage
-        assert len(data["grooming_events"]) == 1
-        assert data["grooming_events"][0]["session_id"] == "groom-sess-42"
+        # Refinement & rescope lineage
+        assert len(data["refinement_events"]) == 1
+        assert data["refinement_events"][0]["session_id"] == "refine-sess-42"
         assert data["rescope_lineage"]["split_from"] == 12
         assert data["rescope_lineage"]["split_from_title"] == "Original epic monolith auth ticket"
 
@@ -1270,11 +1270,11 @@ def test_issue_lifecycle_multi_run_loopbacks_grooming_and_live_overlay(
         assert r3["steps"][1]["is_live"] is True
         assert r3["steps"][1]["decision"] == "running"
 
-        # Cross-run transitions (Grooming -> Run #1, Run #1 -> Run #2, Run #2 -> Run #3)
+        # Cross-run transitions (Refinement -> Run #1, Run #1 -> Run #2, Run #2 -> Run #3)
         transitions = data["transitions"]
         assert len(transitions) == 3
-        assert transitions[0]["kind"] == "groomed"
-        assert "Groomed" in transitions[0]["label"]
+        assert transitions[0]["kind"] == "refined"
+        assert "Refined" in transitions[0]["label"]
         assert transitions[1]["kind"] == "merge_changes_requested"
         assert "round 1/3" in transitions[1]["label"]
         assert "1 critical, 1 major findings" in transitions[1]["reason"]
@@ -1292,7 +1292,7 @@ def test_demo_issue_lifecycle_endpoint() -> None:
     try:
         client = TestClient(create_app(runtime))
 
-        # Issue #2 has full seeded lifecycle: Groomed -> Run #1 (Sec Review loopback + Fallback Unblock
+        # Issue #2 has full seeded lifecycle: Refined -> Run #1 (Sec Review loopback + Fallback Unblock
         # + Merge Gate request_changes) -> Run #2 Rework -> Merge Gate approve & PR Merged
         resp = client.get("/api/issues/2/lifecycle")
         assert resp.status_code == 200
@@ -1306,8 +1306,8 @@ def test_demo_issue_lifecycle_endpoint() -> None:
         assert lc["total_rework_cycles"] == 1
         assert lc["provenance"]["used_fallback_unblock"] is True
         assert lc["provenance"]["used_frontier_merge"] is True
-        assert len(lc["grooming_events"]) == 1
-        assert lc["grooming_events"][0]["session_id"] == "groom-demo-auth-foundation"
+        assert len(lc["refinement_events"]) == 1
+        assert lc["refinement_events"][0]["session_id"] == "refine-demo-auth-foundation"
 
         r1, r2 = lc["runs"]
         assert r1["run_id"] == "issue-2-demo-initial"
@@ -1333,9 +1333,9 @@ def test_demo_issue_lifecycle_endpoint() -> None:
             for s in r2["steps"]
         )
 
-        # Transitions connect Grooming -> Run #1 and Merge request_changes -> Rework Run #2
+        # Transitions connect Refinement -> Run #1 and Merge request_changes -> Rework Run #2
         assert len(lc["transitions"]) == 2
-        assert lc["transitions"][0]["kind"] == "groomed"
+        assert lc["transitions"][0]["kind"] == "refined"
         assert lc["transitions"][1]["kind"] == "merge_changes_requested"
         assert "Rework Run #2" in lc["transitions"][1]["label"]
 

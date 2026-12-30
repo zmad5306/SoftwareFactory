@@ -34,7 +34,7 @@ interface IssueDrawerProps {
   onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string, eventId?: number | null) => void
-  onGroomIssue?: (issueNumber: number) => void
+  onRefineIssue?: (issueNumber: number) => void
   reconnectEpoch?: number
 }
 
@@ -49,7 +49,7 @@ export function IssueDrawer({
   onRunUat,
   onDemoMergePr,
   onInspectRun,
-  onGroomIssue,
+  onRefineIssue,
   reconnectEpoch = 0,
 }: IssueDrawerProps) {
   const [detail, setDetail] = useState<IssueDetail | null>(null)
@@ -463,18 +463,18 @@ export function IssueDrawer({
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-              {detail.state === 'open' && onGroomIssue && (
+              {detail.state === 'open' && onRefineIssue && (
                 <button
-                  id="drawer-btn-groom-issue"
+                  id="drawer-btn-refine-issue"
                   type="button"
                   className="btn"
                   onClick={() => {
-                    onGroomIssue(detail.number)
+                    onRefineIssue(detail.number)
                     onClose()
                   }}
                 >
                   <Sparkles size={14} />
-                  <span>Groom / Re-Slice</span>
+                  <span>Refine / Re-Slice</span>
                 </button>
               )}
               {detail.state === 'open' && detail.existing_pr && (

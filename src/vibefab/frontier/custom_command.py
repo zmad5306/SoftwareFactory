@@ -29,7 +29,7 @@ class CustomCommandFrontierProvider(FrontierProvider):
     """Config-driven frontier provider for integrating Claude Code, Codex, Gemini CLI, etc.
 
     Example in `factory.yml`:
-        grooming:
+        refinement:
           provider: "command"
           providers:
             command:
@@ -175,7 +175,7 @@ class CustomCommandFrontierProvider(FrontierProvider):
                 ) from exc
 
             if cancel_event is not None and cancel_event.is_set():
-                raise FrontierProviderError("Frontier grooming stage canceled by user.")
+                raise FrontierProviderError("Frontier refinement stage canceled by user.")
 
             duration = round(time.monotonic() - started, 3)
             stdout = proc.stdout or ""

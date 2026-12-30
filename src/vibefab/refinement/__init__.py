@@ -1,8 +1,8 @@
-"""VibeFab Grooming Studio engine, models, deterministic validators, store, and publisher."""
+"""VibeFab Refinement Studio engine, models, deterministic validators, store, and publisher."""
 
 from __future__ import annotations
 
-from vibefab.grooming.deterministic import (
+from vibefab.refinement.deterministic import (
     merge_dor_reports,
     probe_open_pr_collisions,
     probe_sequence_counters,
@@ -10,8 +10,8 @@ from vibefab.grooming.deterministic import (
     run_sanitization_scan,
     toposort_draft_stories,
 )
-from vibefab.grooming.engine import GroomingEngine
-from vibefab.grooming.models import (
+from vibefab.refinement.engine import RefinementEngine
+from vibefab.refinement.models import (
     DOR_GATE_DEFINITIONS,
     DoRAuditReport,
     DraftEpic,
@@ -19,17 +19,17 @@ from vibefab.grooming.models import (
     GrillExchange,
     GrillInterviewState,
     GrillTurnResponse,
-    GroomingDraft,
-    GroomingLesson,
-    GroomingSession,
     GroundingReport,
     PublishResult,
+    RefinementDraft,
+    RefinementLesson,
     RefinementPlan,
+    RefinementSession,
     render_epic_markdown,
     render_story_markdown,
 )
-from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
-from vibefab.grooming.store import GroomingStore
+from vibefab.refinement.publisher import build_publish_plan, publish_refinement_session
+from vibefab.refinement.store import RefinementStore
 
 __all__ = [
     "DOR_GATE_DEFINITIONS",
@@ -39,11 +39,11 @@ __all__ = [
     "GrillExchange",
     "GrillInterviewState",
     "GrillTurnResponse",
-    "GroomingDraft",
-    "GroomingEngine",
-    "GroomingLesson",
-    "GroomingSession",
-    "GroomingStore",
+    "RefinementDraft",
+    "RefinementEngine",
+    "RefinementLesson",
+    "RefinementSession",
+    "RefinementStore",
     "GroundingReport",
     "PublishResult",
     "RefinementPlan",
@@ -51,7 +51,7 @@ __all__ = [
     "merge_dor_reports",
     "probe_open_pr_collisions",
     "probe_sequence_counters",
-    "publish_grooming_session",
+    "publish_refinement_session",
     "render_epic_markdown",
     "render_story_markdown",
     "run_deterministic_dor_checks",

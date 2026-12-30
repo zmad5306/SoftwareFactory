@@ -1,12 +1,12 @@
 ---
 name: vibefab-grill-me
-description: Stage 3 Grooming skill (Grill Me) that relentlessly interviews the user about a brand new feature one decision branch at a time until reaching shared understanding, exploring the codebase instead of asking questions the code can answer.
-vibefab_role: grooming_grill
+description: Stage 3 Refinement skill (Grill Me) that relentlessly interviews the user about a brand new feature one decision branch at a time until reaching shared understanding, exploring the codebase instead of asking questions the code can answer.
+vibefab_role: refinement_grill
 ---
 
 # VibeFab — Grill Me Feature Design Interview (`vibefab-grill-me`)
 
-When grooming a **brand new feature** (`mode: idea`), do NOT guess product/architectural intent or dump a flat questionnaire all at once. Instead, interview the user relentlessly about every unresolved aspect of the feature until you both reach a **shared understanding**.
+When refining a **brand new feature** (`mode: idea`), do NOT guess product/architectural intent or dump a flat questionnaire all at once. Instead, interview the user relentlessly about every unresolved aspect of the feature until you both reach a **shared understanding**.
 
 ## Core Grill Me Principles
 

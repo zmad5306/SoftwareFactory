@@ -1145,12 +1145,12 @@ def cmd_notify_test(
         raise typer.Exit(code=1)
 
 
-from vibefab.grooming.cli import (  # noqa: E402
-    _build_engine as _build_grooming_engine,
+from vibefab.refinement.cli import (  # noqa: E402
+    _build_engine as _build_refinement_engine,
 )
-from vibefab.grooming.cli import groom_cli  # noqa: E402
+from vibefab.refinement.cli import refine_cli  # noqa: E402
 
-app.add_typer(groom_cli, name="groom")
+app.add_typer(refine_cli, name="refine")
 
 
 @app.command("harvest-lessons")
@@ -1165,10 +1165,10 @@ def cmd_harvest_lessons(
     ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Scan recent Merge rejections & needs-human runs and propose standing grooming invariants."""
+    """Scan recent Merge rejections & needs-human runs and propose standing refinement invariants."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
-    engine, _store, audit, close = _build_grooming_engine(cfg, repo_path=repo_path)
+    engine, _store, audit, close = _build_refinement_engine(cfg, repo_path=repo_path)
     try:
         lessons = engine.harvest_lessons(audit, repo_full_name=cfg.target_repo)
     finally:

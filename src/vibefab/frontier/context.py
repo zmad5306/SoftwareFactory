@@ -16,12 +16,12 @@ _FRONTMATTER_RE = re.compile(r"\A---\s*\n(.*?)\n---\s*(?:\n|\Z)", re.DOTALL)
 AGENT_RULE_FILENAMES: tuple[str, ...] = ("AGENTS.md", "GEMINI.md", "CLAUDE.md")
 
 OVERLAY_CONVENTION_PATHS: tuple[str, ...] = (
-    ".agents/skills/vibefab-grooming/SKILL.md",
-    ".vibefab/skills/grooming/SKILL.md",
+    ".agents/skills/vibefab-refinement/SKILL.md",
+    ".vibefab/skills/refinement/SKILL.md",
     ".agents/skills/vibefab-issue-planner/SKILL.md",
-    ".agents/skills/factory-grooming/SKILL.md",
-    ".agents/skills/grooming/SKILL.md",
-    ".factory/skills/grooming/SKILL.md",
+    ".agents/skills/factory-refinement/SKILL.md",
+    ".agents/skills/refinement/SKILL.md",
+    ".factory/skills/refinement/SKILL.md",
     ".agents/skills/factory-issue-planner/SKILL.md",
     ".agents/skills/issue-planner/SKILL.md",
 )
@@ -59,8 +59,8 @@ class DiscoveredAgentFile(BaseModel):
     content: str
 
 
-class RepoGroomingContext(BaseModel):
-    """Complete discovered context for grooming a target repository."""
+class RepoRefinementContext(BaseModel):
+    """Complete discovered context for refining a target repository."""
 
     repo_root: str
     target_config: TargetRepoConfig
@@ -146,7 +146,7 @@ def parse_skill_file(
 
 
 def load_bundled_core_skill(skill_name: str) -> DiscoveredSkill | None:
-    """Load one of VibeFab's built-in core grooming skills by name (supports vibefab-*, factory-*, and grill-me)."""
+    """Load one of VibeFab's built-in core refinement skills by name (supports vibefab-*, factory-*, and grill-me)."""
     root = _package_skills_root()
     candidates = [skill_name]
     if skill_name in {"grill-me", "grill_me"}:
@@ -220,7 +220,7 @@ def discover_agent_files(
     return found
 
 
-def _scan_frontmatter_grooming_role(repo_path: Path) -> Path | None:
+def _scan_frontmatter_refinement_role(repo_path: Path) -> Path | None:
     skills_root = repo_path / ".agents" / "skills"
     if not skills_root.is_dir():
         return None
@@ -243,19 +243,19 @@ def _scan_frontmatter_grooming_role(repo_path: Path) -> Path | None:
                 or fm.get("software_factory_role")
                 or ""
             ).strip().lower()
-            if role in {"grooming", "groom", "issue_planner", "product_owner"}:
+            if role in {"refinement", "refine", "issue_planner", "product_owner"}:
                 return skill_md
     return None
 
 
-def discover_grooming_overlay_skill(
+def discover_refinement_overlay_skill(
     repo_path: Path,
     *,
     override_skill: str | None = None,
     repo_skill: str | None = None,
     factory_skill: str | None = None,
 ) -> DiscoveredSkill | None:
-    """Resolve optional target-repo grooming overlay skill with deterministic precedence."""
+    """Resolve optional target-repo refinement overlay skill with deterministic precedence."""
     for spec, source in (
         (override_skill, "override"),
         (repo_skill, "repo_config"),
@@ -283,7 +283,7 @@ def discover_grooming_overlay_skill(
         if cand.is_file():
             return parse_skill_file(cand, base_root=repo_path, source="repo_convention")
 
-    tagged = _scan_frontmatter_grooming_role(repo_path)
+    tagged = _scan_frontmatter_refinement_role(repo_path)
     if tagged is not None:
         return parse_skill_file(tagged, base_root=repo_path, source="repo_convention")
 
@@ -314,7 +314,7 @@ def discover_grill_me_skill(
     return None
 
 
-def build_repo_grooming_context(
+def build_repo_refinement_context(
     repo_path: Path,
     *,
     target_config_override: Path | None = None,
@@ -322,21 +322,21 @@ def build_repo_grooming_context(
     factory_skill: str | None = None,
     touched_subdirs: list[str] | None = None,
     extra_invariants: list[str] | None = None,
-) -> RepoGroomingContext:
+) -> RepoRefinementContext:
     """Assemble Layer 2 (agent files + `.factory.yml`) and Layer 3 (repo overlay + grill-me skill)."""
     target_cfg = TargetRepoConfig.load_or_detect(repo_path, override_path=target_config_override)
     agent_files = discover_agent_files(repo_path, touched_subdirs=touched_subdirs)
-    overlay = discover_grooming_overlay_skill(
+    overlay = discover_refinement_overlay_skill(
         repo_path,
         override_skill=override_skill,
-        repo_skill=target_cfg.grooming.configured_skill,
+        repo_skill=target_cfg.refinement.configured_skill,
         factory_skill=factory_skill,
     )
     grill_skill = discover_grill_me_skill(repo_path)
 
     frozen: list[str] = []
     seen_frozen: set[str] = set()
-    for p in [*target_cfg.protected_paths, *target_cfg.grooming.frozen_boundaries]:
+    for p in [*target_cfg.protected_paths, *target_cfg.refinement.frozen_boundaries]:
         clean = p.strip()
         if clean and clean not in seen_frozen:
             seen_frozen.add(clean)
@@ -344,13 +344,13 @@ def build_repo_grooming_context(
 
     invariants: list[str] = []
     seen_inv: set[str] = set()
-    for inv in [*target_cfg.grooming.standing_invariants, *(extra_invariants or [])]:
+    for inv in [*target_cfg.refinement.standing_invariants, *(extra_invariants or [])]:
         clean = inv.strip()
         if clean and clean not in seen_inv:
             seen_inv.add(clean)
             invariants.append(clean)
 
-    return RepoGroomingContext(
+    return RepoRefinementContext(
         repo_root=str(repo_path),
         target_config=target_cfg,
         agent_files=agent_files,
@@ -361,14 +361,14 @@ def build_repo_grooming_context(
     )
 
 
-def compose_grooming_prompt(
+def compose_refinement_prompt(
     *,
     core_skill_name: str,
-    repo_context: RepoGroomingContext,
+    repo_context: RepoRefinementContext,
     task_body: str,
     json_schema: dict[str, Any] | None = None,
 ) -> tuple[str, str]:
-    """Compose a 3-layer grooming prompt (Core Skill + Repo Context + Overlay) and return `(prompt, skill_label)`."""
+    """Compose a 3-layer refinement prompt (Core Skill + Repo Context + Overlay) and return `(prompt, skill_label)`."""
     sections: list[str] = []
     core = load_bundled_core_skill(core_skill_name)
     skill_label = core_skill_name
@@ -402,7 +402,7 @@ def compose_grooming_prompt(
             [
                 "## Control Plane Ownership (Non-Negotiable)",
                 "- Do **NOT** run `gh issue create`, `gh issue edit`, `gh pr create`, `git commit`, or `git push`.",
-                "- Do **NOT** modify repository files during grooming stages.",
+                "- Do **NOT** modify repository files during refinement stages.",
                 "- VibeFab deterministically validates your structured JSON output and executes all GitHub writes after human review.",
             ]
         )
@@ -417,7 +417,7 @@ def compose_grooming_prompt(
     repo_meta_lines = [
         "## Target Repository Contract (`.vibefab.yml` / `.factory.yml` & Auto-Detection)",
         f"- **Detected Stack:** `{tcfg.stack}` (source: `{tcfg.source}`)",
-        f"- **ADR Directory:** `{tcfg.grooming.adr_dir}`",
+        f"- **ADR Directory:** `{tcfg.refinement.adr_dir}`",
     ]
     if cmd_lines:
         repo_meta_lines.append("- **Verification Commands:**")
@@ -427,15 +427,15 @@ def compose_grooming_prompt(
             "- **Frozen / Protected Boundaries:** "
             + ", ".join(f"`{p}`" for p in repo_context.frozen_boundaries)
         )
-    if tcfg.grooming.layer_order:
+    if tcfg.refinement.layer_order:
         repo_meta_lines.append(
             "- **Bottom-Up Layer Order:** "
-            + " → ".join(f"`{layer}`" for layer in tcfg.grooming.layer_order)
+            + " → ".join(f"`{layer}`" for layer in tcfg.refinement.layer_order)
         )
-    if tcfg.grooming.collision_hotspots:
+    if tcfg.refinement.collision_hotspots:
         hs_lines = [
             f"  - `{h.path}` ({h.kind}){f' — {h.note}' if h.note else ''}"
-            for h in tcfg.grooming.collision_hotspots
+            for h in tcfg.refinement.collision_hotspots
         ]
         repo_meta_lines.append("- **Declared Collision Hot Spots:**")
         repo_meta_lines.extend(hs_lines)
@@ -450,12 +450,12 @@ def compose_grooming_prompt(
             agent_blocks.append(f"### `{af.path}`\n{af.content}")
         sections.append("\n\n".join(agent_blocks))
 
-    # Layer 3: Target Repository Grooming Overlay Skill
+    # Layer 3: Target Repository Refinement Overlay Skill
     if repo_context.overlay_skill is not None:
         ov = repo_context.overlay_skill
         skill_label = f"{skill_label}+{ov.name}"
         overlay_lines = [
-            f"## Repository Grooming Policy Overlay (`{ov.name}` — `{ov.path}`)",
+            f"## Repository Refinement Policy Overlay (`{ov.name}` — `{ov.path}`)",
             "Apply these repository-specific domain rules, invariants, frozen boundaries, and checklists "
             "on top of the core skill while preserving the exact JSON output schema below:",
             "",

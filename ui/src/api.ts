@@ -3,9 +3,9 @@ import type {
   DaemonState,
   GitHubAuthStatus,
   GitHubRepoEntry,
-  GroomingContextPayload,
-  GroomingLesson,
-  GroomingSession,
+  RefinementContextPayload,
+  RefinementLesson,
+  RefinementSession,
   IssueDetail,
   IssueLifecyclePayload,
   ManifestStartResponse,
@@ -254,15 +254,15 @@ export const api = {
       body: JSON.stringify({ issue_number: issueNumber ?? null }),
     }),
 
-  // Grooming Studio API
-  getGroomingContext: () => requestJson<GroomingContextPayload>('/api/grooming/context'),
-  listGroomingSessions: (limit = 50) =>
-    requestJson<{ repo_full_name: string; sessions: GroomingSession[] }>(
-      `/api/grooming/sessions?limit=${limit}`,
+  // Refinement Studio API
+  getRefinementContext: () => requestJson<RefinementContextPayload>('/api/refinement/context'),
+  listRefinementSessions: (limit = 50) =>
+    requestJson<{ repo_full_name: string; sessions: RefinementSession[] }>(
+      `/api/refinement/sessions?limit=${limit}`,
     ),
-  getGroomingSession: (sessionId: string) =>
-    requestJson<GroomingSession>(`/api/grooming/sessions/${encodeURIComponent(sessionId)}`),
-  createGroomingSession: (payload: {
+  getRefinementSession: (sessionId: string) =>
+    requestJson<RefinementSession>(`/api/refinement/sessions/${encodeURIComponent(sessionId)}`),
+  createRefinementSession: (payload: {
     title: string
     raw_input: string
     mode?: string
@@ -275,31 +275,31 @@ export const api = {
     effort?: string | null
     overlay_skill?: string | null
   }) =>
-    requestJson<GroomingSession>('/api/grooming/sessions', {
+    requestJson<RefinementSession>('/api/refinement/sessions', {
       method: 'POST',
       body: JSON.stringify(payload),
     }),
-  updateGroomingSession: (sessionId: string, patch: Record<string, unknown>) =>
-    requestJson<GroomingSession>(`/api/grooming/sessions/${encodeURIComponent(sessionId)}`, {
+  updateRefinementSession: (sessionId: string, patch: Record<string, unknown>) =>
+    requestJson<RefinementSession>(`/api/refinement/sessions/${encodeURIComponent(sessionId)}`, {
       method: 'PATCH',
       body: JSON.stringify(patch),
     }),
-  deleteGroomingSession: (sessionId: string) =>
+  deleteRefinementSession: (sessionId: string) =>
     requestJson<{ deleted: boolean; session_id: string }>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}`,
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     ),
-  groundGroomingSession: (sessionId: string, asyncRun = false) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/ground${asyncRun ? '?async_run=true' : ''}`,
+  groundRefinementSession: (sessionId: string, asyncRun = false) =>
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/ground${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
-  clarifyGroomingSession: (sessionId: string, asyncRun = false) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/clarify${asyncRun ? '?async_run=true' : ''}`,
+  clarifyRefinementSession: (sessionId: string, asyncRun = false) =>
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/clarify${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
-  answerGroomingGrill: (
+  answerRefinementGrill: (
     sessionId: string,
     payload: {
       selected_option_id?: string | null
@@ -308,14 +308,14 @@ export const api = {
     },
     asyncRun = false,
   ) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/grill/answer${asyncRun ? '?async_run=true' : ''}`,
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/grill/answer${asyncRun ? '?async_run=true' : ''}`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     ),
-  submitGroomingDecisions: (
+  submitRefinementDecisions: (
     sessionId: string,
     payload: {
       selections: Record<string, string>
@@ -324,43 +324,43 @@ export const api = {
       adr_markdown?: string
     },
   ) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/decisions`,
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/decisions`,
       {
         method: 'POST',
         body: JSON.stringify(payload),
       },
     ),
-  sliceGroomingSession: (sessionId: string, asyncRun = false) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/slice${asyncRun ? '?async_run=true' : ''}`,
+  sliceRefinementSession: (sessionId: string, asyncRun = false) =>
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/slice${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
-  refineGroomingStory: (
+  refineSessionStory: (
     sessionId: string,
     storyKey: string,
     action: string,
     instruction = '',
     asyncRun = false,
   ) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/stories/${encodeURIComponent(storyKey)}/refine${asyncRun ? '?async_run=true' : ''}`,
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/stories/${encodeURIComponent(storyKey)}/refine${asyncRun ? '?async_run=true' : ''}`,
       {
         method: 'POST',
         body: JSON.stringify({ action, instruction }),
       },
     ),
-  dorAuditGroomingSession: (sessionId: string, asyncRun = false) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/dor-audit${asyncRun ? '?async_run=true' : ''}`,
+  dorAuditRefinementSession: (sessionId: string, asyncRun = false) =>
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/dor-audit${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
-  autoFixGroomingSession: (sessionId: string, asyncRun = false) =>
-    requestJson<GroomingSession>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/auto-fix${asyncRun ? '?async_run=true' : ''}`,
+  autoFixRefinementSession: (sessionId: string, asyncRun = false) =>
+    requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/auto-fix${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
-  publishGroomingSession: (
+  publishRefinementSession: (
     sessionId: string,
     opts?: {
       queue_label?: string
@@ -369,41 +369,41 @@ export const api = {
       allow_dor_override?: boolean
     },
   ) =>
-    requestJson<{ session: GroomingSession; publish_result: PublishResult }>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/publish`,
+    requestJson<{ session: RefinementSession; publish_result: PublishResult }>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/publish`,
       {
         method: 'POST',
         body: JSON.stringify(opts ?? {}),
       },
     ),
-  cancelGroomingSession: (sessionId: string) =>
+  cancelRefinementSession: (sessionId: string) =>
     requestJson<{ canceled: boolean; session_id: string }>(
-      `/api/grooming/sessions/${encodeURIComponent(sessionId)}/cancel`,
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/cancel`,
       { method: 'POST' },
     ),
-  listGroomingLessons: () =>
-    requestJson<{ repo_full_name: string; lessons: GroomingLesson[] }>('/api/grooming/lessons'),
-  harvestGroomingLessons: () =>
-    requestJson<{ repo_full_name: string; lessons: GroomingLesson[] }>(
-      '/api/grooming/lessons/harvest',
+  listRefinementLessons: () =>
+    requestJson<{ repo_full_name: string; lessons: RefinementLesson[] }>('/api/refinement/lessons'),
+  harvestRefinementLessons: () =>
+    requestJson<{ repo_full_name: string; lessons: RefinementLesson[] }>(
+      '/api/refinement/lessons/harvest',
       { method: 'POST' },
     ),
-  promoteGroomingLesson: (lessonId: string, openPr = true) =>
-    requestJson<{ lesson: GroomingLesson }>(
-      `/api/grooming/lessons/${encodeURIComponent(lessonId)}/promote`,
+  promoteRefinementLesson: (lessonId: string, openPr = true) =>
+    requestJson<{ lesson: RefinementLesson }>(
+      `/api/refinement/lessons/${encodeURIComponent(lessonId)}/promote`,
       {
         method: 'POST',
         body: JSON.stringify({ open_pr: openPr }),
       },
     ),
-  dismissGroomingLesson: (lessonId: string) =>
-    requestJson<{ lesson: GroomingLesson }>(
-      `/api/grooming/lessons/${encodeURIComponent(lessonId)}/dismiss`,
+  dismissRefinementLesson: (lessonId: string) =>
+    requestJson<{ lesson: RefinementLesson }>(
+      `/api/refinement/lessons/${encodeURIComponent(lessonId)}/dismiss`,
       { method: 'POST' },
     ),
-  scaffoldGroomingOverlay: (openPr = false) =>
+  scaffoldRefinementOverlay: (openPr = false) =>
     requestJson<{ repo_full_name: string; path: string; content: string; pr_url: string }>(
-      '/api/grooming/scaffold-overlay',
+      '/api/refinement/scaffold-overlay',
       {
         method: 'POST',
         body: JSON.stringify({ open_pr: openPr }),

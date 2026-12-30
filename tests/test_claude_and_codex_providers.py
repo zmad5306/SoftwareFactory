@@ -18,7 +18,7 @@ from vibefab.config import (
     ExternalUATConfig,
     FactoryConfig,
     FallbackConfig,
-    GroomingConfig,
+    RefinementConfig,
     RescopeConfig,
     TargetRepoConfig,
 )
@@ -30,9 +30,9 @@ from vibefab.frontier import (
     default_frontier_registry,
 )
 from vibefab.github_client import InMemoryGitHubControlPlane
-from vibefab.grooming import GroomingEngine, GroomingStore
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import GitHubIssue, PullRequestInfo
+from vibefab.refinement import RefinementEngine, RefinementStore
 from vibefab.rescope import (
     ClaudeRescopeProvider,
     CodexRescopeProvider,
@@ -81,15 +81,15 @@ def test_config_provider_aware_defaults_and_options() -> None:
     assert rescope_codex.model == "default"
     assert rescope_codex.provider_options("codex")["sandbox"] == "read-only"
 
-    groom_claude = GroomingConfig(provider="claude")
-    assert groom_claude.model == "opus"
-    assert groom_claude.provider_options("claude")["stream_json"] is True
-    assert groom_claude.provider_options("claude")["resume_sessions"] is True
+    refine_claude = RefinementConfig(provider="claude")
+    assert refine_claude.model == "opus"
+    assert refine_claude.provider_options("claude")["stream_json"] is True
+    assert refine_claude.provider_options("claude")["resume_sessions"] is True
 
-    groom_codex = GroomingConfig(provider="codex")
-    assert groom_codex.model == "default"
-    assert groom_codex.provider_options("codex")["sandbox"] == "read-only"
-    assert groom_codex.provider_options("codex")["stream_json"] is True
+    refine_codex = RefinementConfig(provider="codex")
+    assert refine_codex.model == "default"
+    assert refine_codex.provider_options("codex")["sandbox"] == "read-only"
+    assert refine_codex.provider_options("codex")["stream_json"] is True
 
     fb_claude = FallbackConfig(provider="claude")
     assert fb_claude.model == "opus"
@@ -128,8 +128,8 @@ def test_cli_provider_override_resolves_provider_default_model(tmp_path: Path) -
     rescope_codex = resolve_rescope_settings(cfg, tmp_path, cli_provider="codex")
     assert rescope_codex.model == "default"
 
-    store = GroomingStore(db_path=tmp_path / "groom.sqlite")
-    engine = GroomingEngine(
+    store = RefinementStore(db_path=tmp_path / "refine.sqlite")
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=lambda: InMemoryGitHubControlPlane("owner/repo"),
@@ -765,7 +765,7 @@ def test_cli_list_providers_includes_claude_and_codex() -> None:
     for cmd_args in (
         ["merge", "--list-providers"],
         ["rescope", "--list-providers"],
-        ["groom", "--list-providers"],
+        ["refine", "--list-providers"],
     ):
         result = runner.invoke(cli_app, cmd_args, env={**os.environ, "COLUMNS": "200"})
         assert result.exit_code == 0, f"{cmd_args} failed: {result.output}"

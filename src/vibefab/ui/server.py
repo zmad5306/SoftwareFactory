@@ -647,62 +647,62 @@ def create_app(
         return runtime.send_test_notification(issue_number=req.issue_number)
 
     # ------------------------------------------------------------------
-    # Grooming Studio (Frontier Prep Workflow)
+    # Refinement Studio (Frontier Prep Workflow)
     # ------------------------------------------------------------------
 
-    @app.get("/api/grooming/context")
-    def api_grooming_context() -> dict[str, Any]:
-        return runtime.get_grooming_context()
+    @app.get("/api/refinement/context")
+    def api_refinement_context() -> dict[str, Any]:
+        return runtime.get_refinement_context()
 
-    @app.get("/api/grooming/sessions")
-    def api_list_grooming_sessions(
+    @app.get("/api/refinement/sessions")
+    def api_list_refinement_sessions(
         limit: int = Query(default=50, ge=1, le=200),
     ) -> dict[str, Any]:
-        return runtime.list_grooming_sessions(limit=limit)
+        return runtime.list_refinement_sessions(limit=limit)
 
-    @app.post("/api/grooming/sessions")
-    async def api_create_grooming_session(request: Request) -> dict[str, Any]:
+    @app.post("/api/refinement/sessions")
+    async def api_create_refinement_session(request: Request) -> dict[str, Any]:
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
-            return runtime.create_grooming_session(raw)
+            return runtime.create_refinement_session(raw)
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.get("/api/grooming/sessions/{session_id}")
-    def api_get_grooming_session(session_id: str) -> dict[str, Any]:
+    @app.get("/api/refinement/sessions/{session_id}")
+    def api_get_refinement_session(session_id: str) -> dict[str, Any]:
         try:
-            return runtime.get_grooming_session(session_id)
+            return runtime.get_refinement_session(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.patch("/api/grooming/sessions/{session_id}")
-    async def api_update_grooming_session(session_id: str, request: Request) -> dict[str, Any]:
+    @app.patch("/api/refinement/sessions/{session_id}")
+    async def api_update_refinement_session(session_id: str, request: Request) -> dict[str, Any]:
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
-            return runtime.update_grooming_session(session_id, raw)
+            return runtime.update_refinement_session(session_id, raw)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
-    @app.delete("/api/grooming/sessions/{session_id}")
-    def api_delete_grooming_session(session_id: str) -> dict[str, Any]:
+    @app.delete("/api/refinement/sessions/{session_id}")
+    def api_delete_refinement_session(session_id: str) -> dict[str, Any]:
         try:
-            return runtime.delete_grooming_session(session_id)
+            return runtime.delete_refinement_session(session_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/ground")
-    def api_grooming_ground(
+    @app.post("/api/refinement/sessions/{session_id}/ground")
+    def api_refinement_ground(
         session_id: str,
         async_run: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            return runtime.run_grooming_ground(session_id, async_run=async_run)
+            return runtime.run_refinement_ground(session_id, async_run=async_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -710,13 +710,13 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/clarify")
-    def api_grooming_clarify(
+    @app.post("/api/refinement/sessions/{session_id}/clarify")
+    def api_refinement_clarify(
         session_id: str,
         async_run: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            return runtime.run_grooming_clarify(session_id, async_run=async_run)
+            return runtime.run_refinement_clarify(session_id, async_run=async_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -724,8 +724,8 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/grill/answer")
-    async def api_grooming_grill_answer(
+    @app.post("/api/refinement/sessions/{session_id}/grill/answer")
+    async def api_refinement_grill_answer(
         session_id: str,
         request: Request,
         async_run: bool = Query(default=False),
@@ -736,7 +736,7 @@ def create_app(
         sel = raw.get("selected_option_id")
         try:
             return await asyncio.to_thread(
-                runtime.answer_grooming_grill,
+                runtime.answer_refinement_grill,
                 session_id,
                 selected_option_id=str(sel) if sel is not None else None,
                 custom_answer=str(raw.get("custom_answer") or ""),
@@ -752,14 +752,14 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/decisions")
-    async def api_grooming_decisions(session_id: str, request: Request) -> dict[str, Any]:
+    @app.post("/api/refinement/sessions/{session_id}/decisions")
+    async def api_refinement_decisions(session_id: str, request: Request) -> dict[str, Any]:
         raw = await request.json()
         if not isinstance(raw, dict):
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
             return await asyncio.to_thread(
-                runtime.submit_grooming_decisions,
+                runtime.submit_refinement_decisions,
                 session_id,
                 selections=dict(raw.get("selections") or {}),
                 custom_answers=dict(raw.get("custom_answers") or {}),
@@ -769,13 +769,13 @@ def create_app(
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/slice")
-    def api_grooming_slice(
+    @app.post("/api/refinement/sessions/{session_id}/slice")
+    def api_refinement_slice(
         session_id: str,
         async_run: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            return runtime.run_grooming_slice(session_id, async_run=async_run)
+            return runtime.run_refinement_slice(session_id, async_run=async_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except RuntimeError as exc:
@@ -783,8 +783,8 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/stories/{story_key}/refine")
-    async def api_grooming_refine_story(
+    @app.post("/api/refinement/sessions/{session_id}/stories/{story_key}/refine")
+    async def api_refinement_refine_story(
         session_id: str,
         story_key: str,
         request: Request,
@@ -795,7 +795,7 @@ def create_app(
             raise HTTPException(status_code=400, detail="Expected JSON object payload")
         try:
             return await asyncio.to_thread(
-                runtime.refine_grooming_story,
+                runtime.refine_session_story,
                 session_id,
                 story_key,
                 action=str(raw.get("action") or "custom"),
@@ -809,13 +809,13 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/dor-audit")
-    def api_grooming_dor_audit(
+    @app.post("/api/refinement/sessions/{session_id}/dor-audit")
+    def api_refinement_dor_audit(
         session_id: str,
         async_run: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            return runtime.run_grooming_dor_audit(session_id, async_run=async_run)
+            return runtime.run_refinement_dor_audit(session_id, async_run=async_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -823,13 +823,13 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/auto-fix")
-    def api_grooming_auto_fix(
+    @app.post("/api/refinement/sessions/{session_id}/auto-fix")
+    def api_refinement_auto_fix(
         session_id: str,
         async_run: bool = Query(default=False),
     ) -> dict[str, Any]:
         try:
-            return runtime.run_grooming_auto_fix(session_id, async_run=async_run)
+            return runtime.run_refinement_auto_fix(session_id, async_run=async_run)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
@@ -837,8 +837,8 @@ def create_app(
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/publish")
-    async def api_grooming_publish(session_id: str, request: Request) -> dict[str, Any]:
+    @app.post("/api/refinement/sessions/{session_id}/publish")
+    async def api_refinement_publish(session_id: str, request: Request) -> dict[str, Any]:
         raw: dict[str, Any] = {}
         body_bytes = await request.body()
         if body_bytes.strip():
@@ -847,7 +847,7 @@ def create_app(
                 raw = parsed
         try:
             return await asyncio.to_thread(
-                runtime.publish_grooming_session,
+                runtime.publish_refinement_session,
                 session_id,
                 queue_label=raw.get("queue_label"),
                 adr_mode=raw.get("adr_mode"),
@@ -863,20 +863,20 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/sessions/{session_id}/cancel")
-    def api_grooming_cancel(session_id: str) -> dict[str, Any]:
-        return runtime.cancel_grooming_session(session_id)
+    @app.post("/api/refinement/sessions/{session_id}/cancel")
+    def api_refinement_cancel(session_id: str) -> dict[str, Any]:
+        return runtime.cancel_refinement_session(session_id)
 
-    @app.get("/api/grooming/lessons")
-    def api_list_grooming_lessons() -> dict[str, Any]:
-        return runtime.list_grooming_lessons()
+    @app.get("/api/refinement/lessons")
+    def api_list_refinement_lessons() -> dict[str, Any]:
+        return runtime.list_refinement_lessons()
 
-    @app.post("/api/grooming/lessons/harvest")
-    def api_harvest_grooming_lessons() -> dict[str, Any]:
-        return runtime.harvest_grooming_lessons()
+    @app.post("/api/refinement/lessons/harvest")
+    def api_harvest_refinement_lessons() -> dict[str, Any]:
+        return runtime.harvest_refinement_lessons()
 
-    @app.post("/api/grooming/lessons/{lesson_id}/promote")
-    async def api_promote_grooming_lesson(lesson_id: str, request: Request) -> dict[str, Any]:
+    @app.post("/api/refinement/lessons/{lesson_id}/promote")
+    async def api_promote_refinement_lesson(lesson_id: str, request: Request) -> dict[str, Any]:
         raw: dict[str, Any] = {}
         body_bytes = await request.body()
         if body_bytes.strip():
@@ -885,22 +885,22 @@ def create_app(
                 raw = parsed
         try:
             return await asyncio.to_thread(
-                runtime.promote_grooming_lesson,
+                runtime.promote_refinement_lesson,
                 lesson_id,
                 open_pr=bool(raw.get("open_pr", True)),
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/lessons/{lesson_id}/dismiss")
-    def api_dismiss_grooming_lesson(lesson_id: str) -> dict[str, Any]:
+    @app.post("/api/refinement/lessons/{lesson_id}/dismiss")
+    def api_dismiss_refinement_lesson(lesson_id: str) -> dict[str, Any]:
         try:
-            return runtime.dismiss_grooming_lesson(lesson_id)
+            return runtime.dismiss_refinement_lesson(lesson_id)
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
 
-    @app.post("/api/grooming/scaffold-overlay")
-    async def api_scaffold_grooming_overlay(request: Request) -> dict[str, Any]:
+    @app.post("/api/refinement/scaffold-overlay")
+    async def api_scaffold_refinement_overlay(request: Request) -> dict[str, Any]:
         raw: dict[str, Any] = {}
         body_bytes = await request.body()
         if body_bytes.strip():
@@ -908,7 +908,7 @@ def create_app(
             if isinstance(parsed, dict):
                 raw = parsed
         return await asyncio.to_thread(
-            runtime.scaffold_grooming_overlay,
+            runtime.scaffold_refinement_overlay,
             open_pr=bool(raw.get("open_pr", False)),
         )
 

@@ -231,7 +231,7 @@ export function formatRoleName(role: string): string {
     merge: 'Merge',
     rescoper: 'Rescope',
     rescope: 'Rescope',
-    grooming: 'Grooming',
+    refinement: 'Refinement',
     rework_router: 'Rework router',
     ready_for_merge: 'Ready to merge',
     blocked: 'Blocked',

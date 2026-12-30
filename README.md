@@ -20,19 +20,19 @@ Unlike traditional compilers, however, LLMs are probabilistic and natural langua
 
 ## Key Highlights
 
-- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles four high-leverage touchpoints: **Grooming Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
+- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles four high-leverage touchpoints: **Refinement Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
 - **Two-Layer Scope Guard + Automated Rescoping:** Oversized stories are caught both in **Spec** (Scope Check) and in **Plan** (`rescope.plan_max_files`, default `8`) and automatically routed to the Rescoper to split into atomic, DAG-chained child stories *before* Build burns tokens.
 - **Fallback Unblock Before Human Escalation:** When local **Build** stalls or hits `fallback.trigger_after_build_retries` (default `3`), VibeFab hands the live worktree WIP and failure logs to the frontier CLI for **one** targeted unblock pass, re-verifies deterministically, and resumes directly into `Test → Review → Accept → Publish → Merge`—escalating to `status:needs-human` (with WIP checkpointed) only if the unblock pass also fails.
 - **Test Gate Before Review + Conditional Specialists:** Runs deterministic `.vibefab.yml` build/lint/test checks in the **Test** phase *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Review** plus conditional **Security Review** and **UX/UI Review** based on touched files, `protected_paths`, and Plan risk flags.
 - **Local-Model Harness Resilience:** Built-in rolling tool-output compaction (triggers at 65% of `num_ctx` to preserve KV-cache hits while avoiding context exhaustion), empty/truncated thinking-turn recovery, low-effort JSON repair, read-only local dependency cache inspection (`~/.cargo/registry/src`, `~/.cargo/git/checkouts`, `$GOMODCACHE`), and POSIX process-group (`killpg`) timeout cleanup so hanging tests never leak lock-holding orphans.
-- **GitHub Control Plane, Grooming Studio & Mobile Alerts:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:needs-rescope`, `status:blocked`, `status:needs-human`, `status:done`), interactive **Grooming Studio** in `vibefab ui`, and human-needed notifications (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
+- **GitHub Control Plane, Refinement Studio & Mobile Alerts:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:needs-rescope`, `status:blocked`, `status:needs-human`, `status:done`), interactive **Refinement Studio** in `vibefab ui`, and human-needed notifications (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ## How It Works
 
 ```mermaid
 flowchart TD
-    subgraph UP["1. Upstream Planning & Grooming (Human / Grooming Studio)"]
-        GROOM["Grooming Studio (agy / Frontier CLI)"] --> ISSUES["GitHub Issues (status:ready, priority:P0..P3, depends_on)"]
+    subgraph UP["1. Upstream Planning & Refinement (Human / Refinement Studio)"]
+        REFINE["Refinement Studio (agy / Frontier CLI)"] --> ISSUES["GitHub Issues (status:ready, priority:P0..P3, depends_on)"]
     end
 
     subgraph FACTORY["2. VibeFab Pipeline (LangGraph + LiteLLM: Local AI Server)"]
@@ -143,19 +143,19 @@ vibefab daemon --config vibefab.yml
 # Inspect local SQLite audit trail & token/USD cost breakdown
 vibefab audit --config vibefab.yml
 
-# Groom raw ideas or existing issues into DoR-verified Epics & Stories entirely from the CLI
-vibefab groom context --config vibefab.yml
-vibefab groom "Add OAuth2 PKCE login" --config vibefab.yml         # end-to-end (Grill Me + Slice + DoR Audit)
-vibefab groom list --config vibefab.yml                            # list saved grooming sessions
-vibefab groom show <session-id> --markdown --config vibefab.yml    # inspect stories, DoR gates, or issue Markdown
-vibefab groom decide <session-id> --config vibefab.yml             # answer Decision Cards & ADR delivery mode
-vibefab groom refine <session-id> S1 --action split --config vibefab.yml
-vibefab groom edit <session-id> --story S1 --config vibefab.yml    # edit story JSON or --adr in $EDITOR
-vibefab groom fix <session-id> --config vibefab.yml                # auto-fix failing 10-point DoR gates + re-audit
-vibefab groom publish <session-id> --dry-run --config vibefab.yml  # preview GitHub mutations before publishing
-vibefab groom resume <session-id> --publish --config vibefab.yml   # resume from any stage through GitHub publish
-vibefab groom lessons list --config vibefab.yml                    # list/harvest/promote/dismiss standing lessons
-vibefab groom scaffold-overlay --write --config vibefab.yml        # scaffold .agents/skills/vibefab-grooming/SKILL.md
+# Refine raw ideas or existing issues into DoR-verified Epics & Stories entirely from the CLI
+vibefab refine context --config vibefab.yml
+vibefab refine "Add OAuth2 PKCE login" --config vibefab.yml         # end-to-end (Grill Me + Slice + DoR Audit)
+vibefab refine list --config vibefab.yml                            # list saved refinement sessions
+vibefab refine show <session-id> --markdown --config vibefab.yml    # inspect stories, DoR gates, or issue Markdown
+vibefab refine decide <session-id> --config vibefab.yml             # answer Decision Cards & ADR delivery mode
+vibefab refine story <session-id> S1 --action split --config vibefab.yml
+vibefab refine edit <session-id> --story S1 --config vibefab.yml    # edit story JSON or --adr in $EDITOR
+vibefab refine fix <session-id> --config vibefab.yml                # auto-fix failing 10-point DoR gates + re-audit
+vibefab refine publish <session-id> --dry-run --config vibefab.yml  # preview GitHub mutations before publishing
+vibefab refine resume <session-id> --publish --config vibefab.yml   # resume from any stage through GitHub publish
+vibefab refine lessons list --config vibefab.yml                    # list/harvest/promote/dismiss standing lessons
+vibefab refine scaffold-overlay --write --config vibefab.yml        # scaffold .agents/skills/vibefab-refinement/SKILL.md
 
 # Launch the local Web UI dashboard (or add --demo to explore with zero API keys)
 vibefab ui --config vibefab.yml
@@ -175,14 +175,14 @@ VibeFab keeps everyday coding, testing, and internal review on your **local AI s
 
 | Touchpoint | Config Key | When It Runs | What It Does |
 |---|---|---|---|
-| **Grooming Studio** | `grooming:` | Interactive in `vibefab ui` / `vibefab groom` | Turns raw ideas or bug reports into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories. |
+| **Refinement Studio** | `refinement:` | Interactive in `vibefab ui` / `vibefab refine` | Turns raw ideas or bug reports into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories. |
 | **Automated Rescoper** | `rescope:` | Spec Scope Check returns `needs_rescope`, **or** initial Plan exceeds `rescope.plan_max_files` (default `8`) | Splits an oversized issue into 2–8 atomic child issues, wires `depends_on` DAG links (including rewiring downstream dependents), and closes the parent before Build burns tokens. |
 | **Fallback Unblock** | `fallback:` | Local Build fails `trigger_after_build_retries` (default `3`) consecutive retries or stalls on stagnation (capped at `max_attempts_per_issue: 1`) | Hands the live worktree WIP + exact error/review logs to the frontier CLI for one targeted unblock pass, then runs deterministic `.vibefab.yml` checks. If green, resumes straight into `Test → Review → Accept → Publish → Merge`; if still failing, escalates to `status:needs-human` with WIP checkpointed. |
 | **Automated Merge Gate** | `merge:` | After Publish opens/updates a PR (`status:ready-for-merge`) | Runs the target repo's `.agents/skills/vibefab-merge/SKILL.md` (or legacy `vibefab-merge`) audit. On `approve`, merges the PR and closes the issue (`status:done`, unblocking dependents); on `request_changes`, posts findings and sets `status:changes-requested` for autonomous local rework starting at **Plan**. |
 
 ### Switching Between `antigravity`, `claude`, and `codex`
 
-Set `provider: "claude"` or `provider: "codex"` under any of `merge:`, `rescope:`, `fallback:`, or `grooming:` (or pass `--provider claude` / `--provider codex` on the CLI). When `model` is omitted, each provider automatically uses its own default (`gemini-4-neon`, `opus`, or Codex's configured default):
+Set `provider: "claude"` or `provider: "codex"` under any of `merge:`, `rescope:`, `fallback:`, or `refinement:` (or pass `--provider claude` / `--provider codex` on the CLI). When `model` is omitted, each provider automatically uses its own default (`gemini-4-neon`, `opus`, or Codex's configured default):
 
 ```yaml
 merge:
@@ -196,7 +196,7 @@ fallback:
   effort: "high"
 ```
 
-Run `vibefab merge --list-providers`, `vibefab rescope --list-providers`, or `vibefab groom --list-providers` to inspect installed CLI availability on your host.
+Run `vibefab merge --list-providers`, `vibefab rescope --list-providers`, or `vibefab refine --list-providers` to inspect installed CLI availability on your host.
 
 ### Headless Linux / `systemd` Setup for Antigravity CLI (`agy`)
 
@@ -208,7 +208,7 @@ When running `vibefab ui` or `vibefab daemon` as a headless `systemd --user` ser
    - On Ubuntu 24.04 where `kernel.apparmor_restrict_unprivileged_userns = 1`, `agy --mode auto` falls back to `default` mode and denies Bash tool calls unless either `dangerously_skip_permissions: true` is set or an AppArmor profile granting `userns` is added for `agy`.
 
 ```yaml
-# Example headless Linux provider block (reuse under merge:, rescope:, fallback:, grooming:)
+# Example headless Linux provider block (reuse under merge:, rescope:, fallback:, refinement:)
 providers:
   antigravity:
     binary: "agy"

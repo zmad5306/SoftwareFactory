@@ -1,4 +1,4 @@
-"""Pydantic data models and JSON schemas for the VibeFab Grooming Studio."""
+"""Pydantic data models and JSON schemas for the VibeFab Refinement Studio."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pydantic import BaseModel, Field
 
 from vibefab.models import TokenUsage
 
-GroomingStage = Literal[
+RefinementStage = Literal[
     "intake",
     "grounding",
     "clarifying",
@@ -18,7 +18,7 @@ GroomingStage = Literal[
     "published",
 ]
 
-GroomingMode = Literal["idea", "bug", "security", "existing_issue", "refactor"]
+RefinementMode = Literal["idea", "bug", "security", "existing_issue", "refactor"]
 ADRPolicyMode = Literal["auto", "adr_pr_first", "inline_with_stories"]
 GateStatus = Literal["pass", "warn", "fail"]
 
@@ -203,7 +203,7 @@ class DraftEpic(BaseModel):
     adr_reference: str = ""
 
 
-class GroomingDraft(BaseModel):
+class RefinementDraft(BaseModel):
     """Stage 4 output produced by `factory-story-slicer`."""
 
     epic: DraftEpic = Field(default_factory=DraftEpic)
@@ -291,7 +291,7 @@ class PublishResult(BaseModel):
     rewired_dependents: list[int] = Field(default_factory=list)
 
 
-class GroomingLesson(BaseModel):
+class RefinementLesson(BaseModel):
     id: str
     repo_full_name: str
     title: str
@@ -302,17 +302,17 @@ class GroomingLesson(BaseModel):
     evidence_summary: str = ""
     occurrences: int = 1
     status: Literal["pending", "promoted", "dismissed"] = "pending"
-    promoted_target: str = ".agents/skills/vibefab-grooming/references/learned-invariants.md"
+    promoted_target: str = ".agents/skills/vibefab-refinement/references/learned-invariants.md"
     promoted_pr_url: str = ""
     created_at: str = ""
 
 
 class LessonHarvestReport(BaseModel):
-    proposals: list[GroomingLesson] = Field(default_factory=list)
+    proposals: list[RefinementLesson] = Field(default_factory=list)
     summary: str = ""
 
 
-class GroomingTurnRecord(BaseModel):
+class RefinementTurnRecord(BaseModel):
     id: int | None = None
     session_id: str
     stage: str
@@ -328,21 +328,21 @@ class GroomingTurnRecord(BaseModel):
     created_at: str = ""
 
 
-class GroomingSession(BaseModel):
-    """Persistent state for one Grooming Studio session."""
+class RefinementSession(BaseModel):
+    """Persistent state for one Refinement Studio session."""
 
     id: str
     repo_full_name: str
     base_branch: str = "main"
     base_sha: str = ""
     title: str
-    mode: GroomingMode = "idea"
+    mode: RefinementMode = "idea"
     raw_input: str = ""
     source_issue_number: int | None = None
     adr_policy: ADRPolicyMode = "auto"
     sanitization_enabled: bool = False
     grill_enabled: bool = False
-    stage: GroomingStage = "intake"
+    stage: RefinementStage = "intake"
     active_stage_running: str | None = None
     last_error: str | None = None
     provider: str = "antigravity"
@@ -353,7 +353,7 @@ class GroomingSession(BaseModel):
     grounding: GroundingReport | None = None
     refinement: RefinementPlan | None = None
     adr_mode_selected: Literal["adr_pr_first", "inline_with_stories"] = "adr_pr_first"
-    draft: GroomingDraft | None = None
+    draft: RefinementDraft | None = None
     dor_report: DoRAuditReport | None = None
     publish_result: PublishResult | None = None
     activities: list[dict[str, Any]] = Field(default_factory=list)

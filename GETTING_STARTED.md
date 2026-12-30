@@ -10,8 +10,8 @@ This guide walks through **everything** required to connect a new or existing Gi
 |---|---|---|
 | **1. Host & CLI** | Install VibeFab (Python 3.12+), start your local AI server, and optionally verify a frontier CLI (`agy`, `claude`, or `codex`) | Your VibeFab host |
 | **2. VibeFab Config & GitHub** | Create `vibefab.yml`, connect a private GitHub App (installed on your target repo), and initialize `status:*` / `priority:*` labels | VibeFab host + GitHub repo settings |
-| **3. Repo Contract & Skills** | Commit `AGENTS.md`, `.vibefab.yml`, required `.agents/skills/vibefab-<phase>/SKILL.md` phase skills, and optional grooming/rescope overlays | Inside your target repository |
-| **4. Backlog Preparation** | Groom ideas or raw issues into atomic, DAG-ordered, 10-point DoR-verified GitHub Issues (`status:ready`) | Target repository GitHub Issues |
+| **3. Repo Contract & Skills** | Commit `AGENTS.md`, `.vibefab.yml`, required `.agents/skills/vibefab-<phase>/SKILL.md` phase skills, and optional refinement/rescope overlays | Inside your target repository |
+| **4. Backlog Preparation** | Refine ideas or raw issues into atomic, DAG-ordered, 10-point DoR-verified GitHub Issues (`status:ready`) | Target repository GitHub Issues |
 | **5. Preflight & Launch** | Validate skills, sandbox, and queue order, run one issue end-to-end, then start `vibefab daemon` / `vibefab ui` | Your VibeFab host |
 
 ---
@@ -22,7 +22,7 @@ This guide walks through **everything** required to connect a new or existing Gi
 
 - **Python 3.12+**, **`git`**, and network access to GitHub.
 - **Local AI server** exposing an OpenAI-compatible `/v1` endpoint (e.g., Ollama, vLLM, llama.cpp, or `qwen4`) for the core local loop (`Spec → Plan → Build → Test → Review → Accept`).
-- **Frontier CLI agent** *(recommended)* — install and authenticate at least one for **Repo Onboarding**, **Grooming Studio**, **Automated Rescoper**, **Fallback Unblock**, and the **Automated Merge Gate**:
+- **Frontier CLI agent** *(recommended)* — install and authenticate at least one for **Repo Onboarding**, **Refinement Studio**, **Automated Rescoper**, **Fallback Unblock**, and the **Automated Merge Gate**:
   - **Antigravity CLI (`agy`)** *(default)*
   - **Claude Code CLI (`claude`)**
   - **OpenAI Codex CLI (`codex`)**
@@ -41,7 +41,7 @@ Verify the CLI and any installed frontier providers:
 
 ```bash
 vibefab --help
-vibefab groom --list-providers
+vibefab refine --list-providers
 vibefab merge --list-providers
 ```
 
@@ -81,7 +81,7 @@ skills:
   onboard_provider: "antigravity"
   auto_onboard_open_pr: true
 
-grooming:
+refinement:
   enabled: true
   provider: "antigravity"
 
@@ -143,7 +143,7 @@ This creates 12 labels if they do not already exist:
 | **Queue Status** | `status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:blocked`, `status:needs-rescope`, `status:needs-human`, `status:done` | Drives the deterministic DAG scheduler and pipeline state machine |
 | **Priority** | `priority:P0`, `priority:P1`, `priority:P2`, `priority:P3` | Scheduling priority (`P0` highest, default `P2` if omitted) |
 
-*(Grooming Studio also automatically creates `epic`, `story`, `status:backlog`, and any custom `area:*` / `platform:*` labels defined in your repo's `.vibefab.yml` when publishing.)*
+*(Refinement Studio also automatically creates `epic`, `story`, `status:backlog`, and any custom `area:*` / `platform:*` labels defined in your repo's `.vibefab.yml` when publishing.)*
 
 ---
 
@@ -155,7 +155,7 @@ VibeFab compiles English specs into verified PRs by combining your repository's 
 your-repo/
 ├── AGENTS.md                                       # Standing rules, architecture map, conventions (max 6,000 chars loaded)
 ├── ARCHITECTURE.md                                 # Recommended for greenfield / multi-module repos
-├── .vibefab.yml                                    # Deterministic commands, protected paths, sandbox, merge & grooming policy
+├── .vibefab.yml                                    # Deterministic commands, protected paths, sandbox, merge & refinement policy
 ├── .factory/
 │   └── Dockerfile.sandbox                          # Optional custom sandbox Dockerfile (only if containerized custom toolchain needed)
 └── .agents/
@@ -169,14 +169,14 @@ your-repo/
         ├── vibefab-security-review/SKILL.md        # Conditional — required when `protected_paths` is non-empty
         ├── vibefab-ux-ui-review/SKILL.md           # Conditional — required when UI/desktop surfaces are detected
         ├── vibefab-merge/SKILL.md                  # Conditional — required when `merge.enabled` is true
-        ├── vibefab-grooming/                       # Optional — repo-specific Grooming Studio policy overlay
+        ├── vibefab-refinement/                       # Optional — repo-specific Refinement Studio policy overlay
         │   ├── SKILL.md
         │   └── references/
         │       └── learned-invariants.md           # Auto-updated when you promote harvested lessons (Stage 7)
         └── vibefab-issue-planner/SKILL.md          # Optional — repo-specific automated rescope / split rules
 ```
 
-> **Legacy filename compatibility:** `.factory.yml` is accepted as a fallback for `.vibefab.yml`, `CLAUDE.md` (and `GEMINI.md` in Grooming Studio) as fallbacks for `AGENTS.md`, and `.agents/skills/factory-<phase>/SKILL.md` as fallbacks for `.agents/skills/vibefab-<phase>/SKILL.md`. For new repositories, prefer the canonical `AGENTS.md`, `.vibefab.yml`, and `.agents/skills/vibefab-*/SKILL.md` paths.
+> **Legacy filename compatibility:** `.factory.yml` is accepted as a fallback for `.vibefab.yml`, `CLAUDE.md` (and `GEMINI.md` in Refinement Studio) as fallbacks for `AGENTS.md`, and `.agents/skills/factory-<phase>/SKILL.md` as fallbacks for `.agents/skills/vibefab-<phase>/SKILL.md`. For new repositories, prefer the canonical `AGENTS.md`, `.vibefab.yml`, and `.agents/skills/vibefab-*/SKILL.md` paths.
 
 ---
 
@@ -246,7 +246,7 @@ Whether you generated files via `vibefab skills onboard` or are authoring them b
 
 ### 5.1 `AGENTS.md` (Standing Repository Instructions)
 
-VibeFab automatically injects `AGENTS.md` (or `CLAUDE.md` fallback) into pipeline roles and Grooming Studio (which also reads `GEMINI.md` and `.agents/rules/*.md`).
+VibeFab automatically injects `AGENTS.md` (or `CLAUDE.md` fallback) into pipeline roles and Refinement Studio (which also reads `GEMINI.md` and `.agents/rules/*.md`).
 
 > **Keep it concise:** Pipeline roles load up to **6,000 characters** of `AGENTS.md`. Put high-signal, always-true rules here, and put phase-specific checklists in `.agents/skills/vibefab-<phase>/SKILL.md`.
 
@@ -280,7 +280,7 @@ Recommended structure for `AGENTS.md`:
 
 ### 5.2 `.vibefab.yml` (Repository Contract)
 
-If `.vibefab.yml` is omitted, VibeFab auto-detects basic commands for **Python** (`pyproject.toml` / `pytest.ini`), **Node/TS** (`package.json`), **Rust** (`Cargo.toml`), or **Go** (`go.mod`). Committing an explicit `.vibefab.yml` gives you full control over verification commands, protected paths, conditional skills, isolated sandboxes, Merge gate defaults, and Grooming Studio policy.
+If `.vibefab.yml` is omitted, VibeFab auto-detects basic commands for **Python** (`pyproject.toml` / `pytest.ini`), **Node/TS** (`package.json`), **Rust** (`Cargo.toml`), or **Go** (`go.mod`). Committing an explicit `.vibefab.yml` gives you full control over verification commands, protected paths, conditional skills, isolated sandboxes, Merge gate defaults, and Refinement Studio policy.
 
 Deterministic verification steps always execute in the order **`lint → typecheck → test → build`** (skipping any blank command).
 
@@ -324,9 +324,9 @@ merge:
   merge_method: "squash"            # squash | merge | rebase
   timeout_seconds: 900
 
-# Optional: Grooming Studio policy (read automatically by `vibefab groom` and Web UI Grooming Studio)
-grooming:
-  skill: "vibefab-grooming"
+# Optional: Refinement Studio policy (read automatically by `vibefab refine` and Web UI Refinement Studio)
+refinement:
+  skill: "vibefab-refinement"
   adr_dir: "docs/adr"
   adr_triggers:
     min_subsystems: 3
@@ -341,7 +341,7 @@ grooming:
     - "src/api/**"
     - "ui/**"
     - ".github/workflows/**"
-  collision_hotspots:               # Tracked by Grooming Studio's Collision Radar against open PRs
+  collision_hotspots:               # Tracked by Refinement Studio's Collision Radar against open PRs
     - path: "src/db/migrations/**"
       kind: "sequential_migration"  # sequential_migration | central_router | schema_contract | shared_state | other
       pattern: "^(\\d{4})_.*\\.sql$"
@@ -437,22 +437,22 @@ Validate all skills after editing:
 vibefab skills check --config vibefab.yml --repo-path /path/to/your-repo
 ```
 
-### 5.4 Optional Grooming Overlay & Issue Planner Skills
+### 5.4 Optional Refinement Overlay & Issue Planner Skills
 
 In addition to the pipeline phase skills, you can add two optional upstream skills inside your repo:
 
-1. **Grooming Policy Overlay (`.agents/skills/vibefab-grooming/SKILL.md`):**
-   Encodes repo-specific slicing rules, migration/router collision checks, and domain invariants used by **Grooming Studio**. Scaffold it automatically from your repo context:
+1. **Refinement Policy Overlay (`.agents/skills/vibefab-refinement/SKILL.md`):**
+   Encodes repo-specific slicing rules, migration/router collision checks, and domain invariants used by **Refinement Studio**. Scaffold it automatically from your repo context:
 
    ```bash
    # Write directly into your local checkout:
-   vibefab groom scaffold-overlay --write --config vibefab.yml --repo-path /path/to/your-repo
+   vibefab refine scaffold-overlay --write --config vibefab.yml --repo-path /path/to/your-repo
 
    # Or open a PR directly on GitHub:
-   vibefab groom scaffold-overlay --open-pr --config vibefab.yml
+   vibefab refine scaffold-overlay --open-pr --config vibefab.yml
    ```
 
-   When you harvest and promote lessons later (`vibefab groom lessons promote`), VibeFab appends them to `.agents/skills/vibefab-grooming/references/learned-invariants.md`, which is automatically loaded into every future grooming session.
+   When you harvest and promote lessons later (`vibefab refine lessons promote`), VibeFab appends them to `.agents/skills/vibefab-refinement/references/learned-invariants.md`, which is automatically loaded into every future refinement session.
 
 2. **Issue Planner / Rescope Skill (`.agents/skills/vibefab-issue-planner/SKILL.md`):**
    Auto-discovered by `vibefab rescope` when splitting oversized issues. Copy and tailor [`.agents/skills/vibefab-issue-planner/SKILL.md`](./.agents/skills/vibefab-issue-planner/SKILL.md) if your repo has specialized sizing rules (for example, crate/service boundaries or FFI isolation).
@@ -465,29 +465,29 @@ VibeFab's scheduler only picks up open GitHub Issues labeled **`status:ready`** 
 
 There are two ways to build a VibeFab-ready backlog:
 
-### Method 1 (Recommended): VibeFab Grooming Studio (`vibefab groom` or `vibefab ui`)
+### Method 1 (Recommended): VibeFab Refinement Studio (`vibefab refine` or `vibefab ui`)
 
-Grooming Studio turns raw product ideas, design docs, bug reports, security findings, or rough existing issues into repo-grounded, **10-point DoR-verified** GitHub Epics and atomic Stories—complete with `depends_on` DAG links, labels, sub-issue links, and optional Design-Only ADR PRs.
+Refinement Studio turns raw product ideas, design docs, bug reports, security findings, or rough existing issues into repo-grounded, **10-point DoR-verified** GitHub Epics and atomic Stories—complete with `depends_on` DAG links, labels, sub-issue links, and optional Design-Only ADR PRs.
 
-#### Check that Grooming Studio sees your repo context
+#### Check that Refinement Studio sees your repo context
 
 ```bash
-vibefab groom context --config vibefab.yml --repo-path /path/to/your-repo
+vibefab refine context --config vibefab.yml --repo-path /path/to/your-repo
 ```
 
-Confirm it discovers your `AGENTS.md`, `.vibefab.yml`, verification commands, frozen boundaries, and optional `vibefab-grooming` overlay.
+Confirm it discovers your `AGENTS.md`, `.vibefab.yml`, verification commands, frozen boundaries, and optional `vibefab-refinement` overlay.
 
-#### Groom a brand-new idea or spec document end-to-end
+#### Refine a brand-new idea or spec document end-to-end
 
 ```bash
 # Interactive end-to-end session (Ground -> Grill Me -> Slice -> 10-Point DoR Audit):
-vibefab groom "Add OAuth2 PKCE authentication with session refresh" \
+vibefab refine "Add OAuth2 PKCE authentication with session refresh" \
   --config vibefab.yml \
   --repo-path /path/to/your-repo \
   --auto-fix
 
 # Or feed a longer PRD / spec file (or `-` for stdin):
-vibefab groom --input-file docs/feature-spec.md --config vibefab.yml --auto-fix
+vibefab refine --input-file docs/feature-spec.md --config vibefab.yml --auto-fix
 ```
 
 What happens across the 6 stages:
@@ -495,7 +495,7 @@ What happens across the 6 stages:
 2. **Repo Grounding (`vibefab-repo-scout`)** — Inspects `origin/main`, detects stack & real file paths, checks active open PRs for path collisions, scans sequence counters (e.g. migration numbers), and decides whether an ADR is warranted.
 3. **Interactive Refinement (`Grill Me` / Decision Cards / ADR)** — Walks through ambiguous architectural branches one decision at a time and drafts an ADR if needed.
 4. **Atomic Story Slicing (`vibefab-story-slicer`)** — Breaks the initiative into small, 1-PR stories ordered along your `layer_order` with explicit `depends_on` edges, non-goals, frozen boundaries, and >= 3 concrete adversarial failure modes.
-5. **Cold-Context 10-Point DoR Audit (`vibefab-dor-auditor`)** — Independently audits every story against all 10 gates (and `--auto-fix` or `vibefab groom fix <session-id>` automatically repairs any failing gates and re-audits):
+5. **Cold-Context 10-Point DoR Audit (`vibefab-dor-auditor`)** — Independently audits every story against all 10 gates (and `--auto-fix` or `vibefab refine fix <session-id>` automatically repairs any failing gates and re-audits):
    1. **PR Size** — Single reviewable, mergeable PR.
    2. **DAG Deps** — Explicit, acyclic `depends_on`; sequence numbers match dependency order.
    3. **No Ambiguity** — Contracts, error codes, and concurrency/lock rules specified.
@@ -510,32 +510,32 @@ What happens across the 6 stages:
 
 ```bash
 # Inspect drafted stories, DoR gate results, or full rendered Markdown:
-vibefab groom list --config vibefab.yml
-vibefab groom show <session-id> --markdown --config vibefab.yml
+vibefab refine list --config vibefab.yml
+vibefab refine show <session-id> --markdown --config vibefab.yml
 
 # Optional: refine/split a story or edit in $EDITOR:
-vibefab groom refine <session-id> S1 --action split --config vibefab.yml
-vibefab groom edit <session-id> --story S1 --config vibefab.yml
+vibefab refine story <session-id> S1 --action split --config vibefab.yml
+vibefab refine edit <session-id> --story S1 --config vibefab.yml
 
 # Preview exact GitHub mutations before writing anything:
-vibefab groom publish <session-id> --dry-run --config vibefab.yml
+vibefab refine publish <session-id> --dry-run --config vibefab.yml
 
 # Publish to GitHub ready for autonomous pickup (`status:ready`):
-vibefab groom publish <session-id> --config vibefab.yml
+vibefab refine publish <session-id> --config vibefab.yml
 
 # Or stage issues in the backlog first (`status:backlog`) and flip to `status:ready` later:
-vibefab groom publish <session-id> --queue-label status:backlog --config vibefab.yml
+vibefab refine publish <session-id> --queue-label status:backlog --config vibefab.yml
 ```
 
-> **Web UI equivalent:** Open `vibefab ui --config vibefab.yml` and switch to the **Grooming Studio** tab for the same 6-stage workflow with interactive Decision Cards, Grill Me chat, Story DAG preview, 10-point DoR badges, and one-click GitHub publish.
+> **Web UI equivalent:** Open `vibefab ui --config vibefab.yml` and switch to the **Refinement Studio** tab for the same 6-stage workflow with interactive Decision Cards, Grill Me chat, Story DAG preview, 10-point DoR badges, and one-click GitHub publish.
 
-#### Grooming or Rescoping Existing Rough Issues
+#### Refining or Rescoping Existing Rough Issues
 
 If your repo already has rough or oversized GitHub issues:
 
 ```bash
-# Run full Grooming Studio refinement & re-slicing on an existing issue:
-vibefab groom --issue 12 --config vibefab.yml --auto-fix
+# Run full Refinement Studio analysis & re-slicing on an existing issue:
+vibefab refine --issue 12 --config vibefab.yml --auto-fix
 
 # Or run the lightweight Automated Rescoper to split an oversized issue into atomic children:
 vibefab rescope --issue 12 --dry-run --config vibefab.yml
@@ -630,7 +630,7 @@ Once your first PR looks clean:
 # Continuous polling daemon (processes changes-requested > merge > rescope > ready):
 vibefab daemon --config vibefab.yml
 
-# Live Web Dashboard (Kanban board, Dependency DAG, Live Monitor, Grooming Studio):
+# Live Web Dashboard (Kanban board, Dependency DAG, Live Monitor, Refinement Studio):
 vibefab ui --config vibefab.yml
 ```
 
@@ -640,12 +640,12 @@ vibefab ui --config vibefab.yml
 vibefab notify-test --config vibefab.yml
 ```
 
-4. **Continuous Learning Loop (Stage 7):** Periodically harvest recurring Merge gate rejections or `status:needs-human` findings into permanent grooming invariants:
+4. **Continuous Learning Loop (Stage 7):** Periodically harvest recurring Merge gate rejections or `status:needs-human` findings into permanent refinement invariants:
 
 ```bash
-vibefab groom lessons harvest --config vibefab.yml
-vibefab groom lessons list --config vibefab.yml
-vibefab groom lessons promote <lesson-id> --config vibefab.yml
+vibefab refine lessons harvest --config vibefab.yml
+vibefab refine lessons list --config vibefab.yml
+vibefab refine lessons promote <lesson-id> --config vibefab.yml
 ```
 
 ---
@@ -656,7 +656,7 @@ vibefab groom lessons promote <lesson-id> --config vibefab.yml
 |---|---|---|
 | `vibefab status` shows an empty queue | Issues are missing `status:ready`, or all `status:ready` issues have open `depends_on` blockers | Run `vibefab init-labels`, label leaf issues `status:ready`, and confirm prerequisite issue numbers are closed. |
 | `SkillGateError` before pipeline starts | `skills.gate_mode: "strict"` and one or more required skills are missing, exceed `max_chars`, or lack `contract_version: "1.0"` | Run `vibefab skills check --config vibefab.yml --repo-path <path>` to see exact errors, then run `vibefab skills onboard --interactive` (or fix the frontmatter/length). |
-| Issues keep routing to `status:needs-rescope` | Story is too broad or initial Plan touches more than `rescope.plan_max_files` (default `8`) | Enable `rescope.enabled: true`, or groom the initiative via `vibefab groom` so stories stay at 2–5 files and 1 cohesive capability. |
+| Issues keep routing to `status:needs-rescope` | Story is too broad or initial Plan touches more than `rescope.plan_max_files` (default `8`) | Enable `rescope.enabled: true`, or refine the initiative via `vibefab refine` so stories stay at 2–5 files and 1 cohesive capability. |
 | `Custom sandbox Dockerfile ... is disallowed by server policy` | Target repo `.vibefab.yml` sets `sandbox.dockerfile`, but server `vibefab.yml` has `sandbox.allow_custom_dockerfile: false` | For trusted repos, set `sandbox.allow_custom_dockerfile: true` in `vibefab.yml` and re-run `vibefab sandbox check`. |
 | `agy` hangs or denies Bash tool calls on headless Linux | Missing `SSH_CONNECTION` under `systemd` or Ubuntu 24.04 AppArmor `userns` restriction | Add `SSH_CONNECTION: "127.0.0.1 0 127.0.0.1 22"` and `dangerously_skip_permissions: true` under `providers.antigravity` in `vibefab.yml` (see [`README.md`](./README.md#headless-linux--systemd-setup-for-antigravity-cli-agy)). |
 | Leftover worktrees consuming disk space | Cancelled or escalated runs left worktrees/branches under `.vibefab-state/workspaces` | Run `vibefab cleanup --config vibefab.yml` (add `--include-wip` to also prune preserved escalation WIP branches). |

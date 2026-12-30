@@ -1,4 +1,4 @@
-"""Grooming Studio orchestration engine: Stages 1-6, surgical story refine, DoR auto-fix, & lessons."""
+"""Refinement Studio orchestration engine: Stages 1-6, surgical story refine, DoR auto-fix, & lessons."""
 
 from __future__ import annotations
 
@@ -18,19 +18,20 @@ from vibefab.frontier import (
     FrontierProviderRegistry,
     FrontierTurnRequest,
     FrontierTurnResult,
-    RepoGroomingContext,
-    build_repo_grooming_context,
-    compose_grooming_prompt,
+    RepoRefinementContext,
+    build_repo_refinement_context,
+    compose_refinement_prompt,
     default_frontier_registry,
 )
-from vibefab.grooming.deterministic import (
+from vibefab.models import PullRequestInfo, StatusLabel, TokenUsage
+from vibefab.refinement.deterministic import (
     merge_dor_reports,
     probe_open_pr_collisions,
     probe_sequence_counters,
     run_deterministic_dor_checks,
     toposort_draft_stories,
 )
-from vibefab.grooming.models import (
+from vibefab.refinement.models import (
     ADRAssessment,
     ADRPolicyMode,
     ADRProposal,
@@ -45,22 +46,21 @@ from vibefab.grooming.models import (
     GrillExchange,
     GrillInterviewState,
     GrillTurnResponse,
-    GroomingDraft,
-    GroomingLesson,
-    GroomingMode,
-    GroomingSession,
-    GroomingTurnRecord,
     GroundingReport,
     LessonHarvestReport,
     OpenPRCollision,
     PublishResult,
+    RefinementDraft,
+    RefinementLesson,
+    RefinementMode,
     RefinementPlan,
+    RefinementSession,
+    RefinementTurnRecord,
     SequenceCounter,
     StoryDoRReport,
 )
-from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
-from vibefab.grooming.store import GroomingStore
-from vibefab.models import PullRequestInfo, StatusLabel, TokenUsage
+from vibefab.refinement.publisher import build_publish_plan, publish_refinement_session
+from vibefab.refinement.store import RefinementStore
 
 logger = logging.getLogger(__name__)
 
@@ -94,8 +94,8 @@ def _add_usage(base: TokenUsage, delta: TokenUsage) -> TokenUsage:
 
 
 def _demo_grounding(
-    session: GroomingSession,
-    repo_context: RepoGroomingContext | None,
+    session: RefinementSession,
+    repo_context: RepoRefinementContext | None,
     open_prs: list[tuple[PullRequestInfo, list[str]]],
 ) -> GroundingReport:
     """Rich deterministic Stage 2 grounding fixture for demo/mock mode."""
@@ -219,7 +219,7 @@ def _demo_grounding(
     )
 
 
-def _demo_refinement(session: GroomingSession) -> RefinementPlan:
+def _demo_refinement(session: RefinementSession) -> RefinementPlan:
     adr_req = bool(
         session.adr_policy == "adr_pr_first"
         or (session.adr_policy == "auto" and session.grounding and session.grounding.adr_assessment.recommended)
@@ -337,7 +337,7 @@ def _merge_unique_str(existing: list[str], incoming: list[str]) -> list[str]:
 
 
 def _build_grill_task_body(
-    session: GroomingSession,
+    session: RefinementSession,
     exchanges: list[GrillExchange],
     resolved_branches: list[str],
     remaining_branches: list[str],
@@ -400,7 +400,7 @@ def _build_grill_task_body(
 
 
 def _demo_grill_turn(
-    session: GroomingSession,
+    session: RefinementSession,
     turn: int,
     exchanges: list[GrillExchange],
     *,
@@ -609,7 +609,7 @@ def _demo_grill_turn(
     )
 
 
-def _demo_draft(session: GroomingSession) -> GroomingDraft:
+def _demo_draft(session: RefinementSession) -> RefinementDraft:
     g = session.grounding
     is_rust = bool(g and g.detected_stack == "rust")
     frozen = [f.path for f in g.frozen_boundaries] if g and g.frozen_boundaries else [".github/workflows/**"]
@@ -779,7 +779,7 @@ def _demo_draft(session: GroomingSession) -> GroomingDraft:
         ]
 
     ordered, _ = toposort_draft_stories(stories)
-    return GroomingDraft(
+    return RefinementDraft(
         epic=DraftEpic(
             create_epic=True,
             title=f"[Epic] {base_title}",
@@ -793,14 +793,14 @@ def _demo_draft(session: GroomingSession) -> GroomingDraft:
     )
 
 
-class GroomingEngine:
-    """Executes the 6-stage Grooming Studio workflow + Continuous Lesson Harvester."""
+class RefinementEngine:
+    """Executes the 6-stage Refinement Studio workflow + Continuous Lesson Harvester."""
 
     def __init__(
         self,
         *,
         config: FactoryConfig,
-        store: GroomingStore,
+        store: RefinementStore,
         github_provider: Callable[[], Any],
         repo_path_resolver: Callable[[str], Path | None] | None = None,
         audit_store: AuditStore | None = None,
@@ -827,7 +827,7 @@ class GroomingEngine:
     def _effective_provider_name(self, requested: str | None = None) -> str:
         if self.demo_mode:
             return "mock"
-        return (requested or self.config.grooming.provider or "antigravity").strip().lower()
+        return (requested or self.config.refinement.provider or "antigravity").strip().lower()
 
     def inspect_repo_context(self, repo_full_name: str | None = None) -> dict[str, Any]:
         """Fast Stage 1 readiness probe: agent files, .factory.yml, overlay skill, open PRs, providers."""
@@ -836,21 +836,21 @@ class GroomingEngine:
         promoted_lessons = self.store.list_lessons(repo_full_name=repo, status="promoted")
         extra_invs = [les.rule_text for les in promoted_lessons]
 
-        ctx: RepoGroomingContext | None = None
+        ctx: RepoRefinementContext | None = None
         base_sha = ""
         seq_counters: list[dict[str, Any]] = []
         if repo_path is not None:
-            ctx = build_repo_grooming_context(
+            ctx = build_repo_refinement_context(
                 repo_path,
                 target_config_override=self.config.target_repo_config_override,
-                factory_skill=self.config.grooming.skill,
+                factory_skill=self.config.refinement.skill,
                 extra_invariants=extra_invs,
             )
             base_sha = _git_head_sha(repo_path)
             seq_counters = [
                 c.model_dump()
                 for c in probe_sequence_counters(
-                    repo_path, ctx.target_config.grooming.collision_hotspots
+                    repo_path, ctx.target_config.refinement.collision_hotspots
                 )
             ]
 
@@ -861,7 +861,7 @@ class GroomingEngine:
         except Exception:  # noqa: BLE001
             open_pr_count = 0
 
-        providers_info = self.registry.describe_providers(self.config.grooming.providers)
+        providers_info = self.registry.describe_providers(self.config.refinement.providers)
         default_provider = self._effective_provider_name()
 
         return {
@@ -903,10 +903,10 @@ class GroomingEngine:
             "open_pr_count": open_pr_count,
             "pending_lessons_count": len(self.store.list_lessons(repo_full_name=repo, status="pending")),
             "default_provider": default_provider,
-            "default_model": "mock-frontier" if self.demo_mode else self.config.grooming.model,
-            "default_effort": self.config.grooming.effort,
-            "adr_default_mode": self.config.grooming.adr_default_mode,
-            "default_queue_label": self.config.grooming.default_queue_label,
+            "default_model": "mock-frontier" if self.demo_mode else self.config.refinement.model,
+            "default_effort": self.config.refinement.effort,
+            "adr_default_mode": self.config.refinement.adr_default_mode,
+            "default_queue_label": self.config.refinement.default_queue_label,
             "providers": providers_info,
         }
 
@@ -915,7 +915,7 @@ class GroomingEngine:
         *,
         title: str,
         raw_input: str = "",
-        mode: GroomingMode = "idea",
+        mode: RefinementMode = "idea",
         source_issue_number: int | None = None,
         adr_policy: ADRPolicyMode = "auto",
         sanitization_enabled: bool = False,
@@ -925,7 +925,7 @@ class GroomingEngine:
         effort: str | None = None,
         overlay_skill: str | None = None,
         repo_full_name: str | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         repo = repo_full_name or self.config.target_repo
         eff_title = title.strip()
         eff_input = raw_input.strip()
@@ -941,7 +941,7 @@ class GroomingEngine:
                 logger.warning("Could not hydrate source issue #%s: %s", source_issue_number, exc)
 
         if not eff_title:
-            eff_title = f"Groom Issue #{source_issue_number}" if source_issue_number else "Untitled Initiative"
+            eff_title = f"Refine Issue #{source_issue_number}" if source_issue_number else "Untitled Initiative"
 
         repo_path = self._resolve_repo_path(repo)
         base_sha = _git_head_sha(repo_path) if repo_path else ("demo-sha" if self.demo_mode else "")
@@ -952,19 +952,19 @@ class GroomingEngine:
         elif self.demo_mode:
             eff_model = "mock-frontier"
         elif self.registry.resolve_name(eff_provider) != self.registry.resolve_name(
-            self.config.grooming.provider
+            self.config.refinement.provider
         ):
             eff_model = self.registry.create(
                 eff_provider,
-                self.config.grooming.provider_options(eff_provider),
+                self.config.refinement.provider_options(eff_provider),
             ).default_model
         else:
-            eff_model = self.config.grooming.model.strip()
-        eff_effort = (effort or self.config.grooming.effort).strip().lower()
+            eff_model = self.config.refinement.model.strip()
+        eff_effort = (effort or self.config.refinement.effort).strip().lower()
         eff_grill = (mode == "idea") if grill_enabled is None else bool(grill_enabled)
 
-        session = GroomingSession(
-            id=f"groom-{uuid.uuid4().hex[:10]}",
+        session = RefinementSession(
+            id=f"refine-{uuid.uuid4().hex[:10]}",
             repo_full_name=repo,
             base_branch=self.config.default_branch,
             base_sha=base_sha,
@@ -980,7 +980,7 @@ class GroomingEngine:
             model=eff_model,
             effort=eff_effort,
             overlay_skill=overlay_skill,
-            adr_mode_selected=self.config.grooming.adr_default_mode,
+            adr_mode_selected=self.config.refinement.adr_default_mode,
         )
         return self.store.save_session(session)
 
@@ -992,11 +992,11 @@ class GroomingEngine:
         self,
         session_id: str,
         patch: dict[str, Any],
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         """Update session metadata or structured artifacts, refreshing deterministic DoR on draft edits."""
         session = self.store.get_session(session_id)
         if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
+            raise KeyError(f"Refinement session '{session_id}' not found.")
         for field in (
             "title",
             "raw_input",
@@ -1017,7 +1017,7 @@ class GroomingEngine:
         if "refinement" in patch and isinstance(patch["refinement"], dict):
             session.refinement = RefinementPlan.model_validate(patch["refinement"])
         if "draft" in patch and isinstance(patch["draft"], dict):
-            session.draft = GroomingDraft.model_validate(patch["draft"])
+            session.draft = RefinementDraft.model_validate(patch["draft"])
             ordered, _ = toposort_draft_stories(session.draft.stories)
             session.draft.stories = ordered
             repo_path, repo_ctx = self._load_repo_context(session)
@@ -1030,10 +1030,10 @@ class GroomingEngine:
             )
         return self.store.save_session(session)
 
-    def _begin_stage(self, session_id: str, stage_name: str) -> tuple[GroomingSession, threading.Event]:
+    def _begin_stage(self, session_id: str, stage_name: str) -> tuple[RefinementSession, threading.Event]:
         session = self.store.get_session(session_id)
         if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
+            raise KeyError(f"Refinement session '{session_id}' not found.")
         with self._lock:
             if session_id in self._cancel_events:
                 running = session.active_stage_running or "another stage"
@@ -1061,7 +1061,7 @@ class GroomingEngine:
             raise
         return session, cancel_ev
 
-    def _finish_stage(self, session: GroomingSession, *, error: str | None = None) -> GroomingSession:
+    def _finish_stage(self, session: RefinementSession, *, error: str | None = None) -> RefinementSession:
         with self._lock:
             self._cancel_events.pop(session.id, None)
         session.active_stage_running = None
@@ -1093,10 +1093,10 @@ class GroomingEngine:
 
     def _load_repo_context(
         self,
-        session: GroomingSession,
+        session: RefinementSession,
         *,
         touched_subdirs: list[str] | None = None,
-    ) -> tuple[Path | None, RepoGroomingContext | None]:
+    ) -> tuple[Path | None, RepoRefinementContext | None]:
         repo_path = self._resolve_repo_path(session.repo_full_name)
         promoted = [
             les.rule_text
@@ -1104,11 +1104,11 @@ class GroomingEngine:
         ]
         if repo_path is None:
             return None, None
-        ctx = build_repo_grooming_context(
+        ctx = build_repo_refinement_context(
             repo_path,
             target_config_override=self.config.target_repo_config_override,
             override_skill=session.overlay_skill,
-            factory_skill=self.config.grooming.skill,
+            factory_skill=self.config.refinement.skill,
             touched_subdirs=touched_subdirs,
             extra_invariants=promoted,
         )
@@ -1117,32 +1117,32 @@ class GroomingEngine:
     def _invoke_frontier(
         self,
         *,
-        session: GroomingSession,
+        session: RefinementSession,
         stage: str,
         core_skill_name: str,
         task_body: str,
         json_schema: dict[str, Any],
         required_keys: tuple[str, ...],
         repo_path: Path | None,
-        repo_context: RepoGroomingContext | None,
+        repo_context: RepoRefinementContext | None,
         resume_session: bool,
         model_override: str | None = None,
         effort_override: str | None = None,
         on_event: EventCallback | None = None,
         cancel_event: threading.Event | None = None,
     ) -> FrontierTurnResult:
-        eff_ctx = repo_context or RepoGroomingContext(
+        eff_ctx = repo_context or RepoRefinementContext(
             repo_root=str(repo_path or Path.cwd()),
             target_config=TargetRepoConfig(),
         )
-        prompt, skill_label = compose_grooming_prompt(
+        prompt, skill_label = compose_refinement_prompt(
             core_skill_name=core_skill_name,
             repo_context=eff_ctx,
             task_body=task_body,
             json_schema=json_schema,
         )
         provider_name = self._effective_provider_name(session.provider)
-        opts = self.config.grooming.provider_options(provider_name)
+        opts = self.config.refinement.provider_options(provider_name)
         provider = self.registry.create(provider_name, opts)
 
         def _forward(ev: dict[str, Any]) -> None:
@@ -1155,7 +1155,7 @@ class GroomingEngine:
             }
             session.activities.append(entry)
             if on_event is not None:
-                on_event({"type": "grooming_event", "session_id": session.id, **entry})
+                on_event({"type": "refinement_event", "session_id": session.id, **entry})
 
         req = FrontierTurnRequest(
             prompt=prompt,
@@ -1165,7 +1165,7 @@ class GroomingEngine:
             json_schema=json_schema,
             required_keys=required_keys,
             session_id=session.frontier_conversation_id if resume_session and session.frontier_conversation_id else None,
-            timeout_seconds=self.config.grooming.timeout_seconds,
+            timeout_seconds=self.config.refinement.timeout_seconds,
             read_only=True,
             skill_name=skill_label,
             skill_path=eff_ctx.overlay_skill.path if eff_ctx.overlay_skill else "",
@@ -1177,7 +1177,7 @@ class GroomingEngine:
             session.frontier_conversation_id = result.conversation_id
         session.total_usage = _add_usage(session.total_usage, result.usage)
         self.store.record_turn(
-            GroomingTurnRecord(
+            RefinementTurnRecord(
                 session_id=session.id,
                 stage=stage,
                 provider=result.provider,
@@ -1235,8 +1235,8 @@ class GroomingEngine:
                 return " | ".join(parts)[:520]
         return ""
 
-    def _build_prior_run_history_markdown(self, session: GroomingSession) -> str:
-        """Build a concise diagnostic block of prior failed runs when re-grooming an existing issue."""
+    def _build_prior_run_history_markdown(self, session: RefinementSession) -> str:
+        """Build a concise diagnostic block of prior failed runs when re-refining an existing issue."""
         if session.mode != "existing_issue" or session.source_issue_number is None:
             return ""
         issue_num = session.source_issue_number
@@ -1356,19 +1356,19 @@ class GroomingEngine:
         session_id: str,
         *,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         session, cancel_ev = self._begin_stage(session_id, "grounding")
         try:
             repo_path, repo_ctx = self._load_repo_context(session)
             open_prs = self._fetch_open_prs_with_files()
 
             det_sequences = (
-                probe_sequence_counters(repo_path, repo_ctx.target_config.grooming.collision_hotspots)
+                probe_sequence_counters(repo_path, repo_ctx.target_config.refinement.collision_hotspots)
                 if (repo_path and repo_ctx)
                 else []
             )
             det_collisions = (
-                probe_open_pr_collisions(open_prs, repo_ctx.target_config.grooming.collision_hotspots)
+                probe_open_pr_collisions(open_prs, repo_ctx.target_config.refinement.collision_hotspots)
                 if repo_ctx
                 else []
             )
@@ -1451,7 +1451,7 @@ class GroomingEngine:
     # ------------------------------------------------------------------
 
     @staticmethod
-    def _synthesize_grill_summary(session: GroomingSession, exchanges: list[GrillExchange]) -> str:
+    def _synthesize_grill_summary(session: RefinementSession, exchanges: list[GrillExchange]) -> str:
         if exchanges:
             bullets = "\n".join(
                 f"- **{ex.branch or ex.question.title}:** {ex.answer_summary}" for ex in exchanges
@@ -1463,7 +1463,7 @@ class GroomingEngine:
         return f"Proceeding with grounded requirements for **{session.title}**."
 
     @staticmethod
-    def _ensure_fallback_adr(session: GroomingSession, exchanges: list[GrillExchange]) -> ADRProposal:
+    def _ensure_fallback_adr(session: RefinementSession, exchanges: list[GrillExchange]) -> ADRProposal:
         adr_req = bool(
             session.adr_policy == "adr_pr_first"
             or (
@@ -1497,13 +1497,13 @@ class GroomingEngine:
     def _run_grill_turn(
         self,
         *,
-        session: GroomingSession,
+        session: RefinementSession,
         turn_number: int,
         exchanges: list[GrillExchange],
         resolved_branches: list[str],
         remaining_branches: list[str],
         repo_path: Path | None,
-        repo_ctx: RepoGroomingContext | None,
+        repo_ctx: RepoRefinementContext | None,
         follow_up_topic: str = "",
         on_event: EventCallback | None = None,
         cancel_event: threading.Event | None = None,
@@ -1555,7 +1555,7 @@ class GroomingEngine:
         session_id: str,
         *,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         session, cancel_ev = self._begin_stage(session_id, "clarifying")
         try:
             repo_path, repo_ctx = self._load_repo_context(session)
@@ -1676,7 +1676,7 @@ class GroomingEngine:
         custom_answer: str = "",
         finish_early: bool = False,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         """Record the user's answer to the active Grill Me question and advance down the design tree."""
         session, cancel_ev = self._begin_stage(session_id, "clarifying")
         try:
@@ -1854,10 +1854,10 @@ class GroomingEngine:
         custom_answers: dict[str, str] | None = None,
         adr_mode_selected: str | None = None,
         adr_markdown: str | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         session = self.store.get_session(session_id)
         if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
+            raise KeyError(f"Refinement session '{session_id}' not found.")
         if session.refinement is not None:
             custom_map = custom_answers or {}
             for card in session.refinement.decision_cards:
@@ -1880,7 +1880,7 @@ class GroomingEngine:
         session_id: str,
         *,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         session, cancel_ev = self._begin_stage(session_id, "slicing")
         try:
             touched = (
@@ -1927,7 +1927,7 @@ class GroomingEngine:
                 task_body = (
                     f"## Slice & Author Canonical Story Cards\n"
                     f"- **Title:** {session.title}\n"
-                    f"- **Max Stories:** {self.config.grooming.max_stories_per_epic}\n\n"
+                    f"- **Max Stories:** {self.config.refinement.max_stories_per_epic}\n\n"
                     f"### Raw Requirements\n{session.raw_input}\n"
                     f"{prior_history}\n"
                     f"### Grounding Report (Live Repo + Pinned Open PR Collisions)\n"
@@ -1941,7 +1941,7 @@ class GroomingEngine:
                     stage="slicing",
                     core_skill_name="vibefab-story-slicer",
                     task_body=task_body,
-                    json_schema=GroomingDraft.model_json_schema(),
+                    json_schema=RefinementDraft.model_json_schema(),
                     required_keys=("stories",),
                     repo_path=repo_path,
                     repo_context=repo_ctx,
@@ -1949,7 +1949,7 @@ class GroomingEngine:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
-                draft = GroomingDraft.model_validate(res.payload)
+                draft = RefinementDraft.model_validate(res.payload)
 
             ordered, _ = toposort_draft_stories(draft.stories)
             draft.stories = ordered
@@ -1976,7 +1976,7 @@ class GroomingEngine:
         action: str,
         instruction: str = "",
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         """Surgical single-story AI refinement (`tighten_edge_cases`, `split`, `check_collisions`, `custom`)."""
         session, cancel_ev = self._begin_stage(session_id, f"refine:{story_key}")
         try:
@@ -2033,7 +2033,7 @@ class GroomingEngine:
                     f"## Surgical Story Refinement (`{action}` on `{story_key}`)\n"
                     f"Instruction: {instruction or action}\n\n"
                     f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
-                    "Return the full updated `GroomingDraft` JSON modifying ONLY the requested story "
+                    "Return the full updated `RefinementDraft` JSON modifying ONLY the requested story "
                     "(or splitting it cleanly with updated downstream `depends_on_keys`)."
                 )
                 res = self._invoke_frontier(
@@ -2041,7 +2041,7 @@ class GroomingEngine:
                     stage=f"refine:{story_key}",
                     core_skill_name="vibefab-story-slicer",
                     task_body=task_body,
-                    json_schema=GroomingDraft.model_json_schema(),
+                    json_schema=RefinementDraft.model_json_schema(),
                     required_keys=("stories",),
                     repo_path=repo_path,
                     repo_context=repo_ctx,
@@ -2049,7 +2049,7 @@ class GroomingEngine:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
-                session.draft = GroomingDraft.model_validate(res.payload)
+                session.draft = RefinementDraft.model_validate(res.payload)
 
             ordered, _ = toposort_draft_stories(session.draft.stories)
             session.draft.stories = ordered
@@ -2074,7 +2074,7 @@ class GroomingEngine:
         session_id: str,
         *,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         session, cancel_ev = self._begin_stage(session_id, "dor_audit")
         try:
             if session.draft is None or not session.draft.stories:
@@ -2144,8 +2144,8 @@ class GroomingEngine:
                     repo_path=repo_path,
                     repo_context=repo_ctx,
                     resume_session=False,
-                    model_override=self.config.grooming.auditor_model or session.model,
-                    effort_override=self.config.grooming.auditor_effort or session.effort,
+                    model_override=self.config.refinement.auditor_model or session.model,
+                    effort_override=self.config.refinement.auditor_effort or session.effort,
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
@@ -2178,7 +2178,7 @@ class GroomingEngine:
         session_id: str,
         *,
         on_event: EventCallback | None = None,
-    ) -> GroomingSession:
+    ) -> RefinementSession:
         """Repair every failing DoR gate in the draft and immediately re-run Stage 5 DoR Audit."""
         session, cancel_ev = self._begin_stage(session_id, "auto_fix_dor")
         try:
@@ -2258,7 +2258,7 @@ class GroomingEngine:
                     stage="auto_fix_dor",
                     core_skill_name="vibefab-story-slicer",
                     task_body=task_body,
-                    json_schema=GroomingDraft.model_json_schema(),
+                    json_schema=RefinementDraft.model_json_schema(),
                     required_keys=("stories",),
                     repo_path=repo_path,
                     repo_context=repo_ctx,
@@ -2266,7 +2266,7 @@ class GroomingEngine:
                     on_event=on_event,
                     cancel_event=cancel_ev,
                 )
-                session.draft = GroomingDraft.model_validate(res.payload)
+                session.draft = RefinementDraft.model_validate(res.payload)
 
             self._finish_stage(session)
             return self.run_dor_audit(session_id, on_event=on_event)
@@ -2286,11 +2286,11 @@ class GroomingEngine:
         adr_mode: str | None = None,
         dry_run: bool = False,
         allow_dor_override: bool = False,
-    ) -> tuple[GroomingSession, PublishResult]:
+    ) -> tuple[RefinementSession, PublishResult]:
         session = self.store.get_session(session_id)
         if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
-        eff_queue = queue_label or self.config.grooming.default_queue_label
+            raise KeyError(f"Refinement session '{session_id}' not found.")
+        eff_queue = queue_label or self.config.refinement.default_queue_label
         eff_adr_mode = adr_mode or session.adr_mode_selected
 
         if (
@@ -2309,18 +2309,18 @@ class GroomingEngine:
                 session,
                 queue_label=eff_queue,
                 adr_mode=eff_adr_mode,
-                link_sub_issues=self.config.grooming.link_github_sub_issues,
+                link_sub_issues=self.config.refinement.link_github_sub_issues,
             )
             return session, plan
 
         session, _cancel_ev = self._begin_stage(session_id, "publishing")
         try:
-            result = publish_grooming_session(
+            result = publish_refinement_session(
                 session,
                 self._github_provider(),
                 queue_label=eff_queue,
                 adr_mode=eff_adr_mode,
-                link_sub_issues=self.config.grooming.link_github_sub_issues,
+                link_sub_issues=self.config.refinement.link_github_sub_issues,
                 dry_run=False,
             )
             session.publish_result = result
@@ -2341,7 +2341,7 @@ class GroomingEngine:
             raise
 
     # ------------------------------------------------------------------
-    # Stage 7: Continuous Grooming Loop (Lesson Harvester & Overlay Scaffold)
+    # Stage 7: Continuous Refinement Loop (Lesson Harvester & Overlay Scaffold)
     # ------------------------------------------------------------------
 
     def harvest_lessons(
@@ -2349,12 +2349,12 @@ class GroomingEngine:
         audit: AuditStore,
         *,
         repo_full_name: str | None = None,
-    ) -> list[GroomingLesson]:
+    ) -> list[RefinementLesson]:
         repo = repo_full_name or self.config.target_repo
         existing = self.store.list_lessons(repo_full_name=repo)
         if self.demo_mode and not existing:
             demo_lessons = [
-                GroomingLesson(
+                RefinementLesson(
                     id=f"les-{uuid.uuid4().hex[:8]}",
                     repo_full_name=repo,
                     title="Unverified Server Create/Update Responses",
@@ -2366,7 +2366,7 @@ class GroomingEngine:
                     occurrences=2,
                     status="pending",
                 ),
-                GroomingLesson(
+                RefinementLesson(
                     id=f"les-{uuid.uuid4().hex[:8]}",
                     repo_full_name=repo,
                     title="Missing Negative Auth Boundary Tests on New Routes",
@@ -2394,7 +2394,7 @@ class GroomingEngine:
             return existing
 
         if self._effective_provider_name() == "mock":
-            proposal = GroomingLesson(
+            proposal = RefinementLesson(
                 id=f"les-{uuid.uuid4().hex[:8]}",
                 repo_full_name=repo,
                 title="Require Explicit Negative Tests for Recurring Rework Failures",
@@ -2408,7 +2408,7 @@ class GroomingEngine:
             return self.store.list_lessons(repo_full_name=repo)
 
         repo_path = self._resolve_repo_path(repo)
-        ctx = build_repo_grooming_context(repo_path) if repo_path else RepoGroomingContext(
+        ctx = build_repo_refinement_context(repo_path) if repo_path else RepoRefinementContext(
             repo_root=str(Path.cwd()), target_config=TargetRepoConfig()
         )
         run_briefs = [
@@ -2428,20 +2428,20 @@ class GroomingEngine:
             f"Recent runs with rework/rejections/escalations:\n"
             f"```json\n{json.dumps(run_briefs, indent=2)}\n```\n"
         )
-        prompt, skill_label = compose_grooming_prompt(
+        prompt, skill_label = compose_refinement_prompt(
             core_skill_name="vibefab-lesson-harvester",
             repo_context=ctx,
             task_body=task_body,
             json_schema=LessonHarvestReport.model_json_schema(),
         )
         provider_name = self._effective_provider_name()
-        provider = self.registry.create(provider_name, self.config.grooming.provider_options(provider_name))
+        provider = self.registry.create(provider_name, self.config.refinement.provider_options(provider_name))
         res = provider.run_turn(
             FrontierTurnRequest(
                 prompt=prompt,
                 worktree_path=repo_path or Path.cwd(),
-                model=self.config.grooming.model,
-                effort=self.config.grooming.effort,
+                model=self.config.refinement.model,
+                effort=self.config.refinement.effort,
                 json_schema=LessonHarvestReport.model_json_schema(),
                 required_keys=("proposals",),
                 skill_name=skill_label,
@@ -2462,7 +2462,7 @@ class GroomingEngine:
         lesson_id: str,
         *,
         open_pr: bool = True,
-    ) -> GroomingLesson:
+    ) -> RefinementLesson:
         lesson = self.store.get_lesson(lesson_id)
         if lesson is None:
             raise KeyError(f"Lesson '{lesson_id}' not found.")
@@ -2476,9 +2476,9 @@ class GroomingEngine:
                     lesson,
                 ]
                 lines = [
-                    "# Learned Repository Grooming Invariants",
+                    "# Learned Repository Refinement Invariants",
                     "",
-                    "_Promoted automatically by VibeFab Grooming Studio Lesson Harvester._",
+                    "_Promoted automatically by VibeFab Refinement Studio Lesson Harvester._",
                     "",
                 ]
                 seen_ids: set[str] = set()
@@ -2499,12 +2499,12 @@ class GroomingEngine:
                     lines.append("")
                 try:
                     pr = gh.create_file_pr(
-                        branch_name=f"docs/grooming-invariant-{lesson.id}",
+                        branch_name=f"docs/refinement-invariant-{lesson.id}",
                         base_branch=self.config.default_branch,
                         file_path=lesson.promoted_target,
                         content="\n".join(lines),
-                        commit_message=f"docs(grooming): promote invariant '{lesson.title}'",
-                        pr_title=f"[Grooming Invariant] {lesson.title}",
+                        commit_message=f"docs(refinement): promote invariant '{lesson.title}'",
+                        pr_title=f"[Refinement Invariant] {lesson.title}",
                         pr_body=(
                             f"Promotes recurring VibeFab defect lesson into `{lesson.promoted_target}`.\n\n"
                             f"- **Rule:** {lesson.rule_text}\n"
@@ -2519,7 +2519,7 @@ class GroomingEngine:
         assert updated is not None
         return updated
 
-    def dismiss_lesson(self, lesson_id: str) -> GroomingLesson:
+    def dismiss_lesson(self, lesson_id: str) -> RefinementLesson:
         updated = self.store.update_lesson_status(lesson_id, "dismissed")
         if updated is None:
             raise KeyError(f"Lesson '{lesson_id}' not found.")
@@ -2531,10 +2531,10 @@ class GroomingEngine:
         repo_full_name: str | None = None,
         open_pr: bool = False,
     ) -> dict[str, Any]:
-        """Generate a tailored starter `.agents/skills/vibefab-grooming/SKILL.md` for a target repo."""
+        """Generate a tailored starter `.agents/skills/vibefab-refinement/SKILL.md` for a target repo."""
         repo = repo_full_name or self.config.target_repo
         repo_path = self._resolve_repo_path(repo)
-        ctx = build_repo_grooming_context(repo_path) if repo_path else None
+        ctx = build_repo_refinement_context(repo_path) if repo_path else None
         stack = ctx.target_config.stack if ctx else "generic"
         frozen = ctx.frozen_boundaries if ctx else [".github/workflows/**"]
         cmds = (
@@ -2545,12 +2545,12 @@ class GroomingEngine:
 
         content = (
             "---\n"
-            "name: vibefab-grooming\n"
-            f"description: Repository-specific grooming policy overlay for {repo} ({stack} stack).\n"
-            "vibefab_role: grooming\n"
+            "name: vibefab-refinement\n"
+            f"description: Repository-specific refinement policy overlay for {repo} ({stack} stack).\n"
+            "vibefab_role: refinement\n"
             "---\n\n"
-            f"# {repo} — VibeFab Grooming Overlay\n\n"
-            "Apply these repository-specific rules on top of VibeFab's core grooming skills:\n\n"
+            f"# {repo} — VibeFab Refinement Overlay\n\n"
+            "Apply these repository-specific rules on top of VibeFab's core refinement skills:\n\n"
             "## Frozen Boundaries (Untouchable Unless Explicitly Owned)\n"
             + "\n".join(f"- `{p}`" for p in frozen)
             + "\n\n## Mandatory Verification Commands\n"
@@ -2565,19 +2565,19 @@ class GroomingEngine:
             gh = self._github_provider()
             if hasattr(gh, "create_file_pr"):
                 pr = gh.create_file_pr(
-                    branch_name="docs/add-vibefab-grooming-overlay",
+                    branch_name="docs/add-vibefab-refinement-overlay",
                     base_branch=self.config.default_branch,
-                    file_path=".agents/skills/vibefab-grooming/SKILL.md",
+                    file_path=".agents/skills/vibefab-refinement/SKILL.md",
                     content=content,
-                    commit_message="docs(grooming): scaffold VibeFab repo grooming overlay skill",
-                    pr_title="[Grooming] Add repository vibefab-grooming overlay skill",
-                    pr_body="Adds `.agents/skills/vibefab-grooming/SKILL.md` scaffolded by VibeFab Grooming Studio.",
+                    commit_message="docs(refinement): scaffold VibeFab repo refinement overlay skill",
+                    pr_title="[Refinement] Add repository vibefab-refinement overlay skill",
+                    pr_body="Adds `.agents/skills/vibefab-refinement/SKILL.md` scaffolded by VibeFab Refinement Studio.",
                 )
                 pr_url = pr.html_url
 
         return {
             "repo_full_name": repo,
-            "path": ".agents/skills/vibefab-grooming/SKILL.md",
+            "path": ".agents/skills/vibefab-refinement/SKILL.md",
             "content": content,
             "pr_url": pr_url,
         }

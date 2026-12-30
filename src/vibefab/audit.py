@@ -32,7 +32,7 @@ FRONTIER_ROLES: frozenset[str] = frozenset(
         "external_uat",
         "rescope",
         "rescoper",
-        "grooming",
+        "refinement",
     }
 )
 
