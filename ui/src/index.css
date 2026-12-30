@@ -2635,6 +2635,12 @@ body {
   border-color: var(--tone-emerald-bd);
 }
 
+.groom-pill.warn {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border-color: var(--tone-amber-bd);
+}
+
 .groom-dot {
   width: 7px;
   height: 7px;
