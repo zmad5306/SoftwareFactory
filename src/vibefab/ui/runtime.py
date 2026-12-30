@@ -340,9 +340,27 @@ class FactoryRuntimeManager:
             )
         return self._github_instance
 
+    @property
+    def is_closed(self) -> bool:
+        return self._closed
+
     def close(self) -> None:
         with self._lock:
             self._closed = True
+            subscribers = list(self._subscribers)
+        for loop, queue in subscribers:
+            if loop.is_closed():
+                continue
+
+            def _notify_shutdown(q: asyncio.Queue[dict[str, Any]] = queue) -> None:
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait({"type": "_shutdown"})
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_notify_shutdown)
         self._stop_stats_sampler()
         self.stop_daemon()
         logging.getLogger("vibefab").removeHandler(self._log_handler)

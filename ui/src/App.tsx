@@ -14,7 +14,7 @@ import {
   notifyAndroidTheme,
   setAndroidSwipeRefreshEnabled,
 } from './androidBridge'
-import { api, subscribeEvents } from './api'
+import { api, type EventSubscription, subscribeEvents } from './api'
 import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
@@ -127,6 +127,7 @@ export function App() {
   const [throughputSummary, setThroughputSummary] = useState<IssueThroughput | null>(null)
   const [selectedProfile, setSelectedProfile] = useState<string>('local')
   const [connected, setConnected] = useState<boolean>(false)
+  const [reconnectEpoch, setReconnectEpoch] = useState<number>(0)
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
@@ -139,6 +140,10 @@ export function App() {
   >({})
   const [liveGroomStartedAtById, setLiveGroomStartedAtById] = useState<Record<string, number>>({})
   const prevGroomStageByIdRef = useRef<Record<string, string | null>>({})
+  const sseSubRef = useRef<EventSubscription | null>(null)
+  const resyncInFlightRef = useRef<boolean>(false)
+  const overviewRef = useRef<OverviewPayload | null>(null)
+  const boardRef = useRef<BoardPayload | null>(null)
   const [inspectRunId, setInspectRunId] = useState<string | null>(null)
   const [inspectEventId, setInspectEventId] = useState<number | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
@@ -155,7 +160,12 @@ export function App() {
   const activeRepoRef = useRef<string>('')
   useEffect(() => {
     activeRepoRef.current = overview?.target_repo || ''
-  }, [overview?.target_repo])
+    overviewRef.current = overview
+  }, [overview])
+
+  useEffect(() => {
+    boardRef.current = board
+  }, [board])
 
   useEffect(() => {
     document.title =
@@ -281,9 +291,15 @@ export function App() {
   }, [])
 
   const loadBoardAndRuns = useCallback(
-    async (forceRefresh = false, scopeOverride?: 'repo' | 'all') => {
+    async (
+      forceRefresh = false,
+      scopeOverride?: 'repo' | 'all',
+      opts?: { silent?: boolean },
+    ): Promise<boolean> => {
       const scope = scopeOverride ?? runScope
-      setRefreshing(true)
+      if (!opts?.silent) {
+        setRefreshing(true)
+      }
       try {
         const [boardRes, runsRes] = await Promise.all([
           api.getBoard(forceRefresh),
@@ -293,13 +309,19 @@ export function App() {
         setRuns(runsRes.runs)
         setProvenanceSummary(runsRes.provenance_summary ?? null)
         setThroughputSummary(runsRes.throughput_summary ?? null)
+        return true
       } catch (err) {
-        setBanner({
-          kind: 'error',
-          message: err instanceof Error ? err.message : 'Failed to refresh board',
-        })
+        if (!opts?.silent) {
+          setBanner({
+            kind: 'error',
+            message: err instanceof Error ? err.message : 'Failed to refresh board',
+          })
+        }
+        return false
       } finally {
-        setRefreshing(false)
+        if (!opts?.silent) {
+          setRefreshing(false)
+        }
       }
     },
     [runScope],
@@ -322,24 +344,49 @@ export function App() {
     }
   }, [])
 
-  const reloadOverviewAndRepos = useCallback(async () => {
-    try {
-      const [ov, repos] = await Promise.all([api.getOverview(), api.listRepos()])
-      setOverview(ov)
-      setRuntime(ov.runtime)
-      setSelectedProfile(ov.active_profile)
-      setReposData(repos)
-      if (typeof ov.runtime?.unread_notifications === 'number') {
-        setUnreadNotifications(ov.runtime.unread_notifications)
+  const reloadOverviewAndRepos = useCallback(
+    async (opts?: { silent?: boolean }): Promise<boolean> => {
+      try {
+        const [ov, repos] = await Promise.all([api.getOverview(), api.listRepos()])
+        setOverview(ov)
+        setRuntime(ov.runtime)
+        setSelectedProfile(ov.active_profile)
+        setReposData(repos)
+        if (typeof ov.runtime?.unread_notifications === 'number') {
+          setUnreadNotifications(ov.runtime.unread_notifications)
+        }
+        void loadSkillsStatus(false)
+        return true
+      } catch (err) {
+        if (!opts?.silent) {
+          setBanner({
+            kind: 'error',
+            message: err instanceof Error ? err.message : 'Failed to load workspace overview',
+          })
+        }
+        return false
       }
-      void loadSkillsStatus(false)
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to load workspace overview',
-      })
+    },
+    [loadSkillsStatus],
+  )
+
+  const resyncWorkspaceState = useCallback(async () => {
+    if (resyncInFlightRef.current) return
+    resyncInFlightRef.current = true
+    try {
+      const [overviewOk, boardOk] = await Promise.all([
+        reloadOverviewAndRepos({ silent: true }),
+        loadBoardAndRuns(false, undefined, { silent: true }),
+        loadNotifications(),
+      ])
+      if (overviewOk && boardOk) {
+        setBanner((prev) => (prev?.kind === 'error' ? null : prev))
+        setReconnectEpoch((n) => n + 1)
+      }
+    } finally {
+      resyncInFlightRef.current = false
     }
-  }, [loadSkillsStatus])
+  }, [loadBoardAndRuns, loadNotifications, reloadOverviewAndRepos])
 
   const handleOpenIssueFromNotification = useCallback(
     async (issueNumber: number, targetRepo?: string | null, notificationId?: number | null) => {
@@ -442,9 +489,32 @@ export function App() {
     void loadBoardAndRuns(false)
   }, [loadBoardAndRuns])
 
-  // Real-time SSE subscription
+  const sseHandlersRef = useRef({
+    handleOpenIssueFromNotification,
+    loadBoardAndRuns,
+    loadNotifications,
+    reloadOverviewAndRepos,
+    resyncWorkspaceState,
+  })
   useEffect(() => {
-    const unsubscribe = subscribeEvents(
+    sseHandlersRef.current = {
+      handleOpenIssueFromNotification,
+      loadBoardAndRuns,
+      loadNotifications,
+      reloadOverviewAndRepos,
+      resyncWorkspaceState,
+    }
+  }, [
+    handleOpenIssueFromNotification,
+    loadBoardAndRuns,
+    loadNotifications,
+    reloadOverviewAndRepos,
+    resyncWorkspaceState,
+  ])
+
+  // Real-time SSE subscription (sleep/wake resilient with automatic state resync)
+  useEffect(() => {
+    const subscription = subscribeEvents(
       (ev: StreamEvent) => {
         const type = ev.type
 
@@ -558,7 +628,7 @@ export function App() {
                 : prev,
             )
           } else {
-            void reloadOverviewAndRepos()
+            void sseHandlersRef.current.reloadOverviewAndRepos()
           }
           prevGroomStageByIdRef.current = {}
           setLiveGroomSessionsById({})
@@ -572,12 +642,12 @@ export function App() {
               message: `Switched repository to ${ev.target_repo}`,
             })
           }
-          void loadBoardAndRuns(true)
+          void sseHandlersRef.current.loadBoardAndRuns(true)
           return
         }
 
         if (type === 'board_updated') {
-          void loadBoardAndRuns(false)
+          void sseHandlersRef.current.loadBoardAndRuns(false)
           return
         }
 
@@ -638,7 +708,7 @@ export function App() {
             actionLabel: notif.issue_number !== null ? `View #${notif.issue_number}` : 'Open alerts',
             onAction: () => {
               if (notif.issue_number !== null) {
-                void handleOpenIssueFromNotification(
+                void sseHandlersRef.current.handleOpenIssueFromNotification(
                   notif.issue_number,
                   notif.target_repo,
                   notif.id,
@@ -672,7 +742,7 @@ export function App() {
               browserNotif.onclick = () => {
                 window.focus()
                 if (notif.issue_number !== null) {
-                  void handleOpenIssueFromNotification(
+                  void sseHandlersRef.current.handleOpenIssueFromNotification(
                     notif.issue_number,
                     notif.target_repo,
                     notif.id,
@@ -693,7 +763,7 @@ export function App() {
           if (typeof ev.unread_count === 'number') {
             setUnreadNotifications(ev.unread_count)
           }
-          void loadNotifications()
+          void sseHandlersRef.current.loadNotifications()
           return
         }
 
@@ -722,7 +792,7 @@ export function App() {
               }`,
             })
           }
-          void loadBoardAndRuns(false)
+          void sseHandlersRef.current.loadBoardAndRuns(false)
           return
         }
 
@@ -734,10 +804,22 @@ export function App() {
           )
         }
       },
-      setConnected,
+      (nextConnected: boolean) => {
+        setConnected(nextConnected)
+        if (nextConnected && (!overviewRef.current || !boardRef.current)) {
+          void sseHandlersRef.current.resyncWorkspaceState()
+        }
+      },
+      () => {
+        void sseHandlersRef.current.resyncWorkspaceState()
+      },
     )
-    return unsubscribe
-  }, [handleOpenIssueFromNotification, loadBoardAndRuns, loadNotifications, reloadOverviewAndRepos])
+    sseSubRef.current = subscription
+    return () => {
+      sseSubRef.current = null
+      subscription.unsubscribe()
+    }
+  }, [])
 
   const handleRunNext = async () => {
     setBusyAction(true)
@@ -1026,6 +1108,9 @@ export function App() {
           setSkillsModalOpen(true)
         }}
         onOpenMonitor={() => setView('monitor')}
+        onReconnect={() => {
+          sseSubRef.current?.reconnectNow('manual')
+        }}
         onOpenNotifications={() => {
           void loadNotifications()
           void api
@@ -1037,7 +1122,16 @@ export function App() {
         unreadNotifications={unreadNotifications}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
-        onRefresh={() => void loadBoardAndRuns(true)}
+        onRefresh={() => {
+          if (!connected) {
+            sseSubRef.current?.reconnectNow('manual-refresh')
+          }
+          if (!overview) {
+            void reloadOverviewAndRepos()
+          }
+          void loadBoardAndRuns(true)
+          void loadNotifications()
+        }}
         refreshing={refreshing}
         busyAction={busyAction}
         theme={theme}
@@ -1206,6 +1300,7 @@ export function App() {
                 liveActivitiesById={liveGroomActivitiesById}
                 liveStageStartedAtById={liveGroomStartedAtById}
                 onSessionDeleted={handleGroomSessionDeleted}
+                reconnectEpoch={reconnectEpoch}
               />
             )}
 
@@ -1284,6 +1379,7 @@ export function App() {
             setGroomIssueNumber(issueNum)
             setView('groom')
           }}
+          reconnectEpoch={reconnectEpoch}
         />
       )}
 

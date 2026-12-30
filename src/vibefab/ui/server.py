@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlencode
@@ -121,6 +122,7 @@ class SkillsOnboardRequest(BaseModel):
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
+    sse_heartbeat_interval_seconds: float = 10.0,
 ) -> FastAPI:
     """Create the FastAPI application bound to a `FactoryRuntimeManager`."""
     app = FastAPI(
@@ -965,26 +967,44 @@ def create_app(
     # ------------------------------------------------------------------
 
     @app.get("/api/stream")
-    async def api_stream() -> StreamingResponse:
-        sub = runtime.subscribe()
-        _, queue = sub
-
+    async def api_stream(request: Request) -> StreamingResponse:
         async def _event_gen() -> AsyncGenerator[str, None]:
+            if runtime.is_closed or await request.is_disconnected():
+                return
+            sub = runtime.subscribe()
+            _, queue = sub
             try:
+                # Advise SSE clients on reconnect delay if they rely on native retry.
+                yield "retry: 2000\n\n"
                 # Immediately push full runtime state and host telemetry snapshot upon connect.
                 initial_stats = await asyncio.to_thread(runtime.get_system_stats)
+                if runtime.is_closed or await request.is_disconnected():
+                    return
                 init_payload = {
                     "type": "snapshot",
                     "runtime": runtime.get_runtime_state(),
                     "system_stats": initial_stats,
                 }
                 yield f"data: {json.dumps(init_payload)}\n\n"
-                while True:
+                while not runtime.is_closed:
+                    if await request.is_disconnected():
+                        break
                     try:
-                        event = await asyncio.wait_for(queue.get(), timeout=15.0)
+                        event = await asyncio.wait_for(
+                            queue.get(),
+                            timeout=sse_heartbeat_interval_seconds,
+                        )
+                        if event.get("type") == "_shutdown":
+                            break
                         yield f"data: {json.dumps(event)}\n\n"
                     except TimeoutError:
-                        yield ": keep-alive\n\n"
+                        if runtime.is_closed or await request.is_disconnected():
+                            break
+                        heartbeat_payload = {
+                            "type": "heartbeat",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                        yield f"data: {json.dumps(heartbeat_payload)}\n\n"
             finally:
                 runtime.unsubscribe(sub)
 
@@ -992,7 +1012,7 @@ def create_app(
             _event_gen(),
             media_type="text/event-stream",
             headers={
-                "Cache-Control": "no-cache",
+                "Cache-Control": "no-cache, no-transform",
                 "Connection": "keep-alive",
                 "X-Accel-Buffering": "no",
             },

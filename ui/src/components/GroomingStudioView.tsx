@@ -53,6 +53,7 @@ interface GroomingStudioViewProps {
   liveActivitiesById?: Record<string, GroomingActivity[]>
   liveStageStartedAtById?: Record<string, number>
   onSessionDeleted?: (sessionId: string) => void
+  reconnectEpoch?: number
 }
 
 interface PendingStageState {
@@ -285,6 +286,7 @@ export function GroomingStudioView({
   liveActivitiesById,
   liveStageStartedAtById,
   onSessionDeleted,
+  reconnectEpoch = 0,
 }: GroomingStudioViewProps) {
   const [context, setContext] = useState<GroomingContextPayload | null>(null)
   const [sessions, setSessions] = useState<GroomingSession[]>([])
@@ -680,6 +682,42 @@ export function GroomingStudioView({
       }
     }
   }, [liveSessionsById, syncFromSession])
+
+  // Quietly reconcile grooming sessions & lessons after SSE reconnects (e.g. laptop wake)
+  const activeSessionRef = useRef<GroomingSession | null>(activeSession)
+  useEffect(() => {
+    activeSessionRef.current = activeSession
+  }, [activeSession])
+
+  useEffect(() => {
+    if (reconnectEpoch <= 0) return
+    let canceled = false
+    void Promise.all([api.listGroomingSessions(50), api.listGroomingLessons()])
+      .then(([sessRes, lesRes]) => {
+        if (canceled) return
+        setSessions(sessRes.sessions)
+        setLessons(lesRes.lessons)
+        const currentId = activeSessionIdRef.current
+        if (!currentId) return
+        const latest = sessRes.sessions.find((s) => s.id === currentId)
+        const prev = activeSessionRef.current
+        if (
+          latest &&
+          (!prev ||
+            latest.updated_at !== prev.updated_at ||
+            latest.stage !== prev.stage ||
+            latest.active_stage_running !== prev.active_stage_running)
+        ) {
+          syncFromSession(latest, { preserveFormEdits: Boolean(latest.active_stage_running) })
+        }
+      })
+      .catch(() => {
+        // ignore transient reconnect sync errors
+      })
+    return () => {
+      canceled = true
+    }
+  }, [reconnectEpoch, syncFromSession])
 
   // Tick elapsed seconds once per second while any grooming session is running
   const hasAnyRunningSession = useMemo(
