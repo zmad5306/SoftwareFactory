@@ -390,6 +390,7 @@ def run_developer(
         else "Implement the changes, resolve any merge conflicts completely, write tests, run "
         "verification commands until all checks pass locally, and output your Developer JSON."
     )
+    architect_plan_payload = architect_output.model_dump(exclude={"build_brief"})
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
@@ -399,7 +400,7 @@ def run_developer(
         + build_brief_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
-        + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
+        + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
         f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
         f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
         f"{rework_feedback or '(first attempt)'}\n\n"
