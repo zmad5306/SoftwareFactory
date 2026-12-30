@@ -961,14 +961,16 @@ export function GroomingStudioView({
             (Boolean(activeSession) || runningStep !== null) &&
             !isRunning &&
             (st.id < highestReachedStep || activeSession?.stage === 'published')
+          const blockedByRunningStage = runningStep !== null && st.id > runningStep
           const canJump =
-            st.id === 1 ||
-            isRunning ||
-            (st.id === 2 && Boolean(activeSession?.grounding)) ||
-            (st.id === 3 && Boolean(activeSession?.refinement)) ||
-            (st.id === 4 && Boolean(activeSession?.draft)) ||
-            (st.id === 5 && Boolean(activeSession?.dor_report || activeSession?.draft)) ||
-            (st.id === 6 && Boolean(activeSession?.draft))
+            !blockedByRunningStage &&
+            (st.id === 1 ||
+              isRunning ||
+              (st.id === 2 && Boolean(activeSession?.grounding)) ||
+              (st.id === 3 && Boolean(activeSession?.refinement)) ||
+              (st.id === 4 && Boolean(activeSession?.draft)) ||
+              (st.id === 5 && Boolean(activeSession?.dor_report || activeSession?.draft)) ||
+              (st.id === 6 && Boolean(activeSession?.draft)))
 
           return (
             <div key={st.id} className="groom-step-item">
@@ -1140,7 +1142,8 @@ export function GroomingStudioView({
                       <button
                         type="button"
                         className="groom-icon-btn"
-                        title="Delete session"
+                        title={sessRunningStage ? 'Cancel running stage before deleting' : 'Delete session'}
+                        disabled={Boolean(sessRunningStage)}
                         onClick={(e) => {
                           e.stopPropagation()
                           void handleDeleteSession(sess.id)
@@ -1526,6 +1529,7 @@ export function GroomingStudioView({
                               <button
                                 type="button"
                                 className={`btn btn-sm ${c.pinned_dependency ? 'btn-primary' : ''}`}
+                                disabled={isBusy}
                                 onClick={() => void handleToggleCollisionPin(c.pr_number)}
                               >
                                 {c.pinned_dependency
@@ -2045,7 +2049,7 @@ export function GroomingStudioView({
                               <button
                                 type="button"
                                 className="btn btn-sm"
-                                disabled={!newEdgeCaseText.trim()}
+                                disabled={isBusy || !newEdgeCaseText.trim()}
                                 onClick={() => void handleAddEdgeCaseInline()}
                               >
                                 Add
@@ -2100,7 +2104,12 @@ export function GroomingStudioView({
                     <code>{activeSession.dor_report.auditor_model || 'factory-dor-auditor'}</code>.
                   </p>
                 </div>
-                {dorFails > 0 ? (
+                {runningStep === 5 ? (
+                  <span className="groom-pill running mono">
+                    <Loader2 size={12} className="spin" />
+                    <span>Auditing...</span>
+                  </span>
+                ) : dorFails > 0 ? (
                   <button
                     type="button"
                     id="btn-auto-fix-dor"
@@ -2226,6 +2235,7 @@ export function GroomingStudioView({
                       type="button"
                       id="btn-goto-publish"
                       className="btn btn-primary"
+                      disabled={isBusy}
                       onClick={() => setActiveStep(6)}
                     >
                       <span>Proceed to GitHub Publish</span>
