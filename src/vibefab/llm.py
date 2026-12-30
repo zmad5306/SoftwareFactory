@@ -498,6 +498,135 @@ def _resolve_context_compaction_threshold(model_config: RoleModelConfig) -> int:
     return 42_000
 
 
+_TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.5, 3.0, 6.0)
+_TOOL_PARSE_RETRY_TEMPERATURES: tuple[float, ...] = (0.2, 0.35, 0.5)
+
+_NON_RETRYABLE_ERROR_NAMES: frozenset[str] = frozenset(
+    {
+        "AuthenticationError",
+        "PermissionDeniedError",
+        "NotFoundError",
+        "ContextWindowExceededError",
+        "ContentPolicyViolationError",
+        "BudgetExceededError",
+    }
+)
+
+_TRANSIENT_ERROR_NAMES: frozenset[str] = frozenset(
+    {
+        "MidStreamFallbackError",
+        "APIConnectionError",
+        "APITimeoutError",
+        "Timeout",
+        "InternalServerError",
+        "ServiceUnavailableError",
+        "BadGatewayError",
+        "RateLimitError",
+        "APIError",
+        "RemoteProtocolError",
+        "ReadError",
+        "ReadTimeout",
+        "ConnectError",
+        "ConnectTimeout",
+        "PoolTimeout",
+        "ChunkedEncodingError",
+        "IncompleteRead",
+    }
+)
+
+_TRANSIENT_STATUS_CODES: frozenset[int] = frozenset({408, 429, 500, 502, 503, 504, 520, 522, 524})
+_NON_RETRYABLE_STATUS_CODES: frozenset[int] = frozenset({401, 403, 404, 422})
+
+
+def _iter_exception_chain(exc: BaseException) -> list[BaseException]:
+    """Walk `__cause__`, `__context__`, and LiteLLM `original_exception` safely."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen and len(chain) < 8:
+        seen.add(id(cur))
+        chain.append(cur)
+        nxt = (
+            getattr(cur, "original_exception", None)
+            or cur.__cause__
+            or cur.__context__
+        )
+        cur = nxt if isinstance(nxt, BaseException) else None
+    return chain
+
+
+def _is_tool_parse_glitch_message(msg_lower: str) -> bool:
+    if "xml syntax error" in msg_lower:
+        return True
+    if any(
+        needle in msg_lower
+        for needle in (
+            "error parsing tool call",
+            "failed to parse tool call",
+            "invalid tool call",
+            "malformed tool call",
+        )
+    ):
+        return True
+    return "tool_call" in msg_lower and any(
+        k in msg_lower for k in ("parse", "syntax", "unterminated", "malformed")
+    )
+
+
+def _classify_transient_llm_error(exc: Exception) -> tuple[bool, bool]:
+    """Classify an LLM exception as `(is_retryable, is_tool_parse_glitch)`.
+
+    Non-transient errors (auth, permissions, missing model, context overflow, budget caps)
+    fail fast. Transient network/HTTP/mid-stream errors and provider-side XML/JSON tool-call
+    parser glitches (e.g. Ollama's streaming XML parser aborting on a stray tag) are retried
+    a bounded number of times before escalating.
+    """
+    chain = _iter_exception_chain(exc)
+    combined_msg = " ".join(str(e) for e in chain).lower()
+    is_tool_parse_glitch = _is_tool_parse_glitch_message(combined_msg)
+
+    for item in chain:
+        cls_name = type(item).__name__
+        if cls_name in _NON_RETRYABLE_ERROR_NAMES:
+            return False, False
+        status = getattr(item, "status_code", None)
+        if isinstance(status, int) and status in _NON_RETRYABLE_STATUS_CODES:
+            return False, False
+
+    if is_tool_parse_glitch:
+        return True, True
+
+    for item in chain:
+        cls_name = type(item).__name__
+        if cls_name in _TRANSIENT_ERROR_NAMES:
+            return True, False
+        if isinstance(item, (TimeoutError, ConnectionError)):
+            return True, False
+        status = getattr(item, "status_code", None)
+        if isinstance(status, int) and status in _TRANSIENT_STATUS_CODES:
+            return True, False
+
+    if any(
+        needle in combined_msg
+        for needle in (
+            "midstreamfallbackerror",
+            "apiconnectionerror",
+            "connection reset",
+            "broken pipe",
+            "server disconnected",
+            "temporarily unavailable",
+            "timed out",
+            "502 bad gateway",
+            "503 service unavailable",
+            "504 gateway timeout",
+            "overloaded",
+        )
+    ):
+        return True, False
+
+    return False, False
+
+
 def _invoke_gateway(
     *,
     gateway: LLMGateway,
@@ -510,40 +639,108 @@ def _invoke_gateway(
     step: int,
     max_steps: int,
 ) -> LLMResponse:
-    """Call `complete_stream` when available and progress listeners are attached, else `complete`."""
+    """Call `complete_stream` (when attached) or `complete`, with bounded transient-error retries."""
     stream_fn = getattr(gateway, "complete_stream", None)
-    if on_event is not None and callable(stream_fn):
+    use_stream = on_event is not None and callable(stream_fn)
+    max_retries = len(_TRANSIENT_RETRY_DELAYS)
+    max_attempts = max_retries + 1
 
-        def _on_rate(tps: float, streamed_tokens: int, gen_secs: float) -> None:
-            if streamed_tokens >= 8 and gen_secs >= 0.4:
-                budget.record_live_peak(tps)
+    def _on_rate(tps: float, streamed_tokens: int, gen_secs: float) -> None:
+        if streamed_tokens >= 8 and gen_secs >= 0.4:
+            budget.record_live_peak(tps)
+        _emit_progress(
+            on_event,
+            "token_rate",
+            role=role.value,
+            step=step,
+            max_steps=max_steps,
+            model=model_config.model,
+            tokens_per_second=tps,
+            streamed_tokens=streamed_tokens,
+            generation_seconds=gen_secs,
+            throughput=budget.throughput.model_dump(),
+        )
+
+    attempt_config = model_config
+    force_non_stream = False
+
+    for attempt in range(max_attempts):
+        try:
+            if use_stream and not force_non_stream and callable(stream_fn):
+                streamed: LLMResponse = stream_fn(
+                    role=role,
+                    model_config=attempt_config,
+                    messages=messages,
+                    tools=tools,
+                    on_token_rate=_on_rate,
+                )
+                return streamed
+            return gateway.complete(
+                role=role,
+                model_config=attempt_config,
+                messages=messages,
+                tools=tools,
+            )
+        except Exception as exc:  # noqa: BLE001
+            retryable, is_tool_parse_glitch = _classify_transient_llm_error(exc)
+            if not retryable or attempt >= max_retries:
+                raise
+
+            budget.check()
+            delay = _TRANSIENT_RETRY_DELAYS[attempt]
+
+            # If deterministic greedy decoding triggered a provider-side XML/JSON tool-call
+            # syntax glitch, nudge temperature slightly so the model samples a clean call.
+            if is_tool_parse_glitch:
+                current_temp = (
+                    attempt_config.temperature if attempt_config.temperature is not None else 0.0
+                )
+                bumped_temp = max(
+                    current_temp,
+                    _TOOL_PARSE_RETRY_TEMPERATURES[
+                        min(attempt, len(_TOOL_PARSE_RETRY_TEMPERATURES) - 1)
+                    ],
+                )
+                attempt_config = attempt_config.model_copy(update={"temperature": bumped_temp})
+
+            # On the final retry after repeated streaming errors, fall back to non-streaming
+            # in case the provider's streaming parser specifically is tripping.
+            if use_stream and attempt == max_retries - 1:
+                force_non_stream = True
+
+            logger.warning(
+                "[%s] transient LLM API error on step %d/%d (attempt %d/%d); retrying in %.1fs%s: %s",
+                role.value,
+                step,
+                max_steps,
+                attempt + 1,
+                max_attempts,
+                delay,
+                (
+                    f" [temp={attempt_config.temperature:.2f}, non-stream={force_non_stream}]"
+                    if is_tool_parse_glitch or force_non_stream
+                    else ""
+                ),
+                str(exc)[:240],
+            )
             _emit_progress(
                 on_event,
-                "token_rate",
+                "llm_retry",
                 role=role.value,
                 step=step,
                 max_steps=max_steps,
-                model=model_config.model,
-                tokens_per_second=tps,
-                streamed_tokens=streamed_tokens,
-                generation_seconds=gen_secs,
-                throughput=budget.throughput.model_dump(),
+                model=attempt_config.model,
+                attempt=attempt + 1,
+                max_attempts=max_attempts,
+                backoff_seconds=delay,
+                tool_parse_glitch=is_tool_parse_glitch,
+                fallback_non_stream=force_non_stream,
+                reason=str(exc)[:300],
             )
+            if delay > 0:
+                time.sleep(delay)
 
-        streamed: LLMResponse = stream_fn(
-            role=role,
-            model_config=model_config,
-            messages=messages,
-            tools=tools,
-            on_token_rate=_on_rate,
-        )
-        return streamed
-    return gateway.complete(
-        role=role,
-        model_config=model_config,
-        messages=messages,
-        tools=tools,
-    )
+    raise RuntimeError("Unreachable: _invoke_gateway exhausted retries without raising")
 
 
 def run_bounded_tool_loop(

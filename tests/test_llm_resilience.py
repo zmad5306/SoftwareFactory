@@ -348,3 +348,157 @@ def test_toolbox_can_read_cargo_dep_cache_but_cannot_write_it(
         {"path": str(lib_rs), "old_text": "Encapsulate", "new_text": "Hacked"},
     )
     assert edit_out.startswith("SAFETY_ERROR:")
+
+
+def test_transient_midstream_xml_tool_error_retries_with_temp_nudge(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vibefab.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "_TRANSIENT_RETRY_DELAYS", (0.0, 0.0, 0.0))
+
+    class MidStreamFallbackError(Exception):
+        pass
+
+    seen_temps: list[float] = []
+    stream_calls = 0
+
+    class FlakyStreamGateway:
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            raise AssertionError("Should recover on streaming retry before final non-stream fallback")
+
+        def complete_stream(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            on_token_rate: Any = None,
+        ) -> LLMResponse:
+            nonlocal stream_calls
+            stream_calls += 1
+            seen_temps.append(model_config.temperature)
+            if stream_calls == 1:
+                raise MidStreamFallbackError(
+                    "APIConnectionError: OpenAIException - XML syntax error on line 26: "
+                    "element <function> closed by </parameter>"
+                )
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Recovered after mid-stream XML glitch",
+                    "acceptance_criteria": ["AC 1"],
+                    "out_of_scope": [],
+                    "blocked_reason": "",
+                    "missing_prerequisites": [],
+                }
+            )
+
+    events: list[dict[str, Any]] = []
+    budget = CostBudgetTracker(GuardrailsConfig())
+    output, _transcript, _usage = run_structured_role_loop(
+        gateway=FlakyStreamGateway(),
+        role=RoleName.PRODUCT_OWNER,
+        model_config=RoleModelConfig(max_tool_steps=2, temperature=0.0),
+        system_prompt="Return JSON.",
+        user_prompt="Validate.",
+        budget=budget,
+        schema_cls=ProductOwnerOutput,
+        on_event=events.append,
+    )
+    assert output.summary == "Recovered after mid-stream XML glitch"
+    assert stream_calls == 2
+    assert seen_temps == [0.0, 0.2]
+    retry_events = [e for e in events if e.get("type") == "llm_retry"]
+    assert len(retry_events) == 1
+    assert retry_events[0]["tool_parse_glitch"] is True
+
+
+def test_persistent_api_error_exhausts_retries_and_falls_back_non_stream_while_auth_fails_fast(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import vibefab.llm as llm_mod
+
+    monkeypatch.setattr(llm_mod, "_TRANSIENT_RETRY_DELAYS", (0.0, 0.0, 0.0))
+
+    class APIConnectionError(Exception):
+        pass
+
+    class AuthenticationError(Exception):
+        status_code = 401
+
+    # 1. Persistent streaming connection error tries stream 3x then falls back to non-stream on 4th
+    stream_attempts = 0
+    non_stream_attempts = 0
+
+    class AlwaysDownGateway:
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            nonlocal non_stream_attempts
+            non_stream_attempts += 1
+            raise APIConnectionError("connection reset by peer")
+
+        def complete_stream(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+            on_token_rate: Any = None,
+        ) -> LLMResponse:
+            nonlocal stream_attempts
+            stream_attempts += 1
+            raise APIConnectionError("connection reset by peer")
+
+    budget = CostBudgetTracker(GuardrailsConfig())
+    with pytest.raises(APIConnectionError):
+        run_structured_role_loop(
+            gateway=AlwaysDownGateway(),
+            role=RoleName.PRODUCT_OWNER,
+            model_config=RoleModelConfig(max_tool_steps=2),
+            system_prompt="Return JSON.",
+            user_prompt="Validate.",
+            budget=budget,
+            schema_cls=ProductOwnerOutput,
+            on_event=lambda _ev: None,
+        )
+    assert stream_attempts == 3
+    assert non_stream_attempts == 1
+
+    # 2. Non-retryable auth error fails immediately on attempt 1 (zero retries)
+    auth_attempts = 0
+
+    class BadAuthGateway:
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            nonlocal auth_attempts
+            auth_attempts += 1
+            raise AuthenticationError("invalid api key")
+
+    with pytest.raises(AuthenticationError):
+        run_structured_role_loop(
+            gateway=BadAuthGateway(),
+            role=RoleName.PRODUCT_OWNER,
+            model_config=RoleModelConfig(max_tool_steps=2),
+            system_prompt="Return JSON.",
+            user_prompt="Validate.",
+            budget=CostBudgetTracker(GuardrailsConfig()),
+            schema_cls=ProductOwnerOutput,
+        )
+    assert auth_attempts == 1

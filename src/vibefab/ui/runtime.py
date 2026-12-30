@@ -774,6 +774,29 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "llm_retry" and self._active_run is not None:
+                attempt = int(event.get("attempt") or 1)
+                max_attempts = int(event.get("max_attempts") or 1)
+                step = int(event.get("step") or self._active_run.get("current_step") or 0)
+                max_steps = int(event.get("max_steps") or self._active_run.get("max_steps") or 0)
+                reason = str(event.get("reason") or "Transient API error")
+                self._active_run["current_phase"] = "llm_retry"
+                self._active_run["current_action"] = (
+                    f"Retrying after transient API error (attempt {attempt + 1}/{max_attempts})..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair",
+                        "role": str(event.get("role") or ""),
+                        "label": f"Transient API retry ({attempt}/{max_attempts - 1}) on step {step}/{max_steps}",
+                        "detail": reason[:200],
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "json_repair_started" and self._active_run is not None:
                 attempt = int(event.get("attempt") or 1)
                 max_attempts = int(event.get("max_attempts") or 1)
