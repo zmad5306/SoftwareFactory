@@ -213,8 +213,10 @@ class PublishMutationItem(BaseModel):
         "create_adr_pr",
         "create_epic",
         "create_story",
+        "update_story",
         "link_sub_issue",
         "update_epic_checklist",
+        "supersede_source_issue",
     ]
     label: str
     detail: str = ""
@@ -241,6 +243,8 @@ class PublishResult(BaseModel):
     sub_issues_linked: int = 0
     milestone_number: int | None = None
     labels_created: list[str] = Field(default_factory=list)
+    updated_source_issue: int | None = None
+    superseded_source_issue: int | None = None
 
 
 class GroomingLesson(BaseModel):

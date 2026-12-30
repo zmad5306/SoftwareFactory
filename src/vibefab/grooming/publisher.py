@@ -119,17 +119,41 @@ def build_publish_plan(
         )
         order += 1
 
+    source_num = (
+        session.source_issue_number
+        if session.mode == "existing_issue" and session.source_issue_number is not None
+        else None
+    )
+    in_place_refinement = (
+        source_num is not None and len(ordered) == 1 and not session.draft.epic.create_epic
+    )
+
     for st in ordered:
-        deps = [*st.depends_on_keys, *(f"#{n}" for n in st.depends_on_issues)]
-        mutations.append(
-            PublishMutationItem(
-                order=order,
-                kind="create_story",
-                label=f"Create [{st.key}] {st.title}",
-                detail=f"Priority {st.priority} · {queue_label} · depends_on: [{', '.join(deps)}]",
-                story_key=st.key,
+        dep_issues = [n for n in st.depends_on_issues if n != source_num]
+        deps = [*st.depends_on_keys, *(f"#{n}" for n in dep_issues)]
+        if in_place_refinement and source_num is not None:
+            mutations.append(
+                PublishMutationItem(
+                    order=order,
+                    kind="update_story",
+                    label=f"Update #{source_num} in place: [{st.key}] {st.title}",
+                    detail=(
+                        f"Priority {st.priority} · {queue_label} · replaces prior status label · "
+                        f"depends_on: [{', '.join(deps)}]"
+                    ),
+                    story_key=st.key,
+                )
             )
-        )
+        else:
+            mutations.append(
+                PublishMutationItem(
+                    order=order,
+                    kind="create_story",
+                    label=f"Create [{st.key}] {st.title}",
+                    detail=f"Priority {st.priority} · {queue_label} · depends_on: [{', '.join(deps)}]",
+                    story_key=st.key,
+                )
+            )
         order += 1
         if session.draft.epic.create_epic and link_sub_issues:
             mutations.append(
@@ -149,6 +173,17 @@ def build_publish_plan(
                 kind="update_epic_checklist",
                 label="Update Epic body with live #N task checklist",
                 detail=f"{len(ordered)} stories wired bi-directionally",
+            )
+        )
+        order += 1
+
+    if source_num is not None and not in_place_refinement:
+        mutations.append(
+            PublishMutationItem(
+                order=order,
+                kind="supersede_source_issue",
+                label=f"Close & supersede original #{source_num}",
+                detail="Links replacement stories, removes active status labels, and closes original issue",
             )
         )
 
@@ -250,17 +285,28 @@ def publish_grooming_session(
             is_epic=True,
         )
 
-    # 5. Create Child Stories in topological order, wiring real #N dependencies + Sub-issues
+    # 5. Create or update Stories in topological order, wiring real #N dependencies + Sub-issues
+    source_num = (
+        session.source_issue_number
+        if session.mode == "existing_issue" and session.source_issue_number is not None
+        else None
+    )
+    in_place_refinement = (
+        source_num is not None and len(ordered) == 1 and not session.draft.epic.create_epic
+    )
+
     key_to_number: dict[str, int] = {}
     created_stories: list[CreatedIssueRef] = []
     sub_issues_linked = 0
+    updated_source_issue: int | None = None
+    superseded_source_issue: int | None = None
 
     for st in ordered:
         resolved_deps: list[int] = []
         for dk in st.depends_on_keys:
             if dk in key_to_number:
                 resolved_deps.append(key_to_number[dk])
-        resolved_deps.extend(st.depends_on_issues)
+        resolved_deps.extend(n for n in st.depends_on_issues if n != source_num)
 
         story_title = st.title.strip()
         if not story_title.startswith("[Story]"):
@@ -274,8 +320,8 @@ def publish_grooming_session(
             adr_reference=adr_pr_url or session.draft.epic.adr_reference,
         )
 
-        # Effective queue label: when ADR PR first is chosen and ADR PR opened, hold stories
-        # in backlog only if caller requested status:backlog; otherwise honor caller's queue_label.
+        # Effective queue label: strip any old status:* labels (e.g. status:needs-human,
+        # status:blocked) and apply the caller's target queue_label.
         story_labels = list(
             dict.fromkeys(
                 [
@@ -286,6 +332,34 @@ def publish_grooming_session(
                 ]
             )
         )
+
+        if in_place_refinement and source_num is not None:
+            updated = github.update_issue(
+                source_num,
+                title=story_title,
+                body=body,
+                state="open",
+                labels=story_labels,
+            )
+            if hasattr(github, "add_issue_comment"):
+                github.add_issue_comment(
+                    source_num,
+                    f"VibeFab Grooming Studio refined this issue in place (session `{session.id}`) "
+                    f"and moved it to `{queue_label}`.",
+                )
+            key_to_number[st.key] = updated.number
+            updated_source_issue = updated.number
+            created_stories.append(
+                CreatedIssueRef(
+                    key=st.key,
+                    number=updated.number,
+                    title=updated.title,
+                    html_url=updated.html_url,
+                    is_epic=False,
+                )
+            )
+            continue
+
         created = github.create_issue(
             title=story_title,
             body=body,
@@ -320,6 +394,31 @@ def publish_grooming_session(
         )
         github.update_issue(epic_ref.number, body=final_epic_body)
 
+    # 7. When splitting an existing issue into multiple stories/epic, close & supersede the original
+    if source_num is not None and not in_place_refinement:
+        cleaned_labels: list[str] | None = None
+        if hasattr(github, "get_issue"):
+            try:
+                existing = github.get_issue(source_num)
+                cleaned_labels = [
+                    lbl for lbl in existing.labels if not lbl.lower().startswith("status:")
+                ]
+            except Exception:  # noqa: BLE001
+                cleaned_labels = None
+        if hasattr(github, "add_issue_comment"):
+            lines = [
+                f"Superseded by VibeFab Grooming Studio (session `{session.id}`).",
+                "",
+            ]
+            if epic_ref is not None:
+                lines.append(f"- **Tracking Epic:** #{epic_ref.number} — {epic_ref.title}")
+            lines.append("### Replacement Stories")
+            for ref in created_stories:
+                lines.append(f"- #{ref.number} — {ref.title}")
+            github.add_issue_comment(source_num, "\n".join(lines))
+        github.update_issue(source_num, state="closed", labels=cleaned_labels)
+        superseded_source_issue = source_num
+
     return PublishResult(
         dry_run=False,
         queue_label=queue_label,
@@ -332,4 +431,6 @@ def publish_grooming_session(
         sub_issues_linked=sub_issues_linked,
         milestone_number=milestone_num,
         labels_created=labels_created,
+        updated_source_issue=updated_source_issue,
+        superseded_source_issue=superseded_source_issue,
     )

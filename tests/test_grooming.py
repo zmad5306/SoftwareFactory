@@ -593,6 +593,132 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(
         runtime.close()
 
 
+def test_publish_existing_issue_single_story_updates_in_place_and_clears_blocked(
+    tmp_path: Path,
+) -> None:
+    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
+    from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
+
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    src = gh.create_issue(
+        title="[Story] Old Under-Specified Driver",
+        body="needs detail",
+        labels=["story", "area:storage", "status:needs-human", "priority:P1"],
+    )
+    assert src.number == 1
+
+    session = GroomingSession(
+        id="groom-inplace",
+        repo_full_name="owner/demo",
+        mode="existing_issue",
+        source_issue_number=src.number,
+        title="Groom Issue #1",
+        draft=GroomingDraft(
+            epic=DraftEpic(create_epic=False, title="", summary=""),
+            stories=[
+                DraftStory(
+                    key="S1",
+                    title="[Story] Google Drive Blind Storage Driver",
+                    priority="P1",
+                    labels=["area:storage", "phase-1"],
+                    problem_goal="Refined driver spec.",
+                    acceptance_criteria=["Driver implements StorageBackend"],
+                    verification_commands=["cargo test -p veil-storage"],
+                )
+            ],
+        ),
+    )
+
+    plan = build_publish_plan(session, queue_label="status:ready")
+    assert any(m.kind == "update_story" for m in plan.mutations)
+    assert not any(m.kind == "create_story" for m in plan.mutations)
+
+    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    assert result.updated_source_issue == src.number
+    assert result.superseded_source_issue is None
+    assert len(result.story_issues) == 1
+    assert result.story_issues[0].number == src.number
+
+    # No duplicate issue was created; original issue was updated in place & moved to status:ready
+    all_issues = gh.list_issues(state="all")
+    assert len(all_issues) == 1
+    refreshed = gh.get_issue(src.number)
+    assert refreshed.state == "open"
+    assert refreshed.title == "[Story] Google Drive Blind Storage Driver"
+    assert "Refined driver spec." in refreshed.body
+    assert "status:ready" in refreshed.labels
+    assert "status:needs-human" not in refreshed.labels
+    assert any("refined this issue in place" in c.body.lower() for c in refreshed.comments)
+
+
+def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
+    tmp_path: Path,
+) -> None:
+    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
+    from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
+
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    src = gh.create_issue(
+        title="[Story] Giant Unscoped Feature",
+        body="too big",
+        labels=["story", "area:storage", "status:blocked", "priority:P1"],
+    )
+
+    session = GroomingSession(
+        id="groom-split",
+        repo_full_name="owner/demo",
+        mode="existing_issue",
+        source_issue_number=src.number,
+        title="Split Issue #1",
+        draft=GroomingDraft(
+            epic=DraftEpic(create_epic=False, title="", summary=""),
+            stories=[
+                DraftStory(
+                    key="S1",
+                    title="[Story] Part 1 Core Types",
+                    priority="P1",
+                    labels=["area:storage"],
+                    depends_on_issues=[src.number],  # should be stripped so child never deadlocks on parent
+                    problem_goal="Part 1.",
+                    acceptance_criteria=["Core types compile"],
+                    verification_commands=["cargo test"],
+                ),
+                DraftStory(
+                    key="S2",
+                    title="[Story] Part 2 HTTP Driver",
+                    priority="P1",
+                    labels=["area:storage"],
+                    depends_on_keys=["S1"],
+                    problem_goal="Part 2.",
+                    acceptance_criteria=["Driver passes conformance"],
+                    verification_commands=["cargo test"],
+                ),
+            ],
+        ),
+    )
+
+    plan = build_publish_plan(session, queue_label="status:ready")
+    assert sum(1 for m in plan.mutations if m.kind == "create_story") == 2
+    assert any(m.kind == "supersede_source_issue" for m in plan.mutations)
+
+    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    assert result.updated_source_issue is None
+    assert result.superseded_source_issue == src.number
+    assert [r.number for r in result.story_issues] == [2, 3]
+
+    # Original issue is closed, status:blocked stripped, and replacement links commented
+    old = gh.get_issue(src.number)
+    assert old.state == "closed"
+    assert not any(lbl.startswith("status:") for lbl in old.labels)
+    assert any("#2" in c.body and "#3" in c.body for c in old.comments)
+
+    # First child did not deadlock on superseded parent #1
+    s1 = gh.get_issue(2)
+    assert "depends_on: [#1]" not in s1.body
+    s2 = gh.get_issue(3)
+    assert "depends_on: [#2]" in s2.body
+
+
 def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
     cfg = FactoryConfig(
         target_repo="zmad5306/VeilAITest",
