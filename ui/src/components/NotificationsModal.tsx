@@ -277,8 +277,8 @@ export function NotificationsModal({
     >
       <div className="modal-panel notif-modal-panel">
         <div className="modal-header">
-          <div>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+          <div style={{ minWidth: 0 }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
               <Bell size={17} />
               <h2 id="notifications-modal-title" className="panel-title">
                 Alerts
@@ -290,12 +290,15 @@ export function NotificationsModal({
             </p>
           </div>
           <button
+            id="btn-close-alerts-header"
             type="button"
-            className="btn btn-icon btn-ghost"
+            className="btn btn-sm modal-close-btn"
             onClick={onClose}
             aria-label="Close alerts"
+            title="Close (Esc)"
           >
-            <X size={16} />
+            <X size={15} />
+            <span>Close</span>
           </button>
         </div>
 
@@ -522,6 +525,7 @@ export function NotificationsModal({
 
           {tab === 'settings' && (
             <form
+              id="notif-settings-form"
               onSubmit={(e) => void handleSaveSettings(e)}
               style={{ display: 'flex', flexDirection: 'column', gap: 16 }}
             >
@@ -927,20 +931,50 @@ export function NotificationsModal({
                 )}
               </div>
 
-              <div className="notif-form-footer">
+            </form>
+          )}
+        </div>
+
+        <div className="modal-footer">
+          {tab === 'inbox' ? (
+            <>
+              <span className="modal-footer-hint">Press Esc or click outside to close</span>
+              <div className="modal-footer-actions">
                 <button
-                  id="btn-send-test-alert-settings"
+                  id="btn-close-alerts-footer"
                   type="button"
                   className="btn"
-                  disabled={testing || busy}
-                  onClick={() => void handleSendTest()}
+                  onClick={onClose}
                 >
-                  {testing ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
-                  <span>Send test alert</span>
+                  Close
+                </button>
+              </div>
+            </>
+          ) : (
+            <>
+              <button
+                id="btn-send-test-alert-settings"
+                type="button"
+                className="btn"
+                disabled={testing || busy}
+                onClick={() => void handleSendTest()}
+              >
+                {testing ? <Loader2 size={14} className="spin" /> : <Send size={14} />}
+                <span>Send test alert</span>
+              </button>
+              <div className="modal-footer-actions">
+                <button
+                  id="btn-close-alerts-footer"
+                  type="button"
+                  className="btn"
+                  onClick={onClose}
+                >
+                  Close
                 </button>
                 <button
                   id="btn-save-notif-settings"
                   type="submit"
+                  form="notif-settings-form"
                   className="btn btn-primary"
                   disabled={busy}
                 >
@@ -948,7 +982,7 @@ export function NotificationsModal({
                   <span>Save settings</span>
                 </button>
               </div>
-            </form>
+            </>
           )}
         </div>
       </div>
