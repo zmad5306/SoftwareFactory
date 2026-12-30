@@ -15,7 +15,7 @@ const START_DEG = -195
 const END_DEG = 15
 const SWEEP_DEG = END_DEG - START_DEG // 210 deg
 const CX = 92
-const CY = 86
+const CY = 92
 const RADIUS = 64
 const ARC_LENGTH = 2 * Math.PI * RADIUS * (SWEEP_DEG / 360)
 
@@ -31,6 +31,11 @@ function polarToCartesian(cx: number, cy: number, r: number, angleDeg: number): 
   const rad = (angleDeg * Math.PI) / 180
   return [cx + r * Math.cos(rad), cy + r * Math.sin(rad)]
 }
+
+const [START_ARC_X] = polarToCartesian(CX, CY, RADIUS, START_DEG)
+const [END_ARC_X, END_ARC_Y] = polarToCartesian(CX, CY, RADIUS, END_DEG)
+const TOP_LABEL_Y = CY - RADIUS - 18
+const END_LABEL_Y = Math.round(END_ARC_Y) + 18
 
 function describeArc(cx: number, cy: number, r: number, startDeg: number, endDeg: number): string {
   const [sx, sy] = polarToCartesian(cx, cy, r, startDeg)
@@ -140,7 +145,7 @@ export function ThroughputGauge({
       <div className="tps-gauge-dial-wrap">
         <svg
           className="tps-gauge-svg"
-          viewBox="0 0 184 114"
+          viewBox="0 0 184 132"
           role="img"
           aria-label={`Throughput ${formatTps(dialValue)} tokens per second; average ${formatTps(avgTps)}, max ${formatTps(maxTps)}`}
         >
@@ -163,17 +168,6 @@ export function ThroughputGauge({
               className="tps-gauge-tick"
             />
           ))}
-
-          {/* Scale labels */}
-          <text x="16" y="109" className="tps-gauge-scale-label" textAnchor="start">
-            0
-          </text>
-          <text x={CX} y="11" className="tps-gauge-scale-label" textAnchor="middle">
-            {Math.round(scaleMax / 2)}
-          </text>
-          <text x="168" y="109" className="tps-gauge-scale-label" textAnchor="end">
-            {scaleMax}
-          </text>
 
           {/* Background track */}
           <path d={trackPath} className="tps-gauge-track" />
@@ -223,11 +217,37 @@ export function ThroughputGauge({
             />
           )}
 
+          {/* Scale labels */}
+          <text
+            x={START_ARC_X}
+            y={END_LABEL_Y}
+            className="tps-gauge-scale-label"
+            textAnchor="middle"
+          >
+            0
+          </text>
+          <text
+            x={CX}
+            y={TOP_LABEL_Y}
+            className="tps-gauge-scale-label"
+            textAnchor="middle"
+          >
+            {Math.round(scaleMax / 2)}
+          </text>
+          <text
+            x={END_ARC_X}
+            y={END_LABEL_Y}
+            className="tps-gauge-scale-label"
+            textAnchor="middle"
+          >
+            {scaleMax}
+          </text>
+
           {/* Center readout */}
-          <text x={CX} y="78" className="tps-gauge-value" textAnchor="middle">
+          <text x={CX} y={CY - 8} className="tps-gauge-value" textAnchor="middle">
             {formatTps(dialValue)}
           </text>
-          <text x={CX} y="94" className="tps-gauge-unit" textAnchor="middle">
+          <text x={CX} y={CY + 8} className="tps-gauge-unit" textAnchor="middle">
             {isActive ? 'tok/s live' : 'tok/s avg'}
           </text>
         </svg>
