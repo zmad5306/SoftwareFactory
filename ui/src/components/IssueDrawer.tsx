@@ -5,7 +5,6 @@ import {
   Gauge,
   GitMerge,
   GitPullRequest,
-  History,
   Play,
   ShieldCheck,
   Sparkles,
@@ -18,11 +17,11 @@ import {
   formatStatusLabel,
   formatTokens,
   formatTps,
-  formatUsd,
   statusTone,
 } from '../format'
 import type { ExternalUATOverview, IssueDetail } from '../types'
-import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
+import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
+import { UIVerificationPanel } from './UIVerificationPanel'
 
 interface IssueDrawerProps {
   issueNumber: number
@@ -34,7 +33,7 @@ interface IssueDrawerProps {
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
   onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
-  onInspectRun: (runId: string) => void
+  onInspectRun: (runId: string, eventId?: number | null) => void
   onGroomIssue?: (issueNumber: number) => void
 }
 
@@ -131,6 +130,20 @@ export function IssueDrawer({
 
           {detail && !loading && (
             <>
+              {/* Complete Issue Lifecycle Diagram */}
+              <div id="issue-drawer-lifecycle">
+                <h3 className="drawer-section-title">Issue lifecycle</h3>
+                <IssueLifecycleDiagram
+                  issueNumber={issueNumber}
+                  compact
+                  onInspectRun={(runId, eventId) => {
+                    onClose()
+                    onInspectRun(runId, eventId)
+                  }}
+                  onSelectIssue={onSelectIssue}
+                />
+              </div>
+
               {/* Dependencies & Dependents */}
               {(detail.dependencies.length > 0 || detail.dependents.length > 0) && (
                 <div>
@@ -410,56 +423,6 @@ export function IssueDrawer({
                     </div>
                   </div>
                 )}
-
-              {/* Past Runs */}
-              {detail.runs.length > 0 && (
-                <div>
-                  <h3 className="drawer-section-title">Past runs ({detail.runs.length})</h3>
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {detail.runs.map((r) => {
-                      const runAvg = r.throughput?.avg_tokens_per_second ?? 0
-                      const runMax = r.throughput?.max_tokens_per_second ?? 0
-                      return (
-                        <button
-                          key={r.run_id}
-                          type="button"
-                          className="btn"
-                          style={{ justifyContent: 'space-between', width: '100%' }}
-                          onClick={() => {
-                            onClose()
-                            onInspectRun(r.run_id)
-                          }}
-                        >
-                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            <History size={13} />
-                            <span className="mono" style={{ fontSize: 12 }}>{r.run_id}</span>
-                            {r.sandbox_backend && (
-                              <SandboxBackendBadge backend={r.sandbox_backend} />
-                            )}
-                          </span>
-                          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                            {(runAvg > 0 || runMax > 0) && (
-                              <span
-                                className="badge badge-teal mono"
-                                title={`Run avg: ${formatTps(runAvg)} tok/s · Run max: ${formatTps(runMax)} tok/s`}
-                              >
-                                {formatTps(runAvg)} / {formatTps(runMax)} t/s
-                              </span>
-                            )}
-                            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                              {formatTokens(r.usage.prompt_tokens + r.usage.completion_tokens)} ·{' '}
-                              {formatUsd(r.usage.estimated_cost_usd)}
-                            </span>
-                            <span className={`badge badge-${statusTone(r.final_status)}`}>
-                              {formatStatusLabel(r.final_status)}
-                            </span>
-                          </span>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </div>
-              )}
             </>
           )}
         </div>

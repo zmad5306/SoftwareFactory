@@ -86,7 +86,7 @@ def test_demo_issue_detail_and_audit_artifacts() -> None:
         runs_resp = client.get("/api/runs")
         assert runs_resp.status_code == 200
         runs = runs_resp.json()["runs"]
-        assert len(runs) == 3
+        assert len(runs) == 6
 
         run_detail_resp = client.get("/api/runs/issue-10-demo-uat")
         assert run_detail_resp.status_code == 200
@@ -940,5 +940,411 @@ def test_ui_verification_endpoints_and_path_traversal_rejection(
         runtime.close()
 
 
+def test_issue_lifecycle_multi_run_loopbacks_grooming_and_live_overlay(
+    tmp_path: Any,
+) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.grooming.models import CreatedIssueRef, GroomingSession, PublishResult
+    from vibefab.models import RunSummary, StatusLabel, ThroughputStats, TokenUsage
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    config = FactoryConfig(
+        target_repo="acme/lifecycle-app",
+        default_branch="main",
+        state_dir=tmp_path / ".state",
+    )
+    github = InMemoryGitHubControlPlane(repo="acme/lifecycle-app")
+    github.create_issue(
+        number=12,
+        title="Original epic monolith auth ticket",
+        state="closed",
+        body="Split into smaller issues.",
+    )
+    github.create_issue(
+        number=42,
+        title="Harden OAuth token verification",
+        labels=["status:in-progress", "priority:P1"],
+        body=(
+            "<!-- vibefab-meta\n"
+            "split_from: #12\n"
+            "-->\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] Reject invalid signatures\n"
+        ),
+    )
+    pr = github.open_or_update_pr(
+        head_branch="vibefab/issue-42-oauth-verification",
+        base_branch="main",
+        title="[Factory #42] Harden OAuth token verification",
+        body="Closes #42",
+    )
+
+    audit = AuditStore(db_path=config.audit_db_path, artifacts_dir=config.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=config, github=github, audit=audit)
+    try:
+        # 1. Seed a Grooming Studio session that split #12 into #42
+        runtime.grooming_store.save_session(
+            GroomingSession(
+                id="groom-sess-42",
+                repo_full_name="acme/lifecycle-app",
+                title="Split OAuth hardening stories",
+                mode="existing_issue",
+                source_issue_number=12,
+                stage="published",
+                provider="antigravity",
+                model="gemini-4-neon",
+                publish_result=PublishResult(
+                    dry_run=False,
+                    superseded_source_issue=12,
+                    story_issues=[
+                        CreatedIssueRef(
+                            key="S1",
+                            number=42,
+                            title="Harden OAuth token verification",
+                            html_url="https://github.com/acme/lifecycle-app/issues/42",
+                        )
+                    ],
+                ),
+                created_at="2026-12-30T10:00:00+00:00",
+                updated_at="2026-12-30T10:05:00+00:00",
+            )
+        )
+
+        # 2. Run #1: Initial run with internal Security Review reject -> Fallback Unblock -> Merge request_changes
+        audit.start_run(
+            run_id="run-42-1",
+            issue_number=42,
+            issue_title="Harden OAuth token verification",
+            is_rework=False,
+            branch_name=pr.head_branch,
+            target_repo="acme/lifecycle-app",
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.SPEC,
+            model="openai/qwen3-coder-30b",
+            iteration=1,
+            decision="proceed",
+            usage=TokenUsage(prompt_tokens=1000, cached_tokens=200, completion_tokens=200, estimated_cost_usd=0.001),
+            transcript=[{"role": "assistant", "content": "LONG_TRANSCRIPT_SHOULD_NOT_LEAK"}],
+            structured_output={"decision": "proceed", "summary": "Scope validated cleanly."},
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.PLAN,
+            model="openai/qwen3-coder-30b",
+            iteration=2,
+            decision="proceed",
+            usage=TokenUsage(prompt_tokens=1500, cached_tokens=500, completion_tokens=300, estimated_cost_usd=0.0015),
+            transcript=[],
+            structured_output={"decision": "proceed", "plan_summary": "Update oauth verifier module."},
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.BUILD,
+            model="openai/qwen3-coder-30b",
+            iteration=3,
+            decision="completed",
+            usage=TokenUsage(prompt_tokens=3000, cached_tokens=1000, completion_tokens=700, estimated_cost_usd=0.003),
+            transcript=[],
+            structured_output={"summary": "Implemented verifier pass 1."},
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.SECURITY_REVIEW,
+            model="openai/qwen3-coder-30b",
+            iteration=4,
+            decision="reject",
+            usage=TokenUsage(prompt_tokens=1400, cached_tokens=400, completion_tokens=250, estimated_cost_usd=0.0012),
+            transcript=[],
+            structured_output={
+                "decision": "reject",
+                "summary": "Missing audience validation on OAuth token.",
+                "findings": [{"severity": "critical", "file": "src/oauth.py", "message": "Verify aud claim"}],
+            },
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.FALLBACK_UNBLOCK,
+            model="antigravity/gemini-4-neon (high)",
+            iteration=5,
+            decision="completed",
+            usage=TokenUsage(prompt_tokens=2500, cached_tokens=500, completion_tokens=500, estimated_cost_usd=0.012),
+            transcript=[],
+            structured_output={"summary": "[Fallback Unblock] Added strict aud and iss claim checks."},
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.ACCEPT,
+            model="openai/qwen3-coder-30b",
+            iteration=6,
+            decision="accept",
+            usage=TokenUsage(prompt_tokens=1200, cached_tokens=400, completion_tokens=200, estimated_cost_usd=0.001),
+            transcript=[],
+            structured_output={"decision": "accept", "summary": "All criteria verified."},
+        )
+        audit.record_role_event(
+            run_id="run-42-1",
+            role=RoleName.MERGE,
+            model="antigravity/gemini-4-neon (high)",
+            iteration=7,
+            decision="request_changes",
+            usage=TokenUsage(prompt_tokens=3200, cached_tokens=800, completion_tokens=400, estimated_cost_usd=0.015),
+            transcript=[],
+            structured_output={
+                "verdict": {
+                    "decision": "request_changes",
+                    "summary": "Missing clock skew tolerance unit test.",
+                    "findings": [
+                        {"severity": "critical", "message": "Clock skew check missing"},
+                        {"severity": "major", "message": "Add expired token test"},
+                    ],
+                }
+            },
+        )
+        audit.finish_run(
+            RunSummary(
+                run_id="run-42-1",
+                target_repo="acme/lifecycle-app",
+                issue_number=42,
+                issue_title="Harden OAuth token verification",
+                is_rework=False,
+                final_status=StatusLabel.CHANGES_REQUESTED,
+                branch_name=pr.head_branch,
+                pr_number=pr.number,
+                pr_url=pr.html_url,
+                rework_cycles=1,
+                usage=TokenUsage(prompt_tokens=13800, cached_tokens=3800, completion_tokens=2550, estimated_cost_usd=0.0347),
+                throughput=ThroughputStats(
+                    avg_tokens_per_second=55.0,
+                    max_tokens_per_second=72.0,
+                    generation_seconds=46.4,
+                    timed_completion_tokens=2550,
+                    samples=6,
+                ),
+                reason="External UAT requested changes (round 1/3, antigravity/gemini-4-neon (high)): Missing clock skew tolerance unit test.",
+                started_at="2026-12-30T10:10:00+00:00",
+                finished_at="2026-12-30T10:20:00+00:00",
+            )
+        )
+
+        # 3. Run #2: Rework run that hits token cap -> escalated to needs-human
+        audit.start_run(
+            run_id="run-42-2",
+            issue_number=42,
+            issue_title="Harden OAuth token verification",
+            is_rework=True,
+            branch_name=pr.head_branch,
+            target_repo="acme/lifecycle-app",
+        )
+        audit.record_role_event(
+            run_id="run-42-2",
+            role=RoleName.PLAN,
+            model="openai/qwen3-coder-30b",
+            iteration=1,
+            decision="proceed",
+            usage=TokenUsage(prompt_tokens=1800, cached_tokens=600, completion_tokens=300, estimated_cost_usd=0.0014),
+            transcript=[],
+            structured_output={"decision": "proceed", "plan_summary": "Add clock skew tolerance."},
+        )
+        audit.finish_run(
+            RunSummary(
+                run_id="run-42-2",
+                target_repo="acme/lifecycle-app",
+                issue_number=42,
+                issue_title="Harden OAuth token verification",
+                is_rework=True,
+                final_status=StatusLabel.NEEDS_HUMAN,
+                branch_name=pr.head_branch,
+                pr_number=pr.number,
+                pr_url=pr.html_url,
+                rework_cycles=0,
+                usage=TokenUsage(prompt_tokens=1800, cached_tokens=600, completion_tokens=300, estimated_cost_usd=0.0014),
+                reason="Token budget exceeded during build retry.",
+                started_at="2026-12-30T10:25:00+00:00",
+                finished_at="2026-12-30T10:29:00+00:00",
+            )
+        )
+
+        # 4. Run #3: Live active run overlaid in runtime!
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "run-42-3-live",
+                "issue_number": 42,
+                "issue_title": "Harden OAuth token verification",
+                "branch_name": pr.head_branch,
+                "is_rework": True,
+                "timestamp": "2026-12-30T10:35:00+00:00",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_completed",
+                "run_id": "run-42-3-live",
+                "issue_number": 42,
+                "role": "plan",
+                "stage": "plan",
+                "model": "openai/qwen3-coder-30b",
+                "iteration": 1,
+                "decision": "proceed",
+                "usage": {"prompt_tokens": 900, "cached_tokens": 300, "completion_tokens": 150, "estimated_cost_usd": 0.0008},
+                "total_usage": {"prompt_tokens": 900, "cached_tokens": 300, "completion_tokens": 150, "estimated_cost_usd": 0.0008},
+                "summary": "Planned minimal skew tolerance fix.",
+                "timestamp": "2026-12-30T10:36:00+00:00",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_started",
+                "run_id": "run-42-3-live",
+                "issue_number": 42,
+                "stage": "build",
+                "timestamp": "2026-12-30T10:36:30+00:00",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "step_started",
+                "run_id": "run-42-3-live",
+                "issue_number": 42,
+                "role": "build",
+                "model": "openai/qwen3-coder-30b",
+                "step": 2,
+                "max_steps": 12,
+                "timestamp": "2026-12-30T10:36:35+00:00",
+            }
+        )
+
+        client = TestClient(create_app(runtime))
+        resp = client.get("/api/issues/42/lifecycle")
+        assert resp.status_code == 200
+        data = resp.json()
+
+        # Header metadata & aggregates
+        assert data["issue_number"] == 42
+        assert data["issue_title"] == "Harden OAuth token verification"
+        assert data["pr_number"] == pr.number
+        assert data["pr_state"] == "open"
+        assert data["total_runs"] == 3
+        assert data["total_rework_cycles"] == 1
+        assert data["has_live_run"] is True
+        assert data["provenance"]["used_fallback_unblock"] is True
+        assert data["provenance"]["used_frontier_merge"] is True
+        assert data["usage"]["prompt_tokens"] == 13800 + 1800 + 900
+
+        # Grooming & rescope lineage
+        assert len(data["grooming_events"]) == 1
+        assert data["grooming_events"][0]["session_id"] == "groom-sess-42"
+        assert data["rescope_lineage"]["split_from"] == 12
+        assert data["rescope_lineage"]["split_from_title"] == "Original epic monolith auth ticket"
+
+        # Chronological runs + loopback classification
+        runs = data["runs"]
+        assert [r["run_id"] for r in runs] == ["run-42-1", "run-42-2", "run-42-3-live"]
+        assert [r["run_index"] for r in runs] == [1, 2, 3]
+
+        r1_steps = runs[0]["steps"]
+        assert len(r1_steps) == 7
+        # Full transcripts must NOT be returned in lifecycle steps
+        assert "LONG_TRANSCRIPT_SHOULD_NOT_LEAK" not in resp.text
+        sec_step = next(s for s in r1_steps if s["stage"] == "security_review")
+        assert sec_step["triggered_loopback"] is True
+        assert sec_step["loopback_target"] == "build"
+        fb_step = next(s for s in r1_steps if s["effective_role"] == "fallback_unblock")
+        assert fb_step["tier"] == "frontier"
+        assert fb_step["attempt_cycle"] == 2
+        merge_step = next(s for s in r1_steps if s["stage"] == "merge")
+        assert merge_step["triggered_loopback"] is True
+        assert merge_step["loopback_target"] == "plan"
+        assert merge_step["findings_counts"]["critical"] == 1
+        assert merge_step["findings_counts"]["major"] == 1
+
+        # Live run #3 overlay
+        r3 = runs[2]
+        assert r3["is_live"] is True
+        assert r3["current_stage"] == "build"
+        assert len(r3["steps"]) == 2
+        assert r3["steps"][0]["stage"] == "plan"
+        assert r3["steps"][1]["stage"] == "build"
+        assert r3["steps"][1]["is_live"] is True
+        assert r3["steps"][1]["decision"] == "running"
+
+        # Cross-run transitions (Grooming -> Run #1, Run #1 -> Run #2, Run #2 -> Run #3)
+        transitions = data["transitions"]
+        assert len(transitions) == 3
+        assert transitions[0]["kind"] == "groomed"
+        assert "Groomed" in transitions[0]["label"]
+        assert transitions[1]["kind"] == "merge_changes_requested"
+        assert "round 1/3" in transitions[1]["label"]
+        assert "1 critical, 1 major findings" in transitions[1]["reason"]
+        assert transitions[2]["kind"] == "escalation_retry"
+        assert "Token cap exceeded" in transitions[2]["label"]
+
+        # Non-existent issue returns 404
+        assert client.get("/api/issues/99999/lifecycle").status_code == 404
+    finally:
+        runtime.close()
 
 
+def test_demo_issue_lifecycle_endpoint() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        client = TestClient(create_app(runtime))
+
+        # Issue #2 has full seeded lifecycle: Groomed -> Run #1 (Sec Review loopback + Fallback Unblock
+        # + Merge Gate request_changes) -> Run #2 Rework -> Merge Gate approve & PR Merged
+        resp = client.get("/api/issues/2/lifecycle")
+        assert resp.status_code == 200
+        lc = resp.json()
+
+        assert lc["issue_number"] == 2
+        assert lc["issue_state"] == "closed"
+        assert lc["pr_number"] is not None
+        assert lc["pr_state"] == "merged"
+        assert lc["total_runs"] == 2
+        assert lc["total_rework_cycles"] == 1
+        assert lc["provenance"]["used_fallback_unblock"] is True
+        assert lc["provenance"]["used_frontier_merge"] is True
+        assert len(lc["grooming_events"]) == 1
+        assert lc["grooming_events"][0]["session_id"] == "groom-demo-auth-foundation"
+
+        r1, r2 = lc["runs"]
+        assert r1["run_id"] == "issue-2-demo-initial"
+        assert r1["is_rework"] is False
+        assert r2["run_id"] == "issue-2-demo-rework"
+        assert r2["is_rework"] is True
+        assert r2["final_status"] == "status:done"
+
+        assert any(
+            s["stage"] == "security_review" and s["triggered_loopback"] and s["loopback_target"] == "build"
+            for s in r1["steps"]
+        )
+        assert any(
+            s["effective_role"] == "fallback_unblock" and s["tier"] == "frontier"
+            for s in r1["steps"]
+        )
+        assert any(
+            s["stage"] == "merge" and s["decision"] == "request_changes"
+            for s in r1["steps"]
+        )
+        assert any(
+            s["stage"] == "merge" and s["decision"] == "approve"
+            for s in r2["steps"]
+        )
+
+        # Transitions connect Grooming -> Run #1 and Merge request_changes -> Rework Run #2
+        assert len(lc["transitions"]) == 2
+        assert lc["transitions"][0]["kind"] == "groomed"
+        assert lc["transitions"][1]["kind"] == "merge_changes_requested"
+        assert "Rework Run #2" in lc["transitions"][1]["label"]
+
+        # Issue #3 also has seeded initial run explaining why it is in changes-requested
+        resp3 = client.get("/api/issues/3/lifecycle")
+        assert resp3.status_code == 200
+        lc3 = resp3.json()
+        assert lc3["total_runs"] == 1
+        assert lc3["pr_state"] == "open"
+        assert lc3["runs"][0]["final_status"] == "status:changes-requested"
+    finally:
+        runtime.close()

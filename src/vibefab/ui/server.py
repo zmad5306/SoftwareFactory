@@ -335,6 +335,18 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=502, detail=f"Failed to load issue #{issue_number}: {exc}") from exc
 
+    @app.get("/api/issues/{issue_number}/lifecycle")
+    def api_issue_lifecycle(issue_number: int) -> dict[str, Any]:
+        try:
+            return runtime.get_issue_lifecycle(issue_number)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(
+                status_code=502,
+                detail=f"Failed to load lifecycle for issue #{issue_number}: {exc}",
+            ) from exc
+
     # ------------------------------------------------------------------
     # Execution & Daemon Controls
     # ------------------------------------------------------------------

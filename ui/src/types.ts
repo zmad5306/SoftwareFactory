@@ -1179,5 +1179,140 @@ export interface SkillsOnboardPayload {
   status: SkillsStatusPayload
 }
 
+// ------------------------------------------------------------------
+// Issue Lifecycle Diagram Types
+// ------------------------------------------------------------------
 
+export interface LifecycleFindingsCounts {
+  critical: number
+  major: number
+  minor: number
+}
 
+export interface LifecycleStep {
+  event_id: number | null
+  iteration: number
+  role: string
+  effective_role: string
+  stage: string
+  tier: ExecutionTier
+  model: string
+  decision: string
+  summary: string
+  findings_counts?: LifecycleFindingsCounts
+  created_at: string
+  uncached_tokens: number
+  estimated_cost_usd: number
+  is_live: boolean
+  triggered_loopback: boolean
+  loopback_target: string | null
+  attempt_cycle: number
+}
+
+export interface LifecycleUsage extends TokenUsage {
+  total_tokens: number
+  uncached_tokens: number
+}
+
+export interface LifecycleRun {
+  run_id: string
+  run_index: number
+  is_rework: boolean
+  is_live: boolean
+  final_status: string
+  rework_cycles: number
+  branch_name: string
+  pr_number: number | null
+  pr_url: string
+  sandbox_backend: string
+  reason: string
+  started_at: string
+  finished_at: string
+  duration_seconds: number
+  usage: LifecycleUsage
+  throughput: ThroughputStats
+  provenance: RunProvenance
+  current_stage: string | null
+  current_action: string | null
+  steps: LifecycleStep[]
+}
+
+export interface LifecycleGroomingIssueRef {
+  key: string
+  number: number
+  title: string
+  html_url: string
+  is_epic: boolean
+}
+
+export interface LifecycleGroomingEvent {
+  session_id: string
+  mode: string
+  title: string
+  stage: string
+  status: string
+  relation: 'source' | 'created_story' | 'updated_issue' | 'superseded_source' | 'epic' | string
+  provider: string
+  model: string
+  summary: string
+  source_issue_number: number | null
+  created_issues: LifecycleGroomingIssueRef[]
+  updated_issue_number: number | null
+  superseded_source_issue: number | null
+  timestamp: string
+  created_at: string
+}
+
+export interface LifecycleRescopeChild {
+  number: number
+  title: string
+  state: string
+}
+
+export interface LifecycleRescopeLineage {
+  split_from: number | null
+  split_from_title: string | null
+  superseded_by_issues: LifecycleRescopeChild[]
+  is_superseded: boolean
+}
+
+export interface LifecycleTransition {
+  from_type: 'grooming' | 'run'
+  from_id: string
+  to_type: 'run'
+  to_id: string
+  kind:
+    | 'groomed'
+    | 'merge_changes_requested'
+    | 'rework'
+    | 'merge_gate'
+    | 'retry'
+    | 'escalation_retry'
+    | string
+  label: string
+  reason: string
+  tone: string
+}
+
+export interface IssueLifecyclePayload {
+  target_repo: string
+  issue_number: number
+  issue_title: string
+  issue_state: 'open' | 'closed' | 'unknown' | string
+  issue_url: string
+  status_label: string | null
+  pr_number: number | null
+  pr_url: string
+  pr_state: 'open' | 'merged' | 'closed' | null
+  total_runs: number
+  total_rework_cycles: number
+  total_duration_seconds: number
+  has_live_run: boolean
+  usage: LifecycleUsage
+  throughput: IssueThroughput | null
+  provenance: RunProvenance
+  grooming_events: LifecycleGroomingEvent[]
+  rescope_lineage: LifecycleRescopeLineage | null
+  runs: LifecycleRun[]
+  transitions: LifecycleTransition[]
+}
