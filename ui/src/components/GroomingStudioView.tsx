@@ -98,6 +98,69 @@ function stageToStepNumber(stage: GroomingSession['stage']): number {
   }
 }
 
+function runningStageToStepNumber(activeStageRunning: string | null | undefined): number | null {
+  if (!activeStageRunning) return null
+  if (activeStageRunning === 'grounding') return 2
+  if (activeStageRunning === 'clarifying') return 3
+  if (activeStageRunning === 'slicing' || activeStageRunning.startsWith('refine:')) return 4
+  if (activeStageRunning === 'dor_audit' || activeStageRunning === 'auto_fix_dor') return 5
+  if (activeStageRunning === 'publish' || activeStageRunning === 'publishing') return 6
+  return null
+}
+
+function runningStageDefaultLabel(activeStageRunning: string): string {
+  switch (activeStageRunning) {
+    case 'grounding':
+      return 'Running Stage 2: Live Repo Grounding & Collision Radar...'
+    case 'clarifying':
+      return 'Running Stage 3: Identifying architectural forks & ADR gate...'
+    case 'slicing':
+      return 'Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...'
+    case 'dor_audit':
+      return 'Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...'
+    case 'auto_fix_dor':
+      return 'Auto-fixing failing DoR gates & re-running cold auditor...'
+    case 'publish':
+    case 'publishing':
+      return 'Running Stage 6: Publishing Epic & Stories to GitHub...'
+    default:
+      if (activeStageRunning.startsWith('refine:')) {
+        return `Refining ${activeStageRunning.slice('refine:'.length)}...`
+      }
+      return `Running ${activeStageRunning}...`
+  }
+}
+
+const STAGE_PROGRESS_COPY: Record<
+  number,
+  { title: string; subtitle: string; backLabel: string }
+> = {
+  2: {
+    title: 'Stage 2 · Live Repo Grounding & Collision Radar',
+    subtitle:
+      'Inspecting live origin branch, candidate modules, sequence counters, frozen boundaries, and active open PR collisions.',
+    backLabel: '← View Stage 1 (Intake)',
+  },
+  3: {
+    title: 'Stage 3 · Interactive Decision Deck & ADR Gate',
+    subtitle:
+      'Analyzing architectural ambiguities, generating human Decision Cards, and evaluating whether a Design-Only ADR is needed.',
+    backLabel: '← View Stage 2 (Grounding)',
+  },
+  4: {
+    title: 'Stage 4 · Story Workbench & Live Dependency DAG',
+    subtitle:
+      'Locking selected decisions and slicing the initiative into atomic, independently shippable Stories with an acyclic dependency DAG.',
+    backLabel: '← View Stage 3 (Decisions)',
+  },
+  5: {
+    title: 'Stage 5 · 10-Point Definition-of-Ready (DoR) Gate',
+    subtitle:
+      'Running deterministic structural checks and cold-context 10-Point DoR auditing across every drafted Story.',
+    backLabel: '← View Stage 4 (Stories)',
+  },
+}
+
 function renderStoryPreviewMarkdown(story: DraftStory, epicTitle: string): string {
   const deps = [
     ...story.depends_on_keys.map((k) => `#<${k}>`),
@@ -157,6 +220,7 @@ export function GroomingStudioView({
   const [activeStep, setActiveStep] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(true)
   const [busyLabel, setBusyLabel] = useState<string | null>(null)
+  const [busyStep, setBusyStep] = useState<number | null>(null)
   const [liveActivities, setLiveActivities] = useState<GroomingActivity[]>([])
   const [busyElapsedSec, setBusyElapsedSec] = useState<number>(0)
   const [errorMsg, setErrorMsg] = useState<string | null>(null)
@@ -272,8 +336,11 @@ export function GroomingStudioView({
         setActiveStep(1)
         onClearInitialIssue?.()
       } else if (sessRes.sessions.length > 0) {
-        syncFromSession(sessRes.sessions[0])
-        setActiveStep(stageToStepNumber(sessRes.sessions[0].stage))
+        const first = sessRes.sessions[0]
+        syncFromSession(first)
+        setActiveStep(
+          runningStageToStepNumber(first.active_stage_running) ?? stageToStepNumber(first.stage),
+        )
       } else {
         setActiveSession(null)
         setActiveStep(1)
@@ -297,7 +364,11 @@ export function GroomingStudioView({
       if (!exists) return [liveSessionUpdate, ...prev]
       return prev.map((s) => (s.id === liveSessionUpdate.id ? liveSessionUpdate : s))
     })
-    if (activeSession && liveSessionUpdate.id === activeSession.id) {
+    if (
+      activeSession &&
+      liveSessionUpdate.id === activeSession.id &&
+      activeSession !== liveSessionUpdate
+    ) {
       syncFromSession(liveSessionUpdate)
     }
   }, [liveSessionUpdate, activeSession, syncFromSession])
@@ -312,8 +383,9 @@ export function GroomingStudioView({
   }, [liveGroomEvent, activeSession])
 
   // Track elapsed wall-clock seconds while a grooming stage is running
+  const busyRunKey = busyLabel ?? activeSession?.active_stage_running ?? null
   useEffect(() => {
-    if (!busyLabel) {
+    if (!busyRunKey) {
       setBusyElapsedSec(0)
       setLiveActivities([])
       return
@@ -324,7 +396,7 @@ export function GroomingStudioView({
       setBusyElapsedSec(Math.floor((Date.now() - startedAt) / 1000))
     }, 1000)
     return () => window.clearInterval(id)
-  }, [busyLabel])
+  }, [busyRunKey])
 
   // Automatically fetch dry-run publish manifest when entering Stage 6
   useEffect(() => {
@@ -372,12 +444,15 @@ export function GroomingStudioView({
   }
 
   const handleStartGrounding = async () => {
+    const prevStep = activeStep
     setErrorMsg(null)
     setInfoMsg(null)
+    setBusyStep(2)
     setBusyLabel('Running Stage 2: Live Repo Grounding & Collision Radar...')
+    setActiveStep(2)
+    let sess = activeSession
     try {
       const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
-      let sess = activeSession
       if (!sess) {
         sess = await api.createGroomingSession({
           title: intakeTitle.trim() || (parsedIssue ? `Groom Issue #${parsedIssue}` : 'New Initiative'),
@@ -402,14 +477,19 @@ export function GroomingStudioView({
           effort,
         })
       }
+      upsertSessionList(sess)
       const grounded = await api.groundGroomingSession(sess.id, false)
       upsertSessionList(grounded)
       setActiveStep(2)
       setInfoMsg('Grounded initiative against live repository & open PRs.')
     } catch (err) {
+      if (!sess?.grounding) {
+        setActiveStep(prevStep)
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Repo grounding failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
@@ -430,23 +510,33 @@ export function GroomingStudioView({
 
   const handleRunClarify = async () => {
     if (!activeSession) return
+    const prevStep = activeStep
     setErrorMsg(null)
+    setBusyStep(3)
     setBusyLabel('Running Stage 3: Identifying architectural forks & ADR gate...')
+    setActiveStep(3)
     try {
       const updated = await api.clarifyGroomingSession(activeSession.id, false)
       upsertSessionList(updated)
       setActiveStep(3)
     } catch (err) {
+      if (!activeSession.refinement) {
+        setActiveStep(prevStep)
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Clarification stage failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
   const handleLockDecisionsAndSlice = async () => {
     if (!activeSession) return
+    const prevStep = activeStep
     setErrorMsg(null)
-    setBusyLabel('Locking decisions & slicing into atomic Stories + DAG...')
+    setBusyStep(4)
+    setBusyLabel('Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...')
+    setActiveStep(4)
     try {
       await api.submitGroomingDecisions(activeSession.id, {
         selections: decisionSelections,
@@ -459,15 +549,20 @@ export function GroomingStudioView({
       setActiveStep(4)
       setInfoMsg(`Sliced into ${sliced.draft?.stories.length ?? 0} atomic stories with acyclic DAG.`)
     } catch (err) {
+      if (!activeSession.draft) {
+        setActiveStep(prevStep)
+      }
       setErrorMsg(err instanceof Error ? err.message : 'Story slicing failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
   const handleSurgicalRefine = async (action: string, instruction = '') => {
     if (!activeSession || !selectedStoryKey) return
     setErrorMsg(null)
+    setBusyStep(4)
     setBusyLabel(`Refining ${selectedStoryKey} (${action})...`)
     try {
       const updated = await api.refineGroomingStory(
@@ -484,6 +579,7 @@ export function GroomingStudioView({
       setErrorMsg(err instanceof Error ? err.message : 'Story refinement failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
@@ -507,8 +603,11 @@ export function GroomingStudioView({
 
   const handleRunDorAudit = async () => {
     if (!activeSession) return
+    const prevStep = activeStep
     setErrorMsg(null)
+    setBusyStep(5)
     setBusyLabel('Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...')
+    setActiveStep(5)
     try {
       const updated = await api.dorAuditGroomingSession(activeSession.id, false)
       upsertSessionList(updated)
@@ -522,16 +621,22 @@ export function GroomingStudioView({
         }
       }
     } catch (err) {
+      if (!activeSession.dor_report) {
+        setActiveStep(prevStep)
+      }
       setErrorMsg(err instanceof Error ? err.message : 'DoR audit failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
   const handleAutoFixDor = async () => {
     if (!activeSession) return
     setErrorMsg(null)
+    setBusyStep(5)
     setBusyLabel('Auto-fixing failing DoR gates & re-running cold auditor...')
+    setActiveStep(5)
     try {
       const updated = await api.autoFixGroomingSession(activeSession.id, false)
       upsertSessionList(updated)
@@ -544,13 +649,16 @@ export function GroomingStudioView({
       setErrorMsg(err instanceof Error ? err.message : 'Auto-fix failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
   const handlePublish = async () => {
     if (!activeSession) return
     setErrorMsg(null)
+    setBusyStep(6)
     setBusyLabel(`Publishing Epic & Stories to ${activeSession.repo_full_name}...`)
+    setActiveStep(6)
     try {
       const res = await api.publishGroomingSession(activeSession.id, {
         queue_label: queueLabel,
@@ -568,6 +676,7 @@ export function GroomingStudioView({
       setErrorMsg(err instanceof Error ? err.message : 'Publish failed')
     } finally {
       setBusyLabel(null)
+      setBusyStep(null)
     }
   }
 
@@ -579,7 +688,10 @@ export function GroomingStudioView({
       if (activeSession?.id === sessionId) {
         if (next.length > 0) {
           syncFromSession(next[0])
-          setActiveStep(stageToStepNumber(next[0].stage))
+          setActiveStep(
+            runningStageToStepNumber(next[0].active_stage_running) ??
+              stageToStepNumber(next[0].stage),
+          )
         } else {
           handleNewDraft()
         }
@@ -641,6 +753,14 @@ export function GroomingStudioView({
     [lessons],
   )
 
+  const runningStep = busyStep ?? runningStageToStepNumber(activeSession?.active_stage_running)
+  const effectiveBusyLabel =
+    busyLabel ??
+    (activeSession?.active_stage_running
+      ? runningStageDefaultLabel(activeSession.active_stage_running)
+      : null)
+  const isBusy = effectiveBusyLabel !== null
+
   const dorFails = activeSession?.dor_report?.failing_gate_count ?? 0
   const selectedStory: DraftStory | null = useMemo(() => {
     if (!activeSession?.draft || activeSession.draft.stories.length === 0) return null
@@ -694,6 +814,20 @@ export function GroomingStudioView({
     )
   }
 
+  const activeStageMissingData =
+    (activeStep === 2 && !activeSession?.grounding) ||
+    (activeStep === 3 && !activeSession?.refinement) ||
+    (activeStep === 4 && !activeSession?.draft) ||
+    (activeStep === 5 && !activeSession?.dor_report)
+  const activeStageProgressCopy = STAGE_PROGRESS_COPY[activeStep]
+  const activeStageMeta = STAGES.find((s) => s.id === activeStep)
+  const runningStageActivities =
+    liveActivities.length > 0
+      ? liveActivities.slice(-6)
+      : (activeSession?.activities ?? [])
+          .filter((act) => act.stage === activeStageMeta?.key)
+          .slice(-6)
+
   return (
     <div className="groom-root">
       {/* Top Auto-Discovered Context Ribbon */}
@@ -725,7 +859,7 @@ export function GroomingStudioView({
               type="button"
               className="btn btn-sm"
               onClick={() => void handleScaffoldOverlay(false)}
-              disabled={busyLabel !== null}
+              disabled={isBusy}
             >
               <Wand2 size={12} />
               <span>Scaffold Overlay</span>
@@ -763,12 +897,16 @@ export function GroomingStudioView({
       <nav className="groom-stepper" aria-label="Grooming stages">
         {STAGES.map((st, idx) => {
           const isCurrent = activeStep === st.id
+          const isRunning = runningStep === st.id
           const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
+          const highestReachedStep = Math.max(currentStageNum, runningStep ?? 1)
           const isDone =
-            Boolean(activeSession) &&
-            (st.id < currentStageNum || activeSession?.stage === 'published')
+            (Boolean(activeSession) || runningStep !== null) &&
+            !isRunning &&
+            (st.id < highestReachedStep || activeSession?.stage === 'published')
           const canJump =
             st.id === 1 ||
+            isRunning ||
             (st.id === 2 && Boolean(activeSession?.grounding)) ||
             (st.id === 3 && Boolean(activeSession?.refinement)) ||
             (st.id === 4 && Boolean(activeSession?.draft)) ||
@@ -781,10 +919,19 @@ export function GroomingStudioView({
                 type="button"
                 id={`groom-step-${st.id}`}
                 disabled={!canJump}
-                className={`groom-step-btn ${isCurrent ? 'active' : ''} ${isDone ? 'done' : ''}`}
+                aria-current={isCurrent ? 'step' : undefined}
+                className={`groom-step-btn ${isCurrent ? 'active' : ''} ${isRunning ? 'running' : ''} ${isDone ? 'done' : ''}`}
                 onClick={() => setActiveStep(st.id)}
               >
-                <span className="groom-step-num">{isDone && !isCurrent ? '✓' : st.id}</span>
+                <span className="groom-step-num">
+                  {isRunning ? (
+                    <Loader2 size={12} className="spin" />
+                  ) : isDone && !isCurrent ? (
+                    '✓'
+                  ) : (
+                    st.id
+                  )}
+                </span>
                 <span className="groom-step-copy">
                   <span className="groom-step-title">
                     {st.label}
@@ -795,14 +942,16 @@ export function GroomingStudioView({
                   <span className="groom-step-skill mono">{st.skill}</span>
                 </span>
               </button>
-              {idx < STAGES.length - 1 && <div className="groom-step-line" />}
+              {idx < STAGES.length - 1 && (
+                <div className={`groom-step-line ${st.id < highestReachedStep ? 'done' : ''}`} />
+              )}
             </div>
           )
         })}
       </nav>
 
       {/* Banners */}
-      {busyLabel && (
+      {effectiveBusyLabel && (
         <div
           className="alert-banner info"
           role="status"
@@ -811,7 +960,7 @@ export function GroomingStudioView({
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
             <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
               <Loader2 size={14} className="spin" />
-              <span>{busyLabel}</span>
+              <span>{effectiveBusyLabel}</span>
               <span className="mono" style={{ opacity: 0.75, fontSize: 11 }}>
                 ({busyElapsedSec}s)
               </span>
@@ -907,20 +1056,25 @@ export function GroomingStudioView({
             ) : (
               sessions.map((sess) => {
                 const isSel = activeSession?.id === sess.id
+                const sessRunningStage =
+                  sess.active_stage_running ??
+                  (isSel && busyStep ? (STAGES.find((s) => s.id === busyStep)?.key ?? null) : null)
+                const targetStep =
+                  runningStageToStepNumber(sessRunningStage) ?? stageToStepNumber(sess.stage)
                 return (
                   <div
                     key={sess.id}
                     className={`groom-session-card ${isSel ? 'active' : ''}`}
                     onClick={() => {
                       syncFromSession(sess)
-                      setActiveStep(stageToStepNumber(sess.stage))
+                      setActiveStep(targetStep)
                     }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         syncFromSession(sess)
-                        setActiveStep(stageToStepNumber(sess.stage))
+                        setActiveStep(targetStep)
                       }
                     }}
                   >
@@ -939,7 +1093,14 @@ export function GroomingStudioView({
                       </button>
                     </div>
                     <div className="groom-session-meta mono">
-                      <span>{sess.stage}</span>
+                      {sessRunningStage ? (
+                        <span className="groom-session-running">
+                          <Loader2 size={10} className="spin" />
+                          <span>{sessRunningStage}…</span>
+                        </span>
+                      ) : (
+                        <span>{sess.stage}</span>
+                      )}
                       <span>
                         {sess.draft ? `${sess.draft.stories.length} stories` : sess.mode}
                       </span>
@@ -976,6 +1137,103 @@ export function GroomingStudioView({
 
         {/* Right Active Stage Workspace */}
         <div className="groom-workspace">
+          {/* IN-PROGRESS STAGE VIEW (when advancing into a stage that is still running) */}
+          {activeStageMissingData && runningStep === activeStep && activeStageProgressCopy && (
+            <section className="panel">
+              <div className="panel-header">
+                <div>
+                  <h2 className="panel-title">{activeStageProgressCopy.title}</h2>
+                  <p className="groom-subtitle">{activeStageProgressCopy.subtitle}</p>
+                </div>
+                <span className="groom-pill running mono">
+                  <Loader2 size={12} className="spin" />
+                  <span>Running</span>
+                </span>
+              </div>
+              <div className="panel-body groom-stage-body">
+                <div className="groom-running-card">
+                  <div className="groom-running-head">
+                    <Loader2 size={18} className="spin" />
+                    <div>
+                      <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                        {effectiveBusyLabel ?? `Running Stage ${activeStep}...`}
+                      </div>
+                      <div className="groom-muted mono" style={{ fontSize: 12, marginTop: 2 }}>
+                        {activeStageMeta?.skill} · {provider}/{model} ({effort}) ·{' '}
+                        {activeSession?.repo_full_name ?? activeRepo}
+                      </div>
+                    </div>
+                  </div>
+
+                  {runningStageActivities.length > 0 && (
+                    <div className="groom-running-log mono">
+                      {runningStageActivities.map((act, i) => (
+                        <div key={`${act.timestamp}-${i}`} className="groom-running-log-row">
+                          <span className="groom-muted">{act.kind}</span>
+                          <span>{act.label}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="groom-footer-bar">
+                  <button
+                    type="button"
+                    className="btn"
+                    onClick={() => setActiveStep(Math.max(1, activeStep - 1))}
+                  >
+                    {activeStageProgressCopy.backLabel}
+                  </button>
+                  {activeSession && (
+                    <button
+                      type="button"
+                      className="btn"
+                      onClick={() => void api.cancelGroomingSession(activeSession.id)}
+                    >
+                      Cancel Stage
+                    </button>
+                  )}
+                </div>
+              </div>
+            </section>
+          )}
+
+          {/* STAGE 5 READY-TO-AUDIT FALLBACK (when jumping to Stage 5 before first audit) */}
+          {activeStep === 5 &&
+            !activeSession?.dor_report &&
+            runningStep !== 5 &&
+            activeSession?.draft && (
+              <section className="panel">
+                <div className="panel-header">
+                  <div>
+                    <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
+                    <p className="groom-subtitle">
+                      Run deterministic checks and cold-context 10-Point DoR auditing across{' '}
+                      {activeSession.draft.stories.length} drafted story card(s).
+                    </p>
+                  </div>
+                </div>
+                <div className="panel-body groom-stage-body">
+                  <div className="groom-footer-bar">
+                    <button type="button" className="btn" onClick={() => setActiveStep(4)}>
+                      ← Back to Story Workbench
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={isBusy}
+                      onClick={() => void handleRunDorAudit()}
+                    >
+                      <ShieldCheck size={14} />
+                      <span>Run Cold-Context 10-Point DoR Audit</span>
+                      <ArrowRight size={14} />
+                    </button>
+                  </div>
+                </div>
+              </section>
+            )}
+
           {/* STAGE 1: IDEA INTAKE */}
           {activeStep === 1 && (
             <section className="panel">
@@ -1125,7 +1383,7 @@ export function GroomingStudioView({
                     type="button"
                     id="btn-start-grounding"
                     className="btn btn-primary"
-                    disabled={busyLabel !== null || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                    disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
                     onClick={() => void handleStartGrounding()}
                   >
                     <Sparkles size={14} />
@@ -1278,7 +1536,7 @@ export function GroomingStudioView({
                     type="button"
                     id="btn-run-clarify"
                     className="btn btn-primary"
-                    disabled={busyLabel !== null}
+                    disabled={isBusy}
                     onClick={() => void handleRunClarify()}
                   >
                     <span>Resolve Architectural Forks</span>
@@ -1407,7 +1665,7 @@ export function GroomingStudioView({
                     type="button"
                     id="btn-lock-and-slice"
                     className="btn btn-primary"
-                    disabled={busyLabel !== null}
+                    disabled={isBusy}
                     onClick={() => void handleLockDecisionsAndSlice()}
                   >
                     <Layers size={14} />
@@ -1609,7 +1867,7 @@ export function GroomingStudioView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyLabel !== null}
+                        disabled={isBusy}
                         onClick={() => void handleSurgicalRefine('tighten_edge_cases')}
                       >
                         <ShieldCheck size={12} />
@@ -1618,7 +1876,7 @@ export function GroomingStudioView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyLabel !== null}
+                        disabled={isBusy}
                         onClick={() => void handleSurgicalRefine('split')}
                       >
                         <Scissors size={12} />
@@ -1627,7 +1885,7 @@ export function GroomingStudioView({
                       <button
                         type="button"
                         className="btn btn-sm"
-                        disabled={busyLabel !== null}
+                        disabled={isBusy}
                         onClick={() => void handleSurgicalRefine('check_collisions')}
                       >
                         <Zap size={12} />
@@ -1644,7 +1902,7 @@ export function GroomingStudioView({
                         <button
                           type="button"
                           className="btn btn-sm"
-                          disabled={busyLabel !== null || !customRefinePrompt.trim()}
+                          disabled={isBusy || !customRefinePrompt.trim()}
                           onClick={() => void handleSurgicalRefine('custom', customRefinePrompt)}
                         >
                           Apply
@@ -1760,7 +2018,7 @@ export function GroomingStudioView({
                         type="button"
                         id="btn-run-dor"
                         className="btn btn-primary"
-                        disabled={busyLabel !== null}
+                        disabled={isBusy}
                         onClick={() => void handleRunDorAudit()}
                       >
                         <ShieldCheck size={14} />
@@ -1790,7 +2048,7 @@ export function GroomingStudioView({
                     type="button"
                     id="btn-auto-fix-dor"
                     className="btn btn-primary"
-                    disabled={busyLabel !== null}
+                    disabled={isBusy}
                     onClick={() => void handleAutoFixDor()}
                   >
                     <Wand2 size={14} />
@@ -1901,7 +2159,7 @@ export function GroomingStudioView({
                     <button
                       type="button"
                       className="btn"
-                      disabled={busyLabel !== null}
+                      disabled={isBusy}
                       onClick={() => void handleRunDorAudit()}
                     >
                       <RefreshCw size={13} />
@@ -2012,7 +2270,7 @@ export function GroomingStudioView({
                         id="btn-publish-github"
                         className="btn btn-primary"
                         disabled={
-                          busyLabel !== null || (dorFails > 0 && queueLabel === 'status:ready')
+                          isBusy || (dorFails > 0 && queueLabel === 'status:ready')
                         }
                         onClick={() => void handlePublish()}
                       >
@@ -2121,7 +2379,7 @@ export function GroomingStudioView({
                 <button
                   type="button"
                   className="btn btn-sm"
-                  disabled={busyLabel !== null}
+                  disabled={isBusy}
                   onClick={() => void handleHarvestLessons()}
                 >
                   <RefreshCw size={12} />
@@ -2216,7 +2474,7 @@ export function GroomingStudioView({
                 <button
                   type="button"
                   className="btn btn-primary"
-                  disabled={busyLabel !== null}
+                  disabled={isBusy}
                   onClick={() => void handleScaffoldOverlay(true)}
                 >
                   Open PR in {activeRepo}

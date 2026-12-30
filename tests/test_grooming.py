@@ -583,3 +583,35 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(tmp_p
         assert ctx_payload["overlay_skill"]["name"] == "demo-groom"
     finally:
         runtime.close()
+
+
+def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
+    cfg = FactoryConfig(
+        target_repo="zmad5306/VeilAITest",
+        state_dir=tmp_path / ".factory-state",
+    )
+    gh = InMemoryGitHubControlPlane("zmad5306/VeilAITest")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+
+    events: list[dict[str, object]] = []
+    orig_broadcast = runtime.broadcast
+
+    def _capture(ev: dict[str, object]) -> None:
+        events.append(ev)
+        orig_broadcast(ev)
+
+    runtime.broadcast = _capture  # type: ignore[method-assign]
+    try:
+        sess = runtime.create_grooming_session(
+            {"title": "Broadcast Test", "raw_input": "Details", "mode": "idea"}
+        )
+        events.clear()
+        runtime.run_grooming_ground(sess["id"], async_run=False)
+        session_events = [e for e in events if e.get("type") == "grooming_session_updated"]
+        assert len(session_events) >= 2
+        assert session_events[0]["active_stage_running"] == "grounding"
+        assert session_events[-1]["active_stage_running"] is None
+        assert session_events[-1]["stage"] == "grounding"
+    finally:
+        runtime.close()

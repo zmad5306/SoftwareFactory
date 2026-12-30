@@ -2732,7 +2732,19 @@ class FactoryRuntimeManager:
         async_run: bool = False,
     ) -> dict[str, Any]:
         if not async_run:
-            session = fn()
+            existing = self.grooming_store.get_session(session_id)
+            if existing is not None:
+                running_preview = existing.model_copy(
+                    update={"active_stage_running": stage_name, "last_error": None}
+                )
+                self._broadcast_grooming_session(running_preview.model_dump(mode="json"))
+            try:
+                session = fn()
+            except Exception:
+                latest = self.grooming_store.get_session(session_id)
+                if latest is not None:
+                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+                raise
             payload: dict[str, Any] = session.model_dump(mode="json")
             self._broadcast_grooming_session(payload)
             return payload
