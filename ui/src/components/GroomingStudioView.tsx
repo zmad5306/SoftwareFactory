@@ -670,11 +670,14 @@ export function GroomingStudioView({
       upsertSessionList(updated)
       setActiveStep(5)
       if (updated.dor_report) {
-        const firstFail = updated.dor_report.stories
-          .flatMap((s) => s.gates.map((g) => ({ storyKey: s.story_key, g })))
-          .find((item) => item.g.status === 'fail')
-        if (firstFail) {
-          setSelectedDorCell({ storyKey: firstFail.storyKey, gateId: firstFail.g.gate_id })
+        const allCells = updated.dor_report.stories.flatMap((s) =>
+          s.gates.map((g) => ({ storyKey: s.story_key, g })),
+        )
+        const firstIssue =
+          allCells.find((item) => item.g.status === 'fail') ??
+          allCells.find((item) => item.g.status === 'warn')
+        if (firstIssue) {
+          setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
         }
       }
     } catch (err) {
@@ -690,17 +693,39 @@ export function GroomingStudioView({
 
   const handleAutoFixDor = async () => {
     if (!activeSession) return
+    const fixingOnlyWarnings =
+      (activeSession.dor_report?.failing_gate_count ?? 0) === 0 &&
+      (activeSession.dor_report?.warning_gate_count ?? 0) > 0
     setErrorMsg(null)
     setBusyStep(5)
-    setBusyLabel('Auto-fixing failing DoR gates & re-running cold auditor...')
+    setBusyLabel(
+      fixingOnlyWarnings
+        ? 'Auto-fixing DoR warnings & re-running cold auditor...'
+        : 'Auto-fixing failing DoR gates & re-running cold auditor...',
+    )
     setActiveStep(5)
     try {
       const updated = await api.autoFixGroomingSession(activeSession.id, false)
       upsertSessionList(updated)
+      const remainingFails = updated.dor_report?.failing_gate_count ?? 0
+      const remainingWarns = updated.dor_report?.warning_gate_count ?? 0
+      if (updated.dor_report) {
+        const allCells = updated.dor_report.stories.flatMap((s) =>
+          s.gates.map((g) => ({ storyKey: s.story_key, g })),
+        )
+        const firstIssue =
+          allCells.find((item) => item.g.status === 'fail') ??
+          allCells.find((item) => item.g.status === 'warn')
+        if (firstIssue) {
+          setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
+        }
+      }
       setInfoMsg(
         updated.dor_report?.overall_passed
-          ? 'All 10 DoR gates passed across every story! Ready to publish.'
-          : 'Auto-fix completed; review remaining warnings or findings.',
+          ? remainingWarns > 0
+            ? `0 failing gates (${remainingWarns} non-blocking warning${remainingWarns === 1 ? '' : 's'} remaining) — ready to publish.`
+            : 'All 10 DoR gates passed cleanly across every story! Ready to publish.'
+          : `Auto-fix completed with ${remainingFails} failing gate${remainingFails === 1 ? '' : 's'} remaining; review findings below.`,
       )
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Auto-fix failed')
@@ -819,6 +844,7 @@ export function GroomingStudioView({
   const isBusy = effectiveBusyLabel !== null
 
   const dorFails = activeSession?.dor_report?.failing_gate_count ?? 0
+  const dorWarns = activeSession?.dor_report?.warning_gate_count ?? 0
   const selectedStory: DraftStory | null = useMemo(() => {
     if (!activeSession?.draft || activeSession.draft.stories.length === 0) return null
     return (
@@ -995,7 +1021,14 @@ export function GroomingStudioView({
                   <span className="groom-step-title">
                     {st.label}
                     {st.id === 5 && dorFails > 0 && (
-                      <span className="groom-badge error">{dorFails}</span>
+                      <span className="groom-badge error" title={`${dorFails} failing gate(s)`}>
+                        {dorFails}
+                      </span>
+                    )}
+                    {st.id === 5 && dorFails === 0 && dorWarns > 0 && (
+                      <span className="groom-badge warn" title={`${dorWarns} warning(s)`}>
+                        {dorWarns}
+                      </span>
                     )}
                   </span>
                   <span className="groom-step-skill mono">{st.skill}</span>
@@ -1817,10 +1850,13 @@ export function GroomingStudioView({
                         const dorItem = activeSession.dor_report?.stories.find(
                           (x) => x.story_key === st.key,
                         )
+                        const hasDorWarn = dorItem?.gates.some((g) => g.status === 'warn') ?? false
                         const dotFill =
                           dorItem && !dorItem.passed
                             ? 'var(--tone-crimson-fg)'
-                            : 'var(--tone-emerald-fg)'
+                            : hasDorWarn
+                              ? 'var(--tone-amber-fg)'
+                              : 'var(--tone-emerald-fg)'
                         const shortTitle = st.title
                           .replace(/^\[Story\]\s*/i, '')
                           .slice(0, 22)
@@ -2120,6 +2156,25 @@ export function GroomingStudioView({
                     <Wand2 size={14} />
                     <span>Auto-Fix {dorFails} Failing Gate(s)</span>
                   </button>
+                ) : dorWarns > 0 ? (
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <span className="groom-pill warn mono">
+                      <AlertTriangle size={13} />
+                      <span>
+                        Ready ({dorWarns} Warning{dorWarns === 1 ? '' : 's'})
+                      </span>
+                    </span>
+                    <button
+                      type="button"
+                      id="btn-auto-fix-dor"
+                      className="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => void handleAutoFixDor()}
+                    >
+                      <Wand2 size={13} />
+                      <span>Auto-Fix Warnings</span>
+                    </button>
+                  </div>
                 ) : (
                   <span className="groom-pill ok mono">
                     <CheckCircle2 size={13} />
