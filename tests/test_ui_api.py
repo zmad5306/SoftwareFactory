@@ -2016,5 +2016,68 @@ def test_refinement_sessions_list_returns_lightweight_summaries_vs_full_detail(
         runtime.close()
 
 
+def test_backlog_intake_context_defaults_and_legacy_dor_endpoints(tmp_path: Any) -> None:
+    from pathlib import Path
+
+    from vibefab.audit import AuditStore
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    cfg = FactoryConfig(
+        target_repo="acme/intake-app",
+        default_branch="main",
+        state_dir=Path(tmp_path) / ".state",
+    )
+    gh = InMemoryGitHubControlPlane(repo="acme/intake-app")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+    try:
+        client = TestClient(create_app(runtime))
+
+        ctx = client.get("/api/refinement/context").json()
+        assert ctx["grounding_mode"] == "deterministic"
+        assert ctx["refinement_depth"] == "fast"
+        assert ctx["require_cold_dor_audit"] is False
+        assert ctx["enable_legacy_dor_audit"] is False
+
+        # Quick Draft -> Publish directly without cold DoR audit
+        created = client.post(
+            "/api/refinement/sessions",
+            json={
+                "title": "Add Google Drive Storage Driver",
+                "raw_input": "Implement StorageBackend for Google Drive with resumable upload.",
+                "mode": "idea",
+                "refinement_depth": "fast",
+                "grill_enabled": False,
+            },
+        ).json()
+        sid = created["id"]
+
+        drafted = client.post(
+            f"/api/refinement/sessions/{sid}/fast-refine",
+            json={"auto_publish": False},
+        )
+        assert drafted.status_code == 200
+        assert drafted.json()["stage"] == "ready_to_publish"
+
+        pub = client.post(
+            f"/api/refinement/sessions/{sid}/publish",
+            json={"queue_label": "status:ready", "dry_run": False},
+        )
+        assert pub.status_code == 200
+        assert pub.json()["session"]["stage"] == "published"
+        assert len(pub.json()["publish_result"]["story_issues"]) >= 1
+
+        # Legacy endpoints remain callable on an unpublished session
+        sid2 = client.post(
+            "/api/refinement/sessions",
+            json={"title": "Legacy Endpoint Check", "raw_input": "Verify legacy audit.", "mode": "bug"},
+        ).json()["id"]
+        assert client.post(f"/api/refinement/sessions/{sid2}/fast-refine", json={"auto_publish": False}).status_code == 200
+        assert client.post(f"/api/refinement/sessions/{sid2}/dor-audit", json={}).status_code == 200
+        assert client.post(f"/api/refinement/sessions/{sid2}/auto-fix", json={}).status_code == 200
+    finally:
+        runtime.close()
+
+
 
 

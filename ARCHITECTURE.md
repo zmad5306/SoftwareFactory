@@ -17,23 +17,23 @@ Because natural language is inherently ambiguous and LLMs are probabilistic, Vib
 
 | Compilation Concept | VibeFab Equivalent | Role |
 |---|---|---|
-| **Source Code** | Raw feature requests, bug reports, and architecture ideas | Captures human intent in plain English. |
-| **Syntax & Type System** | Refinement Studio (10-point DoR), structured Acceptance Criteria, `depends_on` DAGs, and `AGENTS.md` invariants | Eliminates ambiguity and enforces repository constraints before implementation begins. |
-| **Compiler Errors** | Deterministic `.vibefab.yml` build, lint, test, and audit gates + scope/budget guardrails | Forces probabilistic local/frontier workers to converge on a valid, green artifact. |
-| **Verification & Sign-off** | Fresh-context **Review** (Code / Security / UX), **Accept**, and independent **Merge** gates | Verifies that the compiled diff actually fulfills the stated English intent. |
+| **Source Code** | Raw feature requests, bug reports, audit findings, or human-written GitHub Stories | Captures human intent in plain English. |
+| **Syntax & Type System** | Optional Backlog Intake (Quick Draft / Guided Spec), deterministic structural checks, `depends_on` DAGs, and `AGENTS.md` invariants | Produces concise human-sized Story contracts before implementation begins. |
+| **Compiler Errors** | Deterministic `.vibefab.yml` build, lint, test, sandbox/sidecar, and audit gates + scope/budget guardrails | Forces probabilistic local/frontier workers to converge on a valid, green artifact. |
+| **Verification & Sign-off** | Fresh-context **Review** (Code / Security / UX), **Accept**, **Router Merge** gates, and **Periodic Holistic Audit** | Verifies that the compiled diff actually fulfills the stated English intent and prevents system-level drift. |
 
 ### 1.2 Hybrid Local + Frontier Model Strategy
 
 VibeFab separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 
 1. **Frontier Agent Layer (Human / Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, or Custom CLI):**
-   - **Refinement Studio (`refinement:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
-   - **Automated Rescoper (`rescope:`):** Decomposes oversized issues rejected by **Spec** Scope Check or the **Plan** `plan_max_files` tripwire into atomic DAG-chained child stories *before* Build runs.
+   - **Backlog Intake (`refinement:`, optional):** Two crisp paths — **Quick Draft (1-Shot)** (deterministic grounding + 1 Frontier pass + deterministic checks) and **Guided Spec (Grill Me)** — turning ideas or audit findings into concise, human-sized GitHub Stories.
+   - **Frontier Plan & Rescoper (`router:` / `rescope:`):** Produces seam-aligned `build_steps` for larger human stories (executed step-by-step on a single branch by local Build), reserving GitHub issue splitting for genuinely multi-feature/epic issues.
    - **Fallback Unblock (`fallback:`):** When local **Build** stalls or exceeds `trigger_after_build_retries`, performs a single targeted unblock pass inside the live worktree (preserving local WIP), verified deterministically before handing back to the local pipeline.
-   - **Merge Gate (`merge:`):** Performs independent final acceptance review on published Pull Requests—either approving and merging the PR to promote the issue to **Done**, or posting actionable findings and applying `status:changes-requested` to trigger autonomous local rework.
+   - **Merge Gate (`merge:`) & Holistic Audit (`system_audit:`):** Performs independent final acceptance review on complex/large PRs and periodic whole-repository audits across `main`.
 2. **Execution Factory (Local AI Server):**
    - Connects to a **local AI server** exposing an OpenAI-compatible `/v1/chat/completions` endpoint (such as Ollama, vLLM, or `llama-server`) routed via LiteLLM.
-   - Handles ~90% of engineering work (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, supporting either a single resident model across all roles or per-role overrides via `vibefab.yml`.
+   - Handles ~90% of engineering work (`Spec → Plan → Multi-Step Build → Test → Review → Accept`) at `$0.00`, supporting either a single resident model across all roles or per-role overrides via `vibefab.yml`.
 
 ---
 

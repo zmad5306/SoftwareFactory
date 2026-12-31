@@ -434,7 +434,7 @@ def _default_refinement_providers() -> dict[str, dict[str, Any]]:
 
 
 RefinementGroundingMode = Literal["deterministic", "local", "frontier"]
-RefinementDepth = Literal["auto", "fast", "full"]
+RefinementDepth = Literal["auto", "fast", "guided", "full"]
 FrontierTier = Literal["fast", "standard", "deep"]
 AuditSeverityLevel = Literal["critical", "high", "medium", "low"]
 
@@ -459,14 +459,16 @@ _FRONTIER_TIER_DEFAULTS: dict[str, dict[str, tuple[str, str]]] = {
 
 
 class RefinementConfig(BaseModel):
-    """Configuration for the frontier-model Refinement Studio workflow."""
+    """Configuration for Backlog Intake (Quick Draft & Guided Spec / Grill Me)."""
 
     enabled: bool = True
     provider: str = DEFAULT_UAT_PROVIDER
     model: str = DEFAULT_UAT_MODEL
     effort: str = DEFAULT_UAT_EFFORT
     grounding_mode: RefinementGroundingMode = "deterministic"
-    refinement_depth: RefinementDepth = "auto"
+    refinement_depth: RefinementDepth = "fast"
+    require_cold_dor_audit: bool = False
+    enable_legacy_dor_audit: bool = False
     fast_model: str | None = None
     fast_effort: str | None = None
     standard_model: str | None = None

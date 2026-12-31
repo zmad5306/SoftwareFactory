@@ -505,97 +505,62 @@ In addition to the pipeline phase skills, you can add two optional upstream skil
 
 ## 6. Getting Your Backlog Ready
 
-VibeFab's scheduler only picks up open GitHub Issues labeled **`status:ready`** (or **`status:changes-requested`**, which preempts new work) whose `depends_on` prerequisites are already closed.
+VibeFab's scheduler picks up open GitHub Issues labeled **`status:ready`** (or **`status:changes-requested`**, which preempts new work) whose `depends_on` prerequisites are already closed.
 
-There are two ways to build a VibeFab-ready backlog:
+**Clean Division of Responsibilities:**
+- **Backlog Intake (Optional):** Turn raw ideas, bugs, or Holistic Audit findings into concise, human-sized GitHub Stories (or just write normal GitHub issues yourself!).
+- **Execution Pipeline:** Frontier `Plan` (when needed) → Multi-Step Fresh-Context Local `Build` on a single branch → Sandbox / Sidecar `Test` → Router Merge → Periodic Holistic Audit.
 
-### Method 1 (Recommended): VibeFab Refinement Studio (`vibefab refine` or `vibefab ui`)
+There are two easy ways to queue work:
 
-Refinement Studio turns raw product ideas, design docs, bug reports, security findings, or rough existing issues into repo-grounded, **10-point DoR-verified** GitHub Epics and atomic Stories—complete with `depends_on` DAG links, labels, sub-issue links, and optional Design-Only ADR PRs.
+### Method 1: VibeFab Backlog Intake (`vibefab ui` **Intake** tab or `vibefab refine`)
 
-#### Check that Refinement Studio sees your repo context
+Backlog Intake offers **two crisp paths** (no 6-stage ceremony or mandatory cold-context DoR loop):
+
+1. **Quick Draft (1-Shot, Default)** — Paste a bug, audit finding, or clear feature → deterministic repo grounding (`0` Frontier tokens, `<2s`) + **1 Frontier drafting pass** → concise human-sized Story/Stories (`~25–50` lines, not pseudocode) → deterministic structural checks → **Publish in 1 click**.
+2. **Guided Spec (Grill Me, Optional)** — For ambiguous new features or brand-new specs, answer 3–5 sharp product/architecture decisions (+ optional 1-page Spec/ADR) → draft cohesive human Stories with clean `depends_on` links → **Publish**.
+
+#### Quick Draft or Guided Spec from the CLI
 
 ```bash
+# Confirm repo context (AGENTS.md, .vibefab.yml, open PRs):
 vibefab refine context --config vibefab.yml --repo-path /path/to/your-repo
-```
 
-Confirm it discovers your `AGENTS.md`, `.vibefab.yml`, verification commands, frozen boundaries, and optional `vibefab-refinement` overlay.
+# Path 1 (Default): 1-Shot Quick Draft
+vibefab refine "Fix OAuth2 token refresh retry on 401" --depth fast --config vibefab.yml
 
-#### Refine a brand-new idea or spec document end-to-end
+# Path 2 (Optional): Guided Spec with Grill Me Q&A
+vibefab refine "Add Google Drive Storage Driver" --depth guided --config vibefab.yml
 
-```bash
-# Interactive end-to-end session (Ground -> Grill Me -> Slice -> 10-Point DoR Audit):
-vibefab refine "Add OAuth2 PKCE authentication with session refresh" \
-  --config vibefab.yml \
-  --repo-path /path/to/your-repo \
-  --auto-fix
-
-# Or feed a longer PRD / spec file (or `-` for stdin):
-vibefab refine --input-file docs/feature-spec.md --config vibefab.yml --auto-fix
-```
-
-What happens across the 6 stages:
-1. **Intake** — Creates a tracked session (`mode`: `idea`, `bug`, `security`, `existing_issue`, or `refactor`).
-2. **Repo Grounding (`vibefab-repo-scout`)** — Inspects `origin/main`, detects stack & real file paths, checks active open PRs for path collisions, scans sequence counters (e.g. migration numbers), and decides whether an ADR is warranted.
-3. **Interactive Refinement (`Grill Me` / Decision Cards / ADR)** — Walks through ambiguous architectural branches one decision at a time and drafts an ADR if needed.
-4. **Atomic Story Slicing (`vibefab-story-slicer`)** — Breaks the initiative into small, 1-PR stories ordered along your `layer_order` with explicit `depends_on` edges, non-goals, frozen boundaries, and >= 3 concrete adversarial failure modes.
-5. **Cold-Context 10-Point DoR Audit (`vibefab-dor-auditor`)** — Independently audits every story against all 10 gates (and `--auto-fix` or `vibefab refine fix <session-id>` automatically repairs any failing gates and re-audits):
-   1. **PR Size** — Single reviewable, mergeable PR.
-   2. **DAG Deps** — Explicit, acyclic `depends_on`; sequence numbers match dependency order.
-   3. **No Ambiguity** — Contracts, error codes, and concurrency/lock rules specified.
-   4. **Real Paths** — Target modules grounded against `origin/main`.
-   5. **Frozen** — Non-Goals and Frozen Boundaries explicitly stated.
-   6. **Adversarial** — At least 3 concrete negative/adversarial failure modes listed.
-   7. **Objective AC** — Machine-verifiable Acceptance Criteria (zero vague prose).
-   8. **PR Collisions** — No hidden overlap with active open PRs.
-   9. **Verify Cmds** — Exact repo lint/typecheck/test/build commands stated.
-   10. **Meta/Sanitize** — Labels, Epic link, `[Story]` title prefix, and clean-room sanitization pass.
-6. **Review, Preview & Publish to GitHub:**
-
-```bash
-# Inspect drafted stories, DoR gate results, or full rendered Markdown:
+# Inspect drafted stories or rendered Markdown:
 vibefab refine list --config vibefab.yml
 vibefab refine show <session-id> --markdown --config vibefab.yml
 
-# Optional: refine/split a story or edit in $EDITOR:
-vibefab refine story <session-id> S1 --action split --config vibefab.yml
+# Edit a story inline in $EDITOR if desired:
 vibefab refine edit <session-id> --story S1 --config vibefab.yml
 
 # Preview exact GitHub mutations before writing anything:
 vibefab refine publish <session-id> --dry-run --config vibefab.yml
 
-# Publish to GitHub ready for autonomous pickup (`status:ready`):
+# Publish straight to GitHub (`status:ready`, deterministic checks only):
 vibefab refine publish <session-id> --config vibefab.yml
 
-# Or stage issues in the backlog first (`status:backlog`) and flip to `status:ready` later:
+# Or stage issues in the backlog first (`status:backlog`):
 vibefab refine publish <session-id> --queue-label status:backlog --config vibefab.yml
 ```
 
-> **Web UI equivalent:** Open `vibefab ui --config vibefab.yml` and switch to the **Refinement Studio** tab for the same 6-stage workflow with interactive Decision Cards, Grill Me chat, Story DAG preview, 10-point DoR badges, and one-click GitHub publish.
+> **Web UI equivalent:** Open `vibefab ui --config vibefab.yml` and switch to the **Intake** tab for the 3-step flow (**1. Describe** → **2. Review Draft** with interactive DAG, inline edit/remove, and deterministic health badge → **3. Publish**).
 
-#### Refining or Rescoping Existing Rough Issues
+### Method 2: Write GitHub Issues Directly
 
-If your repo already has rough or oversized GitHub issues:
+You can also create issues directly via `gh issue create` or the GitHub UI without running Intake at all.
 
-```bash
-# Run full Refinement Studio analysis & re-slicing on an existing issue:
-vibefab refine --issue 12 --config vibefab.yml --auto-fix
-
-# Or run the lightweight Automated Rescoper to split an oversized issue into atomic children:
-vibefab rescope --issue 12 --dry-run --config vibefab.yml
-vibefab rescope --issue 12 --apply --config vibefab.yml
-```
-
-### Method 2: Manual Issues or External Frontier Model (`prompts/upstream/issue_planner.md`)
-
-You can also create VibeFab-ready issues directly via `gh issue create`, the GitHub UI, or by pasting [`prompts/upstream/issue_planner.md`](./prompts/upstream/issue_planner.md) into any frontier model.
-
-#### Required Issue Anatomy
+#### Recommended Issue Anatomy
 
 Every issue intended for VibeFab pickup should have:
 
 - **Labels:** `status:ready` + one priority label (`priority:P0`, `priority:P1`, `priority:P2`, or `priority:P3`).
-- **Scope:** 1 cohesive capability, **~150–400 LOC**, **2–5 focused files** (stay under `rescope.plan_max_files`, default `8`), and **2–5 verifiable Acceptance Criteria**. Never bundle unrelated subsystems into one issue; chain sequential issues with `depends_on` instead.
+- **Scope:** 1 complete, human-recognizable feature or fix (typically ~200–1,500 LOC) that leaves `main` wired and passing end-to-end. Do **not** split one feature into synthetic `"Part 1"` / `"Part 2"` micro-issues — VibeFab's Planner & Multi-Step Local Build handle internal code steps on a single branch automatically.
 - **Body template:**
 
 ```markdown

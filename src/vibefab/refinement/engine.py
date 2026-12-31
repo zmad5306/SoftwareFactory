@@ -1102,6 +1102,8 @@ class RefinementEngine:
             "default_effort": self.config.refinement.effort,
             "grounding_mode": self.config.refinement.grounding_mode,
             "refinement_depth": self.config.refinement.refinement_depth,
+            "require_cold_dor_audit": self.config.refinement.require_cold_dor_audit,
+            "enable_legacy_dor_audit": self.config.refinement.enable_legacy_dor_audit,
             "frontier_tiers": {
                 "fast": {"model": fast_m, "effort": fast_e},
                 "standard": {"model": std_m, "effort": std_e},
@@ -1166,7 +1168,7 @@ class RefinementEngine:
         eff_effort = (effort or self.config.refinement.effort).strip().lower()
         eff_depth: RefinementDepth = refinement_depth or self.config.refinement.refinement_depth
         eff_grill = (
-            (mode == "idea" and eff_depth != "fast")
+            (mode == "idea" and refinement_depth != "fast")
             if grill_enabled is None
             else bool(grill_enabled)
         )
@@ -1836,7 +1838,7 @@ class RefinementEngine:
         )
 
         if grounding_mode in ("deterministic", "local"):
-            if self.demo_mode and repo_path is None:
+            if self.demo_mode:
                 report = _demo_grounding(session, repo_ctx, open_prs)
                 report.grounding_mode = "deterministic"
                 if det_sequences:
@@ -2187,22 +2189,22 @@ class RefinementEngine:
             else:
                 grounded_ctx = self._build_grounded_context_markdown(session)
                 task_body = (
-                    "## 1-Shot Fast Refine — Author Concise, Execution-Ready Story Card(s)\n"
-                    f"- **Frontier Tier:** `{tier}` (single-shot; no follow-up audit loop)\n"
+                    "## Quick Draft (1-Shot) — Author Concise Human-Readable Story Card(s)\n"
+                    f"- **Frontier Tier:** `{tier}` (single-shot; verified by deterministic sanity checks)\n"
                     f"- **Max Stories:** {eff_max_stories}\n\n"
-                    "### Fast Refine Sizing & Quality Rules (Mandatory)\n"
-                    "- Target **cohesive, human-recognizable stories** (~300–1,500 LOC, 1 complete capability / vertical slice) with concise specs — never shatter one feature into synthetic Part 1/Part 2 micro-issues (VibeFab's multi-step Build handles seam decomposition internally on one branch).\n"
-                    "- Keep stories strictly scoped to verified repository paths from the GroundingReport below.\n"
-                    "- For focused bug fixes, security patches, or narrow single-component work, set `epic.create_epic: false` when 1–2 atomic stories suffice.\n"
-                    "- Satisfy ALL 10 deterministic Definition-of-Ready gates on the first pass:\n"
+                    "### Backlog Intake Quality Rules (Mandatory)\n"
+                    "- **Human-Readable Stories Only:** Each GitHub Story MUST represent a **complete, recognizable human feature or capability** (e.g. 'Google Drive Storage Driver', 'User Authentication & Session Lifecycle') that leaves `main` wired and passing end-to-end.\n"
+                    "- **Concise Contracts, Not Pseudocode:** Target **~25–50 lines per Story** covering Goal, Behavioral/Wire Contract, Key Invariants/Edge Cases, Acceptance Criteria, and Verification Command. NEVER write line-by-line implementation pseudocode or bloated essays.\n"
+                    "- **NO Synthetic Micro-Tickets:** NEVER split a single human feature into `'Part 1'`, `'Part 2'`, `'JSON Serializer Only'`, or `'Mock Server Faults Only'` micro-issues — VibeFab's `Plan` + Multi-Step `Build` handles internal step decomposition automatically on one branch!\n"
+                    "- Keep `target_modules` grounded in verified repository paths from the GroundingReport below, and set `epic.create_epic: false` when 1–2 standalone stories suffice.\n"
+                    "- Satisfy deterministic structural checks on the first pass:\n"
                     "  1. Every story title MUST start with `[Story] ` and include the `story` label.\n"
-                    "  2. List exact, real `target_modules` (max 1 sequential migration per story).\n"
-                    "  3. Provide an explicit, unambiguous `contract_spec` (exact signatures/status/error codes).\n"
-                    "  4. Include `frozen_boundaries` and `non_goals` matching the repository rules.\n"
-                    "  5. Include **at least 3 concrete `adversarial_edge_cases`** with expected failure modes.\n"
-                    "  6. Include **at least 2 objective, machine-verifiable `acceptance_criteria`** (zero vague prose like 'works well' or 'handles gracefully').\n"
-                    "  7. Include the repository's exact `verification_commands`.\n"
-                    "  8. Sequence any direct open-PR hotspot collision in `depends_on_issues`.\n\n"
+                    "  2. List verified `target_modules` (max 1 sequential migration per story) and acyclic `depends_on_keys`.\n"
+                    "  3. Provide a concise, unambiguous `contract_spec` (exact endpoints, signatures, status/error codes).\n"
+                    "  4. Include `frozen_boundaries` and `non_goals` matching repository rules.\n"
+                    "  5. Include concrete `adversarial_edge_cases` (at least 3) with expected fail-closed behavior.\n"
+                    "  6. Include at least 2 objective, verifiable `acceptance_criteria` and exact `verification_commands`.\n"
+                    "  7. Sequence any direct open-PR hotspot collision in `depends_on_issues`.\n\n"
                     f"{grounded_ctx}\n"
                 )
                 res = self._invoke_frontier(
@@ -2764,8 +2766,15 @@ class RefinementEngine:
             else:
                 grounded_ctx = self._build_grounded_context_markdown(session)
                 task_body = (
-                    "## Slice & Author Canonical Story Cards\n"
+                    "## Author Concise Human-Readable Story Card(s) & Acyclic DAG\n"
                     f"- **Max Stories:** {self.config.refinement.max_stories_per_epic}\n\n"
+                    "### Backlog Intake Quality Rules (Mandatory)\n"
+                    "- **Human-Readable Stories Only:** Each Story MUST represent a complete, recognizable "
+                    "human feature or capability that leaves `main` wired end-to-end.\n"
+                    "- **Concise Contracts, Not Pseudocode:** Target ~25–50 lines per Story (Goal, "
+                    "Behavioral/Wire Contract, Key Invariants/Edge Cases, Acceptance Criteria, Verification Command). "
+                    "NEVER write line-by-line pseudocode or shatter 1 feature into 'Part 1'/'Part 2' micro-tickets — "
+                    "VibeFab's Plan + Multi-Step Build handles internal step decomposition automatically.\n\n"
                     f"{grounded_ctx}\n"
                 )
                 res = self._invoke_frontier(
@@ -2785,16 +2794,25 @@ class RefinementEngine:
 
             ordered, _ = toposort_draft_stories(draft.stories)
             draft.stories = ordered
-            session.draft = draft
-            # Instant zero-token deterministic DoR preview right after slicing!
-            session.dor_report = run_deterministic_dor_checks(
-                draft=draft,
+            repaired_draft, _repair_notes = repair_draft_deterministically(
+                draft,
+                grounding=session.grounding,
+                repo_context=repo_ctx,
+            )
+            session.draft = repaired_draft
+            # Instant zero-token deterministic structural check right after drafting!
+            det_report = run_deterministic_dor_checks(
+                draft=repaired_draft,
                 grounding=session.grounding,
                 repo_path=repo_path,
                 repo_context=repo_ctx,
                 sanitization_enabled=session.sanitization_enabled,
             )
-            session.stage = "slicing"
+            session.dor_report = det_report
+            if det_report.overall_passed and not self.config.refinement.require_cold_dor_audit:
+                session.stage = "ready_to_publish"
+            else:
+                session.stage = "slicing"
             return self._finish_stage(session)
         except Exception as exc:  # noqa: BLE001
             self._finish_stage(session, error=str(exc))
@@ -3522,16 +3540,49 @@ class RefinementEngine:
         eff_queue = queue_label or self.config.refinement.default_queue_label
         eff_adr_mode = adr_mode or session.adr_mode_selected
 
+        if not dry_run and (session.draft is None or not session.draft.stories):
+            raise ValueError("Cannot publish: session has no drafted stories.")
+
         if (
             not dry_run
             and eff_queue == StatusLabel.READY.value
             and not allow_dor_override
-            and (session.dor_report is None or not session.dor_report.overall_passed)
         ):
-            raise ValueError(
-                "DoR Gate blocked publishing as `status:ready`: run Stage 5 DoR Audit and fix "
-                "failing gates first (or publish as `status:backlog`)."
-            )
+            if self.config.refinement.require_cold_dor_audit:
+                auditor = (
+                    (session.dor_report.auditor_model or "").strip().lower()
+                    if session.dor_report is not None
+                    else ""
+                )
+                has_cold_pass = bool(
+                    session.dor_report is not None
+                    and session.dor_report.overall_passed
+                    and auditor not in ("", "deterministic")
+                )
+                if not has_cold_pass:
+                    raise ValueError(
+                        "DoR Gate blocked publishing as `status:ready`: cold Frontier DoR Audit is "
+                        "required (`refinement.require_cold_dor_audit=true`). Run DoR Audit first "
+                        "(or publish as `status:backlog`)."
+                    )
+            else:
+                # Default fast path: run lightweight deterministic structural checks only (0 Frontier tokens).
+                if session.dor_report is None and session.draft is not None:
+                    repo_path, repo_ctx = self._load_repo_context(session)
+                    session.dor_report = run_deterministic_dor_checks(
+                        draft=session.draft,
+                        grounding=session.grounding,
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        sanitization_enabled=session.sanitization_enabled,
+                    )
+                    self.store.save_session(session)
+                if session.dor_report is None or not session.dor_report.overall_passed:
+                    raise ValueError(
+                        "DoR Gate blocked publishing as `status:ready`: fix failing deterministic "
+                        "checks (valid titles, non-empty ACs, acyclic DAG, valid dependencies) "
+                        "first, or publish as `status:backlog`."
+                    )
 
         if dry_run:
             plan = build_publish_plan(

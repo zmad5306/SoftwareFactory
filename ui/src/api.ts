@@ -275,7 +275,7 @@ export const api = {
     title: string
     raw_input: string
     mode?: string
-    refinement_depth?: 'auto' | 'fast' | 'full'
+    refinement_depth?: 'auto' | 'fast' | 'guided' | 'full'
     source_issue_number?: number | null
     adr_policy?: string
     sanitization_enabled?: boolean

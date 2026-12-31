@@ -838,7 +838,7 @@ export type RefinementStage =
   | 'published'
 
 export type RefinementMode = 'idea' | 'bug' | 'security' | 'existing_issue' | 'refactor'
-export type RefinementDepth = 'auto' | 'fast' | 'full'
+export type RefinementDepth = 'auto' | 'fast' | 'guided' | 'full'
 export type RefinementGroundingMode = 'deterministic' | 'local' | 'frontier'
 export type ADRPolicyMode = 'auto' | 'adr_pr_first' | 'inline_with_stories'
 export type GateStatus = 'pass' | 'warn' | 'fail'
@@ -887,6 +887,8 @@ export interface RefinementContextPayload {
   default_effort: string
   grounding_mode?: RefinementGroundingMode
   refinement_depth?: RefinementDepth
+  require_cold_dor_audit?: boolean
+  enable_legacy_dor_audit?: boolean
   frontier_tiers?: {
     fast: { model: string; effort: string }
     standard: { model: string; effort: string }

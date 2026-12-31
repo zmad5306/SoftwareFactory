@@ -19,7 +19,7 @@ RefinementStage = Literal[
 ]
 
 RefinementMode = Literal["idea", "bug", "security", "existing_issue", "refactor"]
-RefinementDepth = Literal["auto", "fast", "full"]
+RefinementDepth = Literal["auto", "fast", "guided", "full"]
 RefinementGroundingMode = Literal["deterministic", "local", "frontier"]
 ADRPolicyMode = Literal["auto", "adr_pr_first", "inline_with_stories"]
 GateStatus = Literal["pass", "warn", "fail"]
@@ -348,7 +348,7 @@ class RefinementSession(BaseModel):
     base_sha: str = ""
     title: str
     mode: RefinementMode = "idea"
-    refinement_depth: RefinementDepth = "auto"
+    refinement_depth: RefinementDepth = "fast"
     raw_input: str = ""
     source_issue_number: int | None = None
     adr_policy: ADRPolicyMode = "auto"

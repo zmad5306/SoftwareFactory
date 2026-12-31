@@ -20,35 +20,37 @@ Unlike traditional compilers, however, LLMs are probabilistic and natural langua
 
 ## Key Highlights
 
-- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles four high-leverage touchpoints: **Refinement Studio**, **Automated Rescoper**, **Fallback Unblock**, and **Automated Merge Gate**.
-- **Two-Layer Scope Guard + Automated Rescoping:** Oversized stories are caught both in **Spec** (Scope Check) and in **Plan** (`rescope.plan_max_files`, default `8`) and automatically routed to the Rescoper to split into atomic, DAG-chained child stories *before* Build burns tokens.
+- **Clean Division of Responsibilities:**
+  - **Intake / Refine (Optional):** Turn raw ideas, bugs, or audit findings into concise, human-recognizable GitHub Stories via **Quick Draft (1-Shot)** (deterministic grounding + 1 Frontier pass + deterministic checks) or optional **Guided Spec (Grill Me)** — or write normal GitHub issues directly yourself!
+  - **Execution Pipeline:** **Frontier `Plan`** (when needed for larger cohesive stories) → **Multi-Step Fresh-Context Local `Build`** on a single branch → **Sandbox / Sidecar `Test`** → **Router Merge** → **Periodic Holistic Audit**.
+- **Hybrid Local + Frontier Architecture:** Local AI server (`qwen4`, Ollama, vLLM, or any OpenAI-compatible endpoint via LiteLLM) executes 90% of the heavy lifting (`Spec → Plan → Multi-Step Build → Test → Review → Accept`) at `$0.00`, while a frontier CLI agent (**Antigravity CLI `agy`**, **Claude Code CLI `claude`**, **OpenAI Codex CLI `codex`**, or any custom CLI) handles targeted high-leverage touchpoints: **Backlog Intake**, **Frontier Plan / Rescoper**, **Fallback Unblock**, **Router Merge Gate**, and **Holistic System Audit**.
 - **Fallback Unblock Before Human Escalation:** When local **Build** stalls or hits `fallback.trigger_after_build_retries` (default `3`), VibeFab hands the live worktree WIP and failure logs to the frontier CLI for **one** targeted unblock pass, re-verifies deterministically, and resumes directly into `Test → Review → Accept → Publish → Merge`—escalating to `status:needs-human` (with WIP checkpointed) only if the unblock pass also fails.
-- **Test Gate Before Review + Conditional Specialists:** Runs deterministic `.vibefab.yml` build/lint/test checks in the **Test** phase *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Review** plus conditional **Security Review** and **UX/UI Review** based on touched files, `protected_paths`, and Plan risk flags.
+- **Test Gate Before Review + Conditional Specialists:** Runs deterministic `.vibefab.yml` build/lint/test checks (plus optional Docker sidecars) in the **Test** phase *before* invoking LLM reviewers (never wasting review tokens on broken builds), then runs **Code Review** plus conditional **Security Review** and **UX/UI Review** based on touched files, `protected_paths`, and Plan risk flags.
 - **Local-Model Harness Resilience:** Built-in rolling tool-output compaction (triggers at 65% of `num_ctx` to preserve KV-cache hits while avoiding context exhaustion), empty/truncated thinking-turn recovery, low-effort JSON repair, read-only local dependency cache inspection (`~/.cargo/registry/src`, `~/.cargo/git/checkouts`, `$GOMODCACHE`), and POSIX process-group (`killpg`) timeout cleanup so hanging tests never leak lock-holding orphans.
-- **GitHub Control Plane, Refinement Studio & Mobile Alerts:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:needs-rescope`, `status:blocked`, `status:needs-human`, `status:done`), interactive **Refinement Studio** in `vibefab ui`, and human-needed notifications (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
+- **GitHub Control Plane, Backlog Intake & Mobile Alerts:** Deterministic DAG & priority scheduler using GitHub Labels (`status:ready`, `status:in-progress`, `status:ready-for-merge`, `status:changes-requested`, `status:needs-rescope`, `status:blocked`, `status:needs-human`, `status:done`), streamlined 3-step **Intake** tab in `vibefab ui`, and human-needed notifications (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ## How It Works
 
 ```mermaid
 flowchart TD
-    subgraph UP["1. Upstream Planning & Refinement (Human / Refinement Studio)"]
-        REFINE["Refinement Studio (agy / Frontier CLI)"] --> ISSUES["GitHub Issues (status:ready, priority:P0..P3, depends_on)"]
+    subgraph UP["1. Optional Backlog Intake (Human Issues or 2-Path Intake)"]
+        REFINE["Backlog Intake (Quick Draft 1-Shot / Guided Spec Grill Me)"] --> ISSUES["Human-Sized GitHub Stories (status:ready, priority:P0..P3, depends_on)"]
     end
 
-    subgraph FACTORY["2. VibeFab Pipeline (LangGraph + LiteLLM: Local AI Server)"]
+    subgraph FACTORY["2. Execution Pipeline (LangGraph + LiteLLM: Local AI Server)"]
         SCHED["Deterministic DAG Scheduler (changes-requested > merge > rescope > ready)"]
         WT["Isolated Git Worktree + Load .vibefab.yml & AGENTS.md (rework merges main + captures conflicts)"]
 
         SPEC["1. Spec (Scope Check & AC)"]
-        P_PLAN["2. Plan (inspect repo, flag risks, enforce plan_max_files)"]
-        BUILD["3. Build (implement, resolve conflicts, run local checks)"]
-        TEST["4. Test (deterministic .vibefab.yml build/lint/test -> coverage)"]
+        P_PLAN["2. Plan (Local or Frontier Plan -> seam-aligned build_steps)"]
+        BUILD["3. Multi-Step Fresh-Context Local Build (1 branch, checkpoint commits)"]
+        TEST["4. Test (deterministic .vibefab.yml + sandbox/sidecars)"]
         REV["5. Review (Code always + Security on protected/auth + UX/UI on UI)"]
         ACC["6. Accept (verify every AC vs diff, reviews & test evidence)"]
 
         RETRY{"Progressing within budget?"}
-        RESCOPE["Automated Rescoper (agy splits into atomic DAG children)"]
-        UNBLOCK["Fallback Unblock (agy 1x pass on live WIP + deterministic verify)"]
+        RESCOPE["Automated Rescoper (truly multi-feature/epic issues only)"]
+        UNBLOCK["Fallback Unblock (Frontier 1x pass on live WIP + deterministic verify)"]
         BLK["Label status:blocked & move to next issue"]
         HUM["Checkpoint WIP + label status:needs-human + notify"]
         PUB["7. Publish (push branch, open/update PR & label status:ready-for-merge)"]
@@ -58,11 +60,11 @@ flowchart TD
         WT -->|"Rework status:changes-requested"| P_PLAN
 
         SPEC -->|"Missing prereq"| BLK
-        SPEC -->|"Oversized"| RESCOPE
+        SPEC -->|"Multi-epic oversized"| RESCOPE
         SPEC -->|"Proceed"| P_PLAN
 
         P_PLAN -->|"Out-of-order / missing code"| BLK
-        P_PLAN -->|"files > plan_max_files"| RESCOPE
+        P_PLAN -->|"Multi-epic / unsplit"| RESCOPE
         P_PLAN -->|"Plan ready"| BUILD
 
         BUILD -->|"Local checks pass"| TEST
@@ -84,24 +86,26 @@ flowchart TD
         UNBLOCK -->|"Still failing / error"| HUM
     end
 
-    subgraph MERGE["3. Merge Phase (Automated Merge Gate or Human)"]
-        M_REV["8. Merge (agy / human audits PR diff, protected paths, Review & Test logs)"]
+    subgraph MERGE["3. Merge & Continuous Audit"]
+        M_REV["8. Router Merge Gate (Local auto-merge or Frontier Merge)"]
         DONE["Merge PR -> Issue Closed (status:done, unblocks dependents)"]
         REWORK["Comment feedback + label status:changes-requested"]
+        AUDIT["Periodic Holistic System Audit -> new Intake / GitHub Stories"]
 
         M_REV -->|"Approve"| DONE
         M_REV -->|"Request changes"| REWORK
+        DONE -.->|"Periodic"| AUDIT
     end
 
     ISSUES --> SCHED
-    RESCOPE -->|"Atomic children (status:ready)"| SCHED
+    RESCOPE -->|"Cohesive child stories (status:ready)"| SCHED
     PUB --> M_REV
     REWORK --> SCHED
 ```
 
 ## Quickstart
 
-> **Setting up a new repository?** Follow the step-by-step **[Getting Started Guide (`GETTING_STARTED.md`)](./GETTING_STARTED.md)** for complete instructions on wiring GitHub, authoring/onboarding `AGENTS.md`, `.vibefab.yml`, and all required Phase Skills, and preparing a DoR-verified backlog.
+> **Setting up a new repository?** Follow the step-by-step **[Getting Started Guide (`GETTING_STARTED.md`)](./GETTING_STARTED.md)** for complete instructions on wiring GitHub, authoring/onboarding `AGENTS.md`, `.vibefab.yml`, and Phase Skills, and queuing your first human-sized GitHub Stories.
 
 ```bash
 python3 -m venv .venv
@@ -132,7 +136,7 @@ vibefab run --config vibefab.yml
 vibefab merge --config vibefab.yml --issue 42
 vibefab merge --list-providers
 
-# Decompose an oversized issue into atomic child stories (defaults to Antigravity Neon High)
+# Decompose a genuinely multi-feature/epic issue into child stories (defaults to Antigravity Neon High)
 vibefab rescope --config vibefab.yml --issue 11
 vibefab rescope --config vibefab.yml --issue 11 --dry-run
 vibefab rescope --list-providers
@@ -143,19 +147,15 @@ vibefab daemon --config vibefab.yml
 # Inspect local SQLite audit trail & token/USD cost breakdown
 vibefab audit --config vibefab.yml
 
-# Refine raw ideas or existing issues into DoR-verified Epics & Stories entirely from the CLI
+# Optional Backlog Intake CLI: turn raw ideas, bugs, or audit findings into human-sized Stories
 vibefab refine context --config vibefab.yml
-vibefab refine "Add OAuth2 PKCE login" --config vibefab.yml         # end-to-end (Grill Me + Slice + DoR Audit)
-vibefab refine list --config vibefab.yml                            # list saved refinement sessions
-vibefab refine show <session-id> --markdown --config vibefab.yml    # inspect stories, DoR gates, or issue Markdown
-vibefab refine decide <session-id> --config vibefab.yml             # answer Decision Cards & ADR delivery mode
-vibefab refine story <session-id> S1 --action split --config vibefab.yml
-vibefab refine edit <session-id> --story S1 --config vibefab.yml    # edit story JSON or --adr in $EDITOR
-vibefab refine fix <session-id> --config vibefab.yml                # auto-fix failing 10-point DoR gates + re-audit
-vibefab refine publish <session-id> --dry-run --config vibefab.yml  # preview GitHub mutations before publishing
-vibefab refine resume <session-id> --publish --config vibefab.yml   # resume from any stage through GitHub publish
-vibefab refine lessons list --config vibefab.yml                    # list/harvest/promote/dismiss standing lessons
-vibefab refine scaffold-overlay --write --config vibefab.yml        # scaffold .agents/skills/vibefab-refinement/SKILL.md
+vibefab refine "Add OAuth2 PKCE login" --depth fast --config vibefab.yml   # Quick Draft (1-Shot)
+vibefab refine "Design sync engine" --depth guided --config vibefab.yml    # Guided Spec (Grill Me + optional ADR)
+vibefab refine list --config vibefab.yml                                   # list saved intake drafts
+vibefab refine show <session-id> --markdown --config vibefab.yml           # inspect drafted stories or Markdown
+vibefab refine edit <session-id> --story S1 --config vibefab.yml           # edit story JSON or --adr in $EDITOR
+vibefab refine publish <session-id> --dry-run --config vibefab.yml         # preview GitHub mutations before publishing
+vibefab refine publish <session-id> --config vibefab.yml                   # publish to GitHub (deterministic checks only)
 
 # Launch the local Web UI dashboard (or add --demo to explore with zero API keys)
 vibefab ui --config vibefab.yml
@@ -164,7 +164,7 @@ vibefab ui --demo
 
 ## Hybrid Local + Frontier Delegation (`agy`, `claude`, `codex` + Extensible CLI Providers)
 
-VibeFab keeps everyday coding, testing, and internal review on your **local AI server** (`$0.00`), while letting you plug any first-class **frontier CLI agent** into four targeted decision/recovery points in `vibefab.yml`:
+VibeFab keeps everyday coding, testing, and internal review on your **local AI server** (`$0.00`), while letting you plug any first-class **frontier CLI agent** into targeted decision/recovery points in `vibefab.yml`:
 
 | Provider | CLI Binary | Default Model | Highlights |
 |---|---|---|---|
@@ -175,10 +175,11 @@ VibeFab keeps everyday coding, testing, and internal review on your **local AI s
 
 | Touchpoint | Config Key | When It Runs | What It Does |
 |---|---|---|---|
-| **Refinement Studio** | `refinement:` | Interactive in `vibefab ui` / `vibefab refine` | Turns raw ideas or bug reports into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories. |
-| **Automated Rescoper** | `rescope:` | Spec Scope Check returns `needs_rescope`, **or** initial Plan exceeds `rescope.plan_max_files` (default `8`) | Splits an oversized issue into 2–8 atomic child issues, wires `depends_on` DAG links (including rewiring downstream dependents), and closes the parent before Build burns tokens. |
+| **Backlog Intake (Optional)** | `refinement:` | Interactive in `vibefab ui` (**Intake** tab) or `vibefab refine` | **Quick Draft (1-Shot)** (deterministic grounding + 1 Frontier call + deterministic checks) or optional **Guided Spec (Grill Me)** turning ideas, bugs, or audit findings into concise human-sized GitHub Stories. |
+| **Frontier Plan & Rescoper** | `router:` / `rescope:` | Larger human stories (auto-routed to Frontier Plan) or genuinely multi-epic issues | Produces seam-aligned `build_steps` for Multi-Step Fresh-Context Local Build on 1 branch, or splits truly multi-feature epics into independent child stories. |
 | **Fallback Unblock** | `fallback:` | Local Build fails `trigger_after_build_retries` (default `3`) consecutive retries or stalls on stagnation (capped at `max_attempts_per_issue: 1`) | Hands the live worktree WIP + exact error/review logs to the frontier CLI for one targeted unblock pass, then runs deterministic `.vibefab.yml` checks. If green, resumes straight into `Test → Review → Accept → Publish → Merge`; if still failing, escalates to `status:needs-human` with WIP checkpointed. |
-| **Automated Merge Gate** | `merge:` | After Publish opens/updates a PR (`status:ready-for-merge`) | Runs the target repo's `.agents/skills/vibefab-merge/SKILL.md` (or legacy `vibefab-merge`) audit. On `approve`, merges the PR and closes the issue (`status:done`, unblocking dependents); on `request_changes`, posts findings and sets `status:changes-requested` for autonomous local rework starting at **Plan**. |
+| **Router Merge Gate** | `merge:` / `router:` | After Publish opens/updates a PR (`status:ready-for-merge`) | Auto-merges small low-risk PRs locally or runs the target repo's `.agents/skills/vibefab-merge/SKILL.md` Frontier audit. On `approve`, merges the PR (`status:done`); on `request_changes`, posts findings and sets `status:changes-requested`. |
+| **Periodic Holistic Audit** | `system_audit:` | Scheduled / on-demand across live `main` | Scans the whole repository across architecture, parity, security, protocol, and test-hygiene lenses to surface system-level drift that PR-scoped reviews miss. |
 
 ### Switching Between `antigravity`, `claude`, and `codex`
 

@@ -111,9 +111,10 @@ def test_refine_help_and_providers_and_legacy_shorthand(
     )
     assert shorthand_res.exit_code == 0, shorthand_res.output
     payload = json.loads(shorthand_res.output)
+    assert payload["session"]["refinement_depth"] == "fast"
     assert payload["session"]["stage"] in ("dor_audit", "ready_to_publish")
     assert payload["publish_result"]["dry_run"] is True
-    assert len(payload["publish_result"]["mutations"]) >= 3
+    assert len(payload["publish_result"]["mutations"]) >= 2
 
 
 def test_refine_context_inspects_local_repo(
@@ -819,4 +820,40 @@ def test_refine_cli_fast_command_and_publish(
     assert pub_data["publish_result"] is not None
     assert len(pub_data["publish_result"]["story_issues"]) >= 1
     assert len(gh.list_issues(state="open")) >= 1
+
+
+def test_refine_cli_guided_depth_skips_cold_dor_by_default(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_sample_repo(repo_dir)
+    cfg_path = _write_config(tmp_path)
+    gh = _patch_in_memory_github(monkeypatch)
+
+    res = runner.invoke(
+        app,
+        [
+            "refine",
+            "Design offline sync engine",
+            "--depth",
+            "guided",
+            "--no-interactive",
+            "--queue-label",
+            "status:backlog",
+            "--publish",
+            "--config",
+            str(cfg_path),
+            "--repo-path",
+            str(repo_dir),
+            "--json",
+        ],
+    )
+    assert res.exit_code == 0, res.output
+    data = json.loads(res.output)
+    assert data["session"]["refinement_depth"] == "guided"
+    assert data["session"]["stage"] == "published"
+    assert data["session"]["dor_report"]["auditor_model"] == "deterministic"
+    assert len(gh.list_issues(state="open")) >= 1
+
 

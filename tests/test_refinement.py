@@ -2859,7 +2859,9 @@ def test_fast_refine_api_endpoint_and_store_migration(tmp_path: Path) -> None:
         assert ctx_resp.status_code == 200
         ctx = ctx_resp.json()
         assert ctx["grounding_mode"] == "deterministic"
-        assert ctx["refinement_depth"] == "auto"
+        assert ctx["refinement_depth"] == "fast"
+        assert ctx["require_cold_dor_audit"] is False
+        assert ctx["enable_legacy_dor_audit"] is False
 
         create_resp = client.post(
             "/api/refinement/sessions",
@@ -2887,3 +2889,251 @@ def test_fast_refine_api_endpoint_and_store_migration(tmp_path: Path) -> None:
         assert len(data["publish_result"]["story_issues"]) >= 1
     finally:
         runtime.close()
+
+
+def test_slim_intake_quick_draft_and_guided_publish_without_cold_dor(tmp_path: Path) -> None:
+    """Both Quick Draft (1-Shot) and Guided Spec (Grill Me) publish straight to status:ready with deterministic checks only."""
+    cfg = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".factory-state",
+    )
+    assert cfg.refinement.grounding_mode == "deterministic"
+    assert cfg.refinement.refinement_depth == "fast"
+    assert cfg.refinement.require_cold_dor_audit is False
+    assert cfg.refinement.enable_legacy_dor_audit is False
+
+    store = RefinementStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        demo_mode=True,
+    )
+
+    # Path 1 (Default): 1-Shot Quick Draft -> publish directly with zero cold DoR audit
+    quick = engine.create_session(
+        title="Fix OAuth token refresh retry",
+        raw_input="Retry 401 once after refreshing access token.",
+        mode="bug",
+    )
+    assert quick.refinement_depth == "fast"
+    drafted = engine.run_fast_refine(quick.id, auto_publish=False)
+    assert drafted.stage == "ready_to_publish"
+    assert drafted.dor_report is not None
+    assert drafted.dor_report.auditor_model == "deterministic"
+    assert drafted.dor_report.overall_passed is True
+
+    published_quick, res_quick = engine.publish_session(
+        drafted.id,
+        queue_label="status:ready",
+        dry_run=False,
+    )
+    assert published_quick.stage == "published"
+    assert len(res_quick.story_issues) >= 1
+
+    # Path 2 (Optional): Guided Spec (Grill Me) -> Draft -> Publish without cold DoR audit
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import TokenUsage
+
+    repo = _make_sample_repo(tmp_path)
+    recorded_stages: list[str] = []
+
+    class _StubGuidedProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "stub"
+
+        def run_turn(
+            self,
+            request: FrontierTurnRequest,
+            *,
+            on_event: Any = None,
+            cancel_event: Any = None,
+        ) -> FrontierTurnResult:
+            recorded_stages.append(request.stage)
+            if request.stage == "clarifying" and "Interview Transcript So Far" not in request.prompt:
+                payload: dict[str, Any] = {
+                    "interview_complete": False,
+                    "current_branch": "Upload Protocol",
+                    "codebase_context": "Inspected storage drivers.",
+                    "current_question": {
+                        "id": "q-upload",
+                        "title": "Upload Session Threshold",
+                        "category": "Upload Protocol",
+                        "question": "Use resumable upload sessions for blobs >5 MiB?",
+                        "why_it_matters": "Matches Google Drive API best practices.",
+                        "options": [
+                            {
+                                "id": "resumable",
+                                "label": "Resumable upload sessions >5 MiB",
+                                "pros": ["Reliable large uploads"],
+                                "cons": ["Extra init request"],
+                                "recommended": True,
+                            },
+                            {
+                                "id": "multipart",
+                                "label": "Single multipart upload",
+                                "pros": ["Simpler"],
+                                "cons": ["Fails on large blobs"],
+                                "recommended": False,
+                            },
+                        ],
+                    },
+                    "resolved_branches": [],
+                    "remaining_branches": [],
+                }
+            elif request.stage == "clarifying":
+                payload = {
+                    "interview_complete": True,
+                    "current_branch": "",
+                    "current_question": None,
+                    "resolved_branches": ["Upload Protocol"],
+                    "remaining_branches": [],
+                    "shared_understanding_summary": "Use Google Drive resumable upload sessions >5 MiB.",
+                    "inline_technical_decisions": ["Fail closed on redirects."],
+                }
+            else:
+                payload = {
+                    "epic": {"create_epic": False, "title": "", "summary": ""},
+                    "stories": [
+                        {
+                            "key": "S1",
+                            "title": "[Story] Google Drive Storage Driver",
+                            "problem_goal": "Implement complete StorageBackend for Google Drive.",
+                            "target_modules": ["crates/veil-server/src/http.rs"],
+                            "contract_spec": "POST /upload/drive/v3/files?uploadType=resumable -> 200; GET -> 200.",
+                            "invariants": ["Fail closed on 3xx redirects", "Redact OAuth tokens in Debug"],
+                            "non_goals": ["Desktop UI picker"],
+                            "frozen_boundaries": ["deny.toml"],
+                            "adversarial_edge_cases": [
+                                "401 expired token -> fail closed",
+                                "302 redirect -> fail closed",
+                                "Oversized blob >64 MiB -> rejected before upload",
+                            ],
+                            "acceptance_criteria": [
+                                "Google Drive StorageBackend passes full conformance suite",
+                                "cargo test --workspace passes cleanly",
+                            ],
+                            "verification_commands": ["cargo test --workspace"],
+                        }
+                    ],
+                }
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload=payload,
+                conversation_id="conv-guided-1",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+                skill_used=request.skill_name,
+            )
+
+    reg = FrontierProviderRegistry()
+    reg.register("stub", _StubGuidedProvider)
+    cfg_guided = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".factory-state-guided",
+    )
+    cfg_guided.refinement.provider = "stub"
+    gh_guided = InMemoryGitHubControlPlane("owner/demo")
+    guided_engine = RefinementEngine(
+        config=cfg_guided,
+        store=RefinementStore(db_path=cfg_guided.audit_db_path),
+        github_provider=lambda: gh_guided,
+        repo_path_resolver=lambda _: repo,
+        registry=reg,
+        demo_mode=False,
+    )
+
+    guided = guided_engine.create_session(
+        title="Google Drive Storage Driver",
+        raw_input="Implement StorageBackend for Google Drive.",
+        mode="idea",
+        refinement_depth="guided",
+        grill_enabled=True,
+    )
+    assert guided.refinement_depth == "guided"
+    assert guided.grill_enabled is True
+    guided_engine.run_grounding(guided.id)
+    clarified = guided_engine.run_clarify(guided.id)
+    assert clarified.refinement is not None
+    assert clarified.refinement.grill is not None
+    assert clarified.refinement.grill.active is True
+
+    guided_engine.answer_grill_question(guided.id, finish_early=True)
+    sliced = guided_engine.run_slice(guided.id)
+    assert sliced.stage == "ready_to_publish"
+    assert sliced.dor_report is not None
+    assert sliced.dor_report.auditor_model == "deterministic"
+    assert sliced.dor_report.overall_passed is True
+    assert "dor_audit" not in recorded_stages
+    assert "auto_fix_dor" not in recorded_stages
+
+    published_guided, res_guided = guided_engine.publish_session(
+        guided.id,
+        queue_label="status:ready",
+        dry_run=False,
+    )
+    assert published_guided.stage == "published"
+    assert len(res_guided.story_issues) == 1
+
+
+def test_require_cold_dor_audit_enforcement_and_legacy_endpoints(tmp_path: Path) -> None:
+    """require_cold_dor_audit=True enforces cold audit; legacy dor-audit & auto-fix endpoints remain backward compatible."""
+    cfg = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".factory-state",
+    )
+    cfg.refinement.require_cold_dor_audit = True
+    cfg.refinement.enable_legacy_dor_audit = False
+
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+    client = TestClient(create_app(runtime))
+    try:
+        ctx = client.get("/api/refinement/context").json()
+        assert ctx["require_cold_dor_audit"] is True
+        assert ctx["enable_legacy_dor_audit"] is False
+
+        sess_id = client.post(
+            "/api/refinement/sessions",
+            json={"title": "Strict Audit Story", "raw_input": "Add audit log export.", "mode": "bug"},
+        ).json()["id"]
+
+        fast = client.post(
+            f"/api/refinement/sessions/{sess_id}/fast-refine",
+            json={"auto_publish": False},
+        )
+        assert fast.status_code == 200
+        assert fast.json()["dor_report"]["auditor_model"] == "deterministic"
+
+        # Blocked on status:ready when require_cold_dor_audit=True and only deterministic DoR ran
+        blocked = client.post(
+            f"/api/refinement/sessions/{sess_id}/publish",
+            json={"queue_label": "status:ready", "dry_run": False},
+        )
+        assert blocked.status_code == 400
+        assert "cold Frontier DoR Audit" in blocked.text
+
+        # Legacy dor-audit and auto-fix endpoints remain callable even when enable_legacy_dor_audit=False
+        audited = client.post(f"/api/refinement/sessions/{sess_id}/dor-audit", json={})
+        assert audited.status_code == 200
+        assert audited.json()["dor_report"]["auditor_model"] != "deterministic"
+
+        fixed = client.post(f"/api/refinement/sessions/{sess_id}/auto-fix", json={})
+        assert fixed.status_code == 200
+
+        # Now status:ready publish succeeds
+        pub = client.post(
+            f"/api/refinement/sessions/{sess_id}/publish",
+            json={"queue_label": "status:ready", "dry_run": False},
+        )
+        assert pub.status_code == 200
+        assert pub.json()["session"]["stage"] == "published"
+    finally:
+        runtime.close()
+
