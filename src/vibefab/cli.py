@@ -2212,5 +2212,211 @@ def cmd_skills_onboard(
     _print_skills_report(result.validation_after)
 
 
+dataset_cli = typer.Typer(
+    help="Inspect and export secret-redacted SFT & DPO fine-tuning datasets from VibeFab runs.",
+    no_args_is_help=True,
+)
+app.add_typer(dataset_cli, name="dataset")
+
+
+@dataset_cli.command("stats")
+def cmd_dataset_stats(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Filter by target_repo (defaults to active config target_repo)"),
+    ] = None,
+    all_repos: Annotated[
+        bool,
+        typer.Option("--all-repos", help="Include trajectories across all repositories in audit.sqlite"),
+    ] = False,
+    only_merged: Annotated[
+        bool,
+        typer.Option(
+            "--only-merged/--include-unmerged",
+            help="Include only status:done merged runs for SFT/build-rework (default: --only-merged)",
+        ),
+    ] = True,
+    max_chars: Annotated[
+        int,
+        typer.Option("--max-chars", help="Maximum character length per example"),
+    ] = 64_000,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Print machine-readable JSON statistics"),
+    ] = False,
+) -> None:
+    """Summarize eligible SFT trajectories and DPO preference pairs in AuditStore."""
+    import json
+
+    from vibefab.dataset import DatasetExportOptions, compute_dataset_stats
+
+    cfg = _load_config(config)
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    target_repo = None if all_repos else (repo or cfg.target_repo)
+    opts = DatasetExportOptions(
+        target_repo=target_repo,
+        all_repos=all_repos,
+        only_merged=only_merged,
+        max_chars_per_example=max_chars,
+    )
+    stats = compute_dataset_stats(audit, opts)
+
+    if json_output:
+        typer.echo(json.dumps(stats.model_dump(), indent=2))
+        return
+
+    scope_label = "all repositories" if all_repos else (target_repo or "all repositories")
+    table = Table(title=f"VibeFab Dataset Stats — {scope_label}")
+    table.add_column("Metric", style="cyan")
+    table.add_column("Value")
+    table.add_row("Runs Scanned", f"{stats.runs_scanned} ({stats.merged_runs} merged / status:done)")
+    table.add_row("Unique Issues", str(stats.unique_issues))
+    table.add_row("Filter", "merged only (status:done)" if stats.only_merged else "include unmerged")
+    table.add_row("SFT Trajectories", f"[bold green]{stats.sft_total}[/bold green]")
+    if stats.sft_by_tier:
+        tier_str = ", ".join(f"{k}={v}" for k, v in stats.sft_by_tier.items())
+        table.add_row("  SFT by Tier", tier_str)
+    if stats.sft_by_role:
+        role_str = ", ".join(f"{k}={v}" for k, v in stats.sft_by_role.items())
+        table.add_row("  SFT by Role", role_str)
+    table.add_row(
+        "  SFT Averages",
+        f"{stats.sft_avg_tokens:,.0f} uncached tok · {stats.sft_avg_turns:.1f} turns · "
+        f"{stats.sft_avg_chars:,.0f} chars",
+    )
+    table.add_row("DPO Preference Pairs", f"[bold magenta]{stats.dpo_total}[/bold magenta]")
+    for kind in ("build_rework", "merge_rework", "review_calibration"):
+        table.add_row(f"  DPO · {kind}", str(stats.dpo_by_pair_kind.get(kind, 0)))
+    if stats.skipped_reasons:
+        skip_str = ", ".join(f"{k}={v}" for k, v in stats.skipped_reasons.items())
+        table.add_row("Skipped Events", skip_str)
+    table.add_row("Readiness", f"[bold]{stats.readiness_status}[/bold] — {stats.readiness_guidance}")
+    console.print(table)
+
+
+@dataset_cli.command("export")
+def cmd_dataset_export(
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output directory for JSONL files and manifest.json"),
+    ],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Filter by target_repo (defaults to active config target_repo)"),
+    ] = None,
+    all_repos: Annotated[
+        bool,
+        typer.Option("--all-repos", help="Include trajectories across all repositories"),
+    ] = False,
+    fmt: Annotated[
+        str,
+        typer.Option("--format", "-f", help="Export format: sft, dpo, or both"),
+    ] = "both",
+    roles: Annotated[
+        str | None,
+        typer.Option("--roles", help="Optional comma-separated role filter (e.g. plan,build,security_review)"),
+    ] = None,
+    only_merged: Annotated[
+        bool,
+        typer.Option(
+            "--only-merged/--include-unmerged",
+            help="Include only status:done merged runs for SFT/build-rework (default: --only-merged)",
+        ),
+    ] = True,
+    eval_split: Annotated[
+        float,
+        typer.Option("--eval-split", help="Fraction of unique issues reserved for eval split (0.0-0.5)"),
+    ] = 0.1,
+    max_chars: Annotated[
+        int,
+        typer.Option("--max-chars", help="Maximum character length per exported example"),
+    ] = 64_000,
+    no_redact: Annotated[
+        bool,
+        typer.Option("--no-redact", help="Disable deterministic secret redaction (NOT recommended)"),
+    ] = False,
+    seed: Annotated[
+        int,
+        typer.Option("--seed", help="Deterministic hash seed for issue-grouped train/eval split"),
+    ] = 42,
+    strip_compacted: Annotated[
+        bool,
+        typer.Option("--strip-compacted", help="Simplify verbose [compacted ...] tool output stubs"),
+    ] = False,
+) -> None:
+    """Export secret-redacted SFT and/or DPO JSONL datasets with issue-grouped train/eval splits."""
+    from typing import Literal, cast
+
+    from vibefab.dataset import DatasetExportOptions, export_dataset
+
+    fmt_clean = fmt.strip().lower()
+    if fmt_clean not in {"sft", "dpo", "both"}:
+        console.print(f"[red]Invalid --format '{fmt}'. Choose one of: sft, dpo, both.[/red]")
+        raise typer.Exit(code=2)
+    if eval_split < 0.0 or eval_split > 0.5:
+        console.print("[red]--eval-split must be between 0.0 and 0.5.[/red]")
+        raise typer.Exit(code=2)
+
+    cfg = _load_config(config)
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    target_repo = None if all_repos else (repo or cfg.target_repo)
+    role_list = [r.strip() for r in (roles or "").split(",") if r.strip()]
+
+    opts = DatasetExportOptions(
+        target_repo=target_repo,
+        all_repos=all_repos,
+        format=cast(Literal["sft", "dpo", "both"], fmt_clean),
+        roles=role_list,
+        only_merged=only_merged,
+        eval_split=eval_split,
+        max_chars_per_example=max_chars,
+        redact_secrets=not no_redact,
+        seed=seed,
+        strip_compacted=strip_compacted,
+    )
+    result = export_dataset(audit, out, opts)
+    splits = result.manifest["splits"]
+
+    table = Table(title="VibeFab Dataset Export Summary")
+    table.add_column("Field", style="cyan")
+    table.add_column("Value")
+    table.add_row("Output Directory", result.output_dir)
+    table.add_row("Format", fmt_clean)
+    table.add_row(
+        "Issue Split (Leak-Free)",
+        f"{splits['train_issues']} train / {splits['eval_issues']} eval "
+        f"({splits['total_issues']} total unique issues)",
+    )
+    if fmt_clean in {"sft", "both"}:
+        table.add_row(
+            "SFT Examples",
+            f"{splits['sft_train']} train / {splits['sft_eval']} eval (total {result.stats.sft_total})",
+        )
+    if fmt_clean in {"dpo", "both"}:
+        dpo_kinds = ", ".join(
+            f"{k}={v}" for k, v in result.stats.dpo_by_pair_kind.items()
+        ) or "none"
+        table.add_row(
+            "DPO Pairs",
+            f"{splits['dpo_train']} train / {splits['dpo_eval']} eval "
+            f"(total {result.stats.dpo_total}; {dpo_kinds})",
+        )
+    table.add_row(
+        "Secret Redactions",
+        f"{result.redactions_applied}"
+        + (" (disabled via --no-redact)" if no_redact else " applied"),
+    )
+    table.add_row("Manifest", result.manifest_path)
+    console.print(table)
+
+
 if __name__ == "__main__":
     app()
