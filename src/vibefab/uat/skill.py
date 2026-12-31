@@ -17,7 +17,13 @@ from vibefab.config import (
     canonical_provider_name,
     default_model_for_provider,
 )
-from vibefab.models import GitHubIssue, ParsedIssueMetadata, PullRequestInfo
+from vibefab.integrity import format_integrity_report_markdown
+from vibefab.models import (
+    GitHubIssue,
+    IntegrityCheckReport,
+    ParsedIssueMetadata,
+    PullRequestInfo,
+)
 from vibefab.uat.models import (
     UAT_CONTRACT_VERSION,
     ResolvedUATSettings,
@@ -329,6 +335,7 @@ def build_uat_prompt(
     diff_text: str,
     target_config: TargetRepoConfig,
     skill: ResolvedUATSkill | None,
+    integrity_report: IntegrityCheckReport | None = None,
     max_diff_chars: int = 24_000,
 ) -> str:
     """Assemble the complete UAT prompt with skill activation and strict JSON contract."""
@@ -402,6 +409,18 @@ def build_uat_prompt(
             ]
         )
     )
+
+    if integrity_report is not None:
+        integrity_md = format_integrity_report_markdown(integrity_report)
+        blocking_note = (
+            "\n\n> **MANDATORY BLOCKING GUARD:** One or more deterministic conformance carve-out "
+            "or production stub violations were detected above. You MUST return "
+            "`decision: \"request_changes\"` with concrete remediation instructions — never approve "
+            "a PR that weakens a shared conformance suite or leaves stubbed production code."
+            if not integrity_report.passed
+            else ""
+        )
+        sections.append(f"## Deterministic Integrity Guard Report\n{integrity_md}{blocking_note}")
 
     if changed_files:
         files_preview = "\n".join(f"- `{f}`" for f in changed_files[:80])

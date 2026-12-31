@@ -18,6 +18,7 @@ from vibefab.config import (
     load_repo_agent_instructions,
     resolve_sandbox_config,
 )
+from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAuthProvider,
     create_github_auth_provider,
@@ -91,6 +92,8 @@ class FactoryOrchestrator:
         uat_provider: ExternalUATProvider | None = None,
         rescope_registry: RescopeProviderRegistry | None = None,
         rescope_provider: RescopeProvider | None = None,
+        frontier_registry: FrontierProviderRegistry | None = None,
+        adversarial_security_provider: FrontierProvider | None = None,
         auth: GitHubAuthProvider | None = None,
         notifications: NotificationService | None = None,
     ) -> None:
@@ -132,6 +135,8 @@ class FactoryOrchestrator:
         self.uat_provider = uat_provider
         self.rescope_registry = rescope_registry
         self.rescope_provider = rescope_provider
+        self.frontier_registry = frontier_registry
+        self.adversarial_security_provider = adversarial_security_provider
         self.notifications = notifications or NotificationService(
             audit=self.audit,
             config_provider=lambda: self.config.notifications,
@@ -376,6 +381,8 @@ class FactoryOrchestrator:
                 uat_provider=self.uat_provider,
                 rescope_registry=self.rescope_registry,
                 rescope_provider=self.rescope_provider,
+                frontier_registry=self.frontier_registry,
+                adversarial_security_provider=self.adversarial_security_provider,
                 skip_external_uat=skip_external_uat,
                 uat_provider_name=uat_provider_name,
                 uat_model=uat_model,

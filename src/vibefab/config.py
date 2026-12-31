@@ -248,6 +248,37 @@ class FallbackConfig(BaseModel):
         return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
 
 
+def _default_adversarial_risk_surfaces() -> list[str]:
+    return ["crypto", "auth", "keystore", "protocol", "session", "concurrency"]
+
+
+class AdversarialSecurityConfig(BaseModel):
+    """Configuration for risk-tiered Frontier Adversarial Security Review."""
+
+    enabled: bool = True
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    timeout_seconds: int = 600
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_rescope_providers)
+    trigger_on_protected_paths: bool = True
+    trigger_on_risk_surfaces: list[str] = Field(
+        default_factory=_default_adversarial_risk_surfaces
+    )
+    on_provider_error: Literal["fallback_local", "needs_human"] = "fallback_local"
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in read-only defaults."""
+        return _merge_provider_options(_default_rescope_providers(), self.providers, provider_name)
+
+
 class ExternalUATConfig(BaseModel):
     """Configuration for the automated Merge gate (external acceptance review via a CLI agent)."""
 
@@ -995,6 +1026,9 @@ class FactoryConfig(BaseModel):
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
+    adversarial_security: AdversarialSecurityConfig = Field(
+        default_factory=AdversarialSecurityConfig
+    )
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
@@ -1102,6 +1136,31 @@ def _default_protected_paths() -> list[str]:
     ]
 
 
+def _default_adversarial_security_paths() -> list[str]:
+    return [
+        "**/crypto/**",
+        "**/*crypto*/**",
+        "**/auth/**",
+        "**/*auth*.rs",
+        "**/*auth*.py",
+        "**/*auth*.ts",
+        "**/*auth*.go",
+        "**/keystore*",
+        "**/totp*",
+        "**/session*",
+        "**/security/**",
+    ]
+
+
+def _default_conformance_suites() -> list[str]:
+    return [
+        "**/conformance*.rs",
+        "**/tests/conformance/**",
+        "**/conformance/**",
+        "**/conformance*.py",
+    ]
+
+
 class TargetRepoTimeouts(BaseModel):
     command_seconds: int = 120
 
@@ -1203,6 +1262,11 @@ class TargetRepoConfig(BaseModel):
     commands: TargetRepoCommands = Field(default_factory=TargetRepoCommands)
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
+    adversarial_security_paths: list[str] = Field(
+        default_factory=_default_adversarial_security_paths
+    )
+    conformance_suites: list[str] = Field(default_factory=_default_conformance_suites)
+    ban_production_stubs: bool = True
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     refinement: TargetRepoRefinementConfig = Field(default_factory=TargetRepoRefinementConfig)
     skills: TargetRepoSkillsConfig = Field(default_factory=TargetRepoSkillsConfig)

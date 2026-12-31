@@ -536,6 +536,7 @@ class FactoryRuntimeManager:
             "last_activity_at": ts,
             "dev_commands": [],
             "qa_commands": [],
+            "integrity_guard": None,
             "review_routing": None,
             "activities": [],
             "stages": [],
@@ -576,6 +577,17 @@ class FactoryRuntimeManager:
         ):
             prov["used_fallback_unblock"] = True
             prov["badge"] = "frontier_unblocked"
+            active_model = str(self._active_run.get("active_model") or "").strip()
+            if (
+                self._active_run.get("active_tier") == "frontier"
+                and active_model
+                and active_model not in prov["frontier_models"]
+            ):
+                prov["frontier_models"].append(active_model)
+        elif self._active_run.get("current_stage") == "adversarial_security":
+            prov["used_adversarial_security"] = True
+            if prov["badge"] == "local_only":
+                prov["badge"] = "frontier_security_audited"
             active_model = str(self._active_run.get("active_model") or "").strip()
             if (
                 self._active_run.get("active_tier") == "frontier"
@@ -1057,29 +1069,118 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "integrity_guard_completed" and self._active_run is not None:
+                passed = bool(event.get("passed", True))
+                violations = list(event.get("violations") or [])
+                summary = str(event.get("summary") or "")
+                self._active_run["integrity_guard"] = {
+                    "passed": passed,
+                    "summary": summary,
+                    "checked_files": list(event.get("checked_files") or []),
+                    "conformance_files_checked": list(event.get("conformance_files_checked") or []),
+                    "violations": violations,
+                }
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "qa",
+                        "role": "test",
+                        "label": "Integrity guard (conformance & stubs)",
+                        "detail": (
+                            f"{len(violations)} blocking violation(s)"
+                            if not passed
+                            else summary or "Passed"
+                        ),
+                        "status": "ok" if passed else "error",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "review_routing" and self._active_run is not None:
                 reviewers = list(event.get("reviewers") or [])
                 protected = list(event.get("protected_paths_hit") or [])
                 reasons = dict(event.get("reasons") or {})
+                adv_required = bool(event.get("adversarial_security_required", False))
+                adv_paths = list(event.get("adversarial_security_paths_hit") or [])
+                adv_reasons = list(event.get("adversarial_security_reasons") or [])
                 self._active_run["review_routing"] = {
                     "reviewers": reviewers,
                     "protected_paths_hit": protected,
                     "reasons": reasons,
+                    "adversarial_security_required": adv_required,
+                    "adversarial_security_paths_hit": adv_paths,
+                    "adversarial_security_reasons": adv_reasons,
                 }
                 self._active_run["last_activity_at"] = ts
                 file_count = len(event.get("touched_files") or [])
                 file_word = "file" if file_count == 1 else "files"
+                detail_str = (
+                    f"Frontier adversarial security: {'; '.join(adv_reasons)}"
+                    if adv_required
+                    else (
+                        f"Protected paths: {', '.join(protected)}"
+                        if protected
+                        else f"{file_count} {file_word} changed"
+                    )
+                )
                 self._append_activity_unlocked(
                     {
                         "kind": "routing",
                         "role": "review",
-                        "label": "Reviewers: " + ", ".join(reviewers),
-                        "detail": (
-                            f"Protected paths: {', '.join(protected)}"
-                            if protected
-                            else f"{file_count} {file_word} changed"
+                        "label": "Reviewers: "
+                        + ", ".join(
+                            reviewers + (["adversarial_security"] if adv_required else [])
                         ),
-                        "status": "warn" if protected else "ok",
+                        "detail": detail_str,
+                        "status": "warn" if (protected or adv_required) else "ok",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "adversarial_security_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                adv_sec_reasons = list(event.get("reasons") or [])
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "adversarial_security"
+                self._active_run["current_phase"] = "adversarial_security_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["current_action"] = (
+                    f"Frontier adversarial security review via {model_label}..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._recompute_active_provenance_unlocked()
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "adversarial_security",
+                        "label": f"Adversarial security: {model_label}",
+                        "detail": "; ".join(str(r) for r in adv_sec_reasons)
+                        or "High-risk diff routed to Frontier security audit",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "adversarial_security_fallback" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                err = str(event.get("error") or "")
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "adversarial_security",
+                        "label": f"Adversarial security fallback ({provider}/{model})",
+                        "detail": f"Provider failed; fell back to local security_review ({err[:160]})",
+                        "status": "warn",
                         "timestamp": ts,
                     }
                 )
@@ -1415,6 +1516,7 @@ class FactoryRuntimeManager:
             non_local_roles = {
                 RoleName.EXTERNAL_UAT,
                 RoleName.FALLBACK_UNBLOCK,
+                RoleName.ADVERSARIAL_SECURITY,
                 RoleName.RESCOPER,
             }
             active_profile = self.config.get_active_profile()
@@ -1445,6 +1547,7 @@ class FactoryRuntimeManager:
                 }
             ext_uat = self.config.external_uat
             fb = self.config.fallback
+            adv_sec = self.config.adversarial_security
             sb = self.config.sandbox
             return {
                 "target_repo": self.config.target_repo,
@@ -1477,6 +1580,15 @@ class FactoryRuntimeManager:
                     "effort": fb.effort,
                     "trigger_after_build_retries": fb.trigger_after_build_retries,
                     "max_attempts_per_issue": fb.max_attempts_per_issue,
+                },
+                "adversarial_security": {
+                    "enabled": adv_sec.enabled,
+                    "provider": adv_sec.provider,
+                    "model": adv_sec.model,
+                    "effort": adv_sec.effort,
+                    "trigger_on_protected_paths": adv_sec.trigger_on_protected_paths,
+                    "trigger_on_risk_surfaces": list(adv_sec.trigger_on_risk_surfaces),
+                    "on_provider_error": adv_sec.on_provider_error,
                 },
                 "external_uat": {
                     "enabled": ext_uat.enabled,
@@ -2209,6 +2321,10 @@ class FactoryRuntimeManager:
             if live_prov_last.get("used_fallback_unblock"):
                 agg_provenance["used_fallback_unblock"] = True
                 agg_provenance["badge"] = "frontier_unblocked"
+            if live_prov_last.get("used_adversarial_security"):
+                agg_provenance["used_adversarial_security"] = True
+                if agg_provenance["badge"] == "local_only":
+                    agg_provenance["badge"] = "frontier_security_audited"
 
         agg_throughput = self.audit.aggregate_throughput(throughput_inputs)
         total_rework_cycles = sum(int(r["rework_cycles"]) for r in lifecycle_runs)

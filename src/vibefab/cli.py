@@ -522,6 +522,7 @@ def _fmt_provenance_badge(badge: str) -> str:
     labels = {
         "local_only": "[green]Local Only[/green]",
         "frontier_unblocked": "[yellow]Frontier Unblocked[/yellow]",
+        "frontier_security_audited": "[magenta]Frontier Sec Audit[/magenta]",
         "frontier_merged": "[cyan]Frontier Merged[/cyan]",
         "frontier_rescoped": "[blue]Rescoped[/blue]",
     }
@@ -647,9 +648,11 @@ def cmd_audit(
         Panel(
             f"Runs: {agg['total_runs']} total · [green]{agg['local_only_runs']} local-only[/green] "
             f"({agg['local_only_pct']:.1f}%) · [yellow]{agg['fallback_unblocked_runs']} fallback-unblocked[/yellow] · "
+            f"[magenta]{agg.get('adversarial_security_runs', 0)} adv-security[/magenta] · "
             f"[cyan]{agg['frontier_merged_runs']} frontier-merged[/cyan]\n"
             f"Calls: Local {agg['local_calls']} vs Frontier {agg['frontier_calls']} "
             f"(unblock={agg['frontier_calls_by_purpose']['fallback_unblock']}, "
+            f"adv_sec={agg['frontier_calls_by_purpose'].get('adversarial_security', 0)}, "
             f"merge={agg['frontier_calls_by_purpose']['merge']}, "
             f"rescope={agg['frontier_calls_by_purpose']['rescope']})\n"
             f"Uncached Tokens: Local {agg['local_uncached_tokens']:,} ({agg['local_share_pct']:.1f}%) vs "
