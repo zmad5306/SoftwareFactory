@@ -47,6 +47,8 @@ interface RefinementStudioViewProps {
   demoMode: boolean
   initialIssueNumber?: number | null
   onClearInitialIssue?: () => void
+  initialSessionId?: string | null
+  onClearInitialSession?: () => void
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
   liveSessionsById?: Record<string, RefinementSession>
@@ -280,6 +282,8 @@ export function RefinementStudioView({
   demoMode,
   initialIssueNumber,
   onClearInitialIssue,
+  initialSessionId,
+  onClearInitialSession,
   onNavigateBoard,
   onRunIssue,
   liveSessionsById,
@@ -386,6 +390,16 @@ export function RefinementStudioView({
   useEffect(() => {
     initialIssueRef.current = initialIssueNumber ?? null
   }, [initialIssueNumber])
+
+  const initialSessionIdRef = useRef<string | null>(initialSessionId ?? null)
+  useEffect(() => {
+    initialSessionIdRef.current = initialSessionId ?? null
+  }, [initialSessionId])
+
+  const onClearInitialSessionRef = useRef(onClearInitialSession)
+  useEffect(() => {
+    onClearInitialSessionRef.current = onClearInitialSession
+  }, [onClearInitialSession])
 
   const activeRepoRef = useRef<string>(activeRepo)
   useEffect(() => {
@@ -597,11 +611,16 @@ export function RefinementStudioView({
         }
 
         if (mergedSessions.length > 0) {
-          const first = mergedSessions[0]
-          syncFromSession(first)
+          const requestedId = initialSessionIdRef.current
+          const target =
+            (requestedId && mergedSessions.find((s) => s.id === requestedId)) || mergedSessions[0]
+          syncFromSession(target)
           setActiveStep(
-            runningStageToStepNumber(first.active_stage_running) ?? stageToStepNumber(first.stage),
+            runningStageToStepNumber(target.active_stage_running) ?? stageToStepNumber(target.stage),
           )
+          if (requestedId && target.id === requestedId) {
+            onClearInitialSessionRef.current?.()
+          }
         } else {
           activeSessionIdRef.current = null
           setActiveSession(null)
@@ -626,6 +645,40 @@ export function RefinementStudioView({
       canceled = true
     }
   }, [activeRepo, syncFromSession])
+
+  // Select a specific session when handed off from System Audit View
+  useEffect(() => {
+    if (!initialSessionId) return
+    let canceled = false
+    const match = sessions.find((s) => s.id === initialSessionId)
+    if (match) {
+      syncFromSession(match)
+      setActiveStep(
+        runningStageToStepNumber(match.active_stage_running) ?? stageToStepNumber(match.stage),
+      )
+      onClearInitialSessionRef.current?.()
+      return
+    }
+    void api
+      .getRefinementSession(initialSessionId)
+      .then((sess) => {
+        if (canceled) return
+        setSessions((prev) =>
+          prev.some((s) => s.id === sess.id)
+            ? prev.map((s) => (s.id === sess.id ? sess : s))
+            : [sess, ...prev],
+        )
+        syncFromSession(sess)
+        setActiveStep(
+          runningStageToStepNumber(sess.active_stage_running) ?? stageToStepNumber(sess.stage),
+        )
+        onClearInitialSessionRef.current?.()
+      })
+      .catch(() => {})
+    return () => {
+      canceled = true
+    }
+  }, [initialSessionId, sessions, syncFromSession])
 
   // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
   useEffect(() => {

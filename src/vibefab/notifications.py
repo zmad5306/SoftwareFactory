@@ -263,6 +263,8 @@ class NotificationService:
             return cfg.events.blocked
         if kind == "run_error":
             return cfg.events.run_error
+        if kind == "system_audit":
+            return cfg.events.system_audit_findings
         return kind == "test"
 
     def has_external_channels(self) -> bool:
@@ -473,6 +475,66 @@ class NotificationService:
         )
         return self._emit_and_dispatch(record, async_external=False)
 
+    def notify_system_audit_findings(
+        self,
+        report: Any,
+        *,
+        async_external: bool = True,
+    ) -> dict[str, Any] | None:
+        """Record and push a notification when a holistic system audit discovers Critical or High findings."""
+        if not self.should_notify("system_audit"):
+            return None
+        audit_id = str(getattr(report, "audit_id", "") or "")
+        if audit_id and self._audit.has_notification_for_run(audit_id, kind="system_audit"):
+            return None
+
+        counts = (
+            report.severity_counts()
+            if hasattr(report, "severity_counts")
+            else {"critical": 0, "high": 0, "medium": 0, "low": 0}
+        )
+        crit = int(counts.get("critical") or 0)
+        high = int(counts.get("high") or 0)
+        if crit == 0 and high == 0:
+            return None
+
+        severity = "urgent" if crit > 0 else "warning"
+        grade = str(getattr(report, "overall_grade", "N/A") or "N/A")
+        repo = str(getattr(report, "target_repo", "") or "")
+        parts: list[str] = []
+        if crit > 0:
+            parts.append(f"{crit} critical")
+        if high > 0:
+            parts.append(f"{high} high")
+        count_label = ", ".join(parts)
+        title = f"System Audit (Grade {grade}): {count_label} finding{'s' if (crit + high) != 1 else ''}"
+        if len(title) > 120:
+            title = title[:119].rstrip() + "…"
+
+        findings = list(getattr(report, "findings", []) or [])
+        top_titles = [
+            f"[{str(getattr(f, 'severity', '')).upper()}] {getattr(f, 'title', '')}"
+            for f in findings
+            if str(getattr(f, "severity", "")).lower() in {"critical", "high"}
+        ][:3]
+        repo_prefix = f"[{repo}] " if repo else ""
+        detail = "; ".join(top_titles) if top_titles else str(getattr(report, "executive_summary", ""))
+        message = f"{repo_prefix}{_clean_reason(detail, max_len=360)}"
+
+        record = self._audit.record_notification(
+            kind="system_audit",
+            severity=severity,
+            target_repo=repo,
+            issue_number=None,
+            issue_title=f"System Audit {audit_id}",
+            run_id=audit_id,
+            title=title,
+            message=message,
+            issue_url="",
+            pr_url="",
+        )
+        return self._emit_and_dispatch(record, async_external=async_external)
+
 
 def sanitize_notifications_config(cfg: NotificationsConfig) -> dict[str, Any]:
     """Return a UI-safe representation of notification settings (never exposing raw secrets)."""
@@ -561,6 +623,8 @@ def merge_notifications_update(
             updated.events.blocked = bool(events_in["blocked"])
         if "run_error" in events_in:
             updated.events.run_error = bool(events_in["run_error"])
+        if "system_audit_findings" in events_in:
+            updated.events.system_audit_findings = bool(events_in["system_audit_findings"])
 
     ntfy_in = payload.get("ntfy")
     if isinstance(ntfy_in, dict):

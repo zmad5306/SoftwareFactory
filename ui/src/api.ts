@@ -23,6 +23,10 @@ import type {
   SkillsOnboardPayload,
   SkillsStatusPayload,
   StreamEvent,
+  SystemAuditDetailPayload,
+  SystemAuditRunResponse,
+  SystemAuditSendToRefinementResponse,
+  SystemAuditsListPayload,
   SystemStatsSnapshot,
   TestNotificationResponse,
   UIVerificationReport,
@@ -442,6 +446,53 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(params),
     }),
+  listSystemAudits: (limit = 50, scope: 'repo' | 'all' = 'repo') =>
+    requestJson<SystemAuditsListPayload>(`/api/system-audits?limit=${limit}&scope=${scope}`),
+  getSystemAudit: (auditId: string) =>
+    requestJson<SystemAuditDetailPayload>(
+      `/api/system-audits/${encodeURIComponent(auditId)}`,
+    ),
+  runSystemAudit: (params?: {
+    focus_components?: string[] | null
+    provider?: string | null
+    model?: string | null
+    effort?: string | null
+    async_run?: boolean
+  }) =>
+    requestJson<SystemAuditRunResponse>('/api/system-audits/run', {
+      method: 'POST',
+      body: JSON.stringify({
+        focus_components: params?.focus_components ?? null,
+        provider: params?.provider ?? null,
+        model: params?.model ?? null,
+        effort: params?.effort ?? null,
+        async_run: params?.async_run ?? true,
+      }),
+    }),
+  cancelSystemAudit: (auditId: string) =>
+    requestJson<{ audit_id: string; canceled: boolean }>(
+      `/api/system-audits/${encodeURIComponent(auditId)}/cancel`,
+      { method: 'POST' },
+    ),
+  sendSystemAuditToRefinement: (
+    auditId: string,
+    params: {
+      finding_ids: string[] | 'all_high_critical'
+      mode?: string | null
+      title?: string | null
+    },
+  ) =>
+    requestJson<SystemAuditSendToRefinementResponse>(
+      `/api/system-audits/${encodeURIComponent(auditId)}/send-to-refinement`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          finding_ids: params.finding_ids,
+          mode: params.mode ?? null,
+          title: params.title ?? null,
+        }),
+      },
+    ),
 }
 
 export type { EventSubscription } from './sseClient'

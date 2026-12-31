@@ -537,8 +537,90 @@ def _fmt_tier_tag(tier: str) -> str:
     return "[green]local[/green]"
 
 
-@app.command("audit")
+audit_cli = typer.Typer(
+    name="audit",
+    help=(
+        "Holistic whole-repository Frontier system audits (`run`, `list`, `show`, `refine`), "
+        "or inspect local run provenance logs when invoked without a subcommand."
+    ),
+    invoke_without_command=True,
+)
+app.add_typer(audit_cli, name="audit")
+
+
+def _print_system_audit_report(report: Any) -> None:
+    from rich.panel import Panel
+
+    counts = report.severity_counts()
+    grade_style = (
+        "bold green"
+        if str(report.overall_grade).startswith("A")
+        else (
+            "bold cyan"
+            if str(report.overall_grade).startswith("B")
+            else ("bold yellow" if str(report.overall_grade).startswith("C") else "bold red")
+        )
+    )
+    console.print(
+        Panel(
+            f"Audit ID: [cyan]{report.audit_id}[/cyan] · Repo: [bold]{report.target_repo}[/bold] "
+            f"@ [mono]{report.commit_sha or 'HEAD'}[/mono]\n"
+            f"Status: {report.status} · Overall Grade: [{grade_style}]{report.overall_grade}[/{grade_style}] · "
+            f"Trigger: {report.trigger} · Merged PRs since last audit: {report.merged_prs_since_last_audit}\n"
+            f"Findings: [red]{counts['critical']} critical[/red] · [yellow]{counts['high']} high[/yellow] · "
+            f"[cyan]{counts['medium']} medium[/cyan] · [dim]{counts['low']} low[/dim]\n"
+            f"Provider: {report.provider}/{report.model} · Duration: {report.duration_seconds:.1f}s\n\n"
+            f"{report.executive_summary or report.error}",
+            title="Holistic System Audit Report",
+            border_style="cyan",
+        )
+    )
+
+    if report.scorecards:
+        sc_table = Table(title="Component Scorecards")
+        sc_table.add_column("Component", style="cyan")
+        sc_table.add_column("Grade", justify="center")
+        sc_table.add_column("Findings", justify="right")
+        sc_table.add_column("Strengths")
+        for sc in report.scorecards:
+            sc_table.add_row(
+                sc.component,
+                sc.grade,
+                str(len(sc.finding_ids)),
+                "; ".join(sc.strengths[:2]) if sc.strengths else "-",
+            )
+        console.print(sc_table)
+
+    if report.findings:
+        f_table = Table(title="Audit Findings")
+        f_table.add_column("ID", style="cyan")
+        f_table.add_column("Severity")
+        f_table.add_column("Category")
+        f_table.add_column("Component")
+        f_table.add_column("Title")
+        f_table.add_column("Refinement")
+        sev_colors = {
+            "critical": "bold red",
+            "high": "yellow",
+            "medium": "cyan",
+            "low": "dim",
+        }
+        for f in report.findings:
+            style = sev_colors.get(f.severity, "white")
+            f_table.add_row(
+                f.id,
+                f"[{style}]{f.severity.upper()}[/{style}]",
+                f.category,
+                f.component,
+                f.title,
+                f.refinement_session_id or "-",
+            )
+        console.print(f_table)
+
+
+@audit_cli.callback(invoke_without_command=True)
 def cmd_audit(
+    ctx: typer.Context,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
@@ -548,7 +630,10 @@ def cmd_audit(
         str | None, typer.Option("--run-id", help="Show per-role events for a specific run")
     ] = None,
 ) -> None:
-    """Display local SQLite audit logs, Local vs. Frontier provenance, token usage, and estimated USD costs."""
+    """Display local SQLite run audit logs (or use `vibefab audit run|list|show|refine` for holistic audits)."""
+    if ctx.invoked_subcommand is not None:
+        return
+
     from rich.panel import Panel
 
     from vibefab.audit import (
@@ -661,6 +746,267 @@ def cmd_audit(
             border_style="cyan",
         )
     )
+
+
+@audit_cli.command("run")
+def cmd_audit_run(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Optional local repository checkout path"),
+    ] = None,
+    focus: Annotated[
+        list[str] | None,
+        typer.Option("--focus", "-f", help="Priority crate/package/component to focus on (repeatable)"),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option("--provider", help="Frontier provider override (antigravity, claude, codex, command, mock)"),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option("--model", "-m", help="Frontier model override"),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="Frontier effort override (low, medium, high, xhigh, max)"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit machine-readable JSON SystemAuditReport"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run a holistic whole-repository Frontier system audit on the live default branch."""
+    import json as _json
+
+    from vibefab.notifications import NotificationService
+    from vibefab.refinement.cli import _resolve_repo_path
+    from vibefab.system_audit import SystemAuditEngine
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    notif = NotificationService(audit=store, config_provider=lambda: cfg.notifications)
+    engine = SystemAuditEngine(
+        config=cfg,
+        audit_store=store,
+        repo_path_resolver=lambda r: _resolve_repo_path(cfg, r, explicit_repo_path=repo_path),
+        notifications=notif,
+    )
+
+    def _on_ev(ev: dict[str, Any]) -> None:
+        if not as_json and ev.get("type") == "system_audit_event":
+            label = str(ev.get("label") or "").strip()
+            if label:
+                console.print(f"[dim]· {label}[/dim]")
+
+    report = engine.run_audit(
+        focus_components=focus,
+        provider=provider,
+        model=model,
+        effort=effort,
+        repo_path=repo_path,
+        on_event=_on_ev,
+    )
+    if as_json:
+        typer.echo(_json.dumps(report.model_dump(), indent=2))
+    else:
+        _print_system_audit_report(report)
+    if report.status == "failed":
+        raise typer.Exit(code=1)
+
+
+@audit_cli.command("list")
+def cmd_audit_list(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    limit: Annotated[int, typer.Option("--limit", "-n", help="Maximum number of audits to show")] = 20,
+    all_repos: Annotated[
+        bool,
+        typer.Option("--all-repos", help="Include audits from all repositories"),
+    ] = False,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON list of SystemAuditReport objects"),
+    ] = False,
+) -> None:
+    """List persisted holistic system audit reports."""
+    import json as _json
+
+    cfg = _load_config(config)
+    store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    audits = store.list_system_audits(
+        target_repo=None if all_repos else cfg.target_repo,
+        limit=limit,
+    )
+    if as_json:
+        typer.echo(_json.dumps([a.model_dump() for a in audits], indent=2))
+        return
+    if not audits:
+        console.print("[yellow]No holistic system audits recorded yet. Run `vibefab audit run`.[/yellow]")
+        return
+
+    table = Table(title=f"Holistic System Audits ({'all repos' if all_repos else cfg.target_repo})")
+    table.add_column("Audit ID", style="cyan")
+    table.add_column("Grade", justify="center")
+    table.add_column("Status")
+    table.add_column("Trigger")
+    table.add_column("Commit")
+    table.add_column("Crit / High / Med / Low", justify="right")
+    table.add_column("Created At")
+    for a in audits:
+        c = a.severity_counts()
+        table.add_row(
+            a.audit_id,
+            a.overall_grade,
+            a.status,
+            a.trigger,
+            a.commit_sha or "-",
+            f"{c['critical']} / {c['high']} / {c['medium']} / {c['low']}",
+            a.created_at[:19],
+        )
+    console.print(table)
+
+
+@audit_cli.command("show")
+def cmd_audit_show(
+    audit_id: Annotated[str, typer.Argument(help="Audit ID (or unique prefix)")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit full JSON SystemAuditReport"),
+    ] = False,
+) -> None:
+    """Show full component scorecards and findings for a holistic system audit."""
+    import json as _json
+
+    cfg = _load_config(config)
+    store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    report = store.get_system_audit(audit_id)
+    if report is None:
+        matches = [a for a in store.list_system_audits(limit=100) if a.audit_id.startswith(audit_id)]
+        if len(matches) == 1:
+            report = matches[0]
+        elif len(matches) > 1:
+            console.print(f"[red]Ambiguous audit prefix '{audit_id}' ({len(matches)} matches).[/red]")
+            raise typer.Exit(code=1)
+    if report is None:
+        console.print(f"[red]System audit not found:[/red] {audit_id}")
+        raise typer.Exit(code=1)
+
+    if as_json:
+        typer.echo(_json.dumps(report.model_dump(), indent=2))
+        return
+    _print_system_audit_report(report)
+    for f in report.findings:
+        ev = ", ".join(f.evidence_paths) or "(none)"
+        console.print(
+            f"\n[bold cyan]{f.id}[/bold cyan] [{f.severity.upper()}] ({f.category}) — [bold]{f.title}[/bold]\n"
+            f"  Component: {f.component}\n"
+            f"  Evidence: {ev}\n"
+            f"  Impact: {f.reproduction_or_impact or f.description}\n"
+            f"  Fix: {f.recommended_fix or '-'}"
+        )
+
+
+@audit_cli.command("refine")
+def cmd_audit_refine(
+    audit_id: Annotated[str, typer.Argument(help="Audit ID to hand off to Refinement Studio")],
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    severity: Annotated[
+        str,
+        typer.Option(
+            "--severity",
+            help="Comma-separated severities to include (e.g. 'critical,high')",
+        ),
+    ] = "critical,high",
+    finding: Annotated[
+        list[str] | None,
+        typer.Option("--finding", "-f", help="Explicit finding ID(s) to send (overrides --severity)"),
+    ] = None,
+    mode: Annotated[
+        str | None,
+        typer.Option("--mode", help="Override Refinement Studio mode (security_finding | bug_report)"),
+    ] = None,
+    as_json: Annotated[
+        bool,
+        typer.Option("--json", help="Emit JSON payload containing session_id and updated audit"),
+    ] = False,
+) -> None:
+    """Create a pre-populated Refinement Studio session from holistic audit findings."""
+    import json as _json
+
+    from vibefab.refinement.cli import _build_engine
+    from vibefab.system_audit import SystemAuditEngine
+
+    cfg = _load_config(config)
+    ref_engine, _ref_store, store, cleanup = _build_engine(cfg)
+    try:
+        report = store.get_system_audit(audit_id)
+        if report is None:
+            matches = [a for a in store.list_system_audits(limit=100) if a.audit_id.startswith(audit_id)]
+            if len(matches) == 1:
+                report = matches[0]
+        if report is None:
+            console.print(f"[red]System audit not found:[/red] {audit_id}")
+            raise typer.Exit(code=1)
+
+        if finding:
+            selected_ids = [fid.strip() for fid in finding if fid.strip()]
+        else:
+            allowed_sevs = {s.strip().lower() for s in severity.split(",") if s.strip()}
+            selected_ids = [f.id for f in report.findings if f.severity.lower() in allowed_sevs]
+            if not selected_ids:
+                console.print(
+                    f"[yellow]No findings matching severities ({', '.join(sorted(allowed_sevs))}) "
+                    f"in audit {report.audit_id}.[/yellow]"
+                )
+                raise typer.Exit(code=1)
+
+        sys_engine = SystemAuditEngine(config=cfg, audit_store=store)
+        session, updated_report = sys_engine.send_findings_to_refinement(
+            report.audit_id,
+            finding_ids=selected_ids,
+            refinement_engine=ref_engine,
+            mode=mode,
+        )
+        if as_json:
+            typer.echo(
+                _json.dumps(
+                    {
+                        "session_id": session.id,
+                        "session": session.model_dump(),
+                        "audit": updated_report.model_dump(),
+                    },
+                    indent=2,
+                )
+            )
+        else:
+            console.print(
+                f"[green]Created Refinement Studio session[/green] [bold cyan]{session.id}[/bold cyan] "
+                f"(mode: {session.mode}) with {len(selected_ids)} finding(s) from [cyan]{report.audit_id}[/cyan]."
+            )
+            console.print(f"Title: {session.title}")
+            console.print(
+                f"[dim]Next: run `vibefab refine ground {session.id}` or open Refinement Studio in `vibefab ui`.[/dim]"
+            )
+    except ValueError as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=1) from exc
+    finally:
+        cleanup()
 
 
 @app.command("init-labels")
