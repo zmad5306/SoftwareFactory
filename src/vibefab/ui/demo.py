@@ -2082,6 +2082,18 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
         )
         return summary
 
+    from vibefab.system_audit import build_demo_system_audit_report
+
+    seeded_audit = build_demo_system_audit_report(
+        target_repo=github.repo,
+        commit_sha="8c4e91f",
+        merged_prs_since_last_audit=12,
+        trigger="periodic",
+        audit_id="audit-demo-holistic-001",
+        created_at=(datetime.now(UTC) - timedelta(hours=2)).isoformat(),
+    )
+    audit.save_system_audit(seeded_audit)
+
     return FactoryRuntimeManager(
         config=config,
         github=github,

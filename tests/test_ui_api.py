@@ -1527,3 +1527,88 @@ def test_cli_run_issue_blocks_backlog_and_supports_allow_unready(monkeypatch: ob
     orch._execute_work_item.assert_called_once()
 
 
+def test_system_audit_api_demo_and_refinement_handoff() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        client = TestClient(create_app(runtime))
+
+        # 1. Demo mode ships with a realistic seeded holistic system audit
+        list_resp = client.get("/api/system-audits")
+        assert list_resp.status_code == 200
+        payload = list_resp.json()
+        assert payload["target_repo"] == "acme/payment-gateway"
+        assert len(payload["audits"]) >= 1
+        seeded = payload["audits"][0]
+        assert seeded["audit_id"] == "audit-demo-holistic-001"
+        assert seeded["overall_grade"] == "C-"
+        assert len(seeded["scorecards"]) == 6
+        assert len(seeded["findings"]) == 6
+
+        # 2. Fetch full report detail
+        detail_resp = client.get(f"/api/system-audits/{seeded['audit_id']}")
+        assert detail_resp.status_code == 200
+        detail = detail_resp.json()
+        assert detail["audit"]["audit_id"] == "audit-demo-holistic-001"
+
+        # 3. Run a fresh holistic audit synchronously in demo mode
+        run_resp = client.post(
+            "/api/system-audits/run",
+            json={"focus_components": ["src/auth/tokens.py"], "async_run": False},
+        )
+        assert run_resp.status_code == 200
+        run_data = run_resp.json()
+        assert run_data["started"] is True
+        new_audit_id = run_data["audit_id"]
+        assert run_data["audit"]["status"] == "completed"
+        assert run_data["audit"]["focus_components"] == ["src/auth/tokens.py"]
+
+        # 4. One-click send Critical/High findings to Refinement Studio
+        handoff_resp = client.post(
+            f"/api/system-audits/{new_audit_id}/send-to-refinement",
+            json={"finding_ids": "all_high_critical"},
+        )
+        assert handoff_resp.status_code == 200
+        handoff = handoff_resp.json()
+        session_id = handoff["session_id"]
+        assert session_id.startswith("refine-")
+        assert handoff["session"]["mode"] == "security"
+        assert "FIND-001" in handoff["session"]["raw_input"]
+        assert "FIND-002" in handoff["session"]["raw_input"]
+
+        # Verify refinement_session_id persisted back onto the findings
+        linked_ids = {
+            f["id"]: f["refinement_session_id"] for f in handoff["audit"]["findings"]
+        }
+        assert linked_ids["FIND-001"] == session_id
+        assert linked_ids["FIND-002"] == session_id
+        assert linked_ids["FIND-003"] == session_id
+        assert linked_ids["FIND-004"] == session_id
+        assert linked_ids["FIND-005"] is None
+
+        # Verify the newly created Refinement Studio session is retrievable via API
+        sess_resp = client.get(f"/api/refinement/sessions/{session_id}")
+        assert sess_resp.status_code == 200
+        assert sess_resp.json()["id"] == session_id
+
+        # 5. Also verify explicit finding_ids + bug_report mode alias
+        handoff_single = client.post(
+            f"/api/system-audits/{new_audit_id}/send-to-refinement",
+            json={"finding_ids": ["FIND-005"], "mode": "bug_report"},
+        )
+        assert handoff_single.status_code == 200
+        assert handoff_single.json()["session"]["mode"] == "bug"
+        assert (
+            {
+                f["id"]: f["refinement_session_id"]
+                for f in handoff_single.json()["audit"]["findings"]
+            }["FIND-005"]
+            == handoff_single.json()["session_id"]
+        )
+
+        # 6. Unknown audit returns 404
+        assert client.get("/api/system-audits/nonexistent-id").status_code == 404
+    finally:
+        runtime.close()
+
+
+

@@ -33,6 +33,7 @@ interface TopBarProps {
   onOpenRepoModal: () => void
   onOpenGitHubModal: () => void
   onOpenSkillsModal: () => void
+  onOpenAudit?: () => void
   onOpenMonitor?: () => void
   onReconnect?: () => void
   onOpenNotifications: () => void
@@ -56,6 +57,7 @@ export function TopBar({
   onOpenRepoModal,
   onOpenGitHubModal,
   onOpenSkillsModal,
+  onOpenAudit,
   onOpenMonitor,
   onReconnect,
   onOpenNotifications,
@@ -375,6 +377,30 @@ export function TopBar({
                       </span>
                       <span className={`badge ${skillsFullyReady ? 'badge-emerald' : 'badge-amber'}`}>
                         {skillsDetail}
+                      </span>
+                      <ChevronRight size={13} className="workspace-row-chevron" aria-hidden="true" />
+                    </button>
+                  )}
+
+                  {onOpenAudit && (
+                    <button
+                      id="btn-topbar-system-audit"
+                      type="button"
+                      role="menuitem"
+                      className="workspace-menu-row"
+                      onClick={() => {
+                        setWorkspaceMenuOpen(false)
+                        onOpenAudit()
+                      }}
+                    >
+                      <span className="workspace-row-icon is-ready" aria-hidden="true">
+                        <ShieldCheck size={14} />
+                      </span>
+                      <span className="workspace-row-body">
+                        <span className="workspace-row-title">System Audit</span>
+                        <span className="workspace-row-sub">
+                          Whole-repo drift, parity &amp; security audit
+                        </span>
                       </span>
                       <ChevronRight size={13} className="workspace-row-chevron" aria-hidden="true" />
                     </button>

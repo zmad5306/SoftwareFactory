@@ -30,6 +30,7 @@ from vibefab.audit import (
     normalize_lifecycle_stage,
 )
 from vibefab.config import FactoryConfig, NotificationsConfig
+from vibefab.frontier import FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAppCredentialsStore,
     GitHubAuthProvider,
@@ -62,6 +63,7 @@ from vibefab.refinement import (
     RefinementStore,
 )
 from vibefab.scheduler import validate_direct_run_eligibility
+from vibefab.system_audit import SystemAuditEngine
 from vibefab.ui.board import build_board_payload, build_issue_detail_payload
 from vibefab.ui.repos import (
     UISettingsStore,
@@ -183,6 +185,7 @@ class FactoryRuntimeManager:
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
         board_cache_ttl_seconds: float | None = None,
         auth: GitHubAuthProvider | None = None,
+        system_audit_registry: FrontierProviderRegistry | None = None,
     ) -> None:
         self.config = config
         self.demo_mode = demo_mode
@@ -241,6 +244,15 @@ class FactoryRuntimeManager:
             github_provider=lambda: self.github,
             repo_path_resolver=self._resolve_local_repo_path,
             audit_store=self.audit,
+            demo_mode=self.demo_mode,
+        )
+        self.system_audit_engine = SystemAuditEngine(
+            config=self.config,
+            audit_store=self.audit,
+            repo_path_resolver=self._resolve_local_repo_path,
+            registry=system_audit_registry,
+            notifications=self.notifications,
+            git_token_provider=self._resolve_git_token,
             demo_mode=self.demo_mode,
         )
         self._injected_auth = auth is not None
@@ -1496,6 +1508,18 @@ class FactoryRuntimeManager:
                     "onboard_model": self.config.skills.onboard_model,
                     "onboard_effort": self.config.skills.onboard_effort,
                     "auto_onboard_open_pr": self.config.skills.auto_onboard_open_pr,
+                },
+                "system_audit": {
+                    "enabled": self.config.system_audit.enabled,
+                    "provider": "mock" if self.demo_mode else self.config.system_audit.provider,
+                    "model": "mock-frontier" if self.demo_mode else self.config.system_audit.model,
+                    "effort": self.config.system_audit.effort,
+                    "auto_trigger_every_n_merges": self.config.system_audit.auto_trigger_every_n_merges,
+                    "auto_trigger_on_epic_complete": self.config.system_audit.auto_trigger_on_epic_complete,
+                    "notify_on_critical_or_high": self.config.system_audit.notify_on_critical_or_high,
+                    "running_audit_id": self.system_audit_engine.get_running_audit_id(
+                        self.config.target_repo
+                    ),
                 },
                 "roles": roles_summary,
                 "provenance_summary": self.audit.get_aggregate_provenance(
@@ -2941,6 +2965,13 @@ class FactoryRuntimeManager:
                             ran_issue = True
                             with self._lock:
                                 self._daemon_state["completed_runs"] += 1
+                            try:
+                                self._maybe_auto_trigger_system_audit(summary)
+                            except Exception as audit_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Web UI daemon system audit auto-trigger failed: %s",
+                                    audit_exc,
+                                )
                     except Exception as exc:  # noqa: BLE001
                         logger.exception("Daemon poll error: %s", exc)
                         with self._lock:
@@ -4312,5 +4343,226 @@ class FactoryRuntimeManager:
             "branch_name": result.branch_name,
             "warnings": result.warnings,
             "status": updated_status,
+        }
+
+    # ------------------------------------------------------------------
+    # Holistic Whole-Repository System Audit
+    # ------------------------------------------------------------------
+
+    def _resolve_git_token(self) -> str | None:
+        if self.demo_mode:
+            return None
+        try:
+            auth = self.github_auth
+            if auth is not None:
+                return auth.get_token(repo=self.config.target_repo)
+        except Exception:  # noqa: BLE001
+            return None
+        return None
+
+    def _system_audit_event_cb(self, ev: dict[str, Any]) -> None:
+        self.broadcast(ev)
+
+    def _maybe_auto_trigger_system_audit(self, summary: RunSummary) -> None:
+        sa_cfg = self.config.system_audit
+        if not sa_cfg.enabled or summary.final_status != StatusLabel.DONE:
+            return
+        repo = summary.target_repo or self.config.target_repo
+        if self.system_audit_engine.get_running_audit_id(repo) is not None:
+            return
+
+        trigger: str | None = None
+        if sa_cfg.auto_trigger_every_n_merges > 0:
+            prior = [
+                a
+                for a in self.audit.list_system_audits(target_repo=repo, limit=10)
+                if a.status in {"completed", "running"}
+            ]
+            since_iso = prior[0].created_at if prior else None
+            merged_since = self.audit.count_merged_runs_since(repo, since_iso=since_iso)
+            if merged_since >= sa_cfg.auto_trigger_every_n_merges:
+                trigger = "periodic"
+
+        if trigger is None and sa_cfg.auto_trigger_on_epic_complete:
+            try:
+                epic_re = re.compile(r"Parent\s+Epic\s*:\s*#(\d+)", re.IGNORECASE)
+                merged_issue = self.github.get_issue(summary.issue_number)
+                match = epic_re.search(merged_issue.body or "")
+                if match:
+                    epic_num = int(match.group(1))
+                    all_issues = self.github.list_issues(state="all")
+                    siblings = [
+                        iss
+                        for iss in all_issues
+                        if any(int(m.group(1)) == epic_num for m in epic_re.finditer(iss.body or ""))
+                    ]
+                    if siblings and all(
+                        iss.state == "closed" or iss.has_label(StatusLabel.DONE.value)
+                        for iss in siblings
+                    ):
+                        trigger = "epic_complete"
+                elif merged_issue.has_label("epic") and merged_issue.state == "closed":
+                    trigger = "epic_complete"
+            except Exception:  # noqa: BLE001
+                trigger = None
+
+        if trigger is None:
+            return
+
+        try:
+            report, cancel_ev = self.system_audit_engine.start_audit_record(
+                target_repo=repo,
+                trigger="periodic" if trigger == "periodic" else "epic_complete",
+            )
+        except RuntimeError:
+            return
+
+        thread = threading.Thread(
+            target=self.system_audit_engine.execute_prepared_audit,
+            args=(report, cancel_ev),
+            kwargs={"on_event": self._system_audit_event_cb},
+            name=f"vibefab-ui-sysaudit-{report.audit_id}",
+            daemon=True,
+        )
+        thread.start()
+
+    def list_system_audits(
+        self,
+        *,
+        limit: int = 50,
+        scope: str = "repo",
+    ) -> dict[str, Any]:
+        repo = self.config.target_repo
+        target_filter = None if scope == "all" else repo
+        audits = self.audit.list_system_audits(target_repo=target_filter, limit=limit)
+        running_id = self.system_audit_engine.get_running_audit_id(repo)
+        prior_completed = [a for a in audits if a.status == "completed" and a.target_repo.lower() == repo.lower()]
+        since_iso = prior_completed[0].created_at if prior_completed else None
+        merged_since = self.audit.count_merged_runs_since(repo, since_iso=since_iso)
+        providers_info = self.system_audit_engine.registry.describe_providers(
+            self.config.system_audit.providers
+        )
+        default_provider = "mock" if self.demo_mode else self.config.system_audit.provider
+        default_model = "mock-frontier" if self.demo_mode else self.config.system_audit.model
+        return {
+            "target_repo": repo,
+            "default_branch": self.config.default_branch,
+            "running_audit_id": running_id,
+            "merged_prs_since_last_audit": merged_since,
+            "default_provider": default_provider,
+            "default_model": default_model,
+            "default_effort": self.config.system_audit.effort,
+            "auto_trigger_every_n_merges": self.config.system_audit.auto_trigger_every_n_merges,
+            "auto_trigger_on_epic_complete": self.config.system_audit.auto_trigger_on_epic_complete,
+            "notify_on_critical_or_high": self.config.system_audit.notify_on_critical_or_high,
+            "providers": providers_info,
+            "audits": [a.model_dump() for a in audits],
+        }
+
+    def get_system_audit(self, audit_id: str) -> dict[str, Any]:
+        report = self.audit.get_system_audit(audit_id)
+        if report is None:
+            raise KeyError(f"System audit '{audit_id}' not found.")
+        return {
+            "audit": report.model_dump(),
+            "activities": self.system_audit_engine.get_live_activities(audit_id),
+        }
+
+    def run_system_audit(
+        self,
+        *,
+        focus_components: list[str] | None = None,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        async_run: bool = True,
+    ) -> dict[str, Any]:
+        if not self.config.system_audit.enabled:
+            raise ValueError("Holistic system audit is disabled in configuration (`system_audit.enabled: false`).")
+        report, cancel_ev = self.system_audit_engine.start_audit_record(
+            target_repo=self.config.target_repo,
+            trigger="manual",
+            focus_components=focus_components,
+            provider=provider,
+            model=model,
+            effort=effort,
+        )
+        if not async_run:
+            completed = self.system_audit_engine.execute_prepared_audit(
+                report,
+                cancel_ev,
+                on_event=self._system_audit_event_cb,
+            )
+            return {
+                "started": True,
+                "audit_id": completed.audit_id,
+                "audit": completed.model_dump(),
+            }
+
+        def _bg() -> None:
+            self.system_audit_engine.execute_prepared_audit(
+                report,
+                cancel_ev,
+                on_event=self._system_audit_event_cb,
+            )
+
+        thread = threading.Thread(
+            target=_bg,
+            name=f"vibefab-sysaudit-{report.audit_id}",
+            daemon=True,
+        )
+        thread.start()
+        return {
+            "started": True,
+            "audit_id": report.audit_id,
+            "audit": report.model_dump(),
+        }
+
+    def cancel_system_audit(self, audit_id: str) -> dict[str, Any]:
+        canceled = self.system_audit_engine.cancel_audit(audit_id)
+        return {"audit_id": audit_id, "canceled": canceled}
+
+    def send_system_audit_to_refinement(
+        self,
+        audit_id: str,
+        *,
+        finding_ids: list[str] | str,
+        mode: str | None = None,
+        title: str | None = None,
+    ) -> dict[str, Any]:
+        from typing import Literal
+
+        normalized_ids: list[str] | Literal["all_high_critical"]
+        if isinstance(finding_ids, str):
+            if finding_ids.strip().lower() == "all_high_critical":
+                normalized_ids = "all_high_critical"
+            else:
+                normalized_ids = [finding_ids.strip()]
+        else:
+            normalized_ids = [str(fid) for fid in finding_ids]
+
+        session, updated_report = self.system_audit_engine.send_findings_to_refinement(
+            audit_id,
+            finding_ids=normalized_ids,
+            refinement_engine=self.refinement_engine,
+            mode=mode,
+            title=title,
+        )
+        session_dump = session.model_dump()
+        report_dump = updated_report.model_dump()
+        self._broadcast_refinement_session(session_dump)
+        self.broadcast(
+            {
+                "type": "system_audit_updated",
+                "audit_id": updated_report.audit_id,
+                "target_repo": updated_report.target_repo,
+                "audit": report_dump,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+        return {
+            "session_id": session.id,
+            "session": session_dump,
+            "audit": report_dump,
         }
 
