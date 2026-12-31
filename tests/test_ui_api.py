@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from pathlib import Path
 from typing import Any
 
 from conftest import ScriptedGateway, json_response
@@ -2077,6 +2078,25 @@ def test_backlog_intake_context_defaults_and_legacy_dor_endpoints(tmp_path: Any)
         assert client.post(f"/api/refinement/sessions/{sid2}/auto-fix", json={}).status_code == 200
     finally:
         runtime.close()
+
+
+def test_board_returns_empty_payload_when_target_repo_unselected(tmp_path: Path) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    cfg = FactoryConfig(target_repo="", state_dir=tmp_path / ".factory-state")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, audit=audit, demo_mode=False)
+    try:
+        client = TestClient(create_app(runtime))
+        resp = client.get("/api/board")
+        assert resp.status_code == 200
+        data = resp.json()
+        assert data["issues"] == []
+        assert data["counts"]["ready_eligible"] == 0
+    finally:
+        runtime.close()
+
 
 
 
