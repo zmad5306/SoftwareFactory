@@ -1373,6 +1373,19 @@ export function App() {
 
   const workerBusy = runtime?.worker_state === 'running'
   const activeRunIssueNumber = runtime?.active_run?.issue_number ?? null
+  const activeParentStory = useMemo(() => {
+    if (activeRunIssueNumber == null || !board) return null
+    const activeCard = board.issues.find((i) => i.number === activeRunIssueNumber)
+    if (!activeCard || activeCard.split_from == null) return null
+    const parent = board.issues.find((i) => i.number === activeCard.split_from)
+    if (!parent) return null
+    return {
+      number: parent.number,
+      title: parent.title,
+      done: parent.sub_issue_progress?.done,
+      total: parent.sub_issue_progress?.total,
+    }
+  }, [activeRunIssueNumber, board])
 
   const runningRefineCount = useMemo(() => {
     const targetRepo = overview?.target_repo
@@ -1399,6 +1412,8 @@ export function App() {
         workerBusy={workerBusy}
         daemonRunning={daemonRunning}
         activeRunIssueNumber={activeRunIssueNumber}
+        activeRunParentIssueNumber={activeParentStory?.number ?? null}
+        activeRunParentTitle={activeParentStory?.title ?? null}
         skillsStatus={skillsStatus}
         connected={connected}
         selectedProfile={selectedProfile}
@@ -1519,7 +1534,12 @@ export function App() {
 
       {/* Active Run Banner across non-monitor views */}
       {runtime?.active_run && view !== 'monitor' && (
-        <ActiveRunStrip activeRun={runtime.active_run} onOpenMonitor={handleOpenMonitor} />
+        <ActiveRunStrip
+          activeRun={runtime.active_run}
+          parentStory={activeParentStory}
+          onSelectIssue={selectIssue}
+          onOpenMonitor={handleOpenMonitor}
+        />
       )}
 
       <main className="main-content">
