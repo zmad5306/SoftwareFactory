@@ -6866,3 +6866,161 @@ body {
 .sub-issue-pill.blocked .sub-issue-dot {
   background: var(--tone-crimson-fg);
 }
+
+/* Clean Issue History Modal & Summary Card */
+.lifecycle-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px;
+}
+
+.lifecycle-kpi-tile {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.06));
+  border: 1px solid var(--border-subtle);
+}
+
+.lifecycle-kpi-label {
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+}
+
+.lifecycle-kpi-value {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.lifecycle-kpi-sub {
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  margin-left: 4px;
+}
+
+.lifecycle-kpi-value-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-summary-card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 10px 12px;
+  border-radius: 9px;
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.06));
+  border: 1px solid var(--border-subtle);
+}
+
+.lifecycle-summary-card-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.lifecycle-summary-tasks {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.lifecycle-run-reason {
+  font-size: 12px;
+  color: var(--text-secondary);
+  padding: 6px 10px;
+  border-radius: 6px;
+  background: var(--bg-subtle, rgba(148, 163, 184, 0.06));
+  border-left: 2px solid var(--border-strong);
+  line-height: 1.4;
+}
+
+.lifecycle-stage-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+  transition: border-color 0.12s ease, background-color 0.12s ease, box-shadow 0.12s ease;
+}
+
+.lifecycle-stage-pill.is-static {
+  cursor: default;
+}
+
+.lifecycle-stage-pill:not(.is-static):hover {
+  border-color: var(--border-strong);
+}
+
+.lifecycle-stage-pill.is-selected {
+  border-color: var(--tone-cobalt-fg);
+  box-shadow: 0 0 0 2px var(--tone-cobalt-bg);
+}
+
+.lifecycle-stage-pill.outcome-pass {
+  border-color: var(--tone-sage-bd);
+}
+
+.lifecycle-stage-pill.outcome-pass .lifecycle-node-icon {
+  color: var(--tone-sage-fg);
+}
+
+.lifecycle-stage-pill.outcome-warn {
+  border-color: var(--tone-amber-bd);
+}
+
+.lifecycle-stage-pill.outcome-warn .lifecycle-node-icon {
+  color: var(--tone-amber-fg);
+}
+
+.lifecycle-stage-pill.outcome-fail {
+  border-color: var(--tone-crimson-bd);
+}
+
+.lifecycle-stage-pill.outcome-fail .lifecycle-node-icon {
+  color: var(--tone-crimson-fg);
+}
+
+.lifecycle-stage-pill.outcome-live {
+  border-color: var(--tone-cobalt-bd);
+}
+
+.lifecycle-stage-pill.outcome-live .lifecycle-node-icon {
+  color: var(--tone-cobalt-fg);
+}
+
+.lifecycle-frontier-spark {
+  color: var(--tone-cobalt-fg);
+  flex-shrink: 0;
+}
+
+.lifecycle-loop-note {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-top: 4px;
+  padding: 3px 8px;
+  font-size: 11px;
+  color: var(--tone-amber-fg);
+  background: var(--tone-amber-bg);
+  border-radius: 6px;
+}

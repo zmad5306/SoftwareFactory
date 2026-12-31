@@ -2,8 +2,6 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Cpu,
   GitBranch,
@@ -43,7 +41,7 @@ import type {
   RuntimeState,
   SystemStatsSnapshot,
 } from '../types'
-import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
+import { IssueLifecycleModal } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { ServerStatsPanel } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
@@ -343,7 +341,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                           ? ` (${priorRunsForMonitored.length + 1})`
                           : ''}
                       </span>
-                      {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
                   )}
                   {isFallbackActive && (
@@ -393,7 +390,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     >
                       <History size={13} />
                       <span>Issue History</span>
-                      {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
                   )}
                   <RouterBadge
@@ -432,30 +428,16 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             </div>
 
             <div className="panel-body">
-              {/* Collapsible Issue History Lifecycle Strip */}
+              {/* Issue History always opens in a clean, spacious modal */}
               {showIssueHistory && monitoredIssueNumber != null && (
-                <div className="live-history-panel" id="live-issue-history-panel">
-                  <div className="live-history-header" style={{ marginBottom: 8 }}>
-                    <span className="drawer-section-title" style={{ margin: 0 }}>
-                      Issue #{monitoredIssueNumber} lifecycle history
-                    </span>
-                    <button
-                      type="button"
-                      className="btn btn-sm btn-ghost"
-                      onClick={() => setHistoryOpenForIssue(null)}
-                    >
-                      Hide
-                    </button>
-                  </div>
-                  <IssueLifecycleDiagram
-                    issueNumber={monitoredIssueNumber}
-                    compact
-                    highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
-                    refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
-                    onInspectRun={onInspectRun}
-                    onSelectIssue={onSelectIssue}
-                  />
-                </div>
+                <IssueLifecycleModal
+                  issueNumber={monitoredIssueNumber}
+                  highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
+                  refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
+                  onClose={() => setHistoryOpenForIssue(null)}
+                  onInspectRun={onInspectRun}
+                  onSelectIssue={onSelectIssue}
+                />
               )}
 
               {/* Visual Pipeline Stage Stepper */}
