@@ -17,6 +17,7 @@ from vibefab.rescope.custom_command import (
 )
 from vibefab.rescope.executor import (
     build_parent_acceptance_prompt,
+    build_parent_story_context,
     build_rescope_prompt,
     discover_issue_planner_skill,
     execute_rescope,
@@ -98,6 +99,7 @@ __all__ = [
     "ResolvedRescopeSettings",
     "ResolvedRescopeSkill",
     "build_parent_acceptance_prompt",
+    "build_parent_story_context",
     "build_rescope_prompt",
     "create_default_rescope_registry",
     "discover_issue_planner_skill",

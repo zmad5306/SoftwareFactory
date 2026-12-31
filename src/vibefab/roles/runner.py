@@ -319,6 +319,7 @@ def run_architect(
     budget: CostBudgetTracker,
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    parent_story_context: str = "",
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
@@ -342,6 +343,7 @@ def run_architect(
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
         f"Protected Paths: {json.dumps(target_config.protected_paths)}\n\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body}\n\n"
@@ -439,6 +441,7 @@ def build_frontier_plan_prompt(
     current_diff: str = "",
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    parent_story_context: str = "",
     phase_skill: ResolvedPhaseSkill | None = None,
 ) -> str:
     """Build a read-only Frontier Plan prompt emitting exact `ArchitectOutput` JSON for local Build."""
@@ -467,6 +470,8 @@ def build_frontier_plan_prompt(
         sections.append(
             f"## Repository Plan Skill (`{phase_skill.name}`)\n{phase_skill.instructions.strip()}"
         )
+    if parent_story_context.strip():
+        sections.append(parent_story_context.strip())
     sections.append(
         "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
@@ -523,6 +528,7 @@ def run_frontier_architect(
     provider_name_override: str | None = None,
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    parent_story_context: str = "",
     phase_skill: ResolvedPhaseSkill | None = None,
     frontier_registry: FrontierProviderRegistry | None = None,
     provider_override: FrontierProvider | None = None,
@@ -543,6 +549,7 @@ def run_frontier_architect(
         current_diff=current_diff,
         repo_instructions_source=repo_instructions_source,
         repo_instructions=repo_instructions,
+        parent_story_context=parent_story_context,
         phase_skill=phase_skill,
     )
 
@@ -718,6 +725,7 @@ def run_developer(
     budget: CostBudgetTracker,
     repo_instructions_source: str = "",
     repo_instructions: str = "",
+    parent_story_context: str = "",
     on_event: ProgressCallback | None = None,
     dev_retry_cycle: int = 0,
     previous_developer_output: DeveloperOutput | None = None,
@@ -901,6 +909,7 @@ def run_developer(
             else ""
         )
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
         + existing_worktree_block
         + build_brief_block
         + multi_step_block
@@ -1865,6 +1874,7 @@ def run_internal_uat(
     phase_skill: ResolvedPhaseSkill | None = None,
     rework_cycle: int = 0,
     previous_uat: InternalUATOutput | None = None,
+    parent_story_context: str = "",
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -1921,7 +1931,8 @@ def run_internal_uat(
     user_prompt = (
         f"# Internal UAT Gate for Issue #{issue.number}: {issue.title}\n\n"
         f"## Original Issue Body\n{issue.body}\n\n"
-        f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
+        + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
+        + f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
         + prior_uat_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")

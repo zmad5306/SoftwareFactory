@@ -1532,6 +1532,65 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "parent_acceptance_started" and self._active_run is not None:
+                parent_num = event.get("parent_issue")
+                parent_title = str(event.get("parent_title") or "")
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "parent_accept"
+                self._active_run["current_phase"] = "parent_acceptance_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                parent_ref = f"#{parent_num}" if parent_num is not None else "parent story"
+                self._active_run["current_action"] = (
+                    f"Verifying parent user story {parent_ref} end-to-end before closing..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "parent_accept",
+                        "label": f"Parent story check ({parent_ref})",
+                        "detail": parent_title or "Verifying all parent acceptance criteria across merged tasks",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "parent_acceptance_completed" and self._active_run is not None:
+                parent_num = event.get("parent_issue")
+                decision_raw = str(event.get("decision") or "")
+                summary_txt = str(event.get("summary") or "")
+                gaps_count = int(event.get("gaps_count") or 0)
+                parent_ref = f"#{parent_num}" if parent_num is not None else "parent story"
+                self._active_run["last_activity_at"] = ts
+                if decision_raw == "approve":
+                    label_txt = f"Parent story {parent_ref} verified"
+                    status_val = "ok"
+                elif decision_raw == "needs_followup":
+                    label_txt = f"Parent story {parent_ref} needs follow-up ({gaps_count} gap(s))"
+                    status_val = "warn"
+                else:
+                    label_txt = f"Parent story {parent_ref} check failed"
+                    status_val = "error"
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "parent_accept",
+                        "label": label_txt,
+                        "detail": summary_txt[:220],
+                        "status": status_val,
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "stage_completed" and self._active_run is not None:
                 self._in_flight_uncached = 0
                 self._active_run["last_activity_at"] = ts

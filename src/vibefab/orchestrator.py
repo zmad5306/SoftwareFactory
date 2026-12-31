@@ -427,6 +427,13 @@ class FactoryOrchestrator:
                 ),
             )
             budget = CostBudgetTracker(self.config.guardrails)
+            parent_story_context = ""
+            try:
+                from vibefab.rescope.executor import build_parent_story_context
+
+                parent_story_context = build_parent_story_context(self.github, issue)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Skipping parent story context lookup for #%d: %s", issue.number, exc)
             ctx = PipelineContext(
                 config=self.config,
                 target_config=target_config,
@@ -441,6 +448,7 @@ class FactoryOrchestrator:
                 existing_pr=existing_pr,
                 repo_instructions_source=instructions_source,
                 repo_instructions=instructions_text,
+                parent_story_context=parent_story_context,
                 on_event=self.on_event,
                 uat_registry=self.uat_registry,
                 uat_provider=self.uat_provider,

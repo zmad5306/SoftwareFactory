@@ -340,6 +340,7 @@ class PipelineContext:
     existing_pr: PullRequestInfo | None
     repo_instructions_source: str = ""
     repo_instructions: str = ""
+    parent_story_context: str = ""
     on_event: Callable[[dict[str, Any]], None] | None = None
     uat_registry: UATProviderRegistry | None = None
     uat_provider: ExternalUATProvider | None = None
@@ -1037,6 +1038,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         effort_override=plan_route.resolved_effort,
                         repo_instructions_source=ctx.repo_instructions_source,
                         repo_instructions=ctx.repo_instructions,
+                        parent_story_context=ctx.parent_story_context,
                         phase_skill=ctx.phase_skills.get("plan"),
                         frontier_registry=ctx.frontier_registry,
                         provider_override=ctx.plan_provider,
@@ -1108,6 +1110,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     budget=ctx.budget,
                     repo_instructions_source=ctx.repo_instructions_source,
                     repo_instructions=ctx.repo_instructions,
+                    parent_story_context=ctx.parent_story_context,
                     on_event=_role_event_forwarder(ctx, state["run_id"]),
                     phase_skill=ctx.phase_skills.get("plan"),
                 )
@@ -1468,6 +1471,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         budget=ctx.budget,
                         repo_instructions_source=ctx.repo_instructions_source,
                         repo_instructions=ctx.repo_instructions,
+                        parent_story_context=ctx.parent_story_context,
                         on_event=_role_event_forwarder(ctx, state["run_id"]),
                         phase_skill=ctx.phase_skills.get("build"),
                         active_build_step=build_step,
@@ -1706,6 +1710,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 budget=ctx.budget,
                 repo_instructions_source=ctx.repo_instructions_source,
                 repo_instructions=ctx.repo_instructions,
+                parent_story_context=ctx.parent_story_context,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
                 phase_skill=ctx.phase_skills.get("build"),
             )
@@ -2241,6 +2246,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 phase_skill=ctx.phase_skills.get("accept"),
                 rework_cycle=state.get("rework_cycles", 0),
                 previous_uat=previous_uat,
+                parent_story_context=ctx.parent_story_context,
             )
             _record_role_step(
                 ctx,
@@ -2980,6 +2986,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 adversarial_security_reasons=adv_reasons,
                 verified_head_sha=verified_head_sha,
                 sandbox_services=sandbox_services,
+                parent_story_context=ctx.parent_story_context,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
 
