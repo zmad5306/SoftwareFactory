@@ -351,11 +351,11 @@ function LifecycleDiagramBody({
         </div>
       </div>
 
-      {/* Rescope Split-From Origin Chip */}
+      {/* Parent Story Origin Chip */}
       {lifecycle.rescope_lineage?.split_from != null && (
         <div className="lifecycle-lineage-bar">
           <GitBranch size={13} color="var(--tone-teal-fg)" />
-          <span>Split from parent issue</span>
+          <span>Implementation task for parent story</span>
           {onSelectIssue ? (
             <button
               type="button"
@@ -749,33 +749,55 @@ function LifecycleDiagramBody({
         })}
       </div>
 
-      {/* Rescope Superseded Children Footer */}
+      {/* Linked Implementation Tasks Footer */}
       {lifecycle.rescope_lineage &&
-        lifecycle.rescope_lineage.superseded_by_issues.length > 0 && (
-          <div className="lifecycle-lineage-bar is-superseded">
-            <GitBranch size={13} color="var(--tone-amber-fg)" />
-            <span>Rescoped &amp; superseded by:</span>
-            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-              {lifecycle.rescope_lineage.superseded_by_issues.map((child) =>
-                onSelectIssue ? (
-                  <button
-                    key={child.number}
-                    type="button"
-                    className="btn btn-sm"
-                    onClick={() => onSelectIssue(child.number)}
-                  >
-                    <span className="mono">#{child.number}</span>
-                    <span>{child.title.slice(0, 32)}{child.title.length > 32 ? '…' : ''}</span>
-                  </button>
-                ) : (
-                  <span key={child.number} className="badge badge-slate mono">
-                    #{child.number} {child.title}
-                  </span>
-                ),
-              )}
+        lifecycle.rescope_lineage.superseded_by_issues.length > 0 && (() => {
+          const children = lifecycle.rescope_lineage.superseded_by_issues
+          const doneCount = children.filter((c) => c.state === 'closed').length
+          const isLegacySuperseded =
+            lifecycle.issue_state === 'closed' &&
+            lifecycle.status_label !== 'status:done' &&
+            lifecycle.status_label !== 'status:tracking'
+          return (
+            <div
+              className={`lifecycle-lineage-bar${isLegacySuperseded ? ' is-superseded' : ''}`}
+            >
+              <GitBranch
+                size={13}
+                color={isLegacySuperseded ? 'var(--tone-amber-fg)' : 'var(--tone-teal-fg)'}
+              />
+              <span>
+                {isLegacySuperseded
+                  ? 'Rescoped & superseded by:'
+                  : `Implementation tasks (${doneCount}/${children.length} done):`}
+              </span>
+              <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                {children.map((child) =>
+                  onSelectIssue ? (
+                    <button
+                      key={child.number}
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onSelectIssue(child.number)}
+                    >
+                      <span className="mono">
+                        {child.state === 'closed' ? '✓ ' : ''}#{child.number}
+                      </span>
+                      <span>
+                        {child.title.slice(0, 32)}
+                        {child.title.length > 32 ? '…' : ''}
+                      </span>
+                    </button>
+                  ) : (
+                    <span key={child.number} className="badge badge-slate mono">
+                      {child.state === 'closed' ? '✓ ' : ''}#{child.number} {child.title}
+                    </span>
+                  ),
+                )}
+              </div>
             </div>
-          </div>
-        )}
+          )
+        })()}
 
       {/* Interactive Node Detail Bar */}
       {inspected && (

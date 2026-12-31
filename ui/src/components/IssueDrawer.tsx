@@ -586,7 +586,8 @@ export function IssueDrawer({
                       <span>Simulate merge</span>
                     </button>
                   )}
-                  {detail.state === 'open' && (
+                  {detail.state === 'open' &&
+                    detail.status_label?.toLowerCase() !== 'status:tracking' && (
                     <button
                       id="drawer-btn-run-issue"
                       type="button"
