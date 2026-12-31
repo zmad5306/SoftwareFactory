@@ -664,3 +664,98 @@ def test_deterministic_qa_pass_and_reviewer_reject_short_circuit(
     # code_review ran twice (reject -> approve); security_review was skipped on cycle 1 and ran ONCE on cycle 2!
     assert code_review_calls == 2
     assert security_review_calls == 1
+
+
+def test_rework_review_receives_previous_findings_and_convergence_rule(
+    factory_config: FactoryConfig,
+) -> None:
+    """On rework cycle >= 1, code_review must see its own prior findings instead of reviewing blind."""
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add multiply helper",
+        body="Add multiply to `calculator.py`.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    seen_review_prompts: list[str] = []
+    dev_edits = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_edits
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add multiply",
+                    "acceptance_criteria": ["multiply works"],
+                    "out_of_scope": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Update calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            if len(messages) == 2:
+                dev_edits += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"conv_w_{dev_edits}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    f"# rev {dev_edits}\n"
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {"summary": f"rev {dev_edits}", "files_changed": ["calculator.py"]}
+            )
+        if role == RoleName.CODE_REVIEW:
+            user_msg = str(messages[1].get("content") or "")
+            seen_review_prompts.append(user_msg)
+            if len(seen_review_prompts) == 1:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": "Missing docstring on add()",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "calculator.py",
+                                "line": 2,
+                                "message": "UNIQUE_PRIOR_FINDING_MARKER_42",
+                                "suggestion": "Add docstring",
+                            }
+                        ],
+                    }
+                )
+            return json_response({"decision": "approve", "summary": "resolved", "findings": []})
+        return json_response(
+            {"decision": "accept", "summary": "ok", "criteria_results": [], "feedback": ""}
+        )
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert len(seen_review_prompts) == 2
+    assert "Previous Review Findings" not in seen_review_prompts[0]
+    assert "Previous Review Findings (Rework Verification — Cycle 1)" in seen_review_prompts[1]
+    assert "UNIQUE_PRIOR_FINDING_MARKER_42" in seen_review_prompts[1]
+    assert "REWORK CONVERGENCE RULE" in seen_review_prompts[1]

@@ -1871,6 +1871,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             adversarial_security_reasons=routing.adversarial_security_reasons,
         )
 
+        previous_review_bundle = (
+            SpecialistReviewBundle.model_validate(state["review_bundle"])
+            if state.get("review_bundle")
+            else None
+        )
         reviews: dict[str, CodeReviewOutput] = {}
         rejection_blocks: list[str] = []
         warning_notes: list[str] = []
@@ -1891,6 +1896,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     status=StatusLabel.IN_PROGRESS,
                     rework_cycles=rework_cycles,
                 )
+                prev_review_for_role = (
+                    previous_review_bundle.reviews.get(reviewer_role.value)
+                    if previous_review_bundle is not None
+                    else None
+                )
                 output, transcript, usage = run_specialist_reviewer(
                     role=reviewer_role,
                     gateway=ctx.gateway,
@@ -1907,6 +1917,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
                     on_event=_role_event_forwarder(ctx, state["run_id"]),
                     phase_skill=ctx.phase_skills.get(reviewer_role.value),
+                    rework_cycle=rework_cycles,
+                    previous_review=prev_review_for_role,
+                    existing_pr=ctx.existing_pr,
                 )
                 _record_role_step(
                     ctx,
@@ -2126,6 +2139,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         )
         review_bundle = SpecialistReviewBundle.model_validate(state["review_bundle"])
         qa_out = QATestOutput.model_validate(state["qa_output"])
+        previous_uat = (
+            InternalUATOutput.model_validate(state["uat_output"])
+            if state.get("uat_output")
+            else None
+        )
         try:
             output, transcript, usage = run_internal_uat(
                 gateway=ctx.gateway,
@@ -2140,6 +2158,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 budget=ctx.budget,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
                 phase_skill=ctx.phase_skills.get("accept"),
+                rework_cycle=state.get("rework_cycles", 0),
+                previous_uat=previous_uat,
             )
             _record_role_step(
                 ctx,

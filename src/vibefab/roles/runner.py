@@ -1465,18 +1465,32 @@ def run_specialist_reviewer(
     qa_command_evidence: list[CommandEvidence] | None = None,
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
+    rework_cycle: int = 0,
+    previous_review: CodeReviewOutput | None = None,
+    existing_pr: PullRequestInfo | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
-    """Run a fresh-context specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer)."""
+    """Run a specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer).
+
+    On Cycle 0, performs a full cold audit of the change set. On rework cycles (`rework_cycle >= 1`),
+    receives its own previous findings so it verifies resolution and checks for regressions instead
+    of moving the goalposts across untouched code.
+    """
     toolbox = WorkspaceToolbox(
         workspace=workspace,
         handle=handle,
         allowed_tools=READ_ONLY_TOOLS,
         command_timeout_seconds=config.guardrails.command_timeout_seconds,
     )
+    prior_finding_files = [
+        f.file
+        for f in (previous_review.findings if previous_review is not None else [])
+        if f.file
+    ]
+    prioritized_files = list(dict.fromkeys([*prior_finding_files, *architect_output.files_to_modify]))
     changed_files_block, diff_block = _format_review_diff_block(
         workspace,
         handle,
-        planned_files=architect_output.files_to_modify,
+        planned_files=prioritized_files,
     )
     unresolved = workspace.find_unresolved_conflicts(handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
@@ -1491,6 +1505,46 @@ def run_specialist_reviewer(
         if qa_command_evidence and role in {RoleName.SECURITY_REVIEW, RoleName.CODE_REVIEW}
         else ""
     )
+    prior_review_block = ""
+    if rework_cycle >= 1 and previous_review is not None:
+        prior_lines = [
+            f"- [{f.severity}] `{f.file}:{f.line or ''}` — {f.message}"
+            + (f" (Suggested fix: {f.suggestion})" if f.suggestion else "")
+            for f in previous_review.findings
+        ]
+        findings_section = (
+            "\n".join(prior_lines) if prior_lines else "(no specific findings listed)"
+        )
+        prior_review_block = (
+            f"## Previous Review Findings (Rework Verification — Cycle {rework_cycle})\n"
+            f"Prior Verdict: `{previous_review.decision}` — {previous_review.summary}\n"
+            f"{findings_section}\n\n"
+            "**REWORK CONVERGENCE RULE:** This is Rework Review Cycle "
+            f"{rework_cycle}. Your primary job is to verify that every prior `critical`/`major` "
+            "finding above has been fixed cleanly and that the rework edits did not introduce "
+            "regressions. Do NOT move the goalposts by inventing new stylistic nitpicks or "
+            "re-litigating untouched code that already passed earlier review unless you uncover "
+            "an unmistakable security vulnerability or correctness regression. If all prior "
+            "critical/major findings are resolved and no new critical/major regression was "
+            "introduced, output `decision: \"approve\"`.\n\n"
+        )
+    external_feedback_block = ""
+    if handle.is_rework and (existing_pr is not None or issue.comments):
+        ext_fb = _format_external_feedback(issue, existing_pr)
+        if ext_fb and ext_fb != "(none)":
+            external_feedback_block = (
+                f"## Out-of-Band Rework Feedback (PR / Issue Comments)\n{ext_fb}\n\n"
+            )
+    review_instruction = (
+        "Verify that the prior findings above are resolved cleanly without regressions (using "
+        "`read_file`/`search_code` for any files beyond the inline diff preview) and output your "
+        "CodeReviewOutput JSON."
+        if prior_review_block
+        else (
+            "Review the full change set cold (using `read_file`/`search_code` for any files beyond "
+            "the inline diff preview) and output your CodeReviewOutput JSON."
+        )
+    )
     user_prompt = (
         f"# Independent Specialist Review ({role.value}) for Issue #{issue.number}: {issue.title}\n"
         + (f"Trigger Reason: {trigger_reason}\n" if trigger_reason else "")
@@ -1498,7 +1552,9 @@ def run_specialist_reviewer(
         + "\n## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
-        f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
+        + prior_review_block
+        + external_feedback_block
+        + f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
         + (
             f"## Verification Hygiene Alerts\n{hygiene_block}\n\n"
             if hygiene_block
@@ -1510,8 +1566,7 @@ def run_specialist_reviewer(
             else ""
         )
         + f"{changed_files_block}\n\n{diff_block}\n\n"
-        "Review the full change set cold (using `read_file`/`search_code` for any files beyond the "
-        "inline diff preview) and output your CodeReviewOutput JSON."
+        + review_instruction
     )
     output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
@@ -1808,6 +1863,8 @@ def run_internal_uat(
     budget: CostBudgetTracker,
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
+    rework_cycle: int = 0,
+    previous_uat: InternalUATOutput | None = None,
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -1847,11 +1904,26 @@ def run_internal_uat(
             "page_errors": qa_output.ui_verification.page_errors[:5],
             "screenshots": [s.filename for s in qa_output.ui_verification.screenshots],
         }
+    prior_uat_block = ""
+    if rework_cycle >= 1 and previous_uat is not None and previous_uat.decision == "reject":
+        unmet_lines = [
+            f"- UNMET: {c.criterion} ({c.evidence})"
+            for c in previous_uat.criteria_results
+            if not c.passed
+        ]
+        prior_uat_block = (
+            f"## Previous Accept Findings (Rework Verification — Cycle {rework_cycle})\n"
+            f"Prior Feedback: {previous_uat.feedback or previous_uat.summary}\n"
+            + ("\n".join(unmet_lines) + "\n" if unmet_lines else "")
+            + "\nVerify that every previously unmet criterion above is now satisfied without "
+            "moving the goalposts on criteria that already passed.\n\n"
+        )
     user_prompt = (
         f"# Internal UAT Gate for Issue #{issue.number}: {issue.title}\n\n"
         f"## Original Issue Body\n{issue.body}\n\n"
         f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
-        f"## Acceptance Criteria\n"
+        + prior_uat_block
+        + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
         + f"\n\n## Specialist Review Summary\n{json.dumps(review_bundle.model_dump(), indent=2)}\n\n"
         f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
