@@ -2041,16 +2041,24 @@ class FactoryRuntimeManager:
     def _execute_board_fetch(self, flight: _BoardFetchFlight) -> None:
         should_broadcast = False
         try:
-            issues = self.github.list_issues(state="all")
-            open_prs = self.github.list_open_prs()
             with self._lock:
-                target_repo = self.config.target_repo
-            payload = build_board_payload(
-                issues=issues,
-                open_prs=open_prs,
-                audit=self.audit,
-                target_repo=target_repo,
-            )
+                target_repo = (self.config.target_repo or "").strip()
+            if not target_repo or "/" not in target_repo:
+                payload = build_board_payload(
+                    issues=[],
+                    open_prs=[],
+                    audit=self.audit,
+                    target_repo="",
+                )
+            else:
+                issues = self.github.list_issues(state="all")
+                open_prs = self.github.list_open_prs()
+                payload = build_board_payload(
+                    issues=issues,
+                    open_prs=open_prs,
+                    audit=self.audit,
+                    target_repo=target_repo,
+                )
             payload["fetched_at"] = datetime.now(UTC).isoformat()
             fetched_mono = time.monotonic()
             flight.result = payload
