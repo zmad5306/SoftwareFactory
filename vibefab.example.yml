@@ -371,6 +371,43 @@ refinement:
       skip_git_repo_check: false
       extra_args: []
 
+# Holistic Whole-Repository System Audit (periodic or on-demand Frontier repo audits).
+# Inspects the live default branch in a clean detached read-only worktree across 5 lenses:
+# (1) Cross-PR Integration & Wiring, (2) Conformance & Backend Parity,
+# (3) Adversarial Security & Crypto Invariants, (4) External Protocol Reality (Mock-Echo Check),
+# and (5) Test & Verification Hygiene. Findings can be sent directly into Refinement Studio.
+system_audit:
+  enabled: true
+  provider: "antigravity"           # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  # skill: "vibefab-system-audit"   # Optional repo overlay override
+  timeout_seconds: 900
+  auto_trigger_every_n_merges: 0    # 0 = manual only; e.g. 10 auto-runs non-blocking after every 10 merged PRs
+  auto_trigger_on_epic_complete: false
+  notify_on_critical_or_high: true  # Push in-app/external notification when Critical or High findings appear
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      stream_json: true
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      stream_json: true
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      stream_json: true
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+
 # Phase Skill Interface & Frontier-Powered Repo Onboarding.
 # Each participating repository defines phase skills (`.agents/skills/vibefab-<phase>/SKILL.md`)
 # conforming to `contract_version: "1.0"`. Missing skills (and `AGENTS.md` on greenfield repos)

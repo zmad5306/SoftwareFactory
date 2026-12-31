@@ -417,6 +417,32 @@ class RefinementConfig(BaseModel):
         return _merge_provider_options(_default_refinement_providers(), self.providers, provider_name)
 
 
+class SystemAuditConfig(BaseModel):
+    """Configuration for holistic whole-repository Frontier system audits."""
+
+    enabled: bool = True
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    skill: str | None = None
+    timeout_seconds: int = 900
+    auto_trigger_every_n_merges: int = 0
+    auto_trigger_on_epic_complete: bool = False
+    notify_on_critical_or_high: bool = True
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_refinement_providers)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in read-only streaming defaults."""
+        return _merge_provider_options(_default_refinement_providers(), self.providers, provider_name)
+
+
 
 def _default_profiles() -> dict[str, ModelProfile]:
     return {
@@ -506,6 +532,7 @@ class NotificationEventsConfig(BaseModel):
     needs_human: bool = True
     blocked: bool = False
     run_error: bool = True
+    system_audit_findings: bool = True
 
 
 class NtfyNotificationConfig(BaseModel):
@@ -1153,6 +1180,7 @@ class FactoryConfig(BaseModel):
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
+    system_audit: SystemAuditConfig = Field(default_factory=SystemAuditConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
@@ -1198,12 +1226,20 @@ class FactoryConfig(BaseModel):
         return self.state_dir / "runs"
 
     @property
+    def system_audits_dir(self) -> Path:
+        return self.state_dir / "system-audits"
+
+    @property
     def workspaces_dir(self) -> Path:
         return self.state_dir / "workspaces"
 
     @property
     def refinement_worktrees_dir(self) -> Path:
         return self.state_dir / "refinement-worktrees"
+
+    @property
+    def audit_worktrees_dir(self) -> Path:
+        return self.state_dir / "audit-worktrees"
 
     @property
     def ui_settings_path(self) -> Path:
@@ -1363,6 +1399,17 @@ class ResolvedVerificationHygieneConfig(BaseModel):
     strict_verification_hygiene: bool = False
 
 
+class TargetRepoSystemAuditConfig(BaseModel):
+    """Optional `.vibefab.yml` / `.factory.yml` overrides for holistic system audits."""
+
+    skill: str | None = None
+    skill_path: str | None = None
+
+    @property
+    def configured_skill(self) -> str | None:
+        return self.skill_path or self.skill
+
+
 class TargetRepoConfig(BaseModel):
     """Contract loaded from `.factory.yml` or auto-detected from repository files."""
 
@@ -1372,6 +1419,7 @@ class TargetRepoConfig(BaseModel):
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
     refinement: TargetRepoRefinementConfig = Field(default_factory=TargetRepoRefinementConfig)
+    system_audit: TargetRepoSystemAuditConfig = Field(default_factory=TargetRepoSystemAuditConfig)
     skills: TargetRepoSkillsConfig = Field(default_factory=TargetRepoSkillsConfig)
     sandbox: TargetRepoSandboxConfig | None = None
     max_single_test_seconds: float | None = Field(default=None, ge=0.0)

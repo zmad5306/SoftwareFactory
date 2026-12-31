@@ -1330,3 +1330,112 @@ export interface IssueLifecyclePayload {
   runs: LifecycleRun[]
   transitions: LifecycleTransition[]
 }
+
+// ------------------------------------------------------------------
+// Holistic System Audit Types
+// ------------------------------------------------------------------
+
+export type SystemAuditSeverity = 'critical' | 'high' | 'medium' | 'low'
+
+export type SystemAuditCategory =
+  | 'integration_drift'
+  | 'conformance_parity'
+  | 'adversarial_security'
+  | 'protocol_reality'
+  | 'test_hygiene'
+  | 'architecture'
+
+export type SystemAuditTrigger = 'manual' | 'periodic' | 'epic_complete'
+
+export type SystemAuditStatus = 'running' | 'completed' | 'failed'
+
+export interface SystemAuditFinding {
+  id: string
+  severity: SystemAuditSeverity
+  category: SystemAuditCategory
+  component: string
+  title: string
+  description: string
+  evidence_paths: string[]
+  reproduction_or_impact: string
+  recommended_fix: string
+  refinement_session_id: string | null
+}
+
+export interface ComponentScorecard {
+  component: string
+  grade: string
+  strengths: string[]
+  finding_ids: string[]
+}
+
+export interface SystemAuditReport {
+  audit_id: string
+  target_repo: string
+  commit_sha: string
+  merged_prs_since_last_audit: number
+  trigger: SystemAuditTrigger
+  overall_grade: string
+  executive_summary: string
+  scorecards: ComponentScorecard[]
+  findings: SystemAuditFinding[]
+  model: string
+  provider: string
+  effort?: string
+  focus_components?: string[]
+  skill_used?: string
+  usage: TokenUsage
+  created_at: string
+  duration_seconds: number
+  status: SystemAuditStatus
+  error: string
+}
+
+export interface SystemAuditActivity {
+  kind: string
+  label: string
+  detail?: string
+  status: string
+  timestamp: string
+}
+
+export interface SystemAuditProviderInfo {
+  name: string
+  default_model: string
+  default_effort: string
+  available: boolean
+  detail: string
+}
+
+export interface SystemAuditsListPayload {
+  target_repo: string
+  default_branch: string
+  running_audit_id: string | null
+  merged_prs_since_last_audit: number
+  default_provider: string
+  default_model: string
+  default_effort: string
+  auto_trigger_every_n_merges: number
+  auto_trigger_on_epic_complete: boolean
+  notify_on_critical_or_high: boolean
+  providers: SystemAuditProviderInfo[]
+  audits: SystemAuditReport[]
+}
+
+export interface SystemAuditDetailPayload {
+  audit: SystemAuditReport
+  activities: SystemAuditActivity[]
+}
+
+export interface SystemAuditRunResponse {
+  started: boolean
+  audit_id: string
+  audit: SystemAuditReport
+}
+
+export interface SystemAuditSendToRefinementResponse {
+  session_id: string
+  session: RefinementSession
+  audit: SystemAuditReport
+}
+
