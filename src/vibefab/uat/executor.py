@@ -15,6 +15,7 @@ from vibefab.models import (
     CommandEvidence,
     GitHubIssue,
     ParsedIssueMetadata,
+    PreMergeRouteDecision,
     PullRequestInfo,
     RoleName,
     StatusLabel,
@@ -81,6 +82,7 @@ def render_uat_pr_comment(
     merged: bool,
     auto_merge_enabled: bool,
     escalated_reason: str = "",
+    pre_merge_decision: PreMergeRouteDecision | None = None,
 ) -> str:
     """Render a clean, structured GitHub PR comment recording the external UAT verdict."""
     verdict = result.verdict
@@ -100,6 +102,16 @@ def render_uat_pr_comment(
         f"- **Skill:** {skill_desc}",
         f"- **Duration:** {result.duration_seconds:.1f}s",
     ]
+    if pre_merge_decision is not None:
+        tier_suffix = (
+            f"`{pre_merge_decision.frontier_tier}` + Consolidated Adversarial Security"
+            if pre_merge_decision.consolidated_adversarial_security
+            else f"`{pre_merge_decision.frontier_tier}`"
+        )
+        lines.append(
+            f"- **Router:** `{pre_merge_decision.route}` (risk=`{pre_merge_decision.risk_level}`, "
+            f"tier={tier_suffix}, complexity=`{pre_merge_decision.complexity_score}/100`)"
+        )
     if verdict.confidence:
         lines.append(f"- **Confidence:** `{verdict.confidence}`")
     if verdict.decision == "approve":
@@ -145,15 +157,210 @@ def render_uat_pr_comment(
 
 @dataclass
 class ExternalUATExecutionOutcome:
-    """Outcome of running external UAT and enforcing the GitHub merge/rework contract."""
+    """Outcome of running external UAT (or local auto-merge) and enforcing the GitHub contract."""
 
     final_status: StatusLabel
     decision: str
     merged: bool = False
     skipped: bool = False
+    local_auto_merged: bool = False
     reason: str = ""
     settings: ResolvedUATSettings | None = None
     result: ExternalUATRunResult | None = None
+
+
+def render_local_auto_merge_pr_comment(
+    decision: PreMergeRouteDecision,
+    *,
+    merged: bool,
+    auto_merge_enabled: bool,
+    qa_command_evidence: list[CommandEvidence] | None = None,
+    escalated_reason: str = "",
+) -> str:
+    """Render a clean PR comment for an autonomous Local Auto-Merge (0 Frontier calls)."""
+    lines = [
+        UAT_COMMENT_MARKER,
+        UAT_APPROVAL_MARKER,
+        "### Autonomous Local Auto-Merge — **APPROVED (0 Frontier Calls)**",
+        f"- **Router Decision:** `{decision.route}` (risk=`{decision.risk_level}`, complexity=`{decision.complexity_score}/100`)",
+        f"- **Scope:** `{decision.diff_loc}` diff LOC across `{decision.changed_files_count}` file(s), `{decision.rework_cycles}` rework cycle(s)",
+    ]
+    if merged:
+        lines.append("- **Action:** PR squash-merged automatically by VibeFab (deterministic local gate).")
+    elif escalated_reason:
+        lines.append(f"- **Action:** Escalated to `status:needs-human` ({escalated_reason}).")
+    elif not auto_merge_enabled:
+        lines.append("- **Action:** Approved locally (`auto_merge: false`; ready for manual merge).")
+
+    if decision.reasons:
+        lines.extend(["", "#### Router Audit Trail"])
+        for r in decision.reasons:
+            lines.append(f"- {r}")
+
+    if qa_command_evidence:
+        lines.extend(["", "#### Verified Local Checks"])
+        for ev in qa_command_evidence:
+            badge = "PASS" if ev.passed else "FAIL"
+            lines.append(
+                f"- `{ev.name}` (`{ev.command}`): **{badge}** (exit {ev.exit_code}, {ev.duration_seconds:.2f}s)"
+            )
+
+    return "\n".join(lines)
+
+
+def execute_local_auto_merge(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    github: GitHubControlPlane,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    audit: AuditStore,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    pr: PullRequestInfo,
+    run_id: str,
+    iteration: int,
+    pre_merge_decision: PreMergeRouteDecision,
+    qa_command_evidence: list[CommandEvidence] | None = None,
+) -> ExternalUATExecutionOutcome:
+    """Deterministically merge a clean low-risk PR locally with 0 Frontier calls."""
+    settings = resolve_uat_settings(
+        factory_uat=config.external_uat,
+        target_config=target_config,
+        issue_metadata=metadata,
+        worktree_path=handle.worktree_path,
+    )
+    diff_text = workspace.get_diff(handle, against_base=True)
+    integrity_report = run_diff_integrity_guards(
+        diff_text,
+        conformance_suites=target_config.conformance_suites,
+        ban_production_stubs=target_config.ban_production_stubs,
+        worktree_path=handle.worktree_path,
+    )
+    if not integrity_report.passed:
+        # Fail closed: never locally auto-merge if deterministic integrity guards fail.
+        violation_lines = "\n".join(
+            f"- {line}" for line in format_integrity_violations(integrity_report)
+        )
+        reason = (
+            f"Local Auto-Merge blocked by deterministic integrity guard "
+            f"({integrity_report.summary})."
+        )
+        audit.record_role_event(
+            run_id=run_id,
+            role=RoleName.MERGE,
+            model="deterministic-local-auto-merge",
+            iteration=iteration,
+            decision="request_changes",
+            usage=TokenUsage(),
+            transcript=[{"role": "system", "content": f"{reason}\n{violation_lines}"}],
+            structured_output={
+                "local_auto_merge": True,
+                "decision": "request_changes",
+                "summary": reason,
+                "router_decision": pre_merge_decision.model_dump(),
+                "integrity_report": integrity_report.model_dump(),
+            },
+        )
+        github.add_pr_comment(
+            pr.number,
+            f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+            f"### Local Auto-Merge Blocked — **CHANGES REQUESTED**\n{reason}\n\n{violation_lines}",
+        )
+        github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.CHANGES_REQUESTED,
+            decision="request_changes",
+            merged=False,
+            local_auto_merged=False,
+            reason=reason,
+            settings=settings,
+        )
+
+    merged = False
+    merge_error = ""
+    if settings.auto_merge:
+        try:
+            github.merge_pr(
+                pr.number,
+                merge_method=settings.merge_method,
+                commit_title=f"{pr.title} (#{pr.number})",
+                delete_branch=settings.delete_branch_on_merge,
+            )
+            merged = True
+        except Exception as exc:  # noqa: BLE001
+            merge_error = str(exc)
+            logger.error("Local auto-merge failed for PR #%d: %s", pr.number, merge_error)
+
+    summary_text = (
+        f"Autonomous Local Auto-Merge approved and merged PR #{pr.number} (0 Frontier calls)."
+        if merged
+        else (
+            f"Autonomous Local Auto-Merge approved PR #{pr.number}, but merge failed: {merge_error}"
+            if merge_error
+            else f"Autonomous Local Auto-Merge approved PR #{pr.number} (0 Frontier calls; auto_merge disabled)."
+        )
+    )
+    audit.record_role_event(
+        run_id=run_id,
+        role=RoleName.MERGE,
+        model="deterministic-local-auto-merge",
+        iteration=iteration,
+        decision="approve" if not merge_error else "approve_merge_failed",
+        usage=TokenUsage(),
+        transcript=[{"role": "system", "content": summary_text}],
+        structured_output={
+            "local_auto_merge": True,
+            "decision": "approve",
+            "summary": summary_text,
+            "merged": merged,
+            "merge_method": settings.merge_method,
+            "router_decision": pre_merge_decision.model_dump(),
+            "integrity_report": integrity_report.model_dump(),
+        },
+    )
+
+    comment_body = render_local_auto_merge_pr_comment(
+        pre_merge_decision,
+        merged=merged,
+        auto_merge_enabled=settings.auto_merge,
+        qa_command_evidence=qa_command_evidence,
+        escalated_reason=f"Merge failed: {merge_error}" if merge_error else "",
+    )
+    github.add_pr_comment(pr.number, comment_body)
+
+    if merge_error:
+        github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.NEEDS_HUMAN,
+            decision="approve_merge_failed",
+            merged=False,
+            local_auto_merged=False,
+            reason=summary_text,
+            settings=settings,
+        )
+
+    if merged:
+        github.set_status_label(issue.number, StatusLabel.DONE)
+        return ExternalUATExecutionOutcome(
+            final_status=StatusLabel.DONE,
+            decision="approve",
+            merged=True,
+            local_auto_merged=True,
+            reason=summary_text,
+            settings=settings,
+        )
+
+    github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
+    return ExternalUATExecutionOutcome(
+        final_status=StatusLabel.READY_FOR_MERGE,
+        decision="approve",
+        merged=False,
+        local_auto_merged=False,
+        reason=summary_text,
+        settings=settings,
+    )
 
 
 def execute_external_uat(
@@ -177,20 +384,46 @@ def execute_external_uat(
     cli_skill: str | None = None,
     force_enabled: bool = False,
     qa_command_evidence: list[CommandEvidence] | None = None,
+    pre_merge_decision: PreMergeRouteDecision | None = None,
+    adversarial_security_paths_hit: list[str] | None = None,
+    adversarial_security_reasons: list[str] | None = None,
+    verified_head_sha: str = "",
+    sandbox_services: list[str] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
+    eff_model = cli_model
+    eff_effort = cli_effort
+    if (
+        pre_merge_decision is not None
+        and pre_merge_decision.route == "frontier_merge"
+        and config.router.enabled
+    ):
+        if not (eff_model and eff_model.strip()) and pre_merge_decision.resolved_model:
+            eff_model = pre_merge_decision.resolved_model
+        if not (eff_effort and eff_effort.strip()) and pre_merge_decision.resolved_effort:
+            eff_effort = pre_merge_decision.resolved_effort
+
     settings = resolve_uat_settings(
         factory_uat=config.external_uat,
         target_config=target_config,
         issue_metadata=metadata,
         worktree_path=handle.worktree_path,
         cli_provider=cli_provider,
-        cli_model=cli_model,
-        cli_effort=cli_effort,
+        cli_model=eff_model,
+        cli_effort=eff_effort,
         cli_skill=cli_skill,
         force_enabled=force_enabled,
     )
+    if (
+        pre_merge_decision is not None
+        and pre_merge_decision.route == "frontier_merge"
+        and config.router.enabled
+    ):
+        if not (cli_model and cli_model.strip()) and not (metadata.uat.model and metadata.uat.model.strip()):
+            settings.sources["model"] = f"router:{pre_merge_decision.frontier_tier}"
+        if not (cli_effort and cli_effort.strip()) and not (metadata.uat.effort and metadata.uat.effort.strip()):
+            settings.sources["effort"] = f"router:{pre_merge_decision.frontier_tier}"
 
     if not settings.enabled:
         return ExternalUATExecutionOutcome(
@@ -222,6 +455,12 @@ def execute_external_uat(
         ban_production_stubs=target_config.ban_production_stubs,
         worktree_path=handle.worktree_path,
     )
+    consolidated_adv = bool(
+        pre_merge_decision is not None and pre_merge_decision.consolidated_adversarial_security
+    )
+    skip_test_rerun = bool(
+        config.router.enabled and config.router.skip_frontier_test_rerun_when_verified
+    )
     prompt = build_uat_prompt(
         repo_name=config.target_repo,
         issue=issue,
@@ -233,6 +472,12 @@ def execute_external_uat(
         skill=settings.skill,
         qa_command_evidence=qa_command_evidence,
         integrity_report=integrity_report,
+        consolidated_adversarial_security=consolidated_adv,
+        adversarial_security_paths_hit=adversarial_security_paths_hit,
+        adversarial_security_reasons=adversarial_security_reasons,
+        skip_test_rerun_when_verified=skip_test_rerun,
+        verified_head_sha=verified_head_sha,
+        sandbox_services=sandbox_services,
     )
     request = ExternalUATRequest(
         repo_name=config.target_repo,
@@ -256,11 +501,12 @@ def execute_external_uat(
             provider = active_registry.create(settings.provider, options=provider_opts)
 
         logger.info(
-            "=== Merge Gate: provider=%s model=%s effort=%s skill=%s (issue #%d, PR #%d) ===",
+            "=== Merge Gate: provider=%s model=%s effort=%s skill=%s consolidated_adv=%s (issue #%d, PR #%d) ===",
             provider.name,
             provider.normalize_model(settings.model),
             provider.normalize_effort(settings.effort),
             settings.skill.name if settings.skill else "(default)",
+            consolidated_adv,
             issue.number,
             pr.number,
         )
@@ -281,6 +527,10 @@ def execute_external_uat(
                 "error": err_msg,
                 "settings": settings.model_dump(mode="json"),
                 "integrity_report": integrity_report.model_dump(),
+                "consolidated_adversarial_security": consolidated_adv,
+                "router_decision": (
+                    pre_merge_decision.model_dump() if pre_merge_decision is not None else None
+                ),
             },
         )
         fallback_status = (
@@ -360,6 +610,10 @@ def execute_external_uat(
             "duration_seconds": result.duration_seconds,
             "conversation_id": result.conversation_id,
             "settings_sources": settings.sources,
+            "consolidated_adversarial_security": consolidated_adv,
+            "router_decision": (
+                pre_merge_decision.model_dump() if pre_merge_decision is not None else None
+            ),
         },
     )
 
@@ -384,6 +638,7 @@ def execute_external_uat(
             merged=merged,
             auto_merge_enabled=settings.auto_merge,
             escalated_reason=f"Merge failed: {merge_error}" if merge_error else "",
+            pre_merge_decision=pre_merge_decision,
         )
         github.add_pr_comment(pr.number, comment_body)
 
@@ -434,6 +689,7 @@ def execute_external_uat(
         merged=False,
         auto_merge_enabled=settings.auto_merge,
         escalated_reason=escalated_reason,
+        pre_merge_decision=pre_merge_decision,
     )
     github.add_pr_comment(pr.number, comment_body)
 

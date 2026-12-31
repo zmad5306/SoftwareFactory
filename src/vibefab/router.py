@@ -1,0 +1,811 @@
+"""Autonomous Local-First Complexity & Risk Router (0-token deterministic evaluators)."""
+
+from __future__ import annotations
+
+import re
+from pathlib import PurePosixPath
+from typing import TYPE_CHECKING, Any
+
+from vibefab.config import (
+    DEFAULT_UAT_PROVIDER,
+    FactoryConfig,
+    FrontierTierName,
+    TargetRepoConfig,
+    resolve_frontier_tier,
+)
+from vibefab.issue_parser import parse_issue_metadata
+from vibefab.models import (
+    ArchitectOutput,
+    CommandEvidence,
+    FrontierTier,
+    GitHubIssue,
+    IntegrityCheckReport,
+    ParsedIssueMetadata,
+    PreBuildRoute,
+    PreBuildRouteDecision,
+    PreMergeRoute,
+    PreMergeRouteDecision,
+    RiskLevel,
+    RunRouterDecisions,
+)
+from vibefab.routing import (
+    DEFAULT_ADVERSARIAL_RISK_SURFACES,
+    _normalize_rel_path,
+    find_matching_paths,
+    find_protected_paths_hit,
+)
+
+if TYPE_CHECKING:
+    from vibefab.github_client import GitHubControlPlane
+
+__all__ = [
+    "PreBuildRouteDecision",
+    "PreMergeRouteDecision",
+    "RunRouterDecisions",
+    "compute_split_depth",
+    "count_diff_loc",
+    "escalate_frontier_tier",
+    "evaluate_pre_build_route",
+    "evaluate_pre_merge_route",
+    "extract_subsystems",
+    "is_sql_migration_path",
+    "parse_estimated_loc_hint",
+    "should_suppress_standalone_adversarial_security",
+]
+
+_MONOREPO_CONTAINER_DIRS: frozenset[str] = frozenset(
+    {
+        "crates",
+        "packages",
+        "apps",
+        "services",
+        "libs",
+        "modules",
+        "plugins",
+        "cmd",
+        "internal",
+    }
+)
+_AUXILIARY_TOP_DIRS: frozenset[str] = frozenset(
+    {"tests", "test", "__tests__", "spec", "docs", "doc", "scripts", ".github"}
+)
+_TIER_ORDER: tuple[FrontierTierName, ...] = ("fast", "standard", "deep")
+_CRYPTO_AUTH_SURFACES: frozenset[str] = frozenset(
+    {"crypto", "auth", "keystore", "protocol", "session", "security"}
+)
+_LOC_RANGE_RE = re.compile(
+    r"(?:estimated[_\s-]?loc|estimated[_\s-]?scope|loc|lines(?:\s+of\s+code)?)"
+    r"\s*[:=~≈]?\s*~?\s*(\d{2,6})(?:\s*[-–—to]+\s*~?\s*(\d{2,6}))?",
+    re.IGNORECASE,
+)
+_INLINE_LOC_RE = re.compile(
+    r"~?\s*(\d{2,6})(?:\s*[-–—]\s*~?\s*(\d{2,6}))?\s*(?:loc|lines\s+of\s+code)\b",
+    re.IGNORECASE,
+)
+_SPLIT_FROM_RE = re.compile(r"(?:split[_\s-]?from|parent)\s*:\s*#?(\d+)", re.IGNORECASE)
+_SPLIT_FROM_QUOTE_RE = re.compile(r">\s*Split\s+from\s+#(\d+)", re.IGNORECASE)
+_SQL_MIGRATION_FILE_RE = re.compile(r"(?:^|/)(?:\d{3,4}_.*\.sql|.*migration.*\.sql)$", re.IGNORECASE)
+
+
+def escalate_frontier_tier(tier: FrontierTierName, steps: int = 1) -> FrontierTierName:
+    """Escalate a Frontier tier upward (`fast` -> `standard` -> `deep`), clamping at `deep`."""
+    idx = _TIER_ORDER.index(tier)
+    next_idx = min(len(_TIER_ORDER) - 1, max(0, idx + max(0, steps)))
+    return _TIER_ORDER[next_idx]
+
+
+def is_sql_migration_path(path: str) -> bool:
+    """Return True if a relative path looks like a SQL schema migration file."""
+    norm = _normalize_rel_path(path)
+    low = norm.lower()
+    if not low:
+        return False
+    if "/migrations/" in f"/{low}" or low.startswith("migrations/"):
+        return True
+    return bool(_SQL_MIGRATION_FILE_RE.search(low))
+
+
+def extract_subsystems(paths: list[str]) -> list[str]:
+    """Identify distinct top-level subsystems/crates touched by a list of relative file paths.
+
+    Auxiliary directories (`tests/`, `docs/`, `scripts/`) are excluded when production code files
+    are also present so a single-subsystem story with unit tests counts as 1 subsystem.
+    """
+    primary: set[str] = set()
+    auxiliary: set[str] = set()
+
+    for raw in paths:
+        norm = _normalize_rel_path(raw)
+        if not norm:
+            continue
+        parts = PurePosixPath(norm).parts
+        if not parts:
+            continue
+        top = parts[0].lower()
+        if top in _AUXILIARY_TOP_DIRS:
+            auxiliary.add(parts[0])
+            continue
+        if top in _MONOREPO_CONTAINER_DIRS and len(parts) >= 2 or top == "src" and len(parts) >= 3:
+            primary.add(f"{parts[0]}/{parts[1]}")
+        elif len(parts) >= 2:
+            primary.add(parts[0])
+        else:
+            primary.add("root")
+
+    if primary:
+        return sorted(primary)
+    return sorted(auxiliary)
+
+
+def _parse_int_loc(value: Any) -> int:
+    if isinstance(value, bool):
+        return 0
+    if isinstance(value, int):
+        return max(0, value)
+    if isinstance(value, float):
+        return max(0, int(value))
+    if isinstance(value, str):
+        nums = [int(m) for m in re.findall(r"\d{2,6}", value)]
+        if nums:
+            return max(nums)
+    return 0
+
+
+def parse_estimated_loc_hint(body: str, extra_meta: dict[str, Any] | None = None) -> int:
+    """Extract an upper-bound estimated LOC hint from issue metadata or body text (0 if absent)."""
+    best = 0
+    if isinstance(extra_meta, dict):
+        for key in ("estimated_loc", "loc", "estimated_scope", "scope_loc"):
+            if key in extra_meta:
+                best = max(best, _parse_int_loc(extra_meta[key]))
+
+    text = body or ""
+    for pattern in (_LOC_RANGE_RE, _INLINE_LOC_RE):
+        for match in pattern.finditer(text):
+            low = int(match.group(1))
+            high = int(match.group(2)) if match.group(2) else low
+            best = max(best, low, high)
+    return best
+
+
+def _extract_split_parent_number(issue: GitHubIssue, metadata: ParsedIssueMetadata) -> int | None:
+    raw = metadata.extra.get("split_from")
+    if isinstance(raw, int) and raw > 0 and raw != issue.number:
+        return raw
+    if isinstance(raw, str):
+        m = re.search(r"(\d+)", raw)
+        if m:
+            num = int(m.group(1))
+            if num > 0 and num != issue.number:
+                return num
+
+    body = issue.body or ""
+    for pattern in (_SPLIT_FROM_QUOTE_RE, _SPLIT_FROM_RE):
+        m = pattern.search(body)
+        if m:
+            num = int(m.group(1))
+            if num > 0 and num != issue.number:
+                return num
+    return None
+
+
+def compute_split_depth(
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    *,
+    github: GitHubControlPlane | None = None,
+    all_issues: list[GitHubIssue] | None = None,
+    max_walk: int = 10,
+) -> int:
+    """Compute auto-split lineage depth from `split_depth` metadata or `split_from` ancestry."""
+    raw_depth = metadata.extra.get("split_depth")
+    if isinstance(raw_depth, int) and not isinstance(raw_depth, bool) and raw_depth >= 0:
+        return raw_depth
+    if isinstance(raw_depth, str) and raw_depth.strip().isdigit():
+        return int(raw_depth.strip())
+
+    issue_map: dict[int, GitHubIssue] = {
+        iss.number: iss for iss in (all_issues or [])
+    }
+    depth = 0
+    seen: set[int] = {issue.number}
+    cur_issue = issue
+    cur_meta = metadata
+
+    while depth < max_walk:
+        parent_num = _extract_split_parent_number(cur_issue, cur_meta)
+        if parent_num is None or parent_num in seen:
+            break
+        depth += 1
+        seen.add(parent_num)
+
+        parent_issue = issue_map.get(parent_num)
+        if parent_issue is None and github is not None:
+            try:
+                parent_issue = github.get_issue(parent_num)
+            except Exception:  # noqa: BLE001
+                parent_issue = None
+        if parent_issue is None:
+            break
+        parent_meta = parse_issue_metadata(parent_issue)
+        parent_explicit = parent_meta.extra.get("split_depth")
+        if (
+            isinstance(parent_explicit, int)
+            and not isinstance(parent_explicit, bool)
+            and parent_explicit >= 0
+        ):
+            return depth + parent_explicit
+        cur_issue = parent_issue
+        cur_meta = parent_meta
+
+    return depth
+
+
+def count_diff_loc(diff_text: str) -> tuple[int, int]:
+    """Count `(additions, deletions)` across all hunks of a unified git diff."""
+    additions = 0
+    deletions = 0
+    in_hunk = False
+    for line in (diff_text or "").splitlines():
+        if line.startswith("diff --git "):
+            in_hunk = False
+            continue
+        if line.startswith("@@ "):
+            in_hunk = True
+            continue
+        if not in_hunk:
+            continue
+        if line.startswith("+") and not line.startswith("+++ "):
+            additions += 1
+        elif line.startswith("-") and not line.startswith("--- "):
+            deletions += 1
+    return additions, deletions
+
+
+def should_suppress_standalone_adversarial_security(
+    config: FactoryConfig,
+    *,
+    inline_merge_enabled: bool,
+) -> bool:
+    """Return True when standalone pre-Accept Frontier Adversarial Security should be consolidated into Merge."""
+    return bool(
+        config.router.enabled
+        and config.router.consolidate_adversarial_and_merge
+        and inline_merge_enabled
+    )
+
+
+def evaluate_pre_build_route(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    architect_output: ArchitectOutput,
+    is_rework: bool = False,
+    split_depth: int = 0,
+    prior_failed_local_runs: int = 0,
+    prior_local_cap_exhausted: bool = False,
+    frontier_builds_today: int = 0,
+) -> PreBuildRouteDecision:
+    """Deterministic 0-token Pre-Build evaluator called right after Plan."""
+    router_cfg = config.router
+    planned_files = sorted(
+        {_normalize_rel_path(f) for f in architect_output.files_to_modify if str(f).strip()}
+    )
+    file_count = len(planned_files)
+    subsystems = extract_subsystems(planned_files)
+    subsystem_count = len(subsystems)
+    estimated_loc = parse_estimated_loc_hint(issue.body, metadata.extra)
+
+    if not router_cfg.enabled:
+        return PreBuildRouteDecision(
+            route="local_build",
+            complexity_score=0,
+            risk_level="low",
+            frontier_tier="none",
+            reasons=["router.enabled=false; defaulting to local_build"],
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=estimated_loc,
+            split_depth=split_depth,
+        )
+
+    risk_surfaces = {s.strip().lower() for s in architect_output.risk_surfaces if s.strip()}
+    adv_paths_hit = find_matching_paths(planned_files, target_config.adversarial_security_paths)
+    protected_paths_hit = find_protected_paths_hit(planned_files, target_config.protected_paths)
+    adv_surface_triggers = {
+        s.strip().lower()
+        for s in (
+            config.adversarial_security.trigger_on_risk_surfaces
+            or list(DEFAULT_ADVERSARIAL_RISK_SURFACES)
+        )
+        if s.strip()
+    }
+    matched_adv_surfaces = sorted(risk_surfaces & adv_surface_triggers)
+    sql_migrations_hit = [f for f in planned_files if is_sql_migration_path(f)]
+    is_crypto_or_auth = bool(adv_paths_hit) or bool(risk_surfaces & _CRYPTO_AUTH_SURFACES)
+
+    if adv_paths_hit or matched_adv_surfaces:
+        risk_level: RiskLevel = "high"
+    elif (
+        protected_paths_hit
+        or sql_migrations_hit
+        or subsystem_count > router_cfg.local_max_subsystems
+    ):
+        risk_level = "medium"
+    else:
+        risk_level = "low"
+
+    # Compute deterministic 0-100 complexity score
+    file_pts = min(40, int((file_count / max(1, router_cfg.local_max_files)) * 35))
+    subsys_pts = min(25, max(0, subsystem_count - 1) * 12)
+    loc_pts = (
+        min(20, int((estimated_loc / max(1, router_cfg.local_max_estimated_loc)) * 20))
+        if estimated_loc > 0
+        else 0
+    )
+    risk_pts = 15 if risk_level == "high" else (8 if risk_level == "medium" else 0)
+    history_pts = 10 if (prior_failed_local_runs > 0 or prior_local_cap_exhausted) else 0
+    complexity_score = min(100, file_pts + subsys_pts + loc_pts + risk_pts + history_pts)
+
+    has_tier_frontier_label = (
+        issue.has_label("tier:frontier")
+        or str(metadata.extra.get("tier") or "").strip().lower() == "frontier"
+    )
+    is_indivisible = (split_depth >= router_cfg.max_split_depth) or (0 < file_count <= 2)
+
+    oversized_reasons: list[str] = []
+    if not is_rework:
+        planned_preview = ", ".join(planned_files[:15])
+        if file_count > 15:
+            planned_preview += f", ... (+{file_count - 15} more)"
+        if file_count > router_cfg.local_max_files:
+            oversized_reasons.append(
+                f"Planned files ({file_count}) exceed local_max_files ({router_cfg.local_max_files}): "
+                f"{planned_preview}"
+            )
+        if (
+            config.rescope.plan_max_files > 0
+            and file_count > config.rescope.plan_max_files
+        ):
+            oversized_reasons.append(
+                f"Plan requires modifying/creating {file_count} files "
+                f"(exceeds rescope.plan_max_files={config.rescope.plan_max_files}): "
+                f"{planned_preview}"
+            )
+        if subsystem_count > router_cfg.local_max_subsystems:
+            oversized_reasons.append(
+                f"Touched subsystems ({subsystem_count}: {', '.join(subsystems)}) exceed "
+                f"local_max_subsystems ({router_cfg.local_max_subsystems})"
+            )
+        if estimated_loc > router_cfg.local_max_estimated_loc:
+            oversized_reasons.append(
+                f"Estimated LOC ({estimated_loc}) exceeds local_max_estimated_loc "
+                f"({router_cfg.local_max_estimated_loc})"
+            )
+        if prior_local_cap_exhausted and split_depth == 0:
+            oversized_reasons.append(
+                "Prior local run exhausted token/rework cap without being split"
+            )
+
+    daily_cap = router_cfg.max_frontier_builds_per_day
+    under_daily_cap = daily_cap == 0 or frontier_builds_today < daily_cap
+
+    # 1. Explicit `tier:frontier` label -> direct Frontier build escape (bounded by daily cap)
+    if has_tier_frontier_label:
+        if router_cfg.allow_frontier_build_escape and under_daily_cap:
+            escape_tier: FrontierTierName = "deep" if is_crypto_or_auth else "standard"
+            provider = config.fallback.provider or DEFAULT_UAT_PROVIDER
+            model, effort = resolve_frontier_tier(
+                escape_tier,
+                provider,
+                tiers=router_cfg.frontier_tiers,
+            )
+            reasons = ["Explicit `tier:frontier` label requested Frontier build execution"]
+            if is_crypto_or_auth:
+                reasons.append("Crypto/auth surface detected -> selected `deep` Frontier tier")
+            return PreBuildRouteDecision(
+                route="frontier_build_escape",
+                complexity_score=complexity_score,
+                risk_level=risk_level,
+                frontier_tier=escape_tier,
+                resolved_model=model,
+                resolved_effort=effort,
+                reasons=reasons,
+                planned_files=file_count,
+                subsystems=subsystems,
+                estimated_loc=estimated_loc,
+                split_depth=split_depth,
+            )
+        if not under_daily_cap:
+            return PreBuildRouteDecision(
+                route="needs_human",
+                complexity_score=complexity_score,
+                risk_level=risk_level,
+                frontier_tier="none",
+                reasons=[
+                    "Explicit `tier:frontier` requested, but daily Frontier build cap reached "
+                    f"({frontier_builds_today}/{daily_cap})",
+                ],
+                planned_files=file_count,
+                subsystems=subsystems,
+                estimated_loc=estimated_loc,
+                split_depth=split_depth,
+            )
+
+    # 2. Oversized story eligible for autonomous split into local-sized atomic children
+    if oversized_reasons and router_cfg.auto_split_oversized and split_depth < router_cfg.max_split_depth:
+        split_tier: FrontierTierName = (
+            "standard" if subsystem_count > router_cfg.local_max_subsystems else "fast"
+        )
+        provider = config.rescope.provider or DEFAULT_UAT_PROVIDER
+        model, effort = resolve_frontier_tier(
+            split_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+        )
+        reasons = [
+            *oversized_reasons,
+            f"Auto-splitting into local-sized atomic stories (split_depth={split_depth}/{router_cfg.max_split_depth}, tier={split_tier})",
+        ]
+        return PreBuildRouteDecision(
+            route="auto_split",
+            complexity_score=complexity_score,
+            risk_level=risk_level,
+            frontier_tier=split_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            reasons=reasons,
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=estimated_loc,
+            split_depth=split_depth,
+        )
+
+    # 3. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
+    if prior_failed_local_runs >= 1 and (
+        is_indivisible
+        or split_depth >= router_cfg.max_split_depth
+        or not router_cfg.auto_split_oversized
+    ):
+        if router_cfg.allow_frontier_build_escape and under_daily_cap:
+            escape_tier = "deep" if is_crypto_or_auth else "standard"
+            provider = config.fallback.provider or DEFAULT_UAT_PROVIDER
+            model, effort = resolve_frontier_tier(
+                escape_tier,
+                provider,
+                tiers=router_cfg.frontier_tiers,
+            )
+            reasons = [
+                f"Indivisible story (files={file_count}, split_depth={split_depth}/{router_cfg.max_split_depth}) "
+                f"already failed local execution {prior_failed_local_runs} time(s)",
+                f"Routing to bounded Frontier build escape ({frontier_builds_today + 1}/{daily_cap or '∞'} today, tier={escape_tier})",
+            ]
+            if is_crypto_or_auth:
+                reasons.append("Crypto/auth surface detected -> selected `deep` Frontier tier")
+            return PreBuildRouteDecision(
+                route="frontier_build_escape",
+                complexity_score=complexity_score,
+                risk_level=risk_level,
+                frontier_tier=escape_tier,
+                resolved_model=model,
+                resolved_effort=effort,
+                reasons=reasons,
+                planned_files=file_count,
+                subsystems=subsystems,
+                estimated_loc=estimated_loc,
+                split_depth=split_depth,
+            )
+        if router_cfg.allow_frontier_build_escape and not under_daily_cap:
+            return PreBuildRouteDecision(
+                route="needs_human",
+                complexity_score=complexity_score,
+                risk_level=risk_level,
+                frontier_tier="none",
+                reasons=[
+                    f"Indivisible story failed locally ({prior_failed_local_runs} prior failure(s)), "
+                    f"and daily Frontier build cap is exhausted ({frontier_builds_today}/{daily_cap})",
+                ],
+                planned_files=file_count,
+                subsystems=subsystems,
+                estimated_loc=estimated_loc,
+                split_depth=split_depth,
+            )
+
+    # 4. Default: strong bias to local execution
+    reasons = []
+    if oversized_reasons and split_depth >= router_cfg.max_split_depth:
+        reasons.extend(oversized_reasons)
+        reasons.append(
+            f"Reached max_split_depth ({split_depth}/{router_cfg.max_split_depth}); attempting local_build first"
+        )
+    else:
+        reasons.append(
+            f"Within local fit limits ({file_count}/{router_cfg.local_max_files} files, "
+            f"{subsystem_count}/{router_cfg.local_max_subsystems} subsystems"
+            + (
+                f", ~{estimated_loc}/{router_cfg.local_max_estimated_loc} LOC"
+                if estimated_loc > 0
+                else ""
+            )
+            + ")"
+        )
+    if is_rework:
+        reasons.append("Rework cycle routed locally")
+
+    route: PreBuildRoute = "local_build"
+    return PreBuildRouteDecision(
+        route=route,
+        complexity_score=complexity_score,
+        risk_level=risk_level,
+        frontier_tier="none",
+        reasons=reasons,
+        planned_files=file_count,
+        subsystems=subsystems,
+        estimated_loc=estimated_loc,
+        split_depth=split_depth,
+    )
+
+
+def evaluate_pre_merge_route(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    changed_files: list[str],
+    diff_text: str,
+    architect_output: ArchitectOutput | None = None,
+    integrity_report: IntegrityCheckReport | None = None,
+    qa_command_evidence: list[CommandEvidence] | None = None,
+    rework_cycles: int = 0,
+    used_fallback_unblock: bool = False,
+    merge_round: int = 1,
+    provider_override: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+) -> PreMergeRouteDecision:
+    """Deterministic 0-token Pre-Merge evaluator called after Test + Local Reviews + Accept."""
+    del issue
+    router_cfg = config.router
+    norm_files = sorted({_normalize_rel_path(f) for f in changed_files if str(f).strip()})
+    file_count = len(norm_files)
+    additions, deletions = count_diff_loc(diff_text)
+    diff_loc = additions + deletions
+    eff_round = max(1, int(merge_round))
+
+    provider = (
+        provider_override
+        or metadata.uat.provider
+        or target_config.uat.provider
+        or config.external_uat.provider
+        or DEFAULT_UAT_PROVIDER
+    )
+
+    if not router_cfg.enabled:
+        legacy_model = (
+            cli_model
+            or metadata.uat.model
+            or target_config.uat.model
+            or config.external_uat.model
+        )
+        legacy_effort = (
+            cli_effort
+            or metadata.uat.effort
+            or target_config.uat.effort
+            or config.external_uat.effort
+        )
+        return PreMergeRouteDecision(
+            route="frontier_merge",
+            complexity_score=0,
+            risk_level="medium",
+            frontier_tier="deep",
+            resolved_model=legacy_model,
+            resolved_effort=legacy_effort,
+            consolidated_adversarial_security=False,
+            reasons=["router.enabled=false; using legacy Frontier Merge configuration"],
+            diff_loc=diff_loc,
+            changed_files_count=file_count,
+            rework_cycles=rework_cycles,
+            merge_round=eff_round,
+        )
+
+    adv_paths_hit = find_matching_paths(norm_files, target_config.adversarial_security_paths)
+    protected_paths_hit = find_protected_paths_hit(norm_files, target_config.protected_paths)
+    sql_migrations_hit = [f for f in norm_files if is_sql_migration_path(f)]
+
+    risk_surfaces = {
+        s.strip().lower()
+        for s in (architect_output.risk_surfaces if architect_output is not None else [])
+        if str(s).strip()
+    }
+    adv_surface_triggers = {
+        s.strip().lower()
+        for s in (
+            config.adversarial_security.trigger_on_risk_surfaces
+            or list(DEFAULT_ADVERSARIAL_RISK_SURFACES)
+        )
+        if s.strip()
+    }
+    matched_adv_surfaces = sorted(risk_surfaces & adv_surface_triggers)
+
+    integrity_failed = integrity_report is not None and not integrity_report.passed
+    hygiene_warnings = [
+        w for ev in (qa_command_evidence or []) for w in (ev.hygiene_warnings or []) if str(w).strip()
+    ]
+    has_hygiene_warnings = len(hygiene_warnings) > 0
+
+    explicit_model = (cli_model or metadata.uat.model or "").strip()
+    explicit_effort = (cli_effort or metadata.uat.effort or "").strip().lower()
+    explicit_high_effort = explicit_effort in {"high", "xhigh", "max"}
+    has_explicit_override = bool(explicit_model or explicit_effort)
+
+    high_risk_reasons: list[str] = []
+    if adv_paths_hit:
+        high_risk_reasons.append(
+            f"Touched adversarial security path(s): {', '.join(adv_paths_hit[:6])}"
+        )
+    if matched_adv_surfaces:
+        high_risk_reasons.append(
+            f"High-risk Plan surface(s) flagged: {', '.join(matched_adv_surfaces)}"
+        )
+    if integrity_failed and integrity_report is not None:
+        high_risk_reasons.append(
+            f"Blocking integrity violation(s): {integrity_report.summary or len(integrity_report.violations)}"
+        )
+    if has_hygiene_warnings:
+        high_risk_reasons.append(
+            f"Verification hygiene warning(s) detected ({len(hygiene_warnings)})"
+        )
+    if explicit_high_effort:
+        high_risk_reasons.append(
+            f"Explicit high-effort Merge override (`{explicit_effort}`)"
+        )
+
+    medium_standard_reasons: list[str] = []
+    if protected_paths_hit:
+        medium_standard_reasons.append(
+            f"Touched protected path(s): {', '.join(protected_paths_hit[:6])}"
+        )
+    if sql_migrations_hit:
+        medium_standard_reasons.append(
+            f"Touched SQL migration(s): {', '.join(sql_migrations_hit[:4])}"
+        )
+
+    medium_fast_reasons: list[str] = []
+    if router_cfg.local_auto_merge_max_loc > 0 and diff_loc > router_cfg.local_auto_merge_max_loc:
+        medium_fast_reasons.append(
+            f"Diff LOC ({diff_loc}) exceeds local_auto_merge_max_loc ({router_cfg.local_auto_merge_max_loc})"
+        )
+    if router_cfg.local_auto_merge_max_files > 0 and file_count > router_cfg.local_auto_merge_max_files:
+        medium_fast_reasons.append(
+            f"Changed files ({file_count}) exceed local_auto_merge_max_files ({router_cfg.local_auto_merge_max_files})"
+        )
+    if rework_cycles > router_cfg.local_auto_merge_max_rework_cycles:
+        medium_fast_reasons.append(
+            f"Rework cycles ({rework_cycles}) exceed local_auto_merge_max_rework_cycles ({router_cfg.local_auto_merge_max_rework_cycles})"
+        )
+    if used_fallback_unblock:
+        medium_fast_reasons.append("Fallback unblock was used during Build")
+    if eff_round >= 2:
+        medium_fast_reasons.append(
+            f"Merge round {eff_round} following prior Frontier Merge request_changes"
+        )
+    if has_explicit_override and not explicit_high_effort:
+        override_parts = []
+        if explicit_model:
+            override_parts.append(f"model={explicit_model}")
+        if explicit_effort:
+            override_parts.append(f"effort={explicit_effort}")
+        medium_fast_reasons.append(f"Explicit Merge override ({', '.join(override_parts)})")
+
+    # Deterministic complexity score (0-100)
+    loc_pts = min(
+        35,
+        int((diff_loc / max(1, router_cfg.local_auto_merge_max_loc or 500)) * 30),
+    )
+    file_pts = min(
+        25,
+        int((file_count / max(1, router_cfg.local_auto_merge_max_files or 8)) * 20),
+    )
+    rework_pts = min(15, rework_cycles * 7)
+    risk_pts = 30 if high_risk_reasons else (15 if medium_standard_reasons else (5 if medium_fast_reasons else 0))
+    complexity_score = min(100, loc_pts + file_pts + rework_pts + risk_pts)
+
+    # High Risk -> consolidated Frontier Adversarial Security + Merge at tier `deep`
+    if high_risk_reasons:
+        consolidated = bool(router_cfg.consolidate_adversarial_and_merge)
+        model, effort = resolve_frontier_tier(
+            "deep",
+            provider,
+            tiers=router_cfg.frontier_tiers,
+            issue_metadata=metadata,
+            model_override=cli_model,
+            effort_override=cli_effort,
+        )
+        reasons = list(high_risk_reasons)
+        if consolidated:
+            reasons.append(
+                "Consolidated single-pass Frontier Adversarial Security + Merge review (tier=deep)"
+            )
+        else:
+            reasons.append("High-risk PR routed to Frontier Merge (tier=deep)")
+        return PreMergeRouteDecision(
+            route="frontier_merge",
+            complexity_score=complexity_score,
+            risk_level="high",
+            frontier_tier="deep",
+            resolved_model=model,
+            resolved_effort=effort,
+            consolidated_adversarial_security=consolidated,
+            reasons=reasons,
+            diff_loc=diff_loc,
+            changed_files_count=file_count,
+            rework_cycles=rework_cycles,
+            merge_round=eff_round,
+        )
+
+    # Medium Risk (or local_auto_merge disabled) -> Frontier Merge at `fast` or `standard`, escalating on retry
+    if medium_standard_reasons or medium_fast_reasons or not router_cfg.local_auto_merge_enabled:
+        base_tier: FrontierTierName = (
+            "standard"
+            if (medium_standard_reasons or explicit_effort == "medium")
+            else "fast"
+        )
+        final_tier: FrontierTierName = base_tier
+        reasons = [*medium_standard_reasons, *medium_fast_reasons]
+        if not router_cfg.local_auto_merge_enabled and not reasons:
+            reasons.append("router.local_auto_merge_enabled=false; routing routine PR to Frontier Merge")
+        if eff_round >= 2 and router_cfg.escalate_tier_on_retry:
+            final_tier = escalate_frontier_tier(base_tier, steps=eff_round - 1)
+            if final_tier != base_tier:
+                reasons.append(
+                    f"Merge round {eff_round} escalated Frontier tier from `{base_tier}` -> `{final_tier}`"
+                )
+        model, effort = resolve_frontier_tier(
+            final_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+            issue_metadata=metadata,
+            model_override=cli_model,
+            effort_override=cli_effort,
+        )
+        risk_lvl: RiskLevel = "medium" if (medium_standard_reasons or medium_fast_reasons) else "low"
+        return PreMergeRouteDecision(
+            route="frontier_merge",
+            complexity_score=complexity_score,
+            risk_level=risk_lvl,
+            frontier_tier=final_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            consolidated_adversarial_security=False,
+            reasons=reasons,
+            diff_loc=diff_loc,
+            changed_files_count=file_count,
+            rework_cycles=rework_cycles,
+            merge_round=eff_round,
+        )
+
+    # Low Risk -> Autonomous Local Auto-Merge (0 Frontier tokens!)
+    route: PreMergeRoute = "local_auto_merge"
+    tier_none: FrontierTier = "none"
+    return PreMergeRouteDecision(
+        route=route,
+        complexity_score=complexity_score,
+        risk_level="low",
+        frontier_tier=tier_none,
+        resolved_model="",
+        resolved_effort="",
+        consolidated_adversarial_security=False,
+        reasons=[
+            f"Clean low-risk PR ({diff_loc} LOC ≤ {router_cfg.local_auto_merge_max_loc}, "
+            f"{file_count} files ≤ {router_cfg.local_auto_merge_max_files}, "
+            f"{rework_cycles} rework ≤ {router_cfg.local_auto_merge_max_rework_cycles}) "
+            "with zero protected/high-risk paths or integrity/hygiene warnings — Local Auto-Merge (0 Frontier calls)"
+        ],
+        diff_loc=diff_loc,
+        changed_files_count=file_count,
+        rework_cycles=rework_cycles,
+        merge_round=eff_round,
+    )

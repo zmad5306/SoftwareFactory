@@ -36,6 +36,7 @@ import type {
   LifecycleStep,
   LifecycleTransition,
 } from '../types'
+import { RouterBadge } from './RouterBadge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 export interface IssueLifecycleDiagramProps {
@@ -307,6 +308,10 @@ function LifecycleDiagramBody({
                 Adv sec ×{Math.max(1, advSecCalls)}
               </span>
             )}
+            <RouterBadge
+              id="lifecycle-summary-router-badge"
+              decisions={lifecycle.router_decisions}
+            />
           </div>
 
           {compact && onExpand && (
@@ -477,6 +482,7 @@ function LifecycleDiagramBody({
                       {run.provenance.used_fallback_unblock && <Sparkles size={10} />}
                       {runProvBadge.label}
                     </span>
+                    <RouterBadge decisions={run.router_decisions} />
                     {run.rework_cycles > 0 && (
                       <span className="badge badge-amber mono">
                         <RotateCcw size={10} />×{run.rework_cycles}

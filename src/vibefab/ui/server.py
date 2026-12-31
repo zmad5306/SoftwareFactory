@@ -495,13 +495,17 @@ def create_app(
 
         target_repo = runtime.config.target_repo if scope == "repo" else None
         runs = runtime.audit.list_runs(limit=limit, target_repo=target_repo)
-        prov_map = runtime.audit.get_runs_provenance_map([r.run_id for r in runs])
+        run_ids = [r.run_id for r in runs]
+        prov_map = runtime.audit.get_runs_provenance_map(run_ids)
+        router_map = runtime.audit.get_runs_router_decisions_map(run_ids)
         items = []
         for run in runs:
             data = run.model_dump()
             data["has_diff"] = runtime.audit.has_diff_artifact(run.run_id)
             data["has_ui_verification"] = runtime.audit.has_ui_verification_artifact(run.run_id)
             data["provenance"] = prov_map.get(run.run_id, compute_run_provenance([]))
+            if data.get("router_decisions") is None:
+                data["router_decisions"] = router_map.get(run.run_id)
             items.append(data)
         provenance_summary = aggregate_provenance_summaries(
             [item["provenance"] for item in items]
@@ -563,14 +567,19 @@ def create_app(
                 }
             )
         provenance = compute_run_provenance(enriched_events)
+        router_decisions = runtime.audit.get_router_decisions(run_id) or (
+            run.router_decisions.model_dump() if run.router_decisions is not None else None
+        )
         run_data = run.model_dump()
         run_data["provenance"] = provenance
+        run_data["router_decisions"] = router_decisions
         ui_ver = _enrich_ui_verification_payload(
             run_id, runtime.audit.get_ui_verification_artifact(run_id)
         )
         return {
             "run": run_data,
             "provenance": provenance,
+            "router_decisions": router_decisions,
             "has_diff": runtime.audit.has_diff_artifact(run_id),
             "has_ui_verification": ui_ver is not None,
             "ui_verification": ui_ver,
