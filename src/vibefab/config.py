@@ -181,6 +181,12 @@ class GuardrailsConfig(BaseModel):
         default_factory=_default_fail_on_silent_skip_patterns
     )
     strict_verification_hygiene: bool = False
+    # Skip redundant QA LLM pass when deterministic test/lint/integrity checks all pass cleanly
+    # with zero hygiene warnings (coverage & ACs are still verified in Review and Accept).
+    skip_qa_llm_when_deterministic_passes: bool = True
+    # Stop running remaining specialist reviewers (e.g., security_review) in the same cycle
+    # once an earlier reviewer (e.g., code_review) has already rejected the diff.
+    short_circuit_reviewers_on_reject: bool = True
 
     @field_validator("fail_on_silent_skip_patterns")
     @classmethod

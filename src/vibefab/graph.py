@@ -1938,6 +1938,19 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         f"[{reviewer_role.value} Rejected]\n{output.summary}\n"
                         + "\n".join(finding_lines)
                     )
+                    if ctx.config.guardrails.short_circuit_reviewers_on_reject:
+                        remaining = [
+                            r.value for r in routing.reviewers if r.value not in reviews
+                        ]
+                        if remaining:
+                            logger.info(
+                                "Short-circuiting remaining specialist reviewer(s) (%s) after "
+                                "%s rejected issue #%d to save inference budget.",
+                                ", ".join(remaining),
+                                reviewer_role.value,
+                                ctx.issue.number,
+                            )
+                            break
 
             # Risk-tiered Frontier Adversarial Security Review runs immediately after local
             # specialist reviews pass UNLESS consolidated into the single-pass Frontier Merge gate

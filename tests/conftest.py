@@ -134,6 +134,7 @@ def factory_config(tmp_path: Path, disposable_repo: tuple[Path, Path]) -> Factor
             max_tokens_per_issue=100_000,
             max_cost_usd_per_issue=1.00,
             command_timeout_seconds=60,
+            skip_qa_llm_when_deterministic_passes=False,
         ),
         adversarial_security=AdversarialSecurityConfig(enabled=False),
         router=RouterConfig(frontier_plan_enabled=False),
