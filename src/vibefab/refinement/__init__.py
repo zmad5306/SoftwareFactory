@@ -13,6 +13,7 @@ from vibefab.refinement.deterministic import (
 from vibefab.refinement.engine import RefinementEngine
 from vibefab.refinement.models import (
     DOR_GATE_DEFINITIONS,
+    AutoFixPatch,
     DoRAuditReport,
     DraftEpic,
     DraftStory,
@@ -32,6 +33,7 @@ from vibefab.refinement.publisher import build_publish_plan, publish_refinement_
 from vibefab.refinement.store import RefinementStore
 
 __all__ = [
+    "AutoFixPatch",
     "DOR_GATE_DEFINITIONS",
     "DoRAuditReport",
     "DraftEpic",

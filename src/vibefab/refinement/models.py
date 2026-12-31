@@ -211,6 +211,14 @@ class RefinementDraft(BaseModel):
     rationale: str = ""
 
 
+class AutoFixPatch(BaseModel):
+    """Compact surgical patch returned by DoR auto-fix or non-split single-story refine."""
+
+    patched_stories: list[DraftStory] = Field(default_factory=list)
+    epic: DraftEpic | None = None
+    fix_notes: list[str] = Field(default_factory=list)
+
+
 class DoRGateResult(BaseModel):
     gate_id: int
     status: GateStatus = "pass"
@@ -355,6 +363,7 @@ class RefinementSession(BaseModel):
     adr_mode_selected: Literal["adr_pr_first", "inline_with_stories"] = "adr_pr_first"
     draft: RefinementDraft | None = None
     dor_report: DoRAuditReport | None = None
+    dor_fix_history: list[str] = Field(default_factory=list)
     publish_result: PublishResult | None = None
     activities: list[dict[str, Any]] = Field(default_factory=list)
     total_usage: TokenUsage = Field(default_factory=TokenUsage)

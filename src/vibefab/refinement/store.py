@@ -63,6 +63,7 @@ class RefinementStore:
                     adr_mode_selected TEXT NOT NULL DEFAULT 'adr_pr_first',
                     draft_json TEXT,
                     dor_report_json TEXT,
+                    dor_fix_history_json TEXT NOT NULL DEFAULT '[]',
                     publish_result_json TEXT,
                     activities_json TEXT NOT NULL DEFAULT '[]',
                     total_usage_json TEXT NOT NULL DEFAULT '{}',
@@ -118,6 +119,10 @@ class RefinementStore:
                 conn.execute(
                     "ALTER TABLE refinement_sessions ADD COLUMN grill_enabled INTEGER NOT NULL DEFAULT 0"
                 )
+            if "dor_fix_history_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE refinement_sessions ADD COLUMN dor_fix_history_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     @staticmethod
     def _dump_opt(model: Any) -> str | None:
@@ -133,6 +138,7 @@ class RefinementStore:
                 return None
             return cls.model_validate(json.loads(raw))
 
+        row_keys = set(row.keys())
         return RefinementSession(
             id=row["id"],
             repo_full_name=row["repo_full_name"],
@@ -144,7 +150,7 @@ class RefinementStore:
             source_issue_number=row["source_issue_number"],
             adr_policy=row["adr_policy"],
             sanitization_enabled=bool(row["sanitization_enabled"]),
-            grill_enabled=bool(row["grill_enabled"]) if "grill_enabled" in set(row.keys()) else False,
+            grill_enabled=bool(row["grill_enabled"]) if "grill_enabled" in row_keys else False,
             stage=row["stage"],
             active_stage_running=row["active_stage_running"],
             last_error=row["last_error"],
@@ -158,6 +164,11 @@ class RefinementStore:
             adr_mode_selected=row["adr_mode_selected"],
             draft=_load("draft_json", RefinementDraft),
             dor_report=_load("dor_report_json", DoRAuditReport),
+            dor_fix_history=(
+                json.loads(row["dor_fix_history_json"] or "[]")
+                if "dor_fix_history_json" in row_keys
+                else []
+            ),
             publish_result=_load("publish_result_json", PublishResult),
             activities=json.loads(row["activities_json"] or "[]"),
             total_usage=TokenUsage.model_validate(json.loads(row["total_usage_json"] or "{}")),
@@ -179,10 +190,10 @@ class RefinementStore:
                     active_stage_running, last_error, provider, model, effort,
                     overlay_skill, frontier_conversation_id, grounding_json,
                     refinement_json, adr_mode_selected, draft_json, dor_report_json,
-                    publish_result_json, activities_json, total_usage_json,
+                    dor_fix_history_json, publish_result_json, activities_json, total_usage_json,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -210,6 +221,7 @@ class RefinementStore:
                     session.adr_mode_selected,
                     self._dump_opt(session.draft),
                     self._dump_opt(session.dor_report),
+                    json.dumps(session.dor_fix_history[-20:]),
                     self._dump_opt(session.publish_result),
                     json.dumps(session.activities[-80:]),
                     json.dumps(session.total_usage.model_dump(mode="json")),
