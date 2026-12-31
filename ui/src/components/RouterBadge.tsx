@@ -69,9 +69,7 @@ export function resolveRouterBadge(
   if (preMerge) {
     if (preMerge.route === 'local_auto_merge') {
       return {
-        label: frontierPlanUsed
-          ? `Frontier Plan (${plan.frontier_tier}) · Local Auto-Merge`
-          : 'Local Auto-Merge · 0 Frontier',
+        label: frontierPlanUsed ? 'Frontier Plan → Local Merge' : 'Local Auto-Merge',
         tone: frontierPlanUsed ? 'teal' : 'emerald',
         icon: frontierPlanUsed ? 'frontier' : 'local',
         tooltip,
@@ -79,7 +77,7 @@ export function resolveRouterBadge(
     }
     if (preMerge.consolidated_adversarial_security) {
       return {
-        label: `Frontier Merge · ${preMerge.frontier_tier} + Adversarial`,
+        label: 'Frontier Merge + Security Review',
         tone: 'ochre',
         icon: 'adversarial',
         tooltip,
@@ -92,7 +90,7 @@ export function resolveRouterBadge(
           ? 'cobalt'
           : 'teal'
     return {
-      label: `Frontier Merge · ${preMerge.frontier_tier}`,
+      label: `Frontier Merge (${preMerge.frontier_tier})`,
       tone: tierTone,
       icon: 'frontier',
       tooltip,
@@ -110,7 +108,7 @@ export function resolveRouterBadge(
     }
     if (preBuild.route === 'frontier_build_escape') {
       return {
-        label: `Frontier Escape · ${preBuild.frontier_tier}`,
+        label: `Frontier Build (${preBuild.frontier_tier})`,
         tone: 'amber',
         icon: 'frontier',
         tooltip,
@@ -118,7 +116,7 @@ export function resolveRouterBadge(
     }
     if (preBuild.route === 'needs_human') {
       return {
-        label: 'Router · Needs Human',
+        label: 'Needs Human Review',
         tone: 'crimson',
         icon: 'adversarial',
         tooltip,
@@ -136,7 +134,7 @@ export function resolveRouterBadge(
     }
     if (frontierPlanUsed) {
       return {
-        label: `Frontier Plan · ${plan.frontier_tier} → Local Build`,
+        label: 'Frontier Plan → Local Build',
         tone: 'teal',
         icon: 'frontier',
         tooltip,
@@ -153,7 +151,7 @@ export function resolveRouterBadge(
   if (plan) {
     if (frontierPlanUsed) {
       return {
-        label: `Frontier Plan · ${plan.frontier_tier}`,
+        label: `Frontier Plan (${plan.frontier_tier})`,
         tone: plan.frontier_tier === 'standard' ? 'cobalt' : 'teal',
         icon: 'frontier',
         tooltip,
