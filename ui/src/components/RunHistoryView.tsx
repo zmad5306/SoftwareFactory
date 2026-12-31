@@ -53,11 +53,13 @@ type InspectorTab = 'timeline' | 'lifecycle' | 'qa' | 'reviews' | 'diff'
 function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   let localOnlyRuns = 0
   let fallbackUnblockedRuns = 0
+  let adversarialSecurityRuns = 0
   let frontierMergedRuns = 0
   let frontierRescopedRuns = 0
   let localCalls = 0
   let frontierCalls = 0
   let fallbackCalls = 0
+  let advSecCalls = 0
   let mergeCalls = 0
   let rescopeCalls = 0
   let localUncached = 0
@@ -72,11 +74,13 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
     }
     if (p.badge === 'local_only') localOnlyRuns += 1
     if (p.used_fallback_unblock) fallbackUnblockedRuns += 1
+    if (p.used_adversarial_security) adversarialSecurityRuns += 1
     if (p.used_frontier_merge) frontierMergedRuns += 1
     if (p.used_frontier_rescope) frontierRescopedRuns += 1
     localCalls += p.local_calls
     frontierCalls += p.frontier_calls
     fallbackCalls += p.frontier_calls_by_purpose?.fallback_unblock ?? 0
+    advSecCalls += p.frontier_calls_by_purpose?.adversarial_security ?? 0
     mergeCalls += p.frontier_calls_by_purpose?.merge ?? 0
     rescopeCalls += p.frontier_calls_by_purpose?.rescope ?? 0
     localUncached += p.local_uncached_tokens
@@ -100,12 +104,14 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
     total_runs: totalRuns,
     local_only_runs: localOnlyRuns,
     fallback_unblocked_runs: fallbackUnblockedRuns,
+    adversarial_security_runs: adversarialSecurityRuns,
     frontier_merged_runs: frontierMergedRuns,
     frontier_rescoped_runs: frontierRescopedRuns,
     local_calls: localCalls,
     frontier_calls: frontierCalls,
     frontier_calls_by_purpose: {
       fallback_unblock: fallbackCalls,
+      adversarial_security: advSecCalls,
       merge: mergeCalls,
       rescope: rescopeCalls,
     },
@@ -249,6 +255,8 @@ export function RunHistoryView({
     [
       'code_review',
       'security_review',
+      'adversarial_security',
+      'adversarial_security_review',
       'ux_ui_review',
       'code_reviewer',
       'security_reviewer',
@@ -340,6 +348,12 @@ export function RunHistoryView({
                     {summary.fallback_unblocked_runs} unblocked
                   </span>
                 )}
+                {(summary.adversarial_security_runs ?? 0) > 0 && (
+                  <span className="badge badge-ochre mono">
+                    <ShieldAlert size={10} />
+                    {summary.adversarial_security_runs} adv sec
+                  </span>
+                )}
                 {summary.frontier_merged_runs > 0 && (
                   <span className="badge badge-cobalt mono">
                     {summary.frontier_merged_runs} frontier merged
@@ -362,7 +376,7 @@ export function RunHistoryView({
               <span className="provenance-metric-sub mono">
                 Local vs. Frontier
                 {summary.frontier_calls > 0
-                  ? ` (unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
+                  ? ` (unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, adv sec ${summary.frontier_calls_by_purpose.adversarial_security ?? 0}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
                   : ''}
               </span>
             </div>
@@ -638,7 +652,9 @@ export function RunHistoryView({
                         style={{
                           color: detailProvenance.used_fallback_unblock
                             ? 'var(--tone-amber-fg)'
-                            : 'var(--tone-cobalt-fg)',
+                            : detailProvenance.used_adversarial_security
+                              ? 'var(--tone-ochre-fg)'
+                              : 'var(--tone-cobalt-fg)',
                         }}
                       >
                         Frontier
@@ -646,6 +662,15 @@ export function RunHistoryView({
                       {detailProvenance.frontier_calls} calls ·{' '}
                       {formatTokens(detailProvenance.frontier_uncached_tokens)} uncached (
                       {detailProvenance.frontier_share_pct.toFixed(1)}%)
+                      {detailProvenance.frontier_calls > 0 && (
+                        <span style={{ color: 'var(--text-muted)' }}>
+                          {' '}
+                          [unblock {detailProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0},
+                          adv sec {detailProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0},
+                          merge {detailProvenance.frontier_calls_by_purpose?.merge ?? 0},
+                          rescope {detailProvenance.frontier_calls_by_purpose?.rescope ?? 0}]
+                        </span>
+                      )}
                     </span>
                     {detailProvenance.frontier_models.length > 0 && (
                       <span style={{ color: 'var(--text-muted)' }}>
@@ -873,6 +898,20 @@ export function RunHistoryView({
                         const out = ev.structured_output as {
                           summary?: string
                           failures?: string[]
+                          integrity_report?: {
+                            passed: boolean
+                            checked_files?: string[]
+                            conformance_files_checked?: string[]
+                            summary?: string
+                            violations?: {
+                              kind: string
+                              severity?: string
+                              file: string
+                              line?: number | null
+                              message: string
+                              snippet?: string
+                            }[]
+                          } | null
                           command_evidence?: {
                             name: string
                             command: string
@@ -882,6 +921,7 @@ export function RunHistoryView({
                             duration_seconds?: number
                           }[]
                         }
+                        const integrity = out.integrity_report
                         return (
                           <div
                             key={ev.id}
@@ -899,11 +939,22 @@ export function RunHistoryView({
                                 marginBottom: 10,
                               }}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                 <strong>Step #{ev.iteration} — Test</strong>
                                 <span className={`badge badge-${statusTone(ev.decision)}`}>
                                   {ev.decision}
                                 </span>
+                                {integrity && (
+                                  <span
+                                    className={`badge badge-${integrity.passed ? 'emerald' : 'crimson'}`}
+                                    title={integrity.summary || ''}
+                                  >
+                                    <ShieldAlert size={11} />
+                                    {integrity.passed
+                                      ? 'Integrity guard passed'
+                                      : `Integrity guard failed (${integrity.violations?.length ?? 0})`}
+                                  </span>
+                                )}
                                 <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                                   {ev.model}
                                 </span>
@@ -914,6 +965,40 @@ export function RunHistoryView({
                               <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
                                 {out.summary}
                               </p>
+                            )}
+
+                            {integrity && !integrity.passed && (integrity.violations || []).length > 0 && (
+                              <div
+                                className="issue-reason blocker"
+                                style={{ marginBottom: 12 }}
+                                data-testid="qa-integrity-violations"
+                              >
+                                <div style={{ fontWeight: 700, marginBottom: 6, display: 'flex', alignItems: 'center', gap: 6 }}>
+                                  <ShieldAlert size={14} />
+                                  <span>
+                                    Deterministic Integrity Guard Violations ({integrity.violations!.length})
+                                  </span>
+                                </div>
+                                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                  {integrity.violations!.map((v, vIdx) => (
+                                    <div key={vIdx} style={{ fontSize: 12.5 }}>
+                                      <span className="badge badge-crimson mono" style={{ marginRight: 6 }}>
+                                        {v.kind}
+                                      </span>
+                                      <span className="mono" style={{ fontWeight: 600 }}>
+                                        {v.file}
+                                        {v.line ? `:${v.line}` : ''}
+                                      </span>
+                                      <div style={{ marginTop: 2 }}>{v.message}</div>
+                                      {v.snippet && (
+                                        <pre className="code-block" style={{ marginTop: 4, padding: '4px 8px' }}>
+                                          {v.snippet}
+                                        </pre>
+                                      )}
+                                    </div>
+                                  ))}
+                                </div>
+                              </div>
                             )}
 
                             {(out.command_evidence || []).map((cmd, idx) => (
@@ -960,6 +1045,15 @@ export function RunHistoryView({
                     )}
 
                     {reviewerEvents.map((ev) => {
+                      const displayRole = ev.effective_role || ev.role
+                      const isSecurity =
+                        displayRole === 'security_review' ||
+                        displayRole === 'security_reviewer' ||
+                        displayRole === 'adversarial_security' ||
+                        displayRole === 'adversarial_security_review'
+                      const isAdversarial =
+                        displayRole === 'adversarial_security' ||
+                        displayRole === 'adversarial_security_review'
                       const out = ev.structured_output as {
                         summary?: string
                         findings?: {
@@ -979,14 +1073,24 @@ export function RunHistoryView({
                             padding: 14,
                           }}
                         >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                              {(ev.role === 'security_review' || ev.role === 'security_reviewer') && (
-                                <ShieldAlert size={15} color="var(--tone-amber-fg)" />
+                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8, flexWrap: 'wrap', gap: 8 }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                              {isSecurity && (
+                                <ShieldAlert
+                                  size={15}
+                                  color={isAdversarial ? 'var(--tone-ochre-fg)' : 'var(--tone-amber-fg)'}
+                                />
                               )}
-                              <strong>{formatRoleName(ev.role)}</strong>
+                              <strong>{formatRoleName(displayRole)}</strong>
+                              <span className={`badge badge-${tierTone(ev.tier, displayRole)}`}>
+                                {ev.tier === 'frontier' && <Sparkles size={10} />}
+                                {formatTierLabel(ev.tier)}
+                              </span>
                               <span className={`badge badge-${statusTone(ev.decision)}`}>
                                 {ev.decision}
+                              </span>
+                              <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                {ev.model}
                               </span>
                             </div>
                             <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>

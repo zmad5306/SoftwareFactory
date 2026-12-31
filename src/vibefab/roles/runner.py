@@ -13,7 +13,18 @@ from vibefab.config import (
     TargetRepoConfig,
     resolve_sandbox_config,
 )
+from vibefab.frontier import (
+    FrontierProvider,
+    FrontierProviderRegistry,
+    FrontierTurnRequest,
+    default_frontier_registry,
+)
 from vibefab.github_client import STATUS_COMMENT_MARKERS
+from vibefab.integrity import (
+    format_integrity_report_markdown,
+    format_integrity_violations,
+    run_diff_integrity_guards,
+)
 from vibefab.llm import (
     LLMGateway,
     ProgressCallback,
@@ -22,6 +33,7 @@ from vibefab.llm import (
 )
 from vibefab.models import (
     ArchitectOutput,
+    CodeReviewFinding,
     CodeReviewOutput,
     CommandEvidence,
     DeveloperOutput,
@@ -32,11 +44,13 @@ from vibefab.models import (
     ProductOwnerOutput,
     PullRequestInfo,
     QATestOutput,
+    ReviewRoutingPlan,
     RoleName,
     SpecialistReviewBundle,
     TokenUsage,
     UIVerificationReport,
 )
+from vibefab.roles.prompts import ADVERSARIAL_SECURITY_CHECKLIST
 from vibefab.safety import (
     CostBudgetTracker,
     EnvironmentToolchainError,
@@ -606,6 +620,40 @@ def run_qa_tester(
         )
         return output, [], TokenUsage()
 
+    # 1b. Deterministic diff integrity guards: conformance anti-carve-out & production stub detection.
+    diff_text = workspace.get_diff(handle, against_base=True)
+    integrity_report = run_diff_integrity_guards(
+        diff_text,
+        conformance_suites=target_config.conformance_suites,
+        ban_production_stubs=target_config.ban_production_stubs,
+        worktree_path=handle.worktree_path,
+    )
+    _emit_progress(
+        on_event,
+        "integrity_guard_completed",
+        role=role.value,
+        passed=integrity_report.passed,
+        summary=integrity_report.summary,
+        checked_files=integrity_report.checked_files,
+        conformance_files_checked=integrity_report.conformance_files_checked,
+        violations=[v.model_dump() for v in integrity_report.violations],
+    )
+    if not integrity_report.passed:
+        integrity_failures = format_integrity_violations(integrity_report)
+        output = QATestOutput(
+            decision="fail",
+            summary=integrity_report.summary,
+            command_evidence=deterministic_evidence,
+            integrity_report=integrity_report,
+            failures=integrity_failures,
+            notes=(
+                "Short-circuited before LLM QA/review due to deterministic conformance carve-out "
+                "or production stub violations. Fix every violation in place without weakening "
+                "conformance suites or leaving stubbed backend methods."
+            ),
+        )
+        return output, [], TokenUsage()
+
     # 2. Optional headless UI verification (Playwright web or Xvfb desktop) when enabled.
     resolved_sandbox = sandbox_config or resolve_sandbox_config(
         config.sandbox,
@@ -653,6 +701,7 @@ def run_qa_tester(
                     summary=f"Headless UI verification failed: {ui_report.summary}",
                     command_evidence=combined_evidence,
                     ui_verification=ui_report,
+                    integrity_report=integrity_report,
                     failures=ui_failures,
                     notes="Short-circuited before LLM review due to headless UI verification failure.",
                 )
@@ -667,6 +716,7 @@ def run_qa_tester(
         or "(no automated commands configured or auto-detected)"
     )
     ui_summary_block = format_ui_verification_summary(ui_report)
+    integrity_summary_block = format_integrity_report_markdown(integrity_report)
 
     toolbox = WorkspaceToolbox(
         workspace=workspace,
@@ -680,6 +730,7 @@ def run_qa_tester(
         f"## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Deterministic Verification Results (ALL PASSED)\n{evidence_summary}\n\n"
+        + f"## Diff Integrity Guard\n{integrity_summary_block}\n\n"
         + (
             f"## Headless UI Verification Results\n{ui_summary_block}\n\n"
             if ui_summary_block
@@ -703,6 +754,7 @@ def run_qa_tester(
         list(ui_report.command_evidence) if ui_report is not None else []
     )
     output.ui_verification = ui_report
+    output.integrity_report = integrity_report
     return output, transcript, usage
 
 
@@ -772,6 +824,242 @@ def run_specialist_reviewer(
             + output.summary
         )
     return output, transcript, usage
+
+
+def adversarial_security_json_schema() -> dict[str, Any]:
+    """Strict JSON Schema for Frontier Adversarial Security Review verdicts."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": ["decision", "summary", "findings"],
+        "properties": {
+            "decision": {
+                "type": "string",
+                "enum": ["approve", "request_changes"],
+            },
+            "summary": {"type": "string"},
+            "findings": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["severity", "file", "line", "message", "suggestion"],
+                    "properties": {
+                        "severity": {
+                            "type": "string",
+                            "enum": ["critical", "major", "minor"],
+                        },
+                        "file": {"type": "string"},
+                        "line": {"type": ["integer", "null"]},
+                        "message": {"type": "string"},
+                        "suggestion": {"type": "string"},
+                    },
+                },
+            },
+        },
+    }
+
+
+def build_adversarial_security_prompt(
+    *,
+    repo_name: str,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput,
+    routing: ReviewRoutingPlan,
+    diff_text: str,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
+    phase_skill: ResolvedPhaseSkill | None = None,
+    max_diff_chars: int = 24_000,
+) -> str:
+    """Build the read-only Frontier Adversarial Security Review prompt with mandatory checklist."""
+    ac_list = po_output.acceptance_criteria if po_output is not None else []
+    diff_snippet = diff_text
+    if len(diff_snippet) > max_diff_chars:
+        diff_snippet = (
+            diff_snippet[:max_diff_chars]
+            + f"\n... [diff truncated at {max_diff_chars} chars; inspect full files read-only in the worktree]"
+        )
+
+    sections: list[str] = [
+        f"# Frontier Adversarial Security Review — `{repo_name}` Issue #{issue.number}: {issue.title}",
+        "You are an independent **Adversarial Security & Cryptography Auditor** operating in a "
+        "**read-only** worktree before Accept/Publish. Do NOT modify files, run `git commit`, or "
+        "run `git push`. Inspect the diff and surrounding files read-only to find subtle security, "
+        "cryptographic, protocol, DoS, and concurrency defects that routine reviews miss.",
+        "## Trigger Context\n"
+        + f"- **Reasons:** {'; '.join(routing.adversarial_security_reasons) or 'high-risk security review'}\n"
+        + f"- **High-Risk Paths Touched:** {routing.adversarial_security_paths_hit or '(flagged via Plan risk_surfaces)'}\n"
+        + f"- **Plan Risk Surfaces:** {architect_output.risk_surfaces or []}",
+        ADVERSARIAL_SECURITY_CHECKLIST.strip(),
+    ]
+    if repo_instructions.strip():
+        sections.append(
+            _format_repo_instructions(repo_instructions_source or "AGENTS.md", repo_instructions).strip()
+        )
+    if phase_skill is not None and phase_skill.instructions.strip():
+        sections.append(
+            f"## Repository Security Review Skill (`{phase_skill.name}`)\n{phase_skill.instructions.strip()}"
+        )
+    sections.append(
+        "## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+        + f"\n\n## Issue Body\n{issue.body or '(empty)'}"
+    )
+    sections.append(
+        f"## Git Diff (`origin/{issue.number}` working diff)\n"
+        f"```diff\n{diff_snippet or '(empty diff)'}\n```"
+    )
+    schema_json = json.dumps(adversarial_security_json_schema(), indent=2)
+    sections.append(
+        "## Required Structured Output\n"
+        "Respond ONLY with a single JSON object conforming to this schema:\n"
+        f"```json\n{schema_json}\n```\n"
+        "Rules:\n"
+        "- Return `\"decision\": \"request_changes\"` if ANY concrete critical or major security, "
+        "cryptographic, DoS, concurrency, or secret-hygiene vulnerability exists.\n"
+        "- Return `\"decision\": \"approve\"` ONLY when every checklist item holds or is cleanly mitigated.\n"
+        "- Every finding MUST include concrete `file`, `line` (or `null`), `severity`, `message`, and `suggestion`."
+    )
+    return "\n\n---\n\n".join(sections)
+
+
+def _parse_adversarial_security_payload(
+    payload: dict[str, Any],
+) -> tuple[CodeReviewOutput, str]:
+    """Normalize a Frontier adversarial security verdict into `(CodeReviewOutput, audit_decision)`."""
+    raw_decision = str(payload.get("decision") or "").strip().lower()
+    summary = str(payload.get("summary") or "").strip()
+    raw_findings = payload.get("findings")
+    findings: list[CodeReviewFinding] = []
+    if isinstance(raw_findings, list):
+        for item in raw_findings:
+            if not isinstance(item, dict):
+                continue
+            sev_raw = str(item.get("severity") or "major").strip().lower()
+            sev: str = sev_raw if sev_raw in {"critical", "major", "minor"} else "major"
+            raw_line = item.get("line")
+            line_val = int(raw_line) if isinstance(raw_line, int) else None
+            findings.append(
+                CodeReviewFinding(
+                    severity=sev,  # type: ignore[arg-type]
+                    file=str(item.get("file") or "").strip(),
+                    line=line_val,
+                    message=str(item.get("message") or "").strip(),
+                    suggestion=str(item.get("suggestion") or "").strip(),
+                )
+            )
+
+    has_blocking_finding = any(f.severity in {"critical", "major"} for f in findings)
+    if raw_decision in {"request_changes", "reject", "fail"} or has_blocking_finding:
+        review_decision = "reject"
+        audit_decision = "request_changes"
+    elif raw_decision == "approve":
+        review_decision = "approve"
+        audit_decision = "approve"
+    else:
+        # Fail closed on unrecognized decision values.
+        review_decision = "reject"
+        audit_decision = "request_changes"
+        if not summary:
+            summary = f"Unrecognized adversarial security decision '{raw_decision}'; failing closed."
+
+    return (
+        CodeReviewOutput(
+            decision=review_decision,  # type: ignore[arg-type]
+            summary=summary or ("Adversarial security review approved." if review_decision == "approve" else "Adversarial security review requested changes."),
+            findings=findings,
+        ),
+        audit_decision,
+    )
+
+
+def run_adversarial_security_review(
+    *,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput,
+    routing: ReviewRoutingPlan,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
+    phase_skill: ResolvedPhaseSkill | None = None,
+    frontier_registry: FrontierProviderRegistry | None = None,
+    provider_override: FrontierProvider | None = None,
+    on_event: ProgressCallback | None = None,
+) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage, str, str]:
+    """Execute a read-only Frontier Adversarial Security Review and return structured output.
+
+    Returns `(review_output, transcript, usage, model_label, audit_decision)`.
+    """
+    adv_cfg = config.adversarial_security
+    diff_text = workspace.get_diff(handle, against_base=True)
+    prompt = build_adversarial_security_prompt(
+        repo_name=config.target_repo,
+        issue=issue,
+        po_output=po_output,
+        architect_output=architect_output,
+        routing=routing,
+        diff_text=diff_text,
+        repo_instructions_source=repo_instructions_source,
+        repo_instructions=repo_instructions,
+        phase_skill=phase_skill,
+    )
+
+    registry = frontier_registry or default_frontier_registry
+    if provider_override is not None:
+        provider = provider_override
+    else:
+        provider_opts = adv_cfg.provider_options(adv_cfg.provider)
+        provider = registry.create(adv_cfg.provider, options=provider_opts)
+
+    resolved_model = provider.normalize_model(adv_cfg.model)
+    resolved_effort = provider.normalize_effort(adv_cfg.effort)
+    _emit_progress(
+        on_event,
+        "adversarial_security_started",
+        role=RoleName.ADVERSARIAL_SECURITY.value,
+        provider=provider.name,
+        model=resolved_model,
+        effort=resolved_effort,
+        paths_hit=routing.adversarial_security_paths_hit,
+        reasons=routing.adversarial_security_reasons,
+    )
+
+    request = FrontierTurnRequest(
+        prompt=prompt,
+        worktree_path=handle.worktree_path,
+        model=resolved_model,
+        effort=resolved_effort,
+        json_schema=adversarial_security_json_schema(),
+        required_keys=("decision", "summary"),
+        timeout_seconds=adv_cfg.timeout_seconds,
+        read_only=True,
+        skill_name=phase_skill.name if phase_skill is not None else "",
+        skill_path=(phase_skill.path or "") if phase_skill is not None else "",
+        repo_name=config.target_repo,
+        stage=RoleName.ADVERSARIAL_SECURITY.value,
+    )
+    result = provider.run_turn(request, on_event=on_event)
+    review_output, audit_decision = _parse_adversarial_security_payload(result.payload)
+    model_label = f"{result.provider}/{result.model} ({result.effort})"
+    transcript: list[dict[str, Any]] = [
+        {"role": "user", "content": prompt[:12_000]},
+        {
+            "role": "assistant",
+            "content": (
+                result.raw_text[:16_000]
+                if result.raw_text
+                else json.dumps(result.payload, indent=2)
+            ),
+        },
+    ]
+    if result.raw_stderr.strip():
+        transcript.append({"role": "stderr", "content": result.raw_stderr[:4_000]})
+    return review_output, transcript, result.usage, model_label, audit_decision
 
 
 def run_code_reviewer(

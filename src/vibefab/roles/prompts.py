@@ -36,7 +36,7 @@ Responsibilities:
 2. Detect out-of-order issues: if the issue assumes internal repository modules, schemas, APIs, or symbols exist in the codebase that have NOT been implemented yet, return decision="blocked" with exact missing_prerequisites. Do NOT return decision="blocked" solely because a third-party dependency/crate/package (e.g., `ml-kem`, `x25519-dalek`, `hkdf`, an npm or PyPI package) is not yet listed in `Cargo.toml` / `package.json` / `pyproject.toml` or not yet cached locally — adding required third-party dependencies during Build (`cargo fetch`, etc.) is part of implementation, not a missing prerequisite.
 3. On rework (`status:changes-requested`), review the merge-gate/human review feedback and current branch diff, and update the implementation plan accordingly.
 4. If git merge conflicts are present from syncing `main`, design a concrete conflict_resolution_strategy so the Build phase resolves every conflict autonomously without losing either branch's intent.
-5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling.
+5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling. When the change touches high-risk domains, also include specific adversarial risk tags from `["crypto", "auth", "keystore", "protocol", "session", "concurrency"]` so risk-tiered Frontier Adversarial Security Review is triggered automatically.
 6. Synthesize `build_brief`: 3-6 concise, issue-specific implementation directives for the Build phase (exact existing helpers/patterns to reuse, fast targeted test command to iterate with, and concrete invariants or pitfalls relevant ONLY to the files touched by this issue). Keep Build focused without repeating unrelated repo rules.
 
 When done, respond ONLY with a JSON object matching this exact schema:
@@ -46,7 +46,7 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "files_to_modify": ["path/to/file.py"],
   "test_plan": ["specific unit/integration test case"],
   "build_brief": ["concise issue-specific directive or fast test command for Build"],
-  "risk_surfaces": ["security", "ui"],
+  "risk_surfaces": ["security", "crypto", "auth", "ui"],
   "conflict_resolution_strategy": "empty unless merge conflicts exist",
   "blocked_reason": "empty unless blocked",
   "missing_prerequisites": ["missing code prerequisite if blocked"]
@@ -171,3 +171,30 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "feedback": "actionable feedback if rejected, else empty"
 }""",
 }
+
+
+ADVERSARIAL_SECURITY_CHECKLIST = """## Attacker-Mindset Cryptographic & Concurrency Checklist (Mandatory)
+
+Assume a hostile, active network and multi-tenant attacker controls all wire inputs, headers, timing, concurrency schedules, and untrusted metadata. Audit the diff and surrounding code ruthlessly against EVERY invariant below:
+
+1. **Attacker-Controlled Inputs in AAD / HKDF / Transcripts / Key-Binding (UKS / Substitution / Malleability):**
+   - Are ALL protocol/version/domain/recipient/resource/tenant identifiers and wire header fields cryptographically bound into AAD, HKDF info/salt, or signed transcripts?
+   - Can an attacker perform Unknown Key-Share (UKS), key-substitution, algorithm confusion, downgrade, or malleable unauthenticated header/metadata modification?
+   - Are signature verifications strict (e.g. `verify_strict` for Ed25519) with explicit domain separation?
+
+2. **Pre-Authentication Memory & CPU DoS Ceilings:**
+   - Are KDF cost parameters (Argon2/scrypt/PBKDF2 memory, iterations, parallelism) strictly bounded BEFORE derivation executes?
+   - Are decoders, length prefixes, decompression, HTTP headers/bodies, and framing allocations strictly bounded BEFORE AEAD decryption or signature verification completes?
+   - Can an unauthenticated caller trigger OOM, zip-bomb expansion, regex backtracking, or CPU exhaustion?
+
+3. **Cross-Stream / Cross-Record Swap, Replay, Spray-Eviction, and TOCTOU Races:**
+   - Can ciphertexts, chunks, records, nonces, or tokens be swapped across streams, epochs, tenants, users, or replayed out of order?
+   - Are nonce derivation/counters collision-free across restarts, concurrency, and key rotation?
+   - Are there spray-eviction races (e.g. cache/rate-limiter/session-table eviction via unauthenticated requests), lock-order inversions, or TOCTOU state races across `.await` points, DB transactions, or lock/semaphore waits?
+
+4. **Secret Lifetime & Zeroization:**
+   - Are keys, seeds, passwords, tokens, and plaintext buffers wrapped in zeroizing types (`SecretBuffer`, `Zeroize` / `ZeroizeOnDrop`, `Zeroizing`) without leaking unzeroized heap copies (e.g. `Vec`/`String`/`Box` clones or serialization buffers)?
+   - Are unwrapped keys or secrets ever held live across `.await` points?
+   - Do all secret/config/credential structs implement redacted `Debug`/`Display` so raw secrets can never enter logs, traces, or error messages?
+"""
+

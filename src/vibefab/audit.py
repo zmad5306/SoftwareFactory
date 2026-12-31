@@ -28,11 +28,14 @@ ProvenanceBadge = Literal[
     "frontier_merged",
     "frontier_unblocked",
     "frontier_rescoped",
+    "frontier_security_audited",
 ]
 
 FRONTIER_ROLES: frozenset[str] = frozenset(
     {
         "fallback_unblock",
+        "adversarial_security",
+        "adversarial_security_review",
         "merge",
         "external_uat",
         "rescope",
@@ -103,7 +106,14 @@ def classify_role_event(
         if is_frontier_model or eff_summary.strip().startswith("[Fallback Unblock"):
             return "frontier", RoleName.FALLBACK_UNBLOCK.value
 
+    if role_lower in {"security_review", "security_reviewer"} and model_lower.startswith(
+        FRONTIER_MODEL_PREFIXES
+    ):
+        return "frontier", RoleName.ADVERSARIAL_SECURITY.value
+
     if role_lower in FRONTIER_ROLES or model_lower.startswith(FRONTIER_MODEL_PREFIXES):
+        if role_lower in {"adversarial_security", "adversarial_security_review"}:
+            return "frontier", RoleName.ADVERSARIAL_SECURITY.value
         if role_lower in {"merge", "external_uat"}:
             return "frontier", RoleName.MERGE.value
         if role_lower in {"rescope", "rescoper"}:
@@ -151,6 +161,8 @@ _LIFECYCLE_STAGE_ALIASES: dict[str, str] = {
     "code_review": "code_review",
     "security_reviewer": "security_review",
     "security_review": "security_review",
+    "adversarial_security": "adversarial_security",
+    "adversarial_security_review": "adversarial_security",
     "ux_ui_reviewer": "ux_ui_review",
     "ux_ui_review": "ux_ui_review",
     "review": "code_review",
@@ -174,6 +186,7 @@ _LIFECYCLE_STAGE_RANK: dict[str, int] = {
     "test": 4,
     "code_review": 5,
     "security_review": 5,
+    "adversarial_security": 5,
     "ux_ui_review": 5,
     "accept": 6,
     "publish": 7,
@@ -395,6 +408,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
     deterministic_calls = 0
     frontier_by_purpose: dict[str, int] = {
         "fallback_unblock": 0,
+        "adversarial_security": 0,
         "merge": 0,
         "rescope": 0,
     }
@@ -439,6 +453,11 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
                 frontier_models.append(model)
             if effective_role == RoleName.FALLBACK_UNBLOCK.value:
                 frontier_by_purpose["fallback_unblock"] += 1
+            elif effective_role in {
+                RoleName.ADVERSARIAL_SECURITY.value,
+                "adversarial_security_review",
+            }:
+                frontier_by_purpose["adversarial_security"] += 1
             elif effective_role in {RoleName.MERGE.value, "external_uat"}:
                 frontier_by_purpose["merge"] += 1
             elif effective_role in {RoleName.RESCOPER.value, "rescope"}:
@@ -464,6 +483,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         local_share_pct = 0.0
 
     used_fallback_unblock = frontier_by_purpose["fallback_unblock"] > 0
+    used_adversarial_security = frontier_by_purpose["adversarial_security"] > 0
     used_frontier_merge = frontier_by_purpose["merge"] > 0
     used_frontier_rescope = frontier_by_purpose["rescope"] > 0
 
@@ -471,6 +491,8 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         badge: ProvenanceBadge = "frontier_unblocked"
     elif used_frontier_rescope:
         badge = "frontier_rescoped"
+    elif used_adversarial_security and not used_frontier_merge:
+        badge = "frontier_security_audited"
     elif used_frontier_merge or frontier_calls > 0:
         badge = "frontier_merged"
     else:
@@ -490,6 +512,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         "local_share_pct": local_share_pct,
         "frontier_share_pct": frontier_share_pct,
         "used_fallback_unblock": used_fallback_unblock,
+        "used_adversarial_security": used_adversarial_security,
         "used_frontier_merge": used_frontier_merge,
         "used_frontier_rescope": used_frontier_rescope,
         "local_models": local_models,
@@ -503,6 +526,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     total_runs = len(provenances)
     local_only_runs = 0
     fallback_unblocked_runs = 0
+    adversarial_security_runs = 0
     frontier_merged_runs = 0
     frontier_rescoped_runs = 0
     local_calls = 0
@@ -510,6 +534,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     deterministic_calls = 0
     frontier_by_purpose: dict[str, int] = {
         "fallback_unblock": 0,
+        "adversarial_security": 0,
         "merge": 0,
         "rescope": 0,
     }
@@ -521,6 +546,8 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
             local_only_runs += 1
         if prov.get("used_fallback_unblock"):
             fallback_unblocked_runs += 1
+        if prov.get("used_adversarial_security"):
+            adversarial_security_runs += 1
         if prov.get("used_frontier_merge"):
             frontier_merged_runs += 1
         if prov.get("used_frontier_rescope"):
@@ -530,7 +557,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         frontier_calls += int(prov.get("frontier_calls") or 0)
         deterministic_calls += int(prov.get("deterministic_calls") or 0)
         by_purpose = prov.get("frontier_calls_by_purpose") or {}
-        for key in ("fallback_unblock", "merge", "rescope"):
+        for key in ("fallback_unblock", "adversarial_security", "merge", "rescope"):
             frontier_by_purpose[key] += int(by_purpose.get(key) or 0)
         local_uncached_tokens += int(prov.get("local_uncached_tokens") or 0)
         frontier_uncached_tokens += int(prov.get("frontier_uncached_tokens") or 0)
@@ -553,6 +580,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         "total_runs": total_runs,
         "local_only_runs": local_only_runs,
         "fallback_unblocked_runs": fallback_unblocked_runs,
+        "adversarial_security_runs": adversarial_security_runs,
         "frontier_merged_runs": frontier_merged_runs,
         "frontier_rescoped_runs": frontier_rescoped_runs,
         "local_calls": local_calls,

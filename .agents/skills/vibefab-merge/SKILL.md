@@ -44,6 +44,10 @@ Evaluate each item strictly:
 2. **Architectural & Contract Alignment:** Verify the implementation conforms to `ARCHITECTURE.md`, preserves backwards compatibility for existing configs/tests, and avoids brittle hacks.
 3. **Test Quality:** Verify tests exercise real behavior and edge cases (not trivial tautologies or broken mocks).
 4. **Security & Safety:** Check shell/path validation, error handling, and sensitive/protected paths (CI workflows, auth, credentials, merge gates).
+5. **Hard Blocking Rejections (NEVER Approve):** You MUST return `decision: "request_changes"` with `critical` findings if ANY of the following hold:
+   - **Conformance Suite Carve-Out:** The PR weakens, deletes, skips (`#[ignore]`, `@pytest.mark.skip`, `.skip(`), or conditionally splits a backend out of a shared conformance suite — or the Deterministic Integrity Guard Report flags any `conformance_carve_out` violation.
+   - **Sibling Backend Stub / Missing Parity:** The PR extends a shared trait/interface but leaves a sibling backend (e.g., `Postgres`, `S3`, `WebDAV`) returning `todo!()`, `unimplemented!()`, `NotImplementedError`, `Internal("not implemented")`, or `Unsupported` — or the Deterministic Integrity Guard Report flags any `production_stub` violation.
+   - **Unwired Orphan Component:** The PR adds a new store, service, handler, middleware, or backend without completing its planned end-to-end wiring (leaving dead/unreferenced code or mock-only wiring when real wiring was required by the story/ACs).
 
 ## Step 4 — Return Structured Verdict JSON
 
