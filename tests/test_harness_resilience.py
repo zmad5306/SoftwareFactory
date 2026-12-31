@@ -556,3 +556,111 @@ def test_summarize_rework_feedback_extracts_actionable_diagnostics() -> None:
     assert not rev_summary.startswith("[code_review")
     assert "FolderId::new" in rev_summary
     assert "old noise" not in rev_summary
+
+
+def test_deterministic_qa_pass_and_reviewer_reject_short_circuit(
+    factory_config: FactoryConfig,
+) -> None:
+    """Verify both token-saving short-circuits:
+    1) Clean deterministic Test checks skip the redundant QA LLM turn (0 QA tokens).
+    2) When code_review rejects, security_review is skipped until code_review approves.
+    """
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.guardrails.short_circuit_reviewers_on_reject = True
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Harden auth token validation",
+        body="Update `calculator.py` with auth check.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    code_review_calls = 0
+    security_review_calls = 0
+    qa_llm_calls = 0
+    dev_edits = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal code_review_calls, security_review_calls, qa_llm_calls, dev_edits
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add auth helper",
+                    "acceptance_criteria": ["calculator.py passes pytest"],
+                    "out_of_scope": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Update calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                    "risk_surfaces": ["auth"],
+                }
+            )
+        if role == RoleName.BUILD:
+            if len(messages) == 2:
+                dev_edits += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"sc_w_{dev_edits}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    f"# rev {dev_edits}\n"
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {"summary": f"rev {dev_edits}", "files_changed": ["calculator.py"]}
+            )
+        if role == RoleName.TEST:
+            qa_llm_calls += 1
+            return json_response({"decision": "pass", "summary": "ok", "failures": []})
+        if role == RoleName.CODE_REVIEW:
+            code_review_calls += 1
+            if code_review_calls == 1:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": "Needs fix before security review",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "calculator.py",
+                                "line": 1,
+                                "message": "Fix edge case",
+                                "suggestion": "Handle edge case",
+                            }
+                        ],
+                    }
+                )
+            return json_response({"decision": "approve", "summary": "clean", "findings": []})
+        if role == RoleName.SECURITY_REVIEW:
+            security_review_calls += 1
+            return json_response({"decision": "approve", "summary": "secure", "findings": []})
+        return json_response(
+            {"decision": "accept", "summary": "ok", "criteria_results": [], "feedback": ""}
+        )
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    # Clean deterministic pytest skipped QA LLM on BOTH cycles!
+    assert qa_llm_calls == 0
+    # code_review ran twice (reject -> approve); security_review was skipped on cycle 1 and ran ONCE on cycle 2!
+    assert code_review_calls == 2
+    assert security_review_calls == 1

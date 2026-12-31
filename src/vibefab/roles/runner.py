@@ -1239,6 +1239,31 @@ def run_qa_tester(
     )
     hygiene_block = format_hygiene_warnings_block(combined_for_hygiene)
 
+    # Short-circuit redundant QA LLM pass when deterministic verification commands and diff
+    # integrity guards all passed cleanly with zero hygiene warnings; Review and Accept still
+    # inspect code quality, security, and Acceptance Criteria immediately downstream.
+    if (
+        config.guardrails.skip_qa_llm_when_deterministic_passes
+        and deterministic_evidence
+        and not hygiene_block
+    ):
+        output = QATestOutput(
+            decision="pass",
+            summary=(
+                f"All {len(combined_for_hygiene)} deterministic verification check(s) and diff "
+                "integrity guards passed with zero hygiene warnings."
+            ),
+            command_evidence=combined_for_hygiene,
+            ui_verification=ui_report,
+            integrity_report=integrity_report,
+            failures=[],
+            notes=(
+                "Short-circuited redundant QA LLM turn after clean deterministic verification; "
+                "Review and Accept verify coverage and Acceptance Criteria downstream."
+            ),
+        )
+        return output, [], TokenUsage()
+
     evidence_summary = (
         "\n\n".join(
             f"### `{ev.name}` (`{ev.command}`) -> exit_code={ev.exit_code} ({ev.duration_seconds}s)\n"
