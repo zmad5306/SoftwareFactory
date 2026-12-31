@@ -108,15 +108,19 @@ def build_board_payload(
             latest_run_by_issue[run.issue_number] = run
 
     # Parse metadata once and compute reverse dependency map (dependents).
-    from vibefab.rescope.executor import extract_tracked_sub_issues
+    from vibefab.rescope.executor import extract_tracked_sub_issues, parse_split_from
 
     meta_by_num = {i.number: parse_issue_metadata(i) for i in non_pr_issues}
-    tracking_set = set(snapshot.tracking)
-    tracked_subs_map: dict[int, list[int]] = {
-        i.number: extract_tracked_sub_issues(i, non_pr_issues)
-        for i in non_pr_issues
-        if i.number in tracking_set
+    split_from_by_num: dict[int, int | None] = {
+        i.number: parse_split_from(i) for i in non_pr_issues
     }
+    tracking_set = set(snapshot.tracking)
+    tracked_subs_map: dict[int, list[int]] = {}
+    for issue in non_pr_issues:
+        subs = extract_tracked_sub_issues(issue, non_pr_issues)
+        if subs or issue.number in tracking_set:
+            tracked_subs_map[issue.number] = subs
+
     dependents_map: dict[int, list[int]] = {i.number: [] for i in non_pr_issues}
     referenced_closed: set[int] = set()
     for issue in non_pr_issues:
@@ -126,31 +130,12 @@ def build_board_payload(
             dep_issue = issues_by_num.get(dep)
             if dep_issue is not None and dep_issue.state == "closed":
                 referenced_closed.add(dep)
-        for sub_num in tracked_subs_map.get(issue.number, []):
-            if sub_num in dependents_map and issue.number not in dependents_map[sub_num]:
-                dependents_map[sub_num].append(issue.number)
-            sub_issue = issues_by_num.get(sub_num)
-            if sub_issue is not None and sub_issue.state == "closed":
-                referenced_closed.add(sub_num)
 
-    bucket_counts: dict[str, int] = {
-        "changes_requested": 0,
-        "ready_eligible": 0,
-        "waiting_on_dependencies": 0,
-        "in_progress": 0,
-        "ready_for_merge": 0,
-        "blocked": 0,
-        "needs_human": 0,
-        "done": 0,
-        "untracked": 0,
-    }
-
-    enriched_issues: list[dict[str, Any]] = []
-    edges: list[dict[str, Any]] = []
-    included_numbers: set[int] = set()
+    # First pass: compute raw scheduling bucket for every issue before parent rollup.
+    raw_bucket_by_num: dict[int, str] = {}
+    included_issues: list[GitHubIssue] = []
 
     for issue in sorted(non_pr_issues, key=lambda i: i.number):
-        meta = meta_by_num[issue.number]
         status_label = _extract_status_label(issue)
 
         # Include all open issues, plus closed issues that are factory-tracked or referenced as deps.
@@ -172,31 +157,177 @@ def build_board_payload(
                 )
             ):
                 continue
-            bucket = "done"
+            raw_bucket = "done"
         elif issue.number in snapshot.in_progress:
-            bucket = "in_progress"
+            raw_bucket = "in_progress"
         elif issue.number in snapshot.ready_for_merge:
-            bucket = "ready_for_merge"
+            raw_bucket = "ready_for_merge"
         elif issue.number in snapshot.blocked or issue.number in snapshot.needs_rescope:
-            bucket = "blocked"
+            raw_bucket = "blocked"
         elif issue.number in snapshot.needs_human:
-            bucket = "needs_human"
+            raw_bucket = "needs_human"
         elif any(w.issue.number == issue.number for w in snapshot.changes_requested):
-            bucket = "changes_requested"
+            raw_bucket = "changes_requested"
         elif any(w.issue.number == issue.number for w in snapshot.ready_eligible):
-            bucket = "ready_eligible"
+            raw_bucket = "ready_eligible"
         elif issue.number in waiting_map or issue.number in tracking_set:
-            bucket = "waiting_on_dependencies"
+            raw_bucket = "waiting_on_dependencies"
         else:
-            bucket = "untracked"
+            raw_bucket = "untracked"
+
+        raw_bucket_by_num[issue.number] = raw_bucket
+        included_issues.append(issue)
+
+    def _rollup_parent_state(
+        parent_num: int,
+        tracked_subs: list[int],
+    ) -> tuple[str, list[dict[str, Any]], dict[str, int], str]:
+        """Compute live rollup bucket, sub-issue summaries, progress counts, and status reason."""
+        sub_summaries: list[dict[str, Any]] = []
+        counts = {
+            "done": 0,
+            "in_progress": 0,
+            "ready_for_merge": 0,
+            "changes_requested": 0,
+            "blocked": 0,
+            "needs_human": 0,
+            "ready": 0,
+            "waiting": 0,
+            "total": 0,
+        }
+        active_nums: list[int] = []
+        human_nums: list[int] = []
+        blocked_nums: list[int] = []
+        ready_nums: list[int] = []
+
+        for sub_num in tracked_subs:
+            sub_issue = issues_by_num.get(sub_num)
+            if sub_issue is None:
+                continue
+            sub_bucket = raw_bucket_by_num.get(
+                sub_num, "done" if sub_issue.state == "closed" else "waiting_on_dependencies"
+            )
+            sub_meta = meta_by_num.get(sub_num)
+            sub_pr = _find_matching_pr(sub_num, open_prs)
+            sub_summaries.append(
+                {
+                    "number": sub_issue.number,
+                    "title": sub_issue.title,
+                    "state": sub_issue.state,
+                    "status_label": _extract_status_label(sub_issue),
+                    "bucket": sub_bucket,
+                    "priority": f"P{sub_meta.priority.value}" if sub_meta else "P2",
+                    "existing_pr": _serialize_pr(sub_pr),
+                }
+            )
+            counts["total"] += 1
+            if sub_bucket == "done":
+                counts["done"] += 1
+            elif sub_bucket == "in_progress":
+                counts["in_progress"] += 1
+                active_nums.append(sub_num)
+            elif sub_bucket == "ready_for_merge":
+                counts["ready_for_merge"] += 1
+                active_nums.append(sub_num)
+            elif sub_bucket == "changes_requested":
+                counts["changes_requested"] += 1
+                active_nums.append(sub_num)
+            elif sub_bucket == "needs_human":
+                counts["needs_human"] += 1
+                human_nums.append(sub_num)
+            elif sub_bucket == "blocked":
+                counts["blocked"] += 1
+                blocked_nums.append(sub_num)
+            elif sub_bucket == "ready_eligible":
+                counts["ready"] += 1
+                ready_nums.append(sub_num)
+            else:
+                counts["waiting"] += 1
+
+        total = counts["total"]
+        done_cnt = counts["done"]
+
+        if parent_num not in tracking_set:
+            bucket = raw_bucket_by_num.get(parent_num, "done")
+            return bucket, sub_summaries, counts, ""
+
+        if total == 0:
+            return "waiting_on_dependencies", sub_summaries, counts, "Tracking linked sub-issues"
+
+        prefix = f"{done_cnt}/{total} sub-issues done"
+        if human_nums:
+            return (
+                "needs_human",
+                sub_summaries,
+                counts,
+                f"{prefix} · {', '.join(f'#{n}' for n in human_nums)} needs human",
+            )
+        if blocked_nums:
+            return (
+                "blocked",
+                sub_summaries,
+                counts,
+                f"{prefix} · {', '.join(f'#{n}' for n in blocked_nums)} blocked",
+            )
+        if active_nums:
+            return (
+                "in_progress",
+                sub_summaries,
+                counts,
+                f"{prefix} · Running {', '.join(f'#{n}' for n in active_nums)}",
+            )
+        if done_cnt > 0 and done_cnt < total:
+            next_hint = f" · Next #{ready_nums[0]}" if ready_nums else ""
+            return "in_progress", sub_summaries, counts, f"{prefix}{next_hint}"
+        if ready_nums:
+            return (
+                "ready_eligible",
+                sub_summaries,
+                counts,
+                f"{prefix} · Ready to start #{ready_nums[0]}",
+            )
+        return "waiting_on_dependencies", sub_summaries, counts, prefix
+
+    bucket_counts: dict[str, int] = {
+        "changes_requested": 0,
+        "ready_eligible": 0,
+        "waiting_on_dependencies": 0,
+        "in_progress": 0,
+        "ready_for_merge": 0,
+        "blocked": 0,
+        "needs_human": 0,
+        "done": 0,
+        "untracked": 0,
+    }
+
+    enriched_issues: list[dict[str, Any]] = []
+    edges: list[dict[str, Any]] = []
+    included_numbers: set[int] = set()
+
+    for issue in included_issues:
+        meta = meta_by_num[issue.number]
+        status_label = _extract_status_label(issue)
+        tracked_subs = tracked_subs_map.get(issue.number, [])
+        sub_summaries: list[dict[str, Any]] = []
+        sub_progress: dict[str, int] | None = None
+        rollup_reason = ""
+
+        if tracked_subs or issue.number in tracking_set:
+            bucket, sub_summaries, sub_progress, rollup_reason = _rollup_parent_state(
+                issue.number, tracked_subs
+            )
+            if not sub_summaries:
+                sub_progress = None
+        else:
+            bucket = raw_bucket_by_num[issue.number]
 
         bucket_counts[bucket] += 1
         included_numbers.add(issue.number)
 
-        tracked_subs = tracked_subs_map.get(issue.number, [])
-        effective_deps = list(dict.fromkeys([*meta.depends_on, *tracked_subs]))
+        # Keep external PO `depends_on` clean (never pollute a parent story's DAG dependencies
+        # with its internal sub-issues, so parent stories stay at their true business-DAG layer).
         unmet: list[int] = []
-        for dep in effective_deps:
+        for dep in meta.depends_on:
             dep_issue = issues_by_num.get(dep)
             if dep_issue is None or dep_issue.state != "closed":
                 unmet.append(dep)
@@ -204,23 +335,12 @@ def build_board_payload(
         latest_run = latest_run_by_issue.get(issue.number)
         pr = _find_matching_pr(issue.number, open_prs)
         reason = ""
-        if bucket in {"blocked", "needs_human"}:
+        if rollup_reason:
+            reason = rollup_reason
+        elif bucket in {"blocked", "needs_human"}:
             reason = _extract_reason_from_comments(issue) or (
                 latest_run.reason if latest_run is not None else ""
             )
-        elif issue.number in tracking_set:
-            if tracked_subs:
-                done_cnt = sum(
-                    1
-                    for s in tracked_subs
-                    if (sub := issues_by_num.get(s)) is not None and sub.state == "closed"
-                )
-                sub_refs = ", ".join(f"#{s}" for s in tracked_subs)
-                reason = (
-                    f"Tracking sub-issues ({done_cnt}/{len(tracked_subs)} done): {sub_refs}"
-                )
-            else:
-                reason = "Tracking linked sub-issues"
         elif bucket == "waiting_on_dependencies":
             reason = "Waiting on " + ", ".join(f"#{d}" for d in unmet)
 
@@ -235,9 +355,12 @@ def build_board_payload(
                 "priority": f"P{meta.priority.value}",
                 "priority_rank": meta.priority.value,
                 "queue_position": queue_pos_map.get(issue.number),
-                "depends_on": effective_deps,
+                "depends_on": meta.depends_on,
                 "unmet_dependencies": unmet,
                 "dependents": sorted(dependents_map.get(issue.number, [])),
+                "split_from": split_from_by_num.get(issue.number),
+                "sub_issues": sub_summaries,
+                "sub_issue_progress": sub_progress,
                 "acceptance_criteria_count": len(meta.acceptance_criteria),
                 "uat_overrides": meta.uat.model_dump() if meta.uat.has_overrides else None,
                 "html_url": issue.html_url,

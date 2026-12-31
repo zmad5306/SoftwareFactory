@@ -509,7 +509,16 @@ def execute_local_auto_merge(
         try:
             from vibefab.rescope.executor import maybe_complete_tracking_parent
 
-            maybe_complete_tracking_parent(github, issue)
+            maybe_complete_tracking_parent(
+                github,
+                issue,
+                config=config,
+                target_config=target_config,
+                worktree_path=handle.worktree_path,
+                audit=audit,
+                run_id=run_id,
+                iteration=iteration,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Tracking parent completion check failed after merging #%d: %s",
@@ -831,7 +840,17 @@ def execute_external_uat(
             try:
                 from vibefab.rescope.executor import maybe_complete_tracking_parent
 
-                maybe_complete_tracking_parent(github, issue)
+                maybe_complete_tracking_parent(
+                    github,
+                    issue,
+                    config=config,
+                    target_config=target_config,
+                    worktree_path=handle.worktree_path,
+                    audit=audit,
+                    run_id=run_id,
+                    iteration=iteration,
+                    on_event=on_event,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(
                     "Tracking parent completion check failed after merging #%d: %s",

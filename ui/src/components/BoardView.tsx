@@ -33,9 +33,23 @@ export const BoardView = memo(function BoardView({
   const [phaseFilter, setPhaseFilter] = useState<string>('ALL')
   const [showDone, setShowDone] = useState(() => board.counts.done > 0 && board.totals.eligible_count === 0)
   const [showBacklog, setShowBacklog] = useState(() => board.counts.untracked > 0)
+  const [showSubIssues, setShowSubIssues] = useState(false)
   const [hideEpics, setHideEpics] = useState(() =>
     board.issues.some((i) => i.labels.some((l) => l.toLowerCase() === 'epic')) &&
     board.issues.some((i) => i.labels.some((l) => l.toLowerCase() === 'story')),
+  )
+
+  const issueNumberSet = useMemo(
+    () => new Set(board.issues.map((i) => i.number)),
+    [board.issues],
+  )
+
+  const hiddenSubIssueCount = useMemo(
+    () =>
+      board.issues.filter(
+        (i) => i.split_from != null && issueNumberSet.has(i.split_from),
+      ).length,
+    [board.issues, issueNumberSet],
   )
 
   const phaseLabels = useMemo(() => {
@@ -59,6 +73,9 @@ export const BoardView = memo(function BoardView({
     const q = query.trim().toLowerCase()
     return board.issues.filter((item) => {
       if (hideEpics && item.labels.some((l) => l.toLowerCase() === 'epic')) return false
+      if (!showSubIssues && item.split_from != null && issueNumberSet.has(item.split_from)) {
+        return false
+      }
       if (priorityFilter !== 'ALL' && item.priority !== priorityFilter) return false
       if (phaseFilter !== 'ALL' && !item.labels.includes(phaseFilter)) return false
       if (!q) return true
@@ -66,10 +83,16 @@ export const BoardView = memo(function BoardView({
         item.title.toLowerCase().includes(q) ||
         `#${item.number}`.includes(q) ||
         item.reason.toLowerCase().includes(q) ||
-        item.labels.some((l) => l.toLowerCase().includes(q))
+        item.labels.some((l) => l.toLowerCase().includes(q)) ||
+        Boolean(
+          item.sub_issues?.some(
+            (sub) =>
+              `#${sub.number}`.includes(q) || sub.title.toLowerCase().includes(q),
+          ),
+        )
       )
     })
-  }, [board.issues, query, priorityFilter, phaseFilter, hideEpics])
+  }, [board.issues, query, priorityFilter, phaseFilter, hideEpics, showSubIssues, issueNumberSet])
 
   const byBucket = useMemo(() => {
     const untracked = filteredIssues
@@ -104,6 +127,7 @@ export const BoardView = memo(function BoardView({
 
   const renderCard = (issue: BoardIssue) => {
     const isWaiting = issue.bucket === 'waiting_on_dependencies'
+    const isTrackingParent = issue.status_label?.toLowerCase() === 'status:tracking'
     const isUnready =
       issue.bucket === 'untracked' || isIssueUnready(issue.status_label, issue.labels)
     const isBacklog = isIssueBacklog(issue.status_label, issue.labels)
@@ -111,8 +135,11 @@ export const BoardView = memo(function BoardView({
       issue.state === 'open' &&
       issue.bucket !== 'in_progress' &&
       issue.bucket !== 'done' &&
+      !isTrackingParent &&
       !isUnready
     const isRework = issue.bucket === 'changes_requested'
+    const subIssues = issue.sub_issues ?? []
+    const subProg = issue.sub_issue_progress ?? null
 
     return (
       <article
@@ -165,6 +192,65 @@ export const BoardView = memo(function BoardView({
             }`}
           >
             {issue.reason}
+          </div>
+        )}
+
+        {subIssues.length > 0 && subProg && subProg.total > 0 && (
+          <div className="sub-issue-rollup" onClick={(e) => e.stopPropagation()}>
+            <div className="sub-issue-bar" title={`${subProg.done}/${subProg.total} sub-issues done`}>
+              {subProg.done > 0 && (
+                <span
+                  className="sub-issue-bar-seg done"
+                  style={{ width: `${(subProg.done / subProg.total) * 100}%` }}
+                />
+              )}
+              {subProg.in_progress + subProg.ready_for_merge + subProg.changes_requested > 0 && (
+                <span
+                  className="sub-issue-bar-seg active"
+                  style={{
+                    width: `${
+                      ((subProg.in_progress + subProg.ready_for_merge + subProg.changes_requested) /
+                        subProg.total) *
+                      100
+                    }%`,
+                  }}
+                />
+              )}
+              {subProg.needs_human + subProg.blocked > 0 && (
+                <span
+                  className="sub-issue-bar-seg blocked"
+                  style={{
+                    width: `${
+                      ((subProg.needs_human + subProg.blocked) / subProg.total) * 100
+                    }%`,
+                  }}
+                />
+              )}
+            </div>
+            <div className="sub-issue-pill-list">
+              {subIssues.map((sub) => {
+                const pillTone =
+                  sub.bucket === 'done'
+                    ? 'done'
+                    : sub.bucket === 'in_progress' || sub.bucket === 'ready_for_merge'
+                      ? 'active'
+                      : sub.bucket === 'needs_human' || sub.bucket === 'blocked'
+                        ? 'blocked'
+                        : 'pending'
+                return (
+                  <button
+                    key={sub.number}
+                    type="button"
+                    className={`sub-issue-pill ${pillTone}`}
+                    title={`#${sub.number}: ${sub.title} (${sub.bucket.replace(/_/g, ' ')})`}
+                    onClick={() => onSelectIssue(sub.number)}
+                  >
+                    <span className="sub-issue-dot" />
+                    <span className="mono">#{sub.number}</span>
+                  </button>
+                )
+              })}
+            </div>
           </div>
         )}
 
@@ -281,37 +367,38 @@ export const BoardView = memo(function BoardView({
         <div className="kpi-card">
           <div className="kpi-label">Ready to run</div>
           <div className="kpi-value">
-            {board.totals.eligible_count}
+            {byBucket.readyEligible.length}
             <span className="kpi-sub">in queue</span>
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Changes requested</div>
-          <div className="kpi-value" style={{ color: board.counts.changes_requested > 0 ? 'var(--tone-amber-fg)' : undefined }}>
-            {board.counts.changes_requested}
+          <div className="kpi-value" style={{ color: byBucket.changesRequested.length > 0 ? 'var(--tone-amber-fg)' : undefined }}>
+            {byBucket.changesRequested.length}
             <span className="kpi-sub">runs first</span>
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Waiting</div>
           <div className="kpi-value">
-            {board.totals.waiting_on_deps}
+            {byBucket.waitingDeps.length}
             <span className="kpi-sub">on dependencies</span>
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Blocked</div>
-          <div className="kpi-value" style={{ color: board.totals.blocked_or_human > 0 ? 'var(--tone-crimson-fg)' : undefined }}>
-            {board.totals.blocked_or_human}
+          <div className="kpi-value" style={{ color: byBucket.blockedOrHuman.length > 0 ? 'var(--tone-crimson-fg)' : undefined }}>
+            {byBucket.blockedOrHuman.length}
             <span className="kpi-sub">
-              {board.counts.blocked} blocked · {board.counts.needs_human} needs human
+              {byBucket.blockedOrHuman.filter((i) => i.bucket === 'blocked').length} blocked ·{' '}
+              {byBucket.blockedOrHuman.filter((i) => i.bucket === 'needs_human').length} needs human
             </span>
           </div>
         </div>
         <div className="kpi-card">
           <div className="kpi-label">Ready to merge</div>
-          <div className="kpi-value" style={{ color: board.counts.ready_for_merge > 0 ? 'var(--tone-teal-fg)' : undefined }}>
-            {board.counts.ready_for_merge}
+          <div className="kpi-value" style={{ color: byBucket.readyForMerge.length > 0 ? 'var(--tone-teal-fg)' : undefined }}>
+            {byBucket.readyForMerge.length}
             <span className="kpi-sub">open PRs</span>
           </div>
         </div>
@@ -370,6 +457,21 @@ export const BoardView = memo(function BoardView({
         </div>
 
         <div className="toolbar-group">
+          {hiddenSubIssueCount > 0 && (
+            <button
+              id="btn-toggle-sub-issues"
+              type="button"
+              className={`toggle-chip ${showSubIssues ? 'active' : ''}`}
+              onClick={() => setShowSubIssues((v) => !v)}
+              title="Toggle internal sub-issues decomposed from parent stories"
+            >
+              <span>
+                {showSubIssues
+                  ? `Showing sub-issues (${hiddenSubIssueCount})`
+                  : `Sub-issues (${hiddenSubIssueCount})`}
+              </span>
+            </button>
+          )}
           {hasEpics && (
             <button
               id="btn-toggle-epics"
