@@ -722,28 +722,53 @@ function LifecycleDiagramBody({
                   : `Implementation tasks (${doneCount}/${children.length} done):`}
               </span>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
-                {children.map((child) =>
-                  onSelectIssue ? (
+                {children.map((child) => {
+                  const isDone =
+                    child.state === 'closed' || child.status_label === 'status:done'
+                  const tone = isDone
+                    ? 'emerald'
+                    : child.status_label === 'status:in-progress'
+                      ? 'cobalt'
+                      : child.status_label === 'status:changes-requested'
+                        ? 'amber'
+                        : child.status_label === 'status:ready-for-merge' ||
+                            child.status_label === 'status:ready-for-uat'
+                          ? 'teal'
+                          : child.status_label === 'status:blocked'
+                            ? 'ochre'
+                            : child.status_label === 'status:needs-human'
+                              ? 'crimson'
+                              : 'slate'
+                  const statusText = isDone
+                    ? 'Done'
+                    : child.status_label
+                      ? formatStatusLabel(child.status_label)
+                      : 'Queued'
+                  return onSelectIssue ? (
                     <button
                       key={child.number}
                       type="button"
-                      className="btn btn-sm"
+                      className={`btn btn-sm lifecycle-task-pill tone-${tone}`}
                       onClick={() => onSelectIssue(child.number)}
+                      title={`#${child.number}: ${child.title} (${statusText})`}
                     >
-                      <span className="mono">
-                        {child.state === 'closed' ? '✓ ' : ''}#{child.number}
-                      </span>
+                      {isDone ? (
+                        <span className="lifecycle-task-check">✓</span>
+                      ) : (
+                        <span className={`lifecycle-task-dot tone-${tone}`} />
+                      )}
+                      <span className="mono">#{child.number}</span>
                       <span>
                         {child.title.slice(0, 32)}
                         {child.title.length > 32 ? '…' : ''}
                       </span>
                     </button>
                   ) : (
-                    <span key={child.number} className="badge badge-slate mono">
-                      {child.state === 'closed' ? '✓ ' : ''}#{child.number} {child.title}
+                    <span key={child.number} className={`badge badge-${tone} mono`}>
+                      {isDone ? '✓ ' : ''}#{child.number} {child.title}
                     </span>
-                  ),
-                )}
+                  )
+                })}
               </div>
             </div>
           )
@@ -1095,29 +1120,53 @@ export function IssueLifecycleDiagram({
                 Implementation tasks ({doneChildren}/{children.length} done)
               </span>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 5 }}>
-                {children.map((child) =>
-                  onSelectIssue ? (
+                {children.map((child) => {
+                  const isDone =
+                    child.state === 'closed' || child.status_label === 'status:done'
+                  const tone = isDone
+                    ? 'emerald'
+                    : child.status_label === 'status:in-progress'
+                      ? 'cobalt'
+                      : child.status_label === 'status:changes-requested'
+                        ? 'amber'
+                        : child.status_label === 'status:ready-for-merge' ||
+                            child.status_label === 'status:ready-for-uat'
+                          ? 'teal'
+                          : child.status_label === 'status:blocked'
+                            ? 'ochre'
+                            : child.status_label === 'status:needs-human'
+                              ? 'crimson'
+                              : 'slate'
+                  const statusText = isDone
+                    ? 'Done'
+                    : child.status_label
+                      ? formatStatusLabel(child.status_label)
+                      : 'Queued'
+                  return onSelectIssue ? (
                     <button
                       key={child.number}
                       type="button"
-                      className="btn btn-sm"
+                      className={`btn btn-sm lifecycle-task-pill tone-${tone}`}
                       onClick={() => onSelectIssue(child.number)}
-                      title={`#${child.number}: ${child.title}`}
+                      title={`#${child.number}: ${child.title} (${statusText})`}
                     >
-                      <span className="mono">
-                        {child.state === 'closed' ? '✓ ' : ''}#{child.number}
-                      </span>
+                      {isDone ? (
+                        <span className="lifecycle-task-check">✓</span>
+                      ) : (
+                        <span className={`lifecycle-task-dot tone-${tone}`} />
+                      )}
+                      <span className="mono">#{child.number}</span>
                       <span>
                         {child.title.slice(0, 28)}
                         {child.title.length > 28 ? '…' : ''}
                       </span>
                     </button>
                   ) : (
-                    <span key={child.number} className="badge badge-slate mono">
-                      #{child.number}
+                    <span key={child.number} className={`badge badge-${tone} mono`}>
+                      {isDone ? '✓ ' : ''}#{child.number}
                     </span>
-                  ),
-                )}
+                  )
+                })}
               </div>
             </div>
           )}

@@ -344,7 +344,7 @@ def test_pre_build_local_vs_auto_split_vs_escape_and_max_depth() -> None:
         prior_failed_local_runs=0,
     )
     assert d_depth_first.route == "local_build"
-    assert any("max_split_depth" in r for r in d_depth_first.reasons)
+    assert any("split depth" in r.lower() for r in d_depth_first.reasons)
 
     d_depth_escape = evaluate_pre_build_route(
         config=cfg,

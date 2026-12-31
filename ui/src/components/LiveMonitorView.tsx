@@ -22,9 +22,12 @@ import {
 import { memo, useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
+  buildActiveRunBriefing,
+  buildRunOutcomeBriefing,
   formatFrontierPurposeSummary,
   formatProvenanceBadge,
   formatRoleName,
+  formatStageDecision,
   formatStatusLabel,
   formatTimeShort,
   formatTokens,
@@ -497,7 +500,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       className={`stage-node ${nodeClass}`}
                       title={
                         isBuildFallback
-                          ? 'Fallback unblock — frontier model rescuing stalled local build'
+                          ? 'Frontier assist — stepping in to finish the build'
                           : stage.label
                       }
                     >
@@ -505,7 +508,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         {String(idx + 1).padStart(2, '0')}
                       </span>
                       <span className="stage-node-name">
-                        {isBuildFallback ? 'Unblock' : stage.short}
+                        {isBuildFallback ? 'Assist' : stage.short}
                       </span>
                       <span className="stage-node-status">
                         {isBuildFallback
@@ -519,7 +522,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               : status === 'stale'
                                 ? 're-run'
                                 : lastDecision
-                                  ? lastDecision
+                                  ? formatStageDecision(lastDecision)
                                   : status === 'done'
                                     ? 'done'
                                     : 'pending'}
@@ -528,6 +531,61 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   )
                 })}
               </div>
+
+              {/* Plain-English "What's happening & why" briefing (active run) */}
+              {activeRun &&
+                (() => {
+                  const briefing = buildActiveRunBriefing(activeRun)
+                  return (
+                    <div
+                      className={`plain-status-brief tone-${briefing.tone}`}
+                      id="live-plain-briefing"
+                      role="status"
+                    >
+                      <div className="plain-status-brief-head">
+                        <span className="plain-status-brief-kicker">What’s happening</span>
+                        <strong>{briefing.headline}</strong>
+                        {isFallbackActive && activeRun.active_model && (
+                          <span className="badge badge-amber mono">{activeRun.active_model}</span>
+                        )}
+                      </div>
+                      {briefing.whyLines.length > 0 && (
+                        <ul className="plain-status-brief-why">
+                          {briefing.whyLines.map((line, i) => (
+                            <li key={i}>{line}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  )
+                })()}
+
+              {/* Plain-English "Outcome & next step" briefing (last completed run when idle) */}
+              {!activeRun &&
+                runtime.last_run &&
+                (() => {
+                  const outcome = buildRunOutcomeBriefing(runtime.last_run)
+                  return (
+                    <div
+                      className={`plain-status-brief tone-${outcome.tone}`}
+                      id="last-run-plain-briefing"
+                      role="status"
+                    >
+                      <div className="plain-status-brief-head">
+                        <span className="plain-status-brief-kicker">Outcome</span>
+                        <strong>{outcome.headline}</strong>
+                      </div>
+                      {outcome.detail && (
+                        <p className="plain-status-brief-detail">{outcome.detail}</p>
+                      )}
+                      {outcome.nextStep && (
+                        <p className="plain-status-brief-next">
+                          <span>Next:</span> {outcome.nextStep}
+                        </p>
+                      )}
+                    </div>
+                  )
+                })()}
 
               {/* Plain-English "Why this rework is running" context card */}
               {activeRun && activeRun.is_rework && activeRun.rework_reason_summary && (
@@ -558,22 +616,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   </button>
                   {reworkContextExpanded && activeRun.rework_reason_detail && (
                     <pre className="rework-event-details mono">{activeRun.rework_reason_detail}</pre>
-                  )}
-                </div>
-              )}
-
-              {/* Dedicated Frontier Assist Banner when active */}
-              {activeRun && isFallbackActive && (
-                <div className="fallback-banner" id="fallback-unblock-banner" role="status">
-                  <div className="fallback-banner-head">
-                    <Sparkles size={15} />
-                    <strong>Frontier assist active — stepping in to complete this task</strong>
-                    {activeRun.active_model && (
-                      <span className="badge badge-amber mono">{activeRun.active_model}</span>
-                    )}
-                  </div>
-                  {activeRun.fallback_reason && (
-                    <div className="fallback-banner-detail">{activeRun.fallback_reason}</div>
                   )}
                 </div>
               )}
@@ -735,7 +777,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       activeRun.current_stage === 'fallback_unblock') && (
                     <div className="qa-pill-row">
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        {isFallbackActive ? 'Unblock checks' : 'Local checks'}
+                        {isFallbackActive ? 'Frontier checks' : 'Local checks'}
                       </span>
                       {devCommands.map((cmd, idx) => {
                         const warnCount = cmd.hygiene_warnings?.length ?? 0

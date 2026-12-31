@@ -444,3 +444,264 @@ export function formatRelativeTime(iso?: string): string {
   if (diff < 86400) return `${Math.floor(diff / 3600)}h ago`
   return `${Math.floor(diff / 86400)}d ago`
 }
+
+export function formatStageDecision(decision: string | null | undefined): string | null {
+  if (!decision) return null
+  const key = decision.toLowerCase().trim()
+  const map: Record<string, string> = {
+    proceed: 'done',
+    approve: 'approved',
+    pass: 'passed',
+    passed: 'passed',
+    reject: 'rejected',
+    fail: 'failed',
+    failed: 'failed',
+    request_changes: 'changes',
+    needs_rescope: 'split',
+    blocked: 'blocked',
+    error: 'error',
+    published: 'PR open',
+    merged: 'merged',
+  }
+  return map[key] || decision.replace(/_/g, ' ')
+}
+
+export interface PlainRunBriefing {
+  headline: string
+  whyLines: string[]
+  tone: 'cobalt' | 'amber' | 'teal' | 'emerald'
+}
+
+export interface PlainOutcomeBriefing {
+  headline: string
+  detail: string
+  nextStep: string
+  tone: 'emerald' | 'amber' | 'crimson' | 'teal' | 'slate'
+}
+
+function cleanReasonPrefix(raw: string): string {
+  return (raw || '')
+    .trim()
+    .replace(/^External UAT requested changes\s*\([^)]*\):\s*/i, '')
+    .replace(/^Merge gate requested changes\s*\([^)]*\):\s*/i, '')
+    .replace(/^Requesting changes on PR #\d+\s*\(Issue #\d+\):\s*/i, '')
+    .trim()
+}
+
+export function buildActiveRunBriefing(activeRun: ActiveRunState): PlainRunBriefing {
+  const stage = (activeRun.current_stage || '').toLowerCase()
+  const prTag = activeRun.pr_number
+    ? `PR #${activeRun.pr_number}`
+    : activeRun.existing_pr_number
+      ? `PR #${activeRun.existing_pr_number}`
+      : 'the pull request'
+  const rd = activeRun.router_decisions
+  const isFrontier = activeRun.active_tier === 'frontier'
+
+  let headline = 'Working through the automated pipeline.'
+  let tone: PlainRunBriefing['tone'] = 'cobalt'
+
+  if (stage === 'workspace_prep' || stage === 'init') {
+    headline = activeRun.is_rework
+      ? `Checking out the existing branch for ${prTag} so the requested changes can be fixed.`
+      : 'Setting up an isolated workspace and branch for this issue.'
+  } else if (stage === 'spec' || stage === 'product_owner') {
+    headline = 'Checking the issue requirements and scope before planning the work.'
+  } else if (stage === 'plan' || stage === 'architect') {
+    if (activeRun.is_rework) {
+      headline = isFrontier
+        ? 'Frontier is updating the plan to address the requested changes.'
+        : 'Updating the plan to address the requested changes.'
+    } else {
+      headline = isFrontier
+        ? 'Frontier is designing the implementation plan so the local model can build it cleanly.'
+        : 'Creating the implementation plan locally.'
+    }
+  } else if (stage === 'fallback_unblock') {
+    headline = 'Frontier assist stepped in to finish the build.'
+    tone = 'amber'
+  } else if (stage === 'build' || stage === 'developer') {
+    const activeStep = activeRun.active_build_step
+    if (activeStep && activeStep.total_steps >= 2) {
+      headline = `Building step ${activeStep.step_index} of ${activeStep.total_steps} locally: ${activeStep.title}.`
+    } else if (activeRun.is_rework) {
+      headline = 'Applying the requested fixes locally and running local checks.'
+    } else {
+      headline = 'Writing the code changes locally and verifying them with local checks.'
+    }
+  } else if (stage === 'test' || stage === 'qa_tester' || stage === 'qa_gate') {
+    headline = 'Running the automated test suite, lint, and integrity checks.'
+    tone = 'teal'
+  } else if (stage === 'adversarial_security' || stage === 'adversarial_security_review') {
+    headline = 'Running a Frontier security audit on the changes.'
+    tone = 'amber'
+  } else if (
+    stage === 'review' ||
+    stage === 'code_review' ||
+    stage === 'security_review' ||
+    stage === 'ux_ui_review' ||
+    stage === 'code_reviewer' ||
+    stage === 'security_reviewer' ||
+    stage === 'ux_ui_reviewer'
+  ) {
+    if (stage.includes('security')) {
+      headline = 'Reviewing the code locally for security issues and edge cases.'
+    } else if (stage.includes('ux_ui')) {
+      headline = 'Reviewing the UI and user experience changes.'
+    } else {
+      headline = 'Reviewing the code changes locally for bugs before opening a pull request.'
+    }
+  } else if (stage === 'accept' || stage === 'internal_uat') {
+    headline = 'Checking the finished changes against every acceptance criterion.'
+    tone = 'teal'
+  } else if (stage === 'publish' || stage === 'publish_pr') {
+    headline = `Pushing the updated branch and syncing ${prTag} on GitHub.`
+    tone = 'teal'
+  } else if (stage === 'merge' || stage === 'external_uat') {
+    if (rd?.pre_merge?.consolidated_adversarial_security) {
+      headline = `Running the final Merge gate check and Frontier security audit on ${prTag}.`
+      tone = 'amber'
+    } else if (rd?.pre_merge?.route === 'local_auto_merge') {
+      headline = `All checks passed — auto-merging ${prTag} locally.`
+      tone = 'emerald'
+    } else {
+      headline = `Running the final Merge gate review on ${prTag} before merging.`
+      tone = 'teal'
+    }
+  } else if (stage === 'rescope' || stage === 'rescoper') {
+    headline = 'Breaking this issue into smaller, well-scoped tasks.'
+    tone = 'amber'
+  }
+
+  const whyLines: string[] = []
+  const pushUnique = (line: string) => {
+    const clean = line.trim()
+    if (!clean) return
+    if (!whyLines.some((existing) => existing.toLowerCase() === clean.toLowerCase())) {
+      whyLines.push(clean)
+    }
+  }
+
+  // Always keep explaining why Frontier assist stepped in (both during and after Build).
+  if (activeRun.fallback_reason) {
+    pushUnique(
+      stage === 'fallback_unblock'
+        ? activeRun.fallback_reason
+        : `Frontier assist handled Build: ${activeRun.fallback_reason}`,
+    )
+  }
+
+  // Surface the most relevant router decision reason directly so users don't have to hunt popovers.
+  if (
+    (stage === 'merge' || stage === 'external_uat') &&
+    rd?.pre_merge?.reasons?.length
+  ) {
+    pushUnique(rd.pre_merge.reasons[0])
+  } else if (
+    (stage === 'plan' || stage === 'architect') &&
+    rd?.plan?.route === 'frontier_plan' &&
+    rd.plan.reasons?.length
+  ) {
+    pushUnique(`Why Frontier is planning: ${rd.plan.reasons[0]}`)
+  } else if (
+    (stage === 'build' || stage === 'developer') &&
+    rd?.pre_build?.reasons?.length
+  ) {
+    pushUnique(rd.pre_build.reasons[0])
+  } else if (
+    (stage === 'adversarial_security' || stage === 'adversarial_security_review') &&
+    activeRun.review_routing?.adversarial_security_reasons?.length
+  ) {
+    pushUnique(activeRun.review_routing.adversarial_security_reasons[0])
+  }
+
+  // If a rework cycle happened within this run, summarize why we looped back.
+  if (activeRun.rework_cycles > 0 && activeRun.rework_events.length > 0) {
+    const latestRw = activeRun.rework_events[activeRun.rework_events.length - 1]
+    if (latestRw?.summary) {
+      pushUnique(`Latest retry trigger: ${latestRw.summary}`)
+    }
+  }
+
+  return { headline, whyLines: whyLines.slice(0, 3), tone }
+}
+
+export function buildRunOutcomeBriefing(run: RunSummary): PlainOutcomeBriefing {
+  const status = (run.final_status || '').toLowerCase()
+  const prTag = run.pr_number ? `PR #${run.pr_number}` : 'the pull request'
+  const detail = cleanReasonPrefix(run.reason || '')
+
+  if (status === 'status:done') {
+    return {
+      headline: run.pr_number
+        ? `Merged ${prTag} into main.`
+        : `Completed issue #${run.issue_number}.`,
+      detail: detail || 'All automated tests, reviews, and the Merge gate passed.',
+      nextStep: 'Moving on to the next ready issue in the queue.',
+      tone: 'emerald',
+    }
+  }
+
+  if (status === 'status:changes-requested') {
+    return {
+      headline: run.pr_number
+        ? `Merge gate requested changes on ${prTag}.`
+        : 'Changes were requested before merge.',
+      detail:
+        detail ||
+        'Reviewers found issues that need to be fixed before this PR can be merged.',
+      nextStep:
+        'Queued for automatic rework — the daemon will pick it up on the next poll to fix these items.',
+      tone: 'amber',
+    }
+  }
+
+  if (status === 'status:ready-for-merge' || status === 'status:ready-for-uat') {
+    return {
+      headline: run.pr_number
+        ? `${prTag} passed all local checks and is ready for Merge review.`
+        : 'Passed all local checks and is ready for Merge review.',
+      detail: detail || 'Waiting for final Merge gate approval.',
+      nextStep: 'Open the PR on GitHub or let the Merge gate finish reviewing it.',
+      tone: 'teal',
+    }
+  }
+
+  if (status === 'status:tracking' || status === 'status:rescoped') {
+    return {
+      headline: `Broken down into smaller tasks.`,
+      detail:
+        detail ||
+        'This story was larger than a single build pass, so it was split into focused sub-tasks.',
+      nextStep: 'The sub-tasks are queued automatically; this parent story stays tracked on the board.',
+      tone: 'teal',
+    }
+  }
+
+  if (status === 'status:blocked') {
+    return {
+      headline: 'Paused — blocked by a missing prerequisite.',
+      detail:
+        detail || 'A missing dependency, secret, or external prerequisite stopped this run.',
+      nextStep: 'Resolve the blocker on GitHub, then move the issue back to Ready.',
+      tone: 'amber',
+    }
+  }
+
+  if (status === 'status:needs-human') {
+    return {
+      headline: 'Paused for human review.',
+      detail:
+        detail || 'The run hit a retry, budget, or escalation guard and needs a quick look.',
+      nextStep: 'Inspect the run details or open the PR/issue on GitHub to decide next steps.',
+      tone: 'crimson',
+    }
+  }
+
+  return {
+    headline: `Finished with status: ${formatStatusLabel(run.final_status)}.`,
+    detail,
+    nextStep: '',
+    tone: 'slate',
+  }
+}

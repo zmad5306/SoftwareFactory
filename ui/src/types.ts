@@ -418,6 +418,8 @@ export interface ActiveRunState {
   issue_title: string
   branch_name: string
   is_rework: boolean
+  pr_number?: number | null
+  pr_url?: string
   existing_pr_number?: number | null
   rework_reason_summary?: string
   rework_reason_detail?: string
@@ -1482,6 +1484,7 @@ export interface LifecycleRescopeChild {
   number: number
   title: string
   state: string
+  status_label?: string | null
 }
 
 export interface LifecycleRescopeLineage {

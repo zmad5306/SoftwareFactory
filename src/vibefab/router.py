@@ -360,9 +360,9 @@ def evaluate_plan_route(
     router_cfg = config.router
     if not router_cfg.enabled or not router_cfg.frontier_plan_enabled:
         reason = (
-            "router.enabled=false; defaulting to local_plan"
+            "Smart routing is disabled; using the local model to plan"
             if not router_cfg.enabled
-            else "router.frontier_plan_enabled=false; defaulting to local_plan"
+            else "Frontier planning is disabled; using the local model to plan"
         )
         return PlanRouteDecision(
             route="local_plan",
@@ -418,38 +418,38 @@ def evaluate_plan_route(
     risk_reasons: list[str] = []
     if adv_paths_hit:
         risk_reasons.append(
-            f"Issue references adversarial security path(s): {', '.join(adv_paths_hit[:5])}"
+            f"Touches security-sensitive files: {', '.join(adv_paths_hit[:5])}"
         )
     if high_labels:
-        risk_reasons.append(f"High-risk label(s): {', '.join(high_labels[:4])}")
+        risk_reasons.append(f"Marked high-risk ({', '.join(high_labels[:4])})")
     if high_keywords:
         risk_reasons.append(
-            f"High-risk domain signal(s) detected: {', '.join(high_keywords[:5])}"
+            f"Involves sensitive domain areas: {', '.join(high_keywords[:5])}"
         )
 
     medium_reasons: list[str] = []
     if protected_paths_hit:
         medium_reasons.append(
-            f"Issue references protected path(s): {', '.join(protected_paths_hit[:5])}"
+            f"Touches protected files: {', '.join(protected_paths_hit[:5])}"
         )
     if sql_migrations_hit:
         medium_reasons.append(
-            f"Issue references SQL migration path(s): {', '.join(sql_migrations_hit[:4])}"
+            f"Includes database migration files: {', '.join(sql_migrations_hit[:4])}"
         )
     if medium_labels:
-        medium_reasons.append(f"Medium-risk label(s): {', '.join(medium_labels[:4])}")
+        medium_reasons.append(f"Marked medium-risk ({', '.join(medium_labels[:4])})")
     if medium_keywords:
         medium_reasons.append(
-            f"Medium-risk domain signal(s) detected: {', '.join(medium_keywords[:5])}"
+            f"Involves moderate-risk areas: {', '.join(medium_keywords[:5])}"
         )
     if len(subsystems) > router_cfg.local_max_subsystems:
         medium_reasons.append(
-            f"Path hints span {len(subsystems)} subsystems ({', '.join(subsystems[:4])})"
+            f"Spans {len(subsystems)} areas of the codebase ({', '.join(subsystems[:4])})"
         )
     if estimated_loc > router_cfg.local_max_estimated_loc:
         medium_reasons.append(
-            f"Estimated LOC ({estimated_loc}) exceeds local_max_estimated_loc "
-            f"({router_cfg.local_max_estimated_loc})"
+            f"Estimated size (~{estimated_loc} lines) exceeds the local-only limit "
+            f"({router_cfg.local_max_estimated_loc} lines)"
         )
 
     if adv_paths_hit or high_labels or high_keywords:
@@ -482,28 +482,26 @@ def evaluate_plan_route(
     ):
         reasons: list[str] = []
         if explicit_frontier:
-            reasons.append("Explicit `tier:frontier` / `plan:frontier` requested Frontier Plan")
+            reasons.append("Issue explicitly requested Frontier planning")
         if risk_triggered:
             reasons.extend(risk_reasons if risk_level == "high" else medium_reasons)
             if not reasons:
-                reasons.append(f"Risk level `{risk_level}` matched frontier_plan_on_risk_levels")
+                reasons.append(f"{risk_level.capitalize()}-risk issue routed to Frontier planning")
         if large_loc_triggered:
             reasons.append(
-                f"Estimated LOC ({estimated_loc}) >= frontier_plan_min_estimated_loc "
-                f"({router_cfg.frontier_plan_min_estimated_loc}) -> Frontier Plan for seam-aligned build_steps"
+                f"Estimated size (~{estimated_loc} lines) is above the {router_cfg.frontier_plan_min_estimated_loc}-line threshold for Frontier planning"
             )
         if large_files_triggered:
             reasons.append(
-                f"Path hints ({len(path_hints)}) >= local_max_files "
-                f"({router_cfg.local_max_files}) -> Frontier Plan for seam-aligned build_steps"
+                f"Touches ~{len(path_hints)} files (above the {router_cfg.local_max_files}-file local planning limit)"
             )
         if rework_triggered:
-            reasons.append("Rework cycle (`status:changes-requested`) routed to Frontier Plan")
+            reasons.append("Changes were requested on this issue, so Frontier is updating the plan")
         if prior_failure_triggered:
-            cap_note = " (prior local cap exhausted)" if prior_local_cap_exhausted else ""
+            run_word = "run" if prior_failed_local_runs == 1 else "runs"
+            cap_note = " and hit the local retry cap" if prior_local_cap_exhausted else ""
             reasons.append(
-                f"Prior local failure history ({prior_failed_local_runs} failed local run(s){cap_note}) "
-                "routed to Frontier Plan"
+                f"Local builds failed {prior_failed_local_runs} prior {run_word}{cap_note}, so Frontier is creating the plan"
             )
 
         base_tier: FrontierTierName = router_cfg.frontier_plan_tier
@@ -526,8 +524,7 @@ def evaluate_plan_route(
             tiers=router_cfg.frontier_tiers,
         )
         reasons.append(
-            f"Planner-vs-Worker split: single read-only Frontier Plan (tier={chosen_tier}, "
-            f"{model}/{effort}) -> local Build"
+            "Frontier will create the implementation plan, then the local model will build the code"
         )
         route: PlanRoute = "frontier_plan"
         return PlanRouteDecision(
@@ -544,7 +541,7 @@ def evaluate_plan_route(
         )
 
     local_reasons = [
-        f"Risk level `{risk_level}` does not trigger Frontier Plan (0 Frontier tokens; using local Plan)"
+        f"{risk_level.capitalize()}-risk task — planning locally without using Frontier"
     ]
     if medium_reasons:
         local_reasons.append(medium_reasons[0])
@@ -602,7 +599,7 @@ def evaluate_pre_build_route(
             complexity_score=0,
             risk_level="low",
             frontier_tier="none",
-            reasons=["router.enabled=false; defaulting to local_build"],
+            reasons=["Smart routing is disabled; building locally"],
             planned_files=file_count,
             subsystems=subsystems,
             estimated_loc=effective_loc,
@@ -665,31 +662,30 @@ def evaluate_pre_build_route(
             }
             if len(step_files_norm) > router_cfg.local_max_files:
                 invalid_step_reasons.append(
-                    f"Build step `{sid}` touches {len(step_files_norm)} files "
-                    f"(exceeds local_max_files={router_cfg.local_max_files})"
+                    f"Build step '{sid}' touches {len(step_files_norm)} files "
+                    f"(above the {router_cfg.local_max_files}-file per-step limit)"
                 )
             if bs.estimated_loc is not None and bs.estimated_loc > per_step_max_loc:
                 invalid_step_reasons.append(
-                    f"Build step `{sid}` estimated LOC ({bs.estimated_loc}) "
-                    f"exceeds per-step ceiling ({per_step_max_loc})"
+                    f"Build step '{sid}' is ~{bs.estimated_loc} lines "
+                    f"(above the {per_step_max_loc}-line per-step limit)"
                 )
 
     epic_oversized_reasons: list[str] = []
     if not is_rework:
         if subsystem_count > router_cfg.max_single_pr_subsystems:
             epic_oversized_reasons.append(
-                f"Touched subsystems ({subsystem_count}: {', '.join(subsystems)}) exceed "
-                f"max_single_pr_subsystems ({router_cfg.max_single_pr_subsystems})"
+                f"Spans {subsystem_count} areas ({', '.join(subsystems)}), above the "
+                f"{router_cfg.max_single_pr_subsystems}-area single-PR limit"
             )
         if effective_loc > router_cfg.max_single_pr_loc:
             epic_oversized_reasons.append(
-                f"Estimated LOC ({effective_loc}) exceeds max_single_pr_loc "
-                f"({router_cfg.max_single_pr_loc})"
+                f"Estimated size (~{effective_loc} lines) exceeds the "
+                f"{router_cfg.max_single_pr_loc}-line single-PR limit"
             )
         if step_count > router_cfg.max_build_steps:
             epic_oversized_reasons.append(
-                f"Plan emitted {step_count} build_steps "
-                f"(exceeds max_build_steps={router_cfg.max_build_steps})"
+                f"Plan requires {step_count} steps (above the {router_cfg.max_build_steps}-step limit)"
             )
 
     can_multi_step_build = bool(
@@ -708,7 +704,7 @@ def evaluate_pre_build_route(
             planned_preview += f", ... (+{file_count - 15} more)"
         if file_count > router_cfg.local_max_files:
             oversized_reasons.append(
-                f"Planned files ({file_count}) exceed local_max_files ({router_cfg.local_max_files}): "
+                f"Touches {file_count} files (above the {router_cfg.local_max_files}-file local build limit): "
                 f"{planned_preview}"
             )
         if (
@@ -716,23 +712,20 @@ def evaluate_pre_build_route(
             and file_count > config.rescope.plan_max_files
         ):
             oversized_reasons.append(
-                f"Plan requires modifying/creating {file_count} files "
-                f"(exceeds rescope.plan_max_files={config.rescope.plan_max_files}): "
+                f"Touches {file_count} files (above the {config.rescope.plan_max_files}-file breakdown threshold): "
                 f"{planned_preview}"
             )
         if subsystem_count > router_cfg.local_max_subsystems and subsystem_count <= router_cfg.max_single_pr_subsystems:
             oversized_reasons.append(
-                f"Touched subsystems ({subsystem_count}: {', '.join(subsystems)}) exceed "
-                f"local_max_subsystems ({router_cfg.local_max_subsystems}) without valid build_steps"
+                f"Spans {subsystem_count} areas ({', '.join(subsystems)}) without a multi-step build plan"
             )
         if effective_loc > router_cfg.local_max_estimated_loc and effective_loc <= router_cfg.max_single_pr_loc:
             oversized_reasons.append(
-                f"Estimated LOC ({effective_loc}) exceeds local_max_estimated_loc "
-                f"({router_cfg.local_max_estimated_loc}) without valid build_steps"
+                f"Estimated size (~{effective_loc} lines) exceeds the {router_cfg.local_max_estimated_loc}-line single-pass local limit"
             )
         if prior_local_cap_exhausted and split_depth == 0:
             oversized_reasons.append(
-                "Prior local run exhausted token/rework cap without being split or decomposed into build_steps"
+                "A prior local build hit its token or retry limit before completing"
             )
 
     daily_cap = router_cfg.max_frontier_builds_per_day
@@ -748,9 +741,9 @@ def evaluate_pre_build_route(
                 provider,
                 tiers=router_cfg.frontier_tiers,
             )
-            reasons = ["Explicit `tier:frontier` label requested Frontier build execution"]
+            reasons = ["Issue explicitly requested Frontier build execution"]
             if is_crypto_or_auth:
-                reasons.append("Crypto/auth surface detected -> selected `deep` Frontier tier")
+                reasons.append("Touches security/crypto code, so using the deep Frontier tier")
             return PreBuildRouteDecision(
                 route="frontier_build_escape",
                 complexity_score=complexity_score,
@@ -772,8 +765,8 @@ def evaluate_pre_build_route(
                 risk_level=risk_level,
                 frontier_tier="none",
                 reasons=[
-                    "Explicit `tier:frontier` requested, but daily Frontier build cap reached "
-                    f"({frontier_builds_today}/{daily_cap})",
+                    "Issue requested a Frontier build, but the daily Frontier build limit was reached "
+                    f"({frontier_builds_today} of {daily_cap} used today)",
                 ],
                 planned_files=file_count,
                 subsystems=subsystems,
@@ -784,11 +777,11 @@ def evaluate_pre_build_route(
 
     # 2. Valid Multi-Step Local Build on ONE branch (preferred over GitHub auto-splitting for cohesive stories)
     if can_multi_step_build:
-        loc_note = f", ~{effective_loc}/{router_cfg.max_single_pr_loc} LOC" if effective_loc > 0 else ""
+        loc_note = f", ~{effective_loc} lines" if effective_loc > 0 else ""
         reasons = [
-            f"Multi-step fresh-context local Build ({step_count} seam-aligned steps on 1 branch; "
-            f"{file_count} files, {subsystem_count}/{router_cfg.max_single_pr_subsystems} subsystems{loc_note})",
-            "Keeping cohesive human story as 1 PR instead of splitting into micro-issues",
+            f"Building locally in {step_count} focused steps on one branch "
+            f"({file_count} files across {subsystem_count} area(s){loc_note})",
+            "Keeping the story as a single pull request instead of splitting it into separate issues",
         ]
         return PreBuildRouteDecision(
             route="multi_step_local_build",
@@ -816,7 +809,7 @@ def evaluate_pre_build_route(
         )
         reasons = [
             *oversized_reasons,
-            f"Auto-splitting into human-sized stories (split_depth={split_depth}/{router_cfg.max_split_depth}, tier={split_tier})",
+            "Breaking this story into smaller tasks so each piece can be built reliably",
         ]
         return PreBuildRouteDecision(
             route="auto_split",
@@ -847,13 +840,14 @@ def evaluate_pre_build_route(
                 provider,
                 tiers=router_cfg.frontier_tiers,
             )
+            run_word = "time" if prior_failed_local_runs == 1 else "times"
+            cap_str = f" ({frontier_builds_today + 1} of {daily_cap} daily limit)" if daily_cap else ""
             reasons = [
-                f"Indivisible story (files={file_count}, split_depth={split_depth}/{router_cfg.max_split_depth}) "
-                f"already failed local execution {prior_failed_local_runs} time(s)",
-                f"Routing to bounded Frontier build escape ({frontier_builds_today + 1}/{daily_cap or '∞'} today, tier={escape_tier})",
+                f"This task cannot be split further and failed locally {prior_failed_local_runs} {run_word}",
+                f"Escalating build to Frontier assist{cap_str}",
             ]
             if is_crypto_or_auth:
-                reasons.append("Crypto/auth surface detected -> selected `deep` Frontier tier")
+                reasons.append("Touches security/crypto code, so using the deep Frontier tier")
             return PreBuildRouteDecision(
                 route="frontier_build_escape",
                 complexity_score=complexity_score,
@@ -875,8 +869,8 @@ def evaluate_pre_build_route(
                 risk_level=risk_level,
                 frontier_tier="none",
                 reasons=[
-                    f"Indivisible story failed locally ({prior_failed_local_runs} prior failure(s)), "
-                    f"and daily Frontier build cap is exhausted ({frontier_builds_today}/{daily_cap})",
+                    f"This task cannot be split further and failed locally {prior_failed_local_runs} time(s), "
+                    f"and the daily Frontier build limit is reached ({frontier_builds_today}/{daily_cap})",
                 ],
                 planned_files=file_count,
                 subsystems=subsystems,
@@ -890,21 +884,20 @@ def evaluate_pre_build_route(
     if oversized_reasons and split_depth >= router_cfg.max_split_depth:
         reasons.extend(oversized_reasons)
         reasons.append(
-            f"Reached max_split_depth ({split_depth}/{router_cfg.max_split_depth}); attempting local_build first"
+            f"Already at maximum split depth ({split_depth}/{router_cfg.max_split_depth}); trying a local build first"
         )
     else:
         reasons.append(
-            f"Within local fit limits ({file_count}/{router_cfg.local_max_files} files, "
-            f"{subsystem_count}/{router_cfg.local_max_subsystems} subsystems"
+            f"Fits within local build limits ({file_count} files, {subsystem_count} area(s)"
             + (
-                f", ~{effective_loc}/{router_cfg.local_max_estimated_loc} LOC"
+                f", ~{effective_loc} lines"
                 if effective_loc > 0
                 else ""
             )
             + ")"
         )
     if is_rework:
-        reasons.append("Rework cycle routed locally")
+        reasons.append("Rework changes routed to local build")
 
     route: PreBuildRoute = "local_build"
     return PreBuildRouteDecision(
@@ -977,7 +970,7 @@ def evaluate_pre_merge_route(
             resolved_model=legacy_model,
             resolved_effort=legacy_effort,
             consolidated_adversarial_security=False,
-            reasons=["router.enabled=false; using legacy Frontier Merge configuration"],
+            reasons=["Smart routing is disabled; using default Frontier Merge review"],
             diff_loc=diff_loc,
             changed_files_count=file_count,
             rework_cycles=rework_cycles,
@@ -1017,61 +1010,61 @@ def evaluate_pre_merge_route(
     high_risk_reasons: list[str] = []
     if adv_paths_hit:
         high_risk_reasons.append(
-            f"Touched adversarial security path(s): {', '.join(adv_paths_hit[:6])}"
+            f"Changes touch security-sensitive files: {', '.join(adv_paths_hit[:6])}"
         )
     if matched_adv_surfaces:
         high_risk_reasons.append(
-            f"High-risk Plan surface(s) flagged: {', '.join(matched_adv_surfaces)}"
+            f"Touches high-risk areas: {', '.join(matched_adv_surfaces)}"
         )
     if integrity_failed and integrity_report is not None:
         high_risk_reasons.append(
-            f"Blocking integrity violation(s): {integrity_report.summary or len(integrity_report.violations)}"
+            f"Integrity check flagged issues: {integrity_report.summary or len(integrity_report.violations)}"
         )
     if has_hygiene_warnings:
         high_risk_reasons.append(
-            f"Verification hygiene warning(s) detected ({len(hygiene_warnings)})"
+            f"Tests reported {len(hygiene_warnings)} hygiene warning(s)"
         )
     if explicit_high_effort:
         high_risk_reasons.append(
-            f"Explicit high-effort Merge override (`{explicit_effort}`)"
+            f"Issue requested a deep Merge review ({explicit_effort} effort)"
         )
 
     medium_standard_reasons: list[str] = []
     if protected_paths_hit:
         medium_standard_reasons.append(
-            f"Touched protected path(s): {', '.join(protected_paths_hit[:6])}"
+            f"Changes touch protected files: {', '.join(protected_paths_hit[:6])}"
         )
     if sql_migrations_hit:
         medium_standard_reasons.append(
-            f"Touched SQL migration(s): {', '.join(sql_migrations_hit[:4])}"
+            f"Changes include database migrations: {', '.join(sql_migrations_hit[:4])}"
         )
 
     medium_fast_reasons: list[str] = []
     if router_cfg.local_auto_merge_max_loc > 0 and diff_loc > router_cfg.local_auto_merge_max_loc:
         medium_fast_reasons.append(
-            f"Diff LOC ({diff_loc}) exceeds local_auto_merge_max_loc ({router_cfg.local_auto_merge_max_loc})"
+            f"Diff is {diff_loc} lines (above the {router_cfg.local_auto_merge_max_loc}-line local auto-merge limit)"
         )
     if router_cfg.local_auto_merge_max_files > 0 and file_count > router_cfg.local_auto_merge_max_files:
         medium_fast_reasons.append(
-            f"Changed files ({file_count}) exceed local_auto_merge_max_files ({router_cfg.local_auto_merge_max_files})"
+            f"Changes touch {file_count} files (above the {router_cfg.local_auto_merge_max_files}-file local auto-merge limit)"
         )
     if rework_cycles > router_cfg.local_auto_merge_max_rework_cycles:
         medium_fast_reasons.append(
-            f"Rework cycles ({rework_cycles}) exceed local_auto_merge_max_rework_cycles ({router_cfg.local_auto_merge_max_rework_cycles})"
+            f"Needed {rework_cycles} rework cycles, so Frontier is doing the final merge check"
         )
     if used_fallback_unblock:
-        medium_fast_reasons.append("Fallback unblock was used during Build")
+        medium_fast_reasons.append("Frontier assist was used during Build, so Frontier is doing the final merge check")
     if eff_round >= 2:
         medium_fast_reasons.append(
-            f"Merge round {eff_round} following prior Frontier Merge request_changes"
+            f"Follow-up Merge review (round {eff_round}) after earlier requested changes"
         )
     if has_explicit_override and not explicit_high_effort:
         override_parts = []
         if explicit_model:
-            override_parts.append(f"model={explicit_model}")
+            override_parts.append(explicit_model)
         if explicit_effort:
-            override_parts.append(f"effort={explicit_effort}")
-        medium_fast_reasons.append(f"Explicit Merge override ({', '.join(override_parts)})")
+            override_parts.append(f"{explicit_effort} effort")
+        medium_fast_reasons.append(f"Custom Merge review settings ({', '.join(override_parts)})")
 
     # Deterministic complexity score (0-100)
     loc_pts = min(
@@ -1100,10 +1093,10 @@ def evaluate_pre_merge_route(
         reasons = list(high_risk_reasons)
         if consolidated:
             reasons.append(
-                "Consolidated single-pass Frontier Adversarial Security + Merge review (tier=deep)"
+                "Running a combined Frontier security audit and Merge gate review"
             )
         else:
-            reasons.append("High-risk PR routed to Frontier Merge (tier=deep)")
+            reasons.append("High-risk pull request routed to a deep Frontier Merge review")
         return PreMergeRouteDecision(
             route="frontier_merge",
             complexity_score=complexity_score,
@@ -1129,12 +1122,12 @@ def evaluate_pre_merge_route(
         final_tier: FrontierTierName = base_tier
         reasons = [*medium_standard_reasons, *medium_fast_reasons]
         if not router_cfg.local_auto_merge_enabled and not reasons:
-            reasons.append("router.local_auto_merge_enabled=false; routing routine PR to Frontier Merge")
+            reasons.append("Local auto-merge is disabled, so Frontier is reviewing this PR before merge")
         if eff_round >= 2 and router_cfg.escalate_tier_on_retry:
             final_tier = escalate_frontier_tier(base_tier, steps=eff_round - 1)
             if final_tier != base_tier:
                 reasons.append(
-                    f"Merge round {eff_round} escalated Frontier tier from `{base_tier}` -> `{final_tier}`"
+                    f"Using a stronger Frontier model ({final_tier}) for Merge round {eff_round}"
                 )
         model, effort = resolve_frontier_tier(
             final_tier,
@@ -1172,10 +1165,8 @@ def evaluate_pre_merge_route(
         resolved_effort="",
         consolidated_adversarial_security=False,
         reasons=[
-            f"Clean low-risk PR ({diff_loc} LOC ≤ {router_cfg.local_auto_merge_max_loc}, "
-            f"{file_count} files ≤ {router_cfg.local_auto_merge_max_files}, "
-            f"{rework_cycles} rework ≤ {router_cfg.local_auto_merge_max_rework_cycles}) "
-            "with zero protected/high-risk paths or integrity/hygiene warnings — Local Auto-Merge (0 Frontier calls)"
+            f"Small, low-risk change ({diff_loc} lines across {file_count} files) with clean tests "
+            "and no sensitive paths — auto-merging locally without Frontier"
         ],
         diff_loc=diff_loc,
         changed_files_count=file_count,
