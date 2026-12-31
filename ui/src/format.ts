@@ -342,6 +342,7 @@ export function formatStatusLabel(status: string | null): string {
     'changes-requested': 'Changes requested',
     blocked: 'Blocked',
     'needs-rescope': 'Needs rescope',
+    tracking: 'Tracking',
     'needs-human': 'Needs human',
     done: 'Done',
   }
@@ -354,6 +355,7 @@ export function statusTone(status: string): string {
   if (
     s.includes('ready-for-merge') ||
     s.includes('ready-for-uat') ||
+    s.includes('tracking') ||
     s === 'accept' ||
     s === 'approve' ||
     s === 'pass'

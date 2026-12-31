@@ -884,12 +884,13 @@ def test_e2e_pre_build_auto_split_creates_children_and_rewires_dependents(
     assert rescope_requests[0].settings.model == "gemini-helium"
     assert rescope_requests[0].settings.effort == "low"
 
-    # Parent closed cleanly without status:done
+    # Parent stays OPEN & untouched as status:tracking (not closed upfront, no status:done)
     parent = github.get_issue(1)
-    assert parent.state == "closed"
+    assert parent.state == "open"
+    assert parent.has_label(StatusLabel.TRACKING.value)
     assert not parent.has_label(StatusLabel.DONE.value)
 
-    # Children created with status:ready, split_from, and split_depth: 1
+    # Children created with status:ready, split_from, split_depth: 1, and native sub-issue links
     child_a = github.get_issue(3)
     child_b = github.get_issue(4)
     assert child_a.has_label(StatusLabel.READY.value)
@@ -897,10 +898,11 @@ def test_e2e_pre_build_auto_split_creates_children_and_rewires_dependents(
     assert "split_from: #1" in child_a.body
     assert "split_depth: 1" in child_a.body
     assert compute_split_depth(child_a, parse_issue_metadata(child_a)) == 1
+    assert github._sub_issues[1] == [100_003, 100_004]
 
-    # Downstream issue #2 rewired to depend on terminal child #4
+    # Downstream issue #2 body is untouched and naturally waits on open tracking parent #1
     downstream = github.get_issue(2)
-    assert parse_issue_metadata(downstream).depends_on == [4]
+    assert parse_issue_metadata(downstream).depends_on == [1]
 
 
 # ---------------------------------------------------------------------------

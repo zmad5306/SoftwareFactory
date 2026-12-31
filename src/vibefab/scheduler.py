@@ -24,6 +24,7 @@ class QueueSnapshot(BaseModel):
     ready_for_merge: list[int] = Field(default_factory=list)
     blocked: list[int] = Field(default_factory=list)
     needs_rescope: list[int] = Field(default_factory=list)
+    tracking: list[int] = Field(default_factory=list)
     needs_human: list[int] = Field(default_factory=list)
 
     @property
@@ -76,6 +77,9 @@ def build_queue_snapshot(
         if issue.has_label(StatusLabel.NEEDS_RESCOPE.value):
             snapshot.needs_rescope.append(issue.number)
             continue
+        if issue.has_label(StatusLabel.TRACKING.value):
+            snapshot.tracking.append(issue.number)
+            continue
         if issue.has_label(StatusLabel.NEEDS_HUMAN.value):
             snapshot.needs_human.append(issue.number)
             continue
@@ -116,6 +120,7 @@ def build_queue_snapshot(
     snapshot.ready_for_merge.sort()
     snapshot.blocked.sort()
     snapshot.needs_rescope.sort()
+    snapshot.tracking.sort()
     snapshot.needs_human.sort()
     return snapshot
 
@@ -144,6 +149,12 @@ def validate_direct_run_eligibility(
             f"Issue #{issue.number} is labeled '{StatusLabel.BACKLOG.value}' and is not ready "
             "for implementation. Replace 'status:backlog' with 'status:ready' (or click "
             "Mark ready in the UI) before running, or pass --allow-unready to override."
+        )
+    if issue.has_label(StatusLabel.TRACKING.value):
+        raise ValueError(
+            f"Issue #{issue.number} is labeled '{StatusLabel.TRACKING.value}' and tracks "
+            "linked sub-issues. Run its sub-issues instead (this parent will auto-close once "
+            "all sub-issues complete), or pass --allow-unready to override."
         )
 
     managed_values = StatusLabel.all_managed_values()

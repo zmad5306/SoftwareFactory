@@ -48,6 +48,149 @@ _FACTORY_META_BLOCK_RE = re.compile(
 _DEPENDS_LINE_RE = re.compile(
     r"(?im)^([\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*)(.+)$"
 )
+_SUB_ISSUES_MARKER_RE = re.compile(
+    r"<!--\s*vibefab-sub-issues\s*:\s*\[([^\]]*)\]\s*-->",
+    re.IGNORECASE,
+)
+_SPLIT_FROM_INT_RE = re.compile(r"#?(\d+)")
+
+
+def parse_split_from(issue: GitHubIssue) -> int | None:
+    """Return the parent issue number recorded in `split_from` metadata, if any."""
+    meta = parse_issue_metadata(issue)
+    raw = meta.extra.get("split_from")
+    if raw is None:
+        return None
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw if raw > 0 else None
+    m = _SPLIT_FROM_INT_RE.search(str(raw))
+    if not m:
+        return None
+    val = int(m.group(1))
+    return val if val > 0 else None
+
+
+def extract_tracked_sub_issues(
+    parent: GitHubIssue,
+    all_issues: list[GitHubIssue] | None = None,
+) -> list[int]:
+    """Collect deduplicated sub-issue numbers tracked under a rescoped parent issue."""
+    found: list[int] = []
+    seen: set[int] = set()
+
+    def _add(num: int) -> None:
+        if num > 0 and num != parent.number and num not in seen:
+            seen.add(num)
+            found.append(num)
+
+    for comment in parent.comments:
+        for match in _SUB_ISSUES_MARKER_RE.finditer(comment.body or ""):
+            for tok in re.findall(r"\d+", match.group(1)):
+                _add(int(tok))
+
+    if all_issues:
+        for candidate in all_issues:
+            if candidate.number == parent.number or candidate.is_pull_request:
+                continue
+            if parse_split_from(candidate) == parent.number:
+                _add(candidate.number)
+
+    return sorted(found)
+
+
+def maybe_complete_tracking_parent(
+    github: GitHubControlPlane,
+    completed_issue: GitHubIssue,
+    *,
+    _visited: set[int] | None = None,
+) -> list[int]:
+    """Auto-close an open `status:tracking` parent issue once all of its sub-issues are complete.
+
+    Never modifies the parent issue's title or body. Returns the list of parent issue
+    numbers closed (supporting nested multi-level splits).
+    """
+    visited = set(_visited or set())
+    visited.add(completed_issue.number)
+
+    parent_num = parse_split_from(completed_issue)
+    if parent_num is None or parent_num in visited:
+        return []
+
+    try:
+        parent = github.get_issue(parent_num)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Unable to fetch tracking parent #%d after completing #%d: %s",
+            parent_num,
+            completed_issue.number,
+            exc,
+        )
+        return []
+
+    if parent.state != "open" or not parent.has_label(StatusLabel.TRACKING.value):
+        return []
+
+    try:
+        all_issues = github.list_issues(state="all")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Unable to list issues while checking tracking parent #%d: %s",
+            parent_num,
+            exc,
+        )
+        return []
+
+    issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
+    sub_nums = extract_tracked_sub_issues(parent, all_issues)
+    if not sub_nums:
+        return []
+
+    def _is_sub_complete(num: int) -> bool:
+        if num == completed_issue.number:
+            return True
+        sub = issues_by_num.get(num)
+        if sub is None:
+            return False
+        return sub.state == "closed" or sub.has_label(StatusLabel.DONE.value)
+
+    if not all(_is_sub_complete(num) for num in sub_nums):
+        return []
+
+    lines = [
+        RESCOPE_COMMENT_MARKER,
+        "### VibeFab Sub-Issues Complete",
+        f"All {len(sub_nums)} linked sub-issue(s) have completed (final: #{completed_issue.number}):",
+        "",
+    ]
+    for num in sub_nums:
+        sub = issues_by_num.get(num)
+        if sub is not None:
+            ref = f"[#{sub.number}]({sub.html_url})" if sub.html_url else f"#{sub.number}"
+            lines.append(f"- [x] {ref} — {sub.title}")
+        else:
+            lines.append(f"- [x] #{num}")
+    lines.extend(
+        [
+            "",
+            "Closing parent tracking issue now that every sub-issue is done.",
+        ]
+    )
+
+    github.add_issue_comment(parent.number, "\n".join(lines))
+    github.set_status_label(parent.number, StatusLabel.DONE)
+    github.update_issue(parent.number, state="closed")
+    logger.info(
+        "Auto-closed tracking parent #%d after final sub-issue #%d completed (%d sub-issues).",
+        parent.number,
+        completed_issue.number,
+        len(sub_nums),
+    )
+
+    closed_parents = [parent.number]
+    closed_parents.extend(
+        maybe_complete_tracking_parent(github, parent, _visited=visited)
+    )
+    return closed_parents
 
 
 def discover_issue_planner_skill(
@@ -328,11 +471,13 @@ def render_rescope_comment(
     created_issues: list[GitHubIssue],
     rewired_dependents: list[int],
     scope_issues: list[str],
+    linked_sub_issues: list[int] | None = None,
 ) -> str:
     """Build a structured GitHub comment documenting a rescope decomposition or dry-run proposal."""
+    del parent
     plan = result.plan
     heading = (
-        "### VibeFab Automated Rescope — Applied"
+        "### VibeFab Automated Rescope — Sub-Issues Linked"
         if applied
         else "### VibeFab Automated Rescope — Proposed Split (Dry Run)"
     )
@@ -353,13 +498,28 @@ def render_rescope_comment(
         lines.append(f"**Rationale:** {plan.rationale}")
 
     if applied and created_issues:
+        sub_nums = [issue.number for issue in created_issues]
+        lines.append(f"<!-- vibefab-sub-issues: [{', '.join(str(n) for n in sub_nums)}] -->")
         lines.append("")
-        lines.append("**Created Atomic Child Issues:**")
+        lines.append("**Created Sub-Issues:**")
         for issue in created_issues:
             ref = f"#{issue.number}"
             if issue.html_url:
                 ref = f"[#{issue.number}]({issue.html_url})"
-            lines.append(f"- {ref} — {issue.title}")
+            lines.append(f"- [ ] {ref} — {issue.title}")
+        linked_count = len(linked_sub_issues or [])
+        lines.append("")
+        if linked_count:
+            lines.append(
+                f"Linked {linked_count}/{len(created_issues)} sub-issue(s) via GitHub Sub-issues. "
+                "This parent issue stays **open and unmodified** (`status:tracking`) and will "
+                "auto-close once all sub-issues complete."
+            )
+        else:
+            lines.append(
+                "This parent issue stays **open and unmodified** (`status:tracking`) and will "
+                "auto-close once all sub-issues complete."
+            )
         if rewired_dependents:
             rewired_str = ", ".join(f"#{n}" for n in rewired_dependents)
             lines.append("")
@@ -392,15 +552,15 @@ def build_rescope_prompt(
     lines = [
         f"# VibeFab Automated Issue Rescoping — {repo_name} #{issue.number}",
         "",
-        "You are decomposing an oversized or multi-concern GitHub issue into small, atomic, "
-        "independently testable child stories suitable for a local-model 6-role autonomous engineering pipeline.",
+        "You are decomposing an oversized or multi-concern GitHub issue into cohesive, "
+        "human-recognizable sub-issues suitable for VibeFab's Frontier Plan + Multi-Step Fresh-Context Local Build pipeline.",
         "",
         "## Hard Rules",
         "- Do NOT run `gh issue create`, `gh issue edit`, `git push`, or mutate GitHub directly — "
-        "VibeFab deterministically creates the child issues and re-wires `depends_on` from your JSON output.",
+        "VibeFab deterministically creates the sub-issues, links them under this open parent issue (`status:tracking`) without modifying the PO's issue body, and auto-closes the parent once all sub-issues complete.",
         "- Do NOT modify any files in the repository worktree.",
-        "- Target 1 cohesive capability per child story (~150-400 LOC, 2-5 files, 2-5 concrete Acceptance Criteria).",
-        "- Never bundle multiple unrelated subsystems, drivers, or an OS/Valgrind test harness with raw FFI in one child.",
+        "- Prefer **2 to 4 cohesive, human-recognizable sub-stories** (~400-1,800 LOC each, 1 end-to-end capability/driver/vertical slice across <=2-3 subsystems, 2-5 concrete Acceptance Criteria). Multi-step Build handles internal step-by-step decomposition on a single branch — do NOT shatter one coherent feature into 6+ tiny micro-slices.",
+        "- Never bundle multiple independent product tracks, unrelated cloud drivers, or an OS/Valgrind harness with raw FFI in one child.",
         "- Ensure `depends_on_keys` forms a valid acyclic DAG (no cycles).",
         "",
     ]
@@ -618,7 +778,8 @@ def execute_rescope(
             settings=settings,
         )
 
-    # auto_apply=True: create child issues in topological order, re-wire dependents, close parent.
+    # auto_apply=True: create linked sub-issues in topological order and keep the PO's parent
+    # issue OPEN and UNMODIFIED (`status:tracking`) until all sub-issues complete.
     from vibefab.router import compute_split_depth
 
     parent_split_depth = compute_split_depth(
@@ -629,6 +790,7 @@ def execute_rescope(
     )
     key_to_number: dict[str, int] = {}
     created_issues: list[GitHubIssue] = []
+    linked_sub_issues: list[int] = []
 
     for child in ordered_children:
         resolved_deps: list[int] = []
@@ -655,20 +817,22 @@ def execute_rescope(
         key_to_number[child.key.strip()] = created.number
         created_issues.append(created)
 
-    terminal_keys = _compute_terminal_keys(plan, ordered_children)
-    terminal_numbers = [key_to_number[k] for k in terminal_keys if k in key_to_number]
+        if created.database_id is not None and hasattr(github, "link_sub_issue"):
+            try:
+                if github.link_sub_issue(issue.number, created.database_id):
+                    linked_sub_issues.append(created.number)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Failed to link sub-issue #%d under parent #%d (continuing): %s",
+                    created.number,
+                    issue.number,
+                    exc,
+                )
 
+    # Because the parent issue stays OPEN (`status:tracking`) and auto-closes only when all
+    # sub-issues complete, downstream PO issues depending on `#{issue.number}` naturally wait
+    # without rewriting any PO-authored issue bodies.
     rewired_dependents: list[int] = []
-    for other in open_issues:
-        if other.number == issue.number:
-            continue
-        other_meta = parse_issue_metadata(other)
-        if issue.number not in other_meta.depends_on:
-            continue
-        new_body = rewrite_issue_depends_on(other.body, issue.number, terminal_numbers)
-        if new_body != other.body:
-            github.update_issue(other.number, body=new_body)
-            rewired_dependents.append(other.number)
 
     github.add_issue_comment(
         issue.number,
@@ -679,29 +843,22 @@ def execute_rescope(
             created_issues=created_issues,
             rewired_dependents=rewired_dependents,
             scope_issues=list(scope_issues or []),
+            linked_sub_issues=linked_sub_issues,
         ),
     )
-    # Strip active status:* labels (matching Refinement Studio split behavior) so
-    # superseded parent issues are closed cleanly without inflating `status:done`.
-    try:
-        current_issue = github.get_issue(issue.number)
-        cleaned_labels = [
-            lbl for lbl in current_issue.labels if not lbl.lower().startswith("status:")
-        ]
-    except Exception:  # noqa: BLE001
-        cleaned_labels = [lbl for lbl in issue.labels if not lbl.lower().startswith("status:")]
-    github.update_issue(issue.number, state="closed", labels=cleaned_labels)
+    github.set_status_label(issue.number, StatusLabel.TRACKING)
 
     child_refs = ", ".join(f"#{c.number}" for c in created_issues)
     return RescopeExecutionOutcome(
         executed=True,
         decision="split_applied",
-        final_status=StatusLabel.DONE,
+        final_status=StatusLabel.TRACKING,
         reason=(
-            f"Rescoped oversized issue #{issue.number} into {len(created_issues)} atomic "
-            f"child issue(s): {child_refs}."
+            f"Rescoped oversized issue #{issue.number} into {len(created_issues)} linked "
+            f"sub-issue(s): {child_refs} (parent kept open as status:tracking)."
         ),
         created_issues=created_issues,
+        linked_sub_issues=linked_sub_issues,
         rewired_dependents=rewired_dependents,
         result=result,
         settings=settings,

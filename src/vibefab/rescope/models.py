@@ -119,6 +119,7 @@ class RescopeExecutionOutcome:
     final_status: StatusLabel
     reason: str
     created_issues: list[GitHubIssue] = field(default_factory=list)
+    linked_sub_issues: list[int] = field(default_factory=list)
     rewired_dependents: list[int] = field(default_factory=list)
     result: RescopeRunResult | None = None
     settings: ResolvedRescopeSettings | None = None

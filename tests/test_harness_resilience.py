@@ -228,9 +228,11 @@ def test_plan_max_files_tripwire_routes_directly_to_rescope(
     )
     summary = orch.run_issue(issue.number)
     assert not built_called, "Build must not execute when Plan exceeds plan_max_files"
-    assert summary.final_status == StatusLabel.DONE
-    assert gh.get_issue(issue.number).state == "closed"
-    # Two atomic child stories were created cleanly.
+    assert summary.final_status == StatusLabel.TRACKING
+    parent_after = gh.get_issue(issue.number)
+    assert parent_after.state == "open"
+    assert parent_after.has_label(StatusLabel.TRACKING.value)
+    # Two linked child stories were created cleanly under the open tracking parent.
     open_issues = [i for i in gh.list_issues(state="open") if i.number != issue.number]
     assert len(open_issues) == 2
 

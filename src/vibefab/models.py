@@ -23,6 +23,7 @@ class StatusLabel(StrEnum):
     CHANGES_REQUESTED = "status:changes-requested"
     BLOCKED = "status:blocked"
     NEEDS_RESCOPE = "status:needs-rescope"
+    TRACKING = "status:tracking"
     NEEDS_HUMAN = "status:needs-human"
     DONE = "status:done"
 
