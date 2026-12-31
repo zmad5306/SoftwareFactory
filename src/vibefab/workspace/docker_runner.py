@@ -17,6 +17,7 @@ from typing import Any
 
 from vibefab.config import (
     ResolvedSandboxConfig,
+    SandboxServiceConfig,
     is_secret_env_var,
 )
 from vibefab.models import CommandEvidence
@@ -34,6 +35,9 @@ MANAGED_LABEL_KEY = "vibefab.managed"
 MANAGED_LABEL = f"{MANAGED_LABEL_KEY}=true"
 LEGACY_MANAGED_LABEL_KEY = "softwarefactory.managed"
 LEGACY_MANAGED_LABEL = f"{LEGACY_MANAGED_LABEL_KEY}=true"
+SIDECAR_ROLE_LABEL = "vibefab.role=sidecar"
+SIDECAR_NAME_PREFIX = "vibefab-svc-"
+NETWORK_NAME_PREFIX = "vibefab-net-"
 
 _CACHE_MOUNTS: dict[str, tuple[str, str]] = {
     "cargo": ("/cache/cargo", "CARGO_HOME"),
@@ -115,20 +119,79 @@ def _host_uid_gid() -> tuple[int, int] | None:
     return int(getuid()), int(getgid())
 
 
+def prune_orphaned_networks(
+    runtime_binary: str = "docker",
+    keep_network_names: Collection[str] | None = None,
+) -> list[str]:
+    """Remove stale ephemeral `vibefab-net-*` internal networks left behind by prior runs."""
+    if shutil.which(runtime_binary) is None:
+        return []
+    keep = {name.strip() for name in (keep_network_names or ()) if name and name.strip()}
+    try:
+        proc = subprocess.run(
+            [runtime_binary, "network", "ls", "--format", "{{.Name}}"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        logger.debug("Skipping orphan network prune (%s unavailable): %s", runtime_binary, exc)
+        return []
+
+    if proc.returncode != 0:
+        return []
+
+    stale = [
+        line.strip()
+        for line in proc.stdout.splitlines()
+        if line.strip().startswith(NETWORK_NAME_PREFIX) and line.strip() not in keep
+    ]
+    if not stale:
+        return []
+
+    removed: list[str] = []
+    for net_name in stale:
+        try:
+            rm_proc = subprocess.run(
+                [runtime_binary, "network", "rm", net_name],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if rm_proc.returncode == 0:
+                removed.append(net_name)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Failed to remove orphaned sandbox network %s: %s", net_name, exc)
+
+    if removed:
+        logger.info(
+            "Pruned %d orphaned sandbox network(s) via %s", len(removed), runtime_binary
+        )
+    return removed
+
+
 def prune_orphaned_containers(
     runtime_binary: str = "docker",
     keep_container_ids: Collection[str] | None = None,
+    keep_network_names: Collection[str] | None = None,
 ) -> list[str]:
-    """Remove leftover containers labeled `vibefab.managed=true` (or legacy `softwarefactory.managed=true`)."""
+    """Remove leftover managed sandbox/sidecar containers and stale `vibefab-net-*` networks."""
     if shutil.which(runtime_binary) is None:
         return []
     keep = {cid.strip() for cid in (keep_container_ids or ()) if cid and cid.strip()}
     candidates: list[str] = []
     seen: set[str] = set()
-    for label in (MANAGED_LABEL, LEGACY_MANAGED_LABEL):
+    filters = (
+        f"label={MANAGED_LABEL}",
+        f"label={LEGACY_MANAGED_LABEL}",
+        f"name={SIDECAR_NAME_PREFIX}",
+    )
+    for filter_expr in filters:
         try:
             proc = subprocess.run(
-                [runtime_binary, "ps", "-a", "-q", "--filter", f"label={label}"],
+                [runtime_binary, "ps", "-a", "-q", "--filter", filter_expr],
                 capture_output=True,
                 text=True,
                 check=False,
@@ -151,24 +214,28 @@ def prune_orphaned_containers(
         for cid in candidates
         if cid not in keep and not any(cid.startswith(k) or k.startswith(cid) for k in keep)
     ]
-    if not to_remove:
-        return []
+    removed: list[str] = []
+    if to_remove:
+        try:
+            subprocess.run(
+                [runtime_binary, "rm", "-f", *to_remove],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=30,
+            )
+            logger.info(
+                "Pruned %d orphaned sandbox container(s) via %s", len(to_remove), runtime_binary
+            )
+            removed = to_remove
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.warning("Failed to remove orphaned sandbox containers: %s", exc)
 
-    try:
-        subprocess.run(
-            [runtime_binary, "rm", "-f", *to_remove],
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=30,
-        )
-        logger.info(
-            "Pruned %d orphaned sandbox container(s) via %s", len(to_remove), runtime_binary
-        )
-        return to_remove
-    except (OSError, subprocess.TimeoutExpired) as exc:
-        logger.warning("Failed to remove orphaned sandbox containers: %s", exc)
-        return []
+    prune_orphaned_networks(
+        runtime_binary=runtime_binary,
+        keep_network_names=keep_network_names,
+    )
+    return removed
 
 
 class DockerWorkspaceRunner:
@@ -197,6 +264,7 @@ class DockerWorkspaceRunner:
         self.run_id = run_id
         self._host_env = host_env
         self._build_timeout_seconds = build_timeout_seconds
+        self._readiness_poll_interval = 0.5
         self._resolved_image_tag: str | None = None
         self._preflight_done = False
         self._podman_rootless: bool | None = None
@@ -243,6 +311,33 @@ class DockerWorkspaceRunner:
             parts = (info.stdout or "").strip().split()
             if len(parts) >= 2 and parts[1].lower() in {"true", "false"}:
                 self._podman_rootless = parts[1].lower() == "true"
+
+    def _ensure_pull_image(self, image_tag: str, *, label: str = "sandbox") -> bool:
+        """Ensure an image is present locally, pulling according to `pull_policy`."""
+        inspect = self._run_runtime(["image", "inspect", image_tag], timeout=20)
+        needs_pull = (
+            self.sandbox_config.pull_policy == "always"
+            or (inspect.returncode != 0 and self.sandbox_config.pull_policy != "never")
+        )
+        if needs_pull:
+            logger.info("Pulling %s image %s via %s...", label, image_tag, self.runtime_binary)
+            try:
+                pull_proc = self._run_runtime(["pull", image_tag], timeout=600)
+            except subprocess.TimeoutExpired as exc:
+                raise EnvironmentToolchainError(
+                    f"Pulling {label} image '{image_tag}' timed out"
+                ) from exc
+            if pull_proc.returncode != 0:
+                detail = (pull_proc.stderr or pull_proc.stdout).strip()[-600:]
+                raise EnvironmentToolchainError(
+                    f"Failed to pull {label} image '{image_tag}' (exit {pull_proc.returncode}): {detail}"
+                )
+            return True
+        if inspect.returncode != 0:
+            raise EnvironmentToolchainError(
+                f"{label.capitalize()} image '{image_tag}' is not present locally and pull_policy='never'."
+            )
+        return False
 
     def _ensure_image(self, repo_path: Path | None = None) -> tuple[str, bool, bool]:
         """Resolve, build (if custom Dockerfile), or pull the sandbox image."""
@@ -296,30 +391,7 @@ class DockerWorkspaceRunner:
                 "Sandbox image is not configured (set `sandbox.image` or `sandbox.dockerfile`)."
             )
 
-        inspect = self._run_runtime(["image", "inspect", image_tag], timeout=20)
-        needs_pull = (
-            self.sandbox_config.pull_policy == "always"
-            or (inspect.returncode != 0 and self.sandbox_config.pull_policy != "never")
-        )
-        if needs_pull:
-            logger.info("Pulling sandbox image %s via %s...", image_tag, self.runtime_binary)
-            try:
-                pull_proc = self._run_runtime(["pull", image_tag], timeout=600)
-            except subprocess.TimeoutExpired as exc:
-                raise EnvironmentToolchainError(
-                    f"Pulling sandbox image '{image_tag}' timed out"
-                ) from exc
-            if pull_proc.returncode != 0:
-                detail = (pull_proc.stderr or pull_proc.stdout).strip()[-600:]
-                raise EnvironmentToolchainError(
-                    f"Failed to pull sandbox image '{image_tag}' (exit {pull_proc.returncode}): {detail}"
-                )
-            pulled = True
-        elif inspect.returncode != 0:
-            raise EnvironmentToolchainError(
-                f"Sandbox image '{image_tag}' is not present locally and pull_policy='never'."
-            )
-
+        pulled = self._ensure_pull_image(image_tag, label="sandbox")
         return image_tag, built, pulled
 
     def _verify_xvfb_in_image(self, image_tag: str) -> None:
@@ -344,9 +416,11 @@ class DockerWorkspaceRunner:
             )
 
     def preflight(self, repo_path: Path | None = None) -> dict[str, Any]:
-        """Verify container daemon reachability, image availability/build, and xvfb presence."""
+        """Verify container daemon reachability, image availability/build, sidecars, and xvfb presence."""
         self._check_daemon()
         image_tag, built, pulled = self._ensure_image(repo_path=repo_path)
+        for svc_name, svc_cfg in self.sandbox_config.services.items():
+            self._ensure_pull_image(svc_cfg.image, label=f"sidecar '{svc_name}'")
         xvfb_verified = False
         if self.sandbox_config.xvfb:
             self._verify_xvfb_in_image(image_tag)
@@ -360,6 +434,7 @@ class DockerWorkspaceRunner:
             "built": built,
             "pulled": pulled,
             "xvfb_verified": xvfb_verified,
+            "services": list(self.sandbox_config.services.keys()),
         }
 
     def _cache_volume_name(self, cache_kind: str) -> str:
@@ -398,13 +473,221 @@ class DockerWorkspaceRunner:
                 )
         return vol_name, mount_path, env_var
 
+    def _network_name_for_handle(self, handle: WorkspaceHandle) -> str:
+        run_token = _sanitize_slug(
+            self.run_id or f"issue-{handle.issue_number}",
+            max_len=24,
+        )
+        return f"{NETWORK_NAME_PREFIX}{run_token}-{uuid.uuid4().hex[:6]}"
+
+    def _create_internal_network(self, handle: WorkspaceHandle) -> str:
+        """Create an ephemeral per-run `--internal` bridge network (zero outbound internet)."""
+        net_name = self._network_name_for_handle(handle)
+        args = [
+            "network",
+            "create",
+            "--internal",
+            "--label",
+            MANAGED_LABEL,
+            "--label",
+            f"vibefab.issue={handle.issue_number}",
+            "--label",
+            f"vibefab.repo={self.repo_slug}",
+        ]
+        if self.run_id:
+            args.extend(["--label", f"vibefab.run_id={self.run_id}"])
+        args.append(net_name)
+        proc = self._run_runtime(args, timeout=30)
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:500]
+            raise EnvironmentToolchainError(
+                f"Failed to create internal sandbox network '{net_name}' "
+                f"({self.runtime_binary} network create, exit {proc.returncode}): {detail}"
+            )
+        handle.sandbox_network = net_name
+        logger.info("Created internal sandbox network %s (%s)", net_name, self.sandbox_config.backend)
+        return net_name
+
+    def _build_sidecar_start_command(
+        self,
+        handle: WorkspaceHandle,
+        service_name: str,
+        svc_cfg: SandboxServiceConfig,
+        container_name: str,
+        network_name: str,
+    ) -> list[str]:
+        cmd: list[str] = [
+            self.runtime_binary,
+            "run",
+            "-d",
+            "--name",
+            container_name,
+            "--init",
+            "--network",
+            network_name,
+            "--network-alias",
+            service_name,
+            "--label",
+            MANAGED_LABEL,
+            "--label",
+            SIDECAR_ROLE_LABEL,
+            "--label",
+            f"vibefab.service={service_name}",
+            "--label",
+            f"vibefab.issue={handle.issue_number}",
+            "--label",
+            f"vibefab.repo={self.repo_slug}",
+        ]
+        if self.run_id:
+            cmd.extend(["--label", f"vibefab.run_id={self.run_id}"])
+        for key, val in svc_cfg.env.items():
+            cmd.extend(["-e", f"{key}={val}"])
+        cmd.append(svc_cfg.image)
+        if svc_cfg.cmd:
+            cmd.extend(svc_cfg.cmd)
+        return cmd
+
+    @staticmethod
+    def _build_port_probe_shell(ports: list[int]) -> str:
+        """Return a portable POSIX shell snippet that succeeds only when all TCP ports are listening."""
+        port_list = " ".join(str(p) for p in ports)
+        return (
+            f"for p in {port_list}; do "
+            'hex=$(printf ":%04X " "$p"); '
+            'if command -v nc >/dev/null 2>&1; then nc -z 127.0.0.1 "$p" || exit 1; '
+            'elif command -v bash >/dev/null 2>&1; then bash -c "exec 3<>/dev/tcp/127.0.0.1/$p" 2>/dev/null || exit 1; '
+            'elif grep -qi "$hex.* 0A " /proc/net/tcp /proc/net/tcp6 2>/dev/null; then :; '
+            "else exit 1; fi; "
+            "done"
+        )
+
+    def _sidecar_logs_tail(self, container_id: str) -> str:
+        try:
+            logs_proc = self._run_runtime(["logs", "--tail", "30", container_id], timeout=10)
+            return ((logs_proc.stderr or "") + "\n" + (logs_proc.stdout or "")).strip()[-600:]
+        except (OSError, subprocess.TimeoutExpired):
+            return ""
+
+    def _wait_for_service_ready(
+        self,
+        service_name: str,
+        container_id: str,
+        svc_cfg: SandboxServiceConfig,
+    ) -> None:
+        """Poll `healthcheck_cmd` or TCP `ports` until the sidecar is ready or times out."""
+        deadline = time.monotonic() + float(svc_cfg.startup_timeout_seconds)
+        port_probe = self._build_port_probe_shell(svc_cfg.ports) if svc_cfg.ports else ""
+
+        while True:
+            if svc_cfg.healthcheck_cmd:
+                probe = self._run_runtime(
+                    ["exec", container_id, *svc_cfg.healthcheck_cmd],
+                    timeout=min(15, max(5, svc_cfg.startup_timeout_seconds)),
+                )
+                if probe.returncode == 0:
+                    return
+            elif port_probe:
+                probe = self._run_runtime(
+                    ["exec", container_id, "sh", "-c", port_probe],
+                    timeout=min(15, max(5, svc_cfg.startup_timeout_seconds)),
+                )
+                if probe.returncode == 0:
+                    return
+            else:
+                state_proc = self._run_runtime(
+                    ["inspect", "--format", "{{.State.Running}}", container_id],
+                    timeout=10,
+                )
+                if state_proc.returncode == 0 and state_proc.stdout.strip().lower() == "true":
+                    return
+
+            # Fail fast if the sidecar container exited/crashed before becoming ready.
+            running_proc = self._run_runtime(
+                ["inspect", "--format", "{{.State.Running}}", container_id],
+                timeout=10,
+            )
+            if running_proc.returncode == 0 and running_proc.stdout.strip().lower() == "false":
+                logs = self._sidecar_logs_tail(container_id)
+                suffix = f" Logs:\n{logs}" if logs else ""
+                raise EnvironmentToolchainError(
+                    f"Sandbox sidecar service '{service_name}' ({svc_cfg.image}) exited before becoming ready.{suffix}"
+                )
+
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                logs = self._sidecar_logs_tail(container_id)
+                suffix = f" Logs:\n{logs}" if logs else ""
+                raise EnvironmentToolchainError(
+                    f"Sandbox sidecar service '{service_name}' ({svc_cfg.image}) did not become "
+                    f"ready within {svc_cfg.startup_timeout_seconds}s.{suffix}"
+                )
+            time.sleep(min(self._readiness_poll_interval, remaining))
+
+    def _start_services(self, handle: WorkspaceHandle) -> tuple[str, dict[str, str]]:
+        """Create ephemeral internal network, launch all sidecars, wait for readiness, return exposed env."""
+        network_name = self._create_internal_network(handle)
+        run_token = _sanitize_slug(
+            self.run_id or f"issue-{handle.issue_number}",
+            max_len=16,
+        )
+        exposed_env: dict[str, str] = {}
+        started_names: list[str] = []
+
+        for service_name, svc_cfg in self.sandbox_config.services.items():
+            svc_slug = _sanitize_slug(service_name, max_len=20)
+            container_name = f"{SIDECAR_NAME_PREFIX}{svc_slug}-{run_token}-{uuid.uuid4().hex[:6]}"
+            start_cmd = self._build_sidecar_start_command(
+                handle=handle,
+                service_name=service_name,
+                svc_cfg=svc_cfg,
+                container_name=container_name,
+                network_name=network_name,
+            )
+            proc = subprocess.run(
+                start_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[:600]
+                raise EnvironmentToolchainError(
+                    f"Failed to start sandbox sidecar '{service_name}' ({svc_cfg.image}, "
+                    f"exit {proc.returncode}): {detail}"
+                )
+            container_id = (
+                (proc.stdout or "").strip().splitlines()[-1].strip()
+                if proc.stdout.strip()
+                else container_name
+            )
+            handle.service_container_ids.append(container_id)
+            started_names.append(service_name)
+            handle.sandbox_services = list(started_names)
+
+            self._wait_for_service_ready(service_name, container_id, svc_cfg)
+            exposed_env.update(svc_cfg.expose_env)
+            logger.info(
+                "Started sandbox sidecar '%s' (%s, image=%s, network=%s)",
+                service_name,
+                container_name,
+                svc_cfg.image,
+                network_name,
+            )
+
+        return network_name, exposed_env
+
     def _build_start_command(
         self,
         handle: WorkspaceHandle,
         image_tag: str,
         container_name: str,
+        *,
+        network_override: str | None = None,
+        service_env: Mapping[str, str] | None = None,
     ) -> list[str]:
         cfg = self.sandbox_config
+        effective_network = network_override or cfg.network
         cmd: list[str] = [
             self.runtime_binary,
             "run",
@@ -421,7 +704,7 @@ class DockerWorkspaceRunner:
             "--pids-limit",
             str(cfg.pids_limit),
             "--network",
-            cfg.network,
+            effective_network,
             "--label",
             MANAGED_LABEL,
             "--label",
@@ -479,13 +762,18 @@ class DockerWorkspaceRunner:
             vol_name, mount_path, env_var = self._ensure_cache_volume(cache_kind, image_tag)
             cmd.extend(["-v", f"{vol_name}:{mount_path}", "-e", f"{env_var}={mount_path}"])
 
-        # Explicit allowlist of non-secret env vars only.
+        # Explicit allowlist of non-secret host env vars only.
         source_env = os.environ if self._host_env is None else self._host_env
         for key in cfg.env_passthrough:
             if is_secret_env_var(key):
                 continue
             val = source_env.get(key)
             if val is not None:
+                cmd.extend(["-e", f"{key}={val}"])
+
+        # Static sidecar connection env vars (`expose_env`) pointing at ephemeral sidecars.
+        if service_env:
+            for key, val in service_env.items():
                 cmd.extend(["-e", f"{key}={val}"])
 
         cmd.extend(
@@ -501,7 +789,7 @@ class DockerWorkspaceRunner:
         return cmd
 
     def ensure_container(self, handle: WorkspaceHandle) -> str:
-        """Start the ephemeral sandbox container for `handle` if not already running."""
+        """Start ephemeral sidecar containers (if configured) and the main sandbox container."""
         if handle.container_id:
             return handle.container_id
 
@@ -513,46 +801,102 @@ class DockerWorkspaceRunner:
         container_name = (
             f"sf-sandbox-issue-{handle.issue_number}-{uuid.uuid4().hex[:8]}"
         )
-        start_cmd = self._build_start_command(handle, image_tag, container_name)
-        proc = subprocess.run(
-            start_cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=60,
-        )
-        if proc.returncode != 0:
-            detail = (proc.stderr or proc.stdout).strip()[:600]
-            raise EnvironmentToolchainError(
-                f"Failed to start sandbox container ({self.runtime_binary} run, exit {proc.returncode}): {detail}"
+        try:
+            network_override: str | None = None
+            service_env: dict[str, str] = {}
+            if self.sandbox_config.services:
+                network_override, service_env = self._start_services(handle)
+
+            start_cmd = self._build_start_command(
+                handle,
+                image_tag,
+                container_name,
+                network_override=network_override,
+                service_env=service_env,
             )
-        container_id = (proc.stdout or "").strip().splitlines()[-1].strip() if proc.stdout.strip() else container_name
-        handle.container_id = container_id
-        handle.container_name = container_name
-        handle.sandbox_backend = self.sandbox_config.backend
-        handle.sandbox_image = image_tag
-        logger.info(
-            "Started sandbox container %s (%s, image=%s, issue=#%d)",
-            container_name,
-            self.sandbox_config.backend,
-            image_tag,
-            handle.issue_number,
-        )
-        return container_id
+            proc = subprocess.run(
+                start_cmd,
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=60,
+            )
+            if proc.returncode != 0:
+                detail = (proc.stderr or proc.stdout).strip()[:600]
+                raise EnvironmentToolchainError(
+                    f"Failed to start sandbox container ({self.runtime_binary} run, exit {proc.returncode}): {detail}"
+                )
+            container_id = (
+                (proc.stdout or "").strip().splitlines()[-1].strip()
+                if proc.stdout.strip()
+                else container_name
+            )
+            handle.container_id = container_id
+            handle.container_name = container_name
+            handle.sandbox_backend = self.sandbox_config.backend
+            handle.sandbox_image = image_tag
+            handle.sandbox_services = list(self.sandbox_config.active_service_names)
+            logger.info(
+                "Started sandbox container %s (%s, image=%s, issue=#%d%s)",
+                container_name,
+                self.sandbox_config.backend,
+                image_tag,
+                handle.issue_number,
+                (
+                    f", services={','.join(handle.sandbox_services)}"
+                    if handle.sandbox_services
+                    else ""
+                ),
+            )
+            return container_id
+        except Exception:
+            self.stop_container(handle)
+            raise
 
     def stop_container(self, handle: WorkspaceHandle) -> None:
-        """Stop and remove the ephemeral container associated with `handle`."""
+        """Deterministically stop and remove the main container, all sidecars, and ephemeral network."""
         target = handle.container_id or handle.container_name
-        if not target:
-            return
+        sidecar_ids = list(handle.service_container_ids)
+        network_name = handle.sandbox_network
+
         try:
-            self._run_runtime(["rm", "-f", target], timeout=30)
-            logger.info("Removed sandbox container %s", handle.container_name or target)
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            logger.warning("Failed to remove sandbox container %s: %s", target, exc)
+            if target:
+                try:
+                    self._run_runtime(["rm", "-f", target], timeout=30)
+                    logger.info("Removed sandbox container %s", handle.container_name or target)
+                except (OSError, subprocess.TimeoutExpired) as exc:
+                    logger.warning("Failed to remove sandbox container %s: %s", target, exc)
         finally:
-            handle.container_id = None
-            handle.container_name = None
+            try:
+                if sidecar_ids:
+                    try:
+                        self._run_runtime(["rm", "-f", *reversed(sidecar_ids)], timeout=30)
+                        logger.info(
+                            "Removed %d sandbox sidecar container(s)", len(sidecar_ids)
+                        )
+                    except (OSError, subprocess.TimeoutExpired) as exc:
+                        logger.warning(
+                            "Failed to remove sandbox sidecar containers %s: %s",
+                            sidecar_ids,
+                            exc,
+                        )
+            finally:
+                try:
+                    if network_name:
+                        try:
+                            self._run_runtime(["network", "rm", network_name], timeout=20)
+                            logger.info("Removed ephemeral sandbox network %s", network_name)
+                        except (OSError, subprocess.TimeoutExpired) as exc:
+                            logger.warning(
+                                "Failed to remove ephemeral sandbox network %s: %s",
+                                network_name,
+                                exc,
+                            )
+                finally:
+                    handle.container_id = None
+                    handle.container_name = None
+                    handle.service_container_ids = []
+                    handle.sandbox_network = None
 
     # ------------------------------------------------------------------
     # WorkspaceRunner Protocol Implementation
@@ -572,10 +916,14 @@ class DockerWorkspaceRunner:
             is_rework=is_rework,
         )
         handle.sandbox_backend = self.sandbox_config.backend
+        handle.sandbox_services = list(self.sandbox_config.active_service_names)
         try:
             self.ensure_container(handle)
         except Exception:
-            self._git.cleanup_workspace(handle)
+            try:
+                self.stop_container(handle)
+            finally:
+                self._git.cleanup_workspace(handle)
             raise
         return handle
 
@@ -591,10 +939,14 @@ class DockerWorkspaceRunner:
             base_branch=base_branch,
         )
         handle.sandbox_backend = self.sandbox_config.backend
+        handle.sandbox_services = list(self.sandbox_config.active_service_names)
         try:
             self.ensure_container(handle)
         except Exception:
-            self._git.cleanup_workspace(handle)
+            try:
+                self.stop_container(handle)
+            finally:
+                self._git.cleanup_workspace(handle)
             raise
         return handle
 

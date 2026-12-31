@@ -498,6 +498,8 @@ class FactoryRuntimeManager:
             "branch_name": event.get("branch_name", ""),
             "is_rework": bool(event.get("is_rework", False)),
             "profile": event.get("profile") or self.config.active_profile,
+            "sandbox_backend": str(event.get("sandbox_backend") or ""),
+            "sandbox_services": list(event.get("sandbox_services") or []),
             "current_stage": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
             "current_phase": "workspace_prep" if event.get("type") == "workspace_prep" else "init",
             "current_action": event.get("message") or "Starting run...",
@@ -626,6 +628,10 @@ class FactoryRuntimeManager:
             if ev_type == "workspace_prep":
                 if self._active_run is None or self._active_run.get("run_id") != event.get("run_id"):
                     self._active_run = self._init_active_run_unlocked(event, ts)
+                if event.get("sandbox_backend"):
+                    self._active_run["sandbox_backend"] = str(event["sandbox_backend"])
+                if "sandbox_services" in event:
+                    self._active_run["sandbox_services"] = list(event.get("sandbox_services") or [])
                 self._active_run["current_stage"] = "workspace_prep"
                 self._active_run["current_phase"] = str(event.get("phase") or "workspace_prep")
                 self._active_run["current_action"] = str(
@@ -648,6 +654,12 @@ class FactoryRuntimeManager:
             elif ev_type == "run_started":
                 if self._active_run is not None and self._active_run.get("run_id") == event.get("run_id"):
                     # Preserve workspace_prep activities from the same run_id.
+                    if event.get("sandbox_backend"):
+                        self._active_run["sandbox_backend"] = str(event["sandbox_backend"])
+                    if "sandbox_services" in event:
+                        self._active_run["sandbox_services"] = list(
+                            event.get("sandbox_services") or []
+                        )
                     self._active_run["current_stage"] = "init"
                     self._active_run["current_phase"] = "starting"
                     self._active_run["current_action"] = "Starting pipeline..."
@@ -954,6 +966,8 @@ class FactoryRuntimeManager:
                 passed = bool(event.get("passed", False))
                 exit_code = int(event.get("exit_code") or 0)
                 duration = float(event.get("duration_seconds") or 0.0)
+                hygiene_warnings = list(event.get("hygiene_warnings") or [])
+                slow_tests = list(event.get("slow_tests") or [])
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
                 updated = False
@@ -962,6 +976,8 @@ class FactoryRuntimeManager:
                         dcmd["status"] = "passed" if passed else "failed"
                         dcmd["exit_code"] = exit_code
                         dcmd["duration_seconds"] = duration
+                        dcmd["hygiene_warnings"] = hygiene_warnings
+                        dcmd["slow_tests"] = slow_tests
                         updated = True
                         break
                 if not updated:
@@ -972,15 +988,26 @@ class FactoryRuntimeManager:
                             "status": "passed" if passed else "failed",
                             "exit_code": exit_code,
                             "duration_seconds": duration,
+                            "hygiene_warnings": hygiene_warnings,
+                            "slow_tests": slow_tests,
                         }
                     )
+                detail_text = f"exit {exit_code}" + (
+                    f" · {len(hygiene_warnings)} hygiene warning(s)"
+                    if hygiene_warnings
+                    else ""
+                )
                 self._append_activity_unlocked(
                     {
                         "kind": "check",
                         "role": str(event.get("role") or self._active_run.get("current_stage") or "build"),
                         "label": f"Local {name} ({cmd})",
-                        "detail": f"exit {exit_code}",
-                        "status": "ok" if passed else "error",
+                        "detail": detail_text,
+                        "status": (
+                            "error"
+                            if not passed
+                            else ("warn" if hygiene_warnings else "ok")
+                        ),
                         "elapsed_seconds": duration,
                         "timestamp": ts,
                     }
@@ -1040,6 +1067,8 @@ class FactoryRuntimeManager:
                         "status": "running",
                         "exit_code": None,
                         "duration_seconds": None,
+                        "hygiene_warnings": [],
+                        "slow_tests": [],
                     }
                 )
 
@@ -1049,6 +1078,8 @@ class FactoryRuntimeManager:
                 passed = bool(event.get("passed", False))
                 exit_code = int(event.get("exit_code") or 0)
                 duration = float(event.get("duration_seconds") or 0.0)
+                hygiene_warnings = list(event.get("hygiene_warnings") or [])
+                slow_tests = list(event.get("slow_tests") or [])
                 self._active_run["last_activity_at"] = ts
                 self._active_run["action_started_at"] = ts
                 updated = False
@@ -1057,6 +1088,8 @@ class FactoryRuntimeManager:
                         qcmd["status"] = "passed" if passed else "failed"
                         qcmd["exit_code"] = exit_code
                         qcmd["duration_seconds"] = duration
+                        qcmd["hygiene_warnings"] = hygiene_warnings
+                        qcmd["slow_tests"] = slow_tests
                         updated = True
                         break
                 if not updated:
@@ -1067,15 +1100,26 @@ class FactoryRuntimeManager:
                             "status": "passed" if passed else "failed",
                             "exit_code": exit_code,
                             "duration_seconds": duration,
+                            "hygiene_warnings": hygiene_warnings,
+                            "slow_tests": slow_tests,
                         }
                     )
+                detail_text = f"exit {exit_code}" + (
+                    f" · {len(hygiene_warnings)} hygiene warning(s)"
+                    if hygiene_warnings
+                    else ""
+                )
                 self._append_activity_unlocked(
                     {
                         "kind": "qa",
                         "role": "test",
                         "label": f"Test {name} ({cmd})",
-                        "detail": f"exit {exit_code}",
-                        "status": "ok" if passed else "error",
+                        "detail": detail_text,
+                        "status": (
+                            "error"
+                            if not passed
+                            else ("warn" if hygiene_warnings else "ok")
+                        ),
                         "elapsed_seconds": duration,
                         "timestamp": ts,
                     }
@@ -2040,6 +2084,7 @@ class FactoryRuntimeManager:
                     "pr_number": run.pr_number,
                     "pr_url": run.pr_url,
                     "sandbox_backend": run.sandbox_backend or "worktree",
+                    "sandbox_services": list(run.sandbox_services),
                     "reason": run.reason,
                     "started_at": run.started_at,
                     "finished_at": run.finished_at,
@@ -2203,7 +2248,8 @@ class FactoryRuntimeManager:
                         "branch_name": str(active_snapshot.get("branch_name") or ""),
                         "pr_number": active_snapshot.get("pr_number"),
                         "pr_url": str(active_snapshot.get("pr_url") or ""),
-                        "sandbox_backend": "worktree",
+                        "sandbox_backend": str(active_snapshot.get("sandbox_backend") or "worktree"),
+                        "sandbox_services": list(active_snapshot.get("sandbox_services") or []),
                         "reason": cur_action,
                         "started_at": started_at,
                         "finished_at": "",

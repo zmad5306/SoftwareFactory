@@ -30,6 +30,14 @@ Before writing Story cards, identify **every design fork where two reasonable en
      - Implementation stories will cite exact ADR sections once approved.
 4. **Medium/Small Features → Inline Technical Decisions:**
    - Specify exact data flow, error codes, persistence permissions, retry/CAS semantics, and UX constraints directly in `inline_technical_decisions` so Stage 4 embeds them into every Story card.
+5. **External Protocol Wire-Spec Ground Truth (Anti-Mock-Echo):**
+   - Whenever an initiative implements or modifies an external HTTP/API/storage/auth/crypto protocol driver (e.g., S3, Microsoft Graph / OneDrive, Google Drive, Nextcloud / WebDAV, OAuth/OIDC, RFC 6238 TOTP), you MUST pin an explicit **"Wire-Protocol Ground Truth"** specification in `inline_technical_decisions` (or the Design ADR) covering:
+     - Exact URL paths/templates and HTTP methods (e.g., Nextcloud `/dav/files/<user>/...` + `MKCOL` parent creation)
+     - Required request/response headers, auth schemes, and redirect behavior (e.g., Microsoft Graph download `302` pre-authenticated redirect vs. fail-closed redirects)
+     - Payload size thresholds and multi-step upload protocols (e.g., Graph simple PUT ≤ 4 MiB vs. `createUploadSession` chunked upload; `conflictBehavior` query semantics)
+     - Exact idempotent and error HTTP status codes (e.g., S3 `DELETE` returning `204` even on missing keys, `409`/`412` conditional writes, `408`/`429`/`5xx` retryable vs. definitive `4xx`)
+     - Official RFC or vendor test vectors for cryptographic/auth protocols (e.g., RFC 6238 Appendix B TOTP vectors, SigV4 canonical request vectors)
+   - **Prefer Sidecar Conformance Over Self-Authored Mocks:** Inspect `.vibefab.yml` for `sandbox.services` (e.g., `postgres`, `minio`, `webdav`). Whenever a matching sidecar service is configured or practical, lock a decision requiring protocol conformance tests against the real sidecar container rather than a self-authored mock server.
 
 ## Strict Rules
 

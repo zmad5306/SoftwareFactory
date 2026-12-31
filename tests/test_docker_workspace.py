@@ -13,6 +13,7 @@ from vibefab.config import (
     FactoryConfig,
     ResolvedSandboxConfig,
     SandboxConfig,
+    SandboxServiceConfig,
     TargetRepoCommands,
     TargetRepoConfig,
     TargetRepoSandboxConfig,
@@ -30,6 +31,7 @@ from vibefab.workspace.docker_runner import (
     MANAGED_LABEL,
     DockerWorkspaceRunner,
     prune_orphaned_containers,
+    prune_orphaned_networks,
     should_wrap_xvfb,
 )
 from vibefab.workspace.git_worktree import GitWorktreeRunner
@@ -593,3 +595,288 @@ def test_run_developer_skips_host_preflight_when_containerized(
             budget=CostBudgetTracker(cfg.guardrails),
         )
     assert stub.preflight_called is True
+
+
+# ---------------------------------------------------------------------------
+# Sidecar Service Containers (Docker & Podman)
+# ---------------------------------------------------------------------------
+
+
+def test_sandbox_service_config_parsing_and_validation() -> None:
+    svc = SandboxServiceConfig(
+        image="postgres:16-alpine",
+        env={"POSTGRES_USER": "postgres", "POSTGRES_PASSWORD": "test"},
+        ports=[5432, 5432],
+        cmd=["-c", "log_statement=all"],
+        healthcheck_cmd=["pg_isready", "-U", "postgres"],
+        startup_timeout_seconds=25,
+        expose_env={"DATABASE_URL": "postgres://postgres:test@postgres:5432/test"},
+    )
+    assert svc.image == "postgres:16-alpine"
+    assert svc.ports == [5432]
+
+    # Invalid image / port / env / service name rejected fail-closed
+    with pytest.raises(ValueError, match="Invalid sandbox service image"):
+        SandboxServiceConfig(image="bad image with spaces")
+    with pytest.raises(ValueError, match="Invalid sandbox service port"):
+        SandboxServiceConfig(image="minio/minio", ports=[70000])
+    with pytest.raises(ValueError, match="Invalid environment variable name"):
+        SandboxServiceConfig(image="minio/minio", expose_env={"9BAD": "x"})
+    with pytest.raises(ValueError, match="control characters"):
+        SandboxServiceConfig(image="minio/minio", expose_env={"S3_ENDPOINT": "http://minio\n9000"})
+    with pytest.raises(ValueError, match="Invalid sandbox service name"):
+        TargetRepoSandboxConfig(
+            backend="docker",
+            services={"bad service!": SandboxServiceConfig(image="postgres:16-alpine")},
+        )
+
+    # Repo services override server defaults and active_service_names reflects backend
+    server = SandboxConfig(
+        backend="docker",
+        allowed_backends=["worktree", "docker", "podman"],
+    )
+    repo_sandbox = TargetRepoSandboxConfig(
+        backend="docker",
+        image="python",
+        services={
+            "postgres": svc,
+            "minio": SandboxServiceConfig(
+                image="minio/minio:latest",
+                ports=[9000],
+                cmd=["server", "/data"],
+                expose_env={"S3_ENDPOINT": "http://minio:9000"},
+            ),
+        },
+    )
+    resolved = resolve_sandbox_config(server, repo_sandbox)
+    assert resolved.active_service_names == ["postgres", "minio"]
+    assert resolved.services["minio"].expose_env["S3_ENDPOINT"] == "http://minio:9000"
+
+    worktree_resolved = resolve_sandbox_config(
+        SandboxConfig(backend="worktree"),
+        TargetRepoSandboxConfig(services={"postgres": svc}),
+    )
+    assert worktree_resolved.active_service_names == []
+
+
+@pytest.mark.parametrize("backend", ["docker", "podman"])
+def test_sidecar_services_internal_network_env_injection_and_cleanup(
+    backend: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / f"wt-{backend}"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend=backend,  # type: ignore[arg-type]
+        runtime_binary=backend,
+        image="python:3.12-slim",
+        network="none",
+        services={
+            "postgres": SandboxServiceConfig(
+                image="postgres:16-alpine",
+                env={"POSTGRES_PASSWORD": "test"},
+                ports=[5432],
+                healthcheck_cmd=["pg_isready", "-U", "postgres"],
+                startup_timeout_seconds=10,
+                expose_env={"DATABASE_URL": "postgres://postgres:test@postgres:5432/test"},
+            ),
+            "minio": SandboxServiceConfig(
+                image="minio/minio:latest",
+                cmd=["server", "/data", "--address", ":9000"],
+                ports=[9000],
+                startup_timeout_seconds=10,
+                expose_env={"S3_ENDPOINT": "http://minio:9000"},
+            ),
+        },
+    )
+
+    calls: list[list[str]] = []
+    run_counter = {"n": 0}
+    hc_attempts = {"pg": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="5.7.0 true\n" if backend == "podman" else "27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["network", "create"]:
+            return _completed(cmd, 0, stdout="net-id-1\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_counter["n"] += 1
+            return _completed(cmd, 0, stdout=f"cid-{run_counter['n']}\n")
+        if cmd[1] == "exec" and "pg_isready" in cmd:
+            hc_attempts["pg"] += 1
+            # Succeed on 2nd poll to exercise readiness retry loop
+            return _completed(cmd, 0 if hc_attempts["pg"] >= 2 else 1)
+        if cmd[1] == "inspect" and "{{.State.Running}}" in cmd:
+            return _completed(cmd, 0, stdout="true\n")
+        return _completed(cmd, 0, stdout="ok\n")
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-42",
+    )
+    runner._readiness_poll_interval = 0.001
+
+    handle = runner.prepare_issue_workspace(42, "factory/issue-42")
+    assert handle.sandbox_network is not None
+    assert handle.sandbox_network.startswith("vibefab-net-")
+    assert handle.service_container_ids == ["cid-1", "cid-2"]
+    assert handle.container_id == "cid-3"
+    assert handle.sandbox_services == ["postgres", "minio"]
+
+    # Internal bridge network created with `--internal` (zero outbound internet)
+    net_create = next(c for c in calls if c[1:3] == ["network", "create"])
+    assert net_create[0] == backend
+    assert "--internal" in net_create
+    assert handle.sandbox_network in net_create
+
+    # Sidecars attached to ephemeral internal network with DNS aliases
+    run_cmds = [c for c in calls if c[1] == "run" and "-d" in c]
+    assert len(run_cmds) == 3
+    pg_cmd, minio_cmd, main_cmd = run_cmds
+    assert "--network" in pg_cmd and handle.sandbox_network in pg_cmd
+    assert "--network-alias" in pg_cmd and "postgres" in pg_cmd
+    assert "POSTGRES_PASSWORD=test" in pg_cmd
+    assert any(arg.startswith("vibefab-svc-postgres-") for arg in pg_cmd)
+
+    assert "--network-alias" in minio_cmd and "minio" in minio_cmd
+    assert minio_cmd[-3:] == ["server", "/data", "--address"] or minio_cmd[-4:] == [
+        "server",
+        "/data",
+        "--address",
+        ":9000",
+    ]
+    assert any(c[1] == "exec" and "9000" in c[-1] for c in calls)
+
+    # Main container attaches to internal network (NOT bridge/internet) and gets expose_env
+    net_idx = main_cmd.index("--network")
+    assert main_cmd[net_idx + 1] == handle.sandbox_network
+    assert "DATABASE_URL=postgres://postgres:test@postgres:5432/test" in main_cmd
+    assert "S3_ENDPOINT=http://minio:9000" in main_cmd
+
+    # Cleanup deterministically removes main container, sidecars, AND ephemeral network
+    saved_net = handle.sandbox_network
+    runner.cleanup_workspace(handle)
+    assert handle.container_id is None
+    assert handle.service_container_ids == []
+    assert handle.sandbox_network is None
+    assert any(c[:3] == [backend, "rm", "-f"] and "cid-3" in c for c in calls)
+    assert any(c[:3] == [backend, "rm", "-f"] and "cid-1" in c and "cid-2" in c for c in calls)
+    assert any(c == [backend, "network", "rm", saved_net] for c in calls)
+
+
+def test_sidecar_readiness_failure_triggers_guaranteed_teardown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    wt = tmp_path / "wt-fail"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="python:3.12-slim",
+        services={
+            "postgres": SandboxServiceConfig(
+                image="postgres:16-alpine",
+                healthcheck_cmd=["pg_isready"],
+                startup_timeout_seconds=1,
+            ),
+            "broken": SandboxServiceConfig(
+                image="minio/minio:latest",
+                healthcheck_cmd=["false"],
+                startup_timeout_seconds=1,
+            ),
+        },
+    )
+
+    calls: list[list[str]] = []
+    run_n = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["network", "create"]:
+            return _completed(cmd, 0, stdout="net-fail\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_n["n"] += 1
+            return _completed(cmd, 0, stdout=f"svc-cid-{run_n['n']}\n")
+        if cmd[1] == "exec" and "pg_isready" in cmd:
+            return _completed(cmd, 0)
+        if cmd[1] == "exec" and "false" in cmd:
+            return _completed(cmd, 1, stderr="not ready")
+        if cmd[1] == "inspect" and "{{.State.Running}}" in cmd:
+            return _completed(cmd, 0, stdout="false\n")
+        if cmd[1] == "logs":
+            return _completed(cmd, 0, stderr="crash boom")
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-crash",
+    )
+    runner._readiness_poll_interval = 0.001
+
+    with pytest.raises(EnvironmentToolchainError, match="exited before becoming ready"):
+        runner.prepare_issue_workspace(99, "factory/issue-99")
+
+    # Both started sidecars and ephemeral network MUST be cleaned up even on failure
+    assert any(
+        c[:3] == ["docker", "rm", "-f"] and "svc-cid-1" in c and "svc-cid-2" in c for c in calls
+    )
+    assert any(c[:3] == ["docker", "network", "rm"] and c[3].startswith("vibefab-net-") for c in calls)
+    git_stub.cleanup_workspace.assert_called_once()
+
+
+def test_prune_orphaned_containers_and_networks_cleans_stale_sidecars_and_nets(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[list[str]] = []
+
+    def fake_run(cmd: list[str], **_kw: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1] == "ps":
+            if "name=vibefab-svc-" in cmd:
+                return _completed(cmd, 0, stdout="svc-orphan-9\n")
+            return _completed(cmd, 0, stdout="cid-orphan-1\n")
+        if cmd[1:3] == ["network", "ls"]:
+            return _completed(
+                cmd,
+                0,
+                stdout="bridge\nhost\nvibefab-net-old-1\nvibefab-net-keep-2\n",
+            )
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    removed_containers = prune_orphaned_containers(
+        "podman",
+        keep_network_names={"vibefab-net-keep-2"},
+    )
+    assert removed_containers == ["cid-orphan-1", "svc-orphan-9"]
+    assert any(c == ["podman", "network", "rm", "vibefab-net-old-1"] for c in calls)
+    assert not any(c == ["podman", "network", "rm", "vibefab-net-keep-2"] for c in calls)
+    assert not any(c == ["podman", "network", "rm", "bridge"] for c in calls)
+
+    # Direct prune_orphaned_networks returns removed network list
+    removed_nets = prune_orphaned_networks("podman", keep_network_names={"vibefab-net-keep-2"})
+    assert removed_nets == ["vibefab-net-old-1"]
+

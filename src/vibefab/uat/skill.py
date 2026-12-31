@@ -19,6 +19,7 @@ from vibefab.config import (
 )
 from vibefab.integrity import format_integrity_report_markdown
 from vibefab.models import (
+    CommandEvidence,
     GitHubIssue,
     IntegrityCheckReport,
     ParsedIssueMetadata,
@@ -30,6 +31,7 @@ from vibefab.uat.models import (
     ResolvedUATSkill,
     uat_verdict_json_schema,
 )
+from vibefab.verification_hygiene import format_hygiene_warnings_block
 
 # Convention paths checked in order inside a target repository worktree.
 CONVENTION_SKILL_PATHS: tuple[str, ...] = (
@@ -335,6 +337,7 @@ def build_uat_prompt(
     diff_text: str,
     target_config: TargetRepoConfig,
     skill: ResolvedUATSkill | None,
+    qa_command_evidence: list[CommandEvidence] | None = None,
     integrity_report: IntegrityCheckReport | None = None,
     max_diff_chars: int = 24_000,
 ) -> str:
@@ -409,6 +412,12 @@ def build_uat_prompt(
             ]
         )
     )
+
+    hygiene_block = (
+        format_hygiene_warnings_block(qa_command_evidence) if qa_command_evidence else ""
+    )
+    if hygiene_block:
+        sections.append(f"## Verification Hygiene Alerts\n{hygiene_block}")
 
     if integrity_report is not None:
         integrity_md = format_integrity_report_markdown(integrity_report)

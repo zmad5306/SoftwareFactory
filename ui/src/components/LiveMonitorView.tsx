@@ -4,6 +4,7 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronUp,
+  Clock,
   Cpu,
   History,
   Loader2,
@@ -44,6 +45,7 @@ import type {
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { ServerStatsPanel } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
+import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface LiveMonitorViewProps {
   overview: OverviewPayload
@@ -287,6 +289,12 @@ export function LiveMonitorView({
                     </span>
                   )}
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
+                  {activeRun.sandbox_backend && (
+                    <SandboxBackendBadge
+                      backend={activeRun.sandbox_backend}
+                      services={activeRun.sandbox_services}
+                    />
+                  )}
                   <span
                     className={`badge badge-${heartbeatTone} mono`}
                     id="live-heartbeat-badge"
@@ -313,6 +321,12 @@ export function LiveMonitorView({
                       <span>Issue History</span>
                       {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
+                  )}
+                  {runtime.last_run.sandbox_backend && (
+                    <SandboxBackendBadge
+                      backend={runtime.last_run.sandbox_backend}
+                      services={runtime.last_run.sandbox_services}
+                    />
                   )}
                   {runtime.last_run.provenance && (() => {
                     const b = formatProvenanceBadge(runtime.last_run.provenance.badge)
@@ -550,31 +564,51 @@ export function LiveMonitorView({
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
                         {isFallbackActive ? 'Unblock checks' : 'Local checks'}
                       </span>
-                      {devCommands.map((cmd, idx) => (
-                        <span
-                          key={`dev-${cmd.name}-${idx}`}
-                          className={`badge badge-${
-                            cmd.status === 'passed'
-                              ? 'emerald'
-                              : cmd.status === 'failed'
-                                ? 'crimson'
-                                : 'cobalt'
-                          } mono`}
-                          title={cmd.command}
-                        >
-                          {cmd.status === 'running' ? (
-                            <Loader2 size={11} className="spin" />
-                          ) : cmd.status === 'passed' ? (
-                            <CheckCircle2 size={11} />
-                          ) : (
-                            <XCircle size={11} />
-                          )}
-                          <span>{cmd.name}</span>
-                          {cmd.duration_seconds !== null && (
-                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                          )}
-                        </span>
-                      ))}
+                      {devCommands.map((cmd, idx) => {
+                        const warnCount = cmd.hygiene_warnings?.length ?? 0
+                        const slowCount = cmd.slow_tests?.length ?? 0
+                        const hasHygiene = warnCount > 0 || slowCount > 0
+                        const tone =
+                          cmd.status === 'failed'
+                            ? 'crimson'
+                            : cmd.status === 'passed'
+                              ? hasHygiene
+                                ? 'amber'
+                                : 'emerald'
+                              : 'cobalt'
+                        const tip = [
+                          cmd.command,
+                          ...(cmd.hygiene_warnings || []),
+                        ].join('\n')
+                        return (
+                          <span
+                            key={`dev-${cmd.name}-${idx}`}
+                            className={`badge badge-${tone} mono`}
+                            title={tip}
+                          >
+                            {cmd.status === 'running' ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : cmd.status === 'failed' ? (
+                              <XCircle size={11} />
+                            ) : hasHygiene ? (
+                              <AlertTriangle size={11} />
+                            ) : (
+                              <CheckCircle2 size={11} />
+                            )}
+                            <span>{cmd.name}</span>
+                            {cmd.duration_seconds !== null && (
+                              <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                            )}
+                            {slowCount > 0 && (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                                <Clock size={10} />
+                                {slowCount}
+                              </span>
+                            )}
+                            {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
+                          </span>
+                        )
+                      })}
                     </div>
                   )}
 
@@ -584,31 +618,51 @@ export function LiveMonitorView({
                       <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
                         Test checks
                       </span>
-                      {qaCommands.map((cmd, idx) => (
-                        <span
-                          key={`${cmd.name}-${idx}`}
-                          className={`badge badge-${
-                            cmd.status === 'passed'
-                              ? 'emerald'
-                              : cmd.status === 'failed'
-                                ? 'crimson'
-                                : 'cobalt'
-                          } mono`}
-                          title={cmd.command}
-                        >
-                          {cmd.status === 'running' ? (
-                            <Loader2 size={11} className="spin" />
-                          ) : cmd.status === 'passed' ? (
-                            <CheckCircle2 size={11} />
-                          ) : (
-                            <XCircle size={11} />
-                          )}
-                          <span>{cmd.name}</span>
-                          {cmd.duration_seconds !== null && (
-                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                          )}
-                        </span>
-                      ))}
+                      {qaCommands.map((cmd, idx) => {
+                        const warnCount = cmd.hygiene_warnings?.length ?? 0
+                        const slowCount = cmd.slow_tests?.length ?? 0
+                        const hasHygiene = warnCount > 0 || slowCount > 0
+                        const tone =
+                          cmd.status === 'failed'
+                            ? 'crimson'
+                            : cmd.status === 'passed'
+                              ? hasHygiene
+                                ? 'amber'
+                                : 'emerald'
+                              : 'cobalt'
+                        const tip = [
+                          cmd.command,
+                          ...(cmd.hygiene_warnings || []),
+                        ].join('\n')
+                        return (
+                          <span
+                            key={`${cmd.name}-${idx}`}
+                            className={`badge badge-${tone} mono`}
+                            title={tip}
+                          >
+                            {cmd.status === 'running' ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : cmd.status === 'failed' ? (
+                              <XCircle size={11} />
+                            ) : hasHygiene ? (
+                              <AlertTriangle size={11} />
+                            ) : (
+                              <CheckCircle2 size={11} />
+                            )}
+                            <span>{cmd.name}</span>
+                            {cmd.duration_seconds !== null && (
+                              <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                            )}
+                            {slowCount > 0 && (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                                <Clock size={10} />
+                                {slowCount}
+                              </span>
+                            )}
+                            {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
+                          </span>
+                        )
+                      })}
                     </div>
                   )}
 

@@ -9,9 +9,11 @@ from typing import Any
 from vibefab.audit import AuditStore
 from vibefab.config import (
     FactoryConfig,
+    GuardrailsConfig,
     ResolvedSandboxConfig,
     TargetRepoConfig,
     resolve_sandbox_config,
+    resolve_verification_hygiene,
 )
 from vibefab.frontier import (
     FrontierProvider,
@@ -64,6 +66,10 @@ from vibefab.ui_verification import (
     format_ui_verification_summary,
     run_ui_verification,
 )
+from vibefab.verification_hygiene import (
+    apply_verification_hygiene,
+    format_hygiene_warnings_block,
+)
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
 from vibefab.workspace.git_worktree import build_command_env
 
@@ -96,9 +102,11 @@ def _run_deterministic_checks(
     timeout: int,
     role: RoleName,
     event_prefix: str,
+    guardrails: GuardrailsConfig | None = None,
     on_event: ProgressCallback | None = None,
 ) -> tuple[list[CommandEvidence], list[str], list[str], bool]:
-    """Run configured/auto-detected verification commands and check unresolved conflicts."""
+    """Run configured/auto-detected verification commands, analyze hygiene, and check unresolved conflicts."""
+    hygiene_cfg = resolve_verification_hygiene(guardrails, target_config)
     deterministic_steps: list[tuple[str, str]] = []
     if target_config.commands.install.strip():
         deterministic_steps.append(("install", target_config.commands.install.strip()))
@@ -117,6 +125,7 @@ def _run_deterministic_checks(
             total=total_cmds,
         )
         ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        apply_verification_hygiene(ev, hygiene_cfg)
         evidence.append(ev)
         _emit_progress(
             on_event,
@@ -129,6 +138,8 @@ def _run_deterministic_checks(
             exit_code=ev.exit_code,
             passed=ev.passed,
             duration_seconds=ev.duration_seconds,
+            hygiene_warnings=list(ev.hygiene_warnings),
+            slow_tests=list(ev.slow_tests),
         )
         toolchain_diagnosis = detect_environment_toolchain_error(ev)
         if toolchain_diagnosis is not None:
@@ -145,6 +156,10 @@ def _run_deterministic_checks(
         f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
         for ev in failed_cmds
     ]
+    if hygiene_cfg.strict_verification_hygiene:
+        for ev in evidence:
+            for warning in ev.hygiene_warnings:
+                failures.append(f"[Verification Hygiene] {warning}")
     if unresolved:
         failures.append(f"Unresolved merge conflicts remain in: {', '.join(unresolved)}")
 
@@ -457,6 +472,7 @@ def run_developer(
             timeout=timeout,
             role=role,
             event_prefix="dev_command",
+            guardrails=config.guardrails,
             on_event=on_event,
         )
         latest_evidence = evidence
@@ -606,6 +622,7 @@ def run_qa_tester(
         timeout=timeout,
         role=role,
         event_prefix="qa_command",
+        guardrails=config.guardrails,
         on_event=on_event,
     )
 
@@ -682,6 +699,9 @@ def run_qa_tester(
             run_id=run_id,
         )
         if ui_report is not None:
+            hygiene_cfg = resolve_verification_hygiene(config.guardrails, target_config)
+            for ui_ev in ui_report.command_evidence:
+                apply_verification_hygiene(ui_ev, hygiene_cfg)
             _emit_progress(
                 on_event,
                 "ui_verification_completed",
@@ -706,6 +726,11 @@ def run_qa_tester(
                     notes="Short-circuited before LLM review due to headless UI verification failure.",
                 )
                 return output, [], TokenUsage()
+
+    combined_for_hygiene = deterministic_evidence + (
+        list(ui_report.command_evidence) if ui_report is not None else []
+    )
+    hygiene_block = format_hygiene_warnings_block(combined_for_hygiene)
 
     evidence_summary = (
         "\n\n".join(
@@ -732,11 +757,17 @@ def run_qa_tester(
         + f"\n\n## Deterministic Verification Results (ALL PASSED)\n{evidence_summary}\n\n"
         + f"## Diff Integrity Guard\n{integrity_summary_block}\n\n"
         + (
+            f"## Verification Hygiene Alerts\n{hygiene_block}\n\n"
+            if hygiene_block
+            else ""
+        )
+        + (
             f"## Headless UI Verification Results\n{ui_summary_block}\n\n"
             if ui_summary_block
             else ""
         )
-        + "Verify coverage against the Acceptance Criteria, run any extra edge-case checks if needed, "
+        + "Verify coverage against the Acceptance Criteria, inspect any Verification Hygiene Alerts "
+        "(silent skips or slow/DoS tests), run any extra edge-case checks if needed, "
         "and output your QATestOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
@@ -750,9 +781,7 @@ def run_qa_tester(
         toolbox=toolbox,
         on_event=on_event,
     )
-    output.command_evidence = deterministic_evidence + (
-        list(ui_report.command_evidence) if ui_report is not None else []
-    )
+    output.command_evidence = combined_for_hygiene
     output.ui_verification = ui_report
     output.integrity_report = integrity_report
     return output, transcript, usage
@@ -771,6 +800,7 @@ def run_specialist_reviewer(
     protected_paths_hit: list[str] | None = None,
     trigger_reason: str = "",
     ui_verification: UIVerificationReport | None = None,
+    qa_command_evidence: list[CommandEvidence] | None = None,
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
@@ -790,6 +820,11 @@ def run_specialist_reviewer(
         if ui_verification is not None and role == RoleName.UX_UI_REVIEW
         else ""
     )
+    hygiene_block = (
+        format_hygiene_warnings_block(qa_command_evidence)
+        if qa_command_evidence and role in {RoleName.SECURITY_REVIEW, RoleName.CODE_REVIEW}
+        else ""
+    )
     user_prompt = (
         f"# Independent Specialist Review ({role.value}) for Issue #{issue.number}: {issue.title}\n"
         + (f"Trigger Reason: {trigger_reason}\n" if trigger_reason else "")
@@ -798,6 +833,11 @@ def run_specialist_reviewer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
+        + (
+            f"## Verification Hygiene Alerts\n{hygiene_block}\n\n"
+            if hygiene_block
+            else ""
+        )
         + (
             f"## Headless UI Verification Runtime Evidence\n{ui_summary_block}\n\n"
             if ui_summary_block
@@ -1116,11 +1156,18 @@ def run_internal_uat(
         "summary": qa_output.summary,
         "notes": qa_output.notes,
         "commands": [
-            {"name": ev.name, "command": ev.command, "exit_code": ev.exit_code}
+            {
+                "name": ev.name,
+                "command": ev.command,
+                "exit_code": ev.exit_code,
+                **({"hygiene_warnings": ev.hygiene_warnings} if ev.hygiene_warnings else {}),
+                **({"slow_tests": ev.slow_tests} if ev.slow_tests else {}),
+            }
             for ev in qa_output.command_evidence
         ],
         "failures": qa_output.failures,
     }
+    hygiene_block = format_hygiene_warnings_block(qa_output.command_evidence)
     ui_summary_block = format_ui_verification_summary(qa_output.ui_verification)
     if qa_output.ui_verification is not None:
         qa_compact["ui_verification"] = {
@@ -1141,6 +1188,11 @@ def run_internal_uat(
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
         + f"\n\n## Specialist Review Summary\n{json.dumps(review_bundle.model_dump(), indent=2)}\n\n"
         f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
+        + (
+            f"## Verification Hygiene Alerts\n{hygiene_block}\n\n"
+            if hygiene_block
+            else ""
+        )
         + (
             f"## Headless UI Verification Summary\n{ui_summary_block}\n\n"
             if ui_summary_block

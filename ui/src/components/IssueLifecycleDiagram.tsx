@@ -483,7 +483,10 @@ function LifecycleDiagramBody({
                       </span>
                     )}
                     {!compact && run.sandbox_backend && (
-                      <SandboxBackendBadge backend={run.sandbox_backend} />
+                      <SandboxBackendBadge
+                        backend={run.sandbox_backend}
+                        services={run.sandbox_services}
+                      />
                     )}
                   </div>
 

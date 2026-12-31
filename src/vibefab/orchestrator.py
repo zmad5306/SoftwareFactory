@@ -170,10 +170,16 @@ class FactoryOrchestrator:
             stack=target_config.stack,
         )
         if self._injected_workspace:
+            eff_cfg = getattr(self.workspace, "sandbox_config", sandbox_cfg)
             handle.sandbox_backend = (
-                getattr(self.workspace, "sandbox_config", sandbox_cfg).backend
+                eff_cfg.backend
                 if getattr(self.workspace, "is_containerized", False)
                 else sandbox_cfg.backend
+            )
+            handle.sandbox_services = (
+                list(eff_cfg.active_service_names)
+                if getattr(self.workspace, "is_containerized", False)
+                else list(sandbox_cfg.active_service_names)
             )
             return self.workspace, sandbox_cfg
 
@@ -185,9 +191,11 @@ class FactoryOrchestrator:
                 run_id=run_id,
             )
             handle.sandbox_backend = sandbox_cfg.backend
+            handle.sandbox_services = list(sandbox_cfg.active_service_names)
             return docker_runner, sandbox_cfg
 
         handle.sandbox_backend = "worktree"
+        handle.sandbox_services = []
         return self.workspace, sandbox_cfg
 
     def _emit(self, event_type: str, **payload: Any) -> None:
@@ -352,6 +360,7 @@ class FactoryOrchestrator:
                         skill_report.summary_line(),
                     )
 
+            active_services = list(sandbox_cfg.active_service_names)
             self._emit(
                 "workspace_prep",
                 run_id=run_id,
@@ -360,12 +369,18 @@ class FactoryOrchestrator:
                 branch_name=branch_name,
                 is_rework=is_rework,
                 sandbox_backend=sandbox_cfg.backend,
+                sandbox_services=active_services,
                 skills_ready=skill_report.ready,
                 skills_loaded=sorted(phase_skills.keys()),
                 phase="workspace_ready",
                 message=(
-                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}, "
-                    f"skills={len(phase_skills)}/{len(skill_report.phases)}"
+                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}"
+                    + (
+                        f"+{','.join(active_services)}"
+                        if active_services
+                        else ""
+                    )
+                    + f", skills={len(phase_skills)}/{len(skill_report.phases)}"
                     + (
                         f", instructions={instructions_source}"
                         if instructions_source
