@@ -1,6 +1,11 @@
 import { ChevronDown, ChevronUp, GitFork, ShieldAlert, Sparkles, Zap } from 'lucide-react'
 import { useState } from 'react'
-import type { PreBuildRouteDecision, PreMergeRouteDecision, RunRouterDecisions } from '../types'
+import type {
+  PlanRouteDecision,
+  PreBuildRouteDecision,
+  PreMergeRouteDecision,
+  RunRouterDecisions,
+} from '../types'
 
 interface BadgePresentation {
   label: string
@@ -10,6 +15,7 @@ interface BadgePresentation {
 }
 
 function buildTooltip(
+  plan: PlanRouteDecision | null,
   preBuild: PreBuildRouteDecision | null,
   preMerge: PreMergeRouteDecision | null,
 ): string {
@@ -36,6 +42,15 @@ function buildTooltip(
       parts.push(`• ${r}`)
     }
   }
+  if (plan) {
+    const modelStr = plan.resolved_model
+      ? ` · ${plan.resolved_model}${plan.resolved_effort ? ` (${plan.resolved_effort})` : ''}`
+      : ''
+    parts.push(`Plan: ${plan.route} [risk=${plan.risk_level}${modelStr}]`)
+    for (const r of plan.reasons.slice(0, 3)) {
+      parts.push(`• ${r}`)
+    }
+  }
   return parts.join('\n')
 }
 
@@ -43,18 +58,22 @@ export function resolveRouterBadge(
   decisions: RunRouterDecisions | null | undefined,
 ): BadgePresentation | null {
   if (!decisions) return null
+  const plan = decisions.plan ?? null
   const preBuild = decisions.pre_build ?? null
   const preMerge = decisions.pre_merge ?? null
-  if (!preBuild && !preMerge) return null
+  if (!plan && !preBuild && !preMerge) return null
 
-  const tooltip = buildTooltip(preBuild, preMerge)
+  const tooltip = buildTooltip(plan, preBuild, preMerge)
+  const frontierPlanUsed = plan?.route === 'frontier_plan'
 
   if (preMerge) {
     if (preMerge.route === 'local_auto_merge') {
       return {
-        label: 'Local Auto-Merge · 0 Frontier',
-        tone: 'emerald',
-        icon: 'local',
+        label: frontierPlanUsed
+          ? `Frontier Plan (${plan.frontier_tier}) · Local Auto-Merge`
+          : 'Local Auto-Merge · 0 Frontier',
+        tone: frontierPlanUsed ? 'teal' : 'emerald',
+        icon: frontierPlanUsed ? 'frontier' : 'local',
         tooltip,
       }
     }
@@ -105,8 +124,33 @@ export function resolveRouterBadge(
         tooltip,
       }
     }
+    if (frontierPlanUsed) {
+      return {
+        label: `Frontier Plan · ${plan.frontier_tier} → Local Build`,
+        tone: 'teal',
+        icon: 'frontier',
+        tooltip,
+      }
+    }
     return {
       label: 'Local Build',
+      tone: 'emerald',
+      icon: 'local',
+      tooltip,
+    }
+  }
+
+  if (plan) {
+    if (frontierPlanUsed) {
+      return {
+        label: `Frontier Plan · ${plan.frontier_tier}`,
+        tone: plan.frontier_tier === 'standard' ? 'cobalt' : 'teal',
+        icon: 'frontier',
+        tooltip,
+      }
+    }
+    return {
+      label: 'Local Plan',
       tone: 'emerald',
       icon: 'local',
       tooltip,
@@ -134,10 +178,13 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
   const pres = resolveRouterBadge(decisions)
   if (!pres || !decisions) return null
 
+  const plan = decisions.plan ?? null
   const preBuild = decisions.pre_build ?? null
   const preMerge = decisions.pre_merge ?? null
   const hasReasons =
-    (preBuild?.reasons?.length ?? 0) > 0 || (preMerge?.reasons?.length ?? 0) > 0
+    (plan?.reasons?.length ?? 0) > 0 ||
+    (preBuild?.reasons?.length ?? 0) > 0 ||
+    (preMerge?.reasons?.length ?? 0) > 0
 
   if (!expandable || !hasReasons) {
     return (
@@ -214,6 +261,27 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
               {preBuild.reasons.length > 0 && (
                 <ul className="router-reasons-list">
                   {preBuild.reasons.map((r, i) => (
+                    <li key={i}>{r}</li>
+                  ))}
+                </ul>
+              )}
+            </div>
+          )}
+
+          {plan && (
+            <div className="router-reasons-section">
+              <div className="router-reasons-head mono">
+                <strong>Plan</strong>
+                <span>
+                  {plan.route} · risk={plan.risk_level}
+                  {plan.resolved_model
+                    ? ` · ${plan.resolved_model} (${plan.resolved_effort})`
+                    : ' · local'}
+                </span>
+              </div>
+              {plan.reasons.length > 0 && (
+                <ul className="router-reasons-list">
+                  {plan.reasons.map((r, i) => (
                     <li key={i}>{r}</li>
                   ))}
                 </ul>

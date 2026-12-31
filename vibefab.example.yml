@@ -117,6 +117,8 @@ guardrails:
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
+  enforce_plan_file_allowlist: true # Enforce Plan's files_to_modify (+ same-crate tests) as a hard write allowlist during Build
+  default_context_compaction_tokens: 20000 # Compact stale tool outputs earlier to prevent local MoE context rot
   # Fail-closed verification hygiene & slow-test guardrails:
   max_single_test_seconds: 15.0 # Flag individual tests slower than N seconds (0 disables)
   strict_verification_hygiene: false # false = warn Test/Security/Merge & UI; true = fail local checks & Test immediately
@@ -221,6 +223,13 @@ sandbox:
 # a single Frontier pass.
 router:
   enabled: true
+  # Planner vs. Worker Split: run a single read-only Frontier Plan on high-risk / rework / prior-failure
+  # stories, then hand off the verified plan + Symbol Compass + targeted test command to local Build.
+  frontier_plan_enabled: true
+  frontier_plan_on_risk_levels:
+    - "high"                            # Add "medium" to also Frontier-plan protected/migration stories
+  frontier_plan_tier: "fast"            # "fast" for medium/rework, auto-elevated to "standard" for high-risk
+  frontier_plan_on_prior_failure: true  # Use Frontier Plan after a prior local failure on the same issue
   # Pre-Build local fit limits (oversized stories auto-split into local-sized atomic children):
   local_max_files: 6
   local_max_subsystems: 2

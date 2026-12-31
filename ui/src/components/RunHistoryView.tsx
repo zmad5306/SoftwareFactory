@@ -57,12 +57,14 @@ type InspectorTab = 'timeline' | 'lifecycle' | 'qa' | 'reviews' | 'diff'
 
 function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   let localOnlyRuns = 0
+  let frontierPlannedRuns = 0
   let fallbackUnblockedRuns = 0
   let adversarialSecurityRuns = 0
   let frontierMergedRuns = 0
   let frontierRescopedRuns = 0
   let localCalls = 0
   let frontierCalls = 0
+  let planCalls = 0
   let fallbackCalls = 0
   let advSecCalls = 0
   let mergeCalls = 0
@@ -78,12 +80,14 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
       continue
     }
     if (p.badge === 'local_only') localOnlyRuns += 1
+    if (p.used_frontier_plan) frontierPlannedRuns += 1
     if (p.used_fallback_unblock) fallbackUnblockedRuns += 1
     if (p.used_adversarial_security) adversarialSecurityRuns += 1
     if (p.used_frontier_merge) frontierMergedRuns += 1
     if (p.used_frontier_rescope) frontierRescopedRuns += 1
     localCalls += p.local_calls
     frontierCalls += p.frontier_calls
+    planCalls += p.frontier_calls_by_purpose?.plan ?? 0
     fallbackCalls += p.frontier_calls_by_purpose?.fallback_unblock ?? 0
     advSecCalls += p.frontier_calls_by_purpose?.adversarial_security ?? 0
     mergeCalls += p.frontier_calls_by_purpose?.merge ?? 0
@@ -108,6 +112,7 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   return {
     total_runs: totalRuns,
     local_only_runs: localOnlyRuns,
+    frontier_planned_runs: frontierPlannedRuns,
     fallback_unblocked_runs: fallbackUnblockedRuns,
     adversarial_security_runs: adversarialSecurityRuns,
     frontier_merged_runs: frontierMergedRuns,
@@ -115,6 +120,7 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
     local_calls: localCalls,
     frontier_calls: frontierCalls,
     frontier_calls_by_purpose: {
+      plan: planCalls,
       fallback_unblock: fallbackCalls,
       adversarial_security: advSecCalls,
       merge: mergeCalls,
@@ -379,6 +385,12 @@ export const RunHistoryView = memo(function RunHistoryView({
                 <span className="badge badge-emerald mono">
                   {summary.local_only_runs} local only ({summary.local_only_pct.toFixed(0)}%)
                 </span>
+                {(summary.frontier_planned_runs ?? 0) > 0 && (
+                  <span className="badge badge-teal mono">
+                    <Sparkles size={10} />
+                    {summary.frontier_planned_runs} frontier plan
+                  </span>
+                )}
                 {summary.fallback_unblocked_runs > 0 && (
                   <span className="badge badge-amber mono">
                     <Sparkles size={10} />
@@ -413,7 +425,7 @@ export const RunHistoryView = memo(function RunHistoryView({
               <span className="provenance-metric-sub mono">
                 Local vs. Frontier
                 {summary.frontier_calls > 0
-                  ? ` (unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, adv sec ${summary.frontier_calls_by_purpose.adversarial_security ?? 0}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
+                  ? ` (plan ${summary.frontier_calls_by_purpose.plan ?? 0}, unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, adv sec ${summary.frontier_calls_by_purpose.adversarial_security ?? 0}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
                   : ''}
               </span>
             </div>
@@ -713,7 +725,8 @@ export const RunHistoryView = memo(function RunHistoryView({
                       {detailProvenance.frontier_calls > 0 && (
                         <span style={{ color: 'var(--text-muted)' }}>
                           {' '}
-                          [unblock {detailProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0},
+                          [plan {detailProvenance.frontier_calls_by_purpose?.plan ?? 0},
+                          unblock {detailProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0},
                           adv sec {detailProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0},
                           merge {detailProvenance.frontier_calls_by_purpose?.merge ?? 0},
                           rescope {detailProvenance.frontier_calls_by_purpose?.rescope ?? 0}]

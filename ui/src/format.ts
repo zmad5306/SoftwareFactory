@@ -283,6 +283,12 @@ export function formatProvenanceBadge(badge?: string | null): {
         tone: 'cobalt',
         description: 'Built locally and reviewed at the merge gate by a frontier model',
       }
+    case 'frontier_planned':
+      return {
+        label: 'Frontier plan',
+        tone: 'teal',
+        description: 'Planned read-only by a frontier model and built by local AI',
+      }
     case 'frontier_rescoped':
       return {
         label: 'Rescoped',

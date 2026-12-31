@@ -21,10 +21,13 @@ from vibefab.models import (
     GitHubIssue,
     IntegrityCheckReport,
     ParsedIssueMetadata,
+    PlanRoute,
+    PlanRouteDecision,
     PreBuildRoute,
     PreBuildRouteDecision,
     PreMergeRoute,
     PreMergeRouteDecision,
+    ProductOwnerOutput,
     RiskLevel,
     RunRouterDecisions,
 )
@@ -39,14 +42,17 @@ if TYPE_CHECKING:
     from vibefab.github_client import GitHubControlPlane
 
 __all__ = [
+    "PlanRouteDecision",
     "PreBuildRouteDecision",
     "PreMergeRouteDecision",
     "RunRouterDecisions",
     "compute_split_depth",
     "count_diff_loc",
     "escalate_frontier_tier",
+    "evaluate_plan_route",
     "evaluate_pre_build_route",
     "evaluate_pre_merge_route",
+    "extract_path_hints",
     "extract_subsystems",
     "is_sql_migration_path",
     "parse_estimated_loc_hint",
@@ -72,6 +78,48 @@ _AUXILIARY_TOP_DIRS: frozenset[str] = frozenset(
 _TIER_ORDER: tuple[FrontierTierName, ...] = ("fast", "standard", "deep")
 _CRYPTO_AUTH_SURFACES: frozenset[str] = frozenset(
     {"crypto", "auth", "keystore", "protocol", "session", "security"}
+)
+_PLAN_HIGH_RISK_LABELS: frozenset[str] = frozenset(
+    {
+        "tier:frontier",
+        "plan:frontier",
+        "risk:high",
+        "security",
+        "crypto",
+        "auth",
+        "area:crypto",
+        "area:auth",
+        "area:security",
+        "area:keystore",
+        "area:sandbox",
+        "area:protocol",
+    }
+)
+_PLAN_MEDIUM_RISK_LABELS: frozenset[str] = frozenset(
+    {
+        "risk:medium",
+        "migrations",
+        "area:migrations",
+        "area:storage",
+        "area:server",
+        "area:concurrency",
+    }
+)
+_PLAN_HIGH_RISK_KEYWORDS_RE = re.compile(
+    r"\b(?:crypto(?:graph\w*)?|aead|hkdf|argon2|ed25519|x25519|ml-?kem|keystore|zeroiz\w*|"
+    r"verify_strict|wire\s+protocol|handshake|oauth|jwt|totp|webauthn|session\s+token|"
+    r"auth(?:entication|orization)?|rbac|acl|sandbox\s+isolat\w*|unsafe\s+ffi|lok-?worker)\b",
+    re.IGNORECASE,
+)
+_PLAN_MEDIUM_RISK_KEYWORDS_RE = re.compile(
+    r"\b(?:sql\s+migration|schema\s+migration|for\s+update|lock\s+order\w*|"
+    r"deadlock|toctou|concurrency|cross-?crate|multi-?crate)\b",
+    re.IGNORECASE,
+)
+_PATH_HINT_RE = re.compile(
+    r"(?<![A-Za-z0-9_:/.-])"
+    r"((?:\.?[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.(?:rs|py|ts|tsx|js|jsx|go|sql|toml|yml|yaml|json|sh|c|h|cpp|hpp))"
+    r"(?![A-Za-z0-9_.-])"
 )
 _LOC_RANGE_RE = re.compile(
     r"(?:estimated[_\s-]?loc|estimated[_\s-]?scope|loc|lines(?:\s+of\s+code)?)"
@@ -272,6 +320,220 @@ def should_suppress_standalone_adversarial_security(
         config.router.enabled
         and config.router.consolidate_adversarial_and_merge
         and inline_merge_enabled
+    )
+
+
+def extract_path_hints(text: str) -> list[str]:
+    """Extract normalized repo-relative file path hints mentioned in an issue body or Spec output."""
+    if not text:
+        return []
+    hits: set[str] = set()
+    for match in _PATH_HINT_RE.finditer(text):
+        raw = match.group(1)
+        start_idx = match.start()
+        prefix_window = text[max(0, start_idx - 10) : start_idx].lower()
+        if "://" in prefix_window:
+            continue
+        norm = _normalize_rel_path(raw)
+        if not norm or ".." in PurePosixPath(norm).parts:
+            continue
+        hits.add(norm)
+    return sorted(hits)
+
+
+def evaluate_plan_route(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    po_output: ProductOwnerOutput | None = None,
+    is_rework: bool = False,
+    prior_failed_local_runs: int = 0,
+    prior_local_cap_exhausted: bool = False,
+    provider_override: str | None = None,
+) -> PlanRouteDecision:
+    """Deterministic 0-token Pre-Plan (Planner vs. Worker) evaluator called right after Spec."""
+    router_cfg = config.router
+    if not router_cfg.enabled or not router_cfg.frontier_plan_enabled:
+        reason = (
+            "router.enabled=false; defaulting to local_plan"
+            if not router_cfg.enabled
+            else "router.frontier_plan_enabled=false; defaulting to local_plan"
+        )
+        return PlanRouteDecision(
+            route="local_plan",
+            risk_level="low",
+            frontier_tier="none",
+            reasons=[reason],
+            prior_failed_local_runs=prior_failed_local_runs,
+            is_rework=is_rework,
+        )
+
+    corpus_parts = [issue.title or "", issue.body or ""]
+    if po_output is not None:
+        if po_output.summary:
+            corpus_parts.append(po_output.summary)
+        corpus_parts.extend(po_output.acceptance_criteria)
+    corpus = "\n".join(corpus_parts)
+
+    path_hints = extract_path_hints(corpus)
+    adv_paths_hit = find_matching_paths(path_hints, target_config.adversarial_security_paths)
+    protected_paths_hit = find_protected_paths_hit(path_hints, target_config.protected_paths)
+    sql_migrations_hit = [p for p in path_hints if is_sql_migration_path(p)]
+    subsystems = extract_subsystems(path_hints)
+    estimated_loc = parse_estimated_loc_hint(issue.body, metadata.extra)
+
+    labels_lower = {lbl.strip().lower() for lbl in issue.labels if str(lbl).strip()}
+    high_labels = sorted(labels_lower & _PLAN_HIGH_RISK_LABELS)
+    medium_labels = sorted(labels_lower & _PLAN_MEDIUM_RISK_LABELS)
+
+    high_keywords = sorted(
+        {m.group(0).strip().lower() for m in _PLAN_HIGH_RISK_KEYWORDS_RE.finditer(corpus)}
+    )
+    medium_keywords = sorted(
+        {m.group(0).strip().lower() for m in _PLAN_MEDIUM_RISK_KEYWORDS_RE.finditer(corpus)}
+    )
+
+    explicit_frontier = (
+        issue.has_label("tier:frontier")
+        or issue.has_label("plan:frontier")
+        or str(metadata.extra.get("tier") or "").strip().lower() == "frontier"
+    )
+
+    matched_paths = sorted(set(adv_paths_hit) | set(protected_paths_hit) | set(sql_migrations_hit))
+    matched_signals: list[str] = []
+    if high_labels:
+        matched_signals.extend(f"label:{lbl}" for lbl in high_labels[:4])
+    if high_keywords:
+        matched_signals.extend(f"keyword:{kw}" for kw in high_keywords[:4])
+    if medium_labels:
+        matched_signals.extend(f"label:{lbl}" for lbl in medium_labels[:4])
+    if medium_keywords:
+        matched_signals.extend(f"keyword:{kw}" for kw in medium_keywords[:4])
+
+    risk_reasons: list[str] = []
+    if adv_paths_hit:
+        risk_reasons.append(
+            f"Issue references adversarial security path(s): {', '.join(adv_paths_hit[:5])}"
+        )
+    if high_labels:
+        risk_reasons.append(f"High-risk label(s): {', '.join(high_labels[:4])}")
+    if high_keywords:
+        risk_reasons.append(
+            f"High-risk domain signal(s) detected: {', '.join(high_keywords[:5])}"
+        )
+
+    medium_reasons: list[str] = []
+    if protected_paths_hit:
+        medium_reasons.append(
+            f"Issue references protected path(s): {', '.join(protected_paths_hit[:5])}"
+        )
+    if sql_migrations_hit:
+        medium_reasons.append(
+            f"Issue references SQL migration path(s): {', '.join(sql_migrations_hit[:4])}"
+        )
+    if medium_labels:
+        medium_reasons.append(f"Medium-risk label(s): {', '.join(medium_labels[:4])}")
+    if medium_keywords:
+        medium_reasons.append(
+            f"Medium-risk domain signal(s) detected: {', '.join(medium_keywords[:5])}"
+        )
+    if len(subsystems) > router_cfg.local_max_subsystems:
+        medium_reasons.append(
+            f"Path hints span {len(subsystems)} subsystems ({', '.join(subsystems[:4])})"
+        )
+    if estimated_loc > router_cfg.local_max_estimated_loc:
+        medium_reasons.append(
+            f"Estimated LOC ({estimated_loc}) exceeds local_max_estimated_loc "
+            f"({router_cfg.local_max_estimated_loc})"
+        )
+
+    if adv_paths_hit or high_labels or high_keywords:
+        risk_level: RiskLevel = "high"
+    elif medium_reasons:
+        risk_level = "medium"
+    else:
+        risk_level = "low"
+
+    allowed_risk_levels = {str(lvl).strip().lower() for lvl in router_cfg.frontier_plan_on_risk_levels}
+    risk_triggered = risk_level in allowed_risk_levels
+    prior_failure_triggered = bool(
+        router_cfg.frontier_plan_on_prior_failure
+        and (prior_failed_local_runs >= 1 or prior_local_cap_exhausted)
+    )
+    rework_triggered = bool(is_rework)
+
+    if explicit_frontier or risk_triggered or rework_triggered or prior_failure_triggered:
+        reasons: list[str] = []
+        if explicit_frontier:
+            reasons.append("Explicit `tier:frontier` / `plan:frontier` requested Frontier Plan")
+        if risk_triggered:
+            reasons.extend(risk_reasons if risk_level == "high" else medium_reasons)
+            if not reasons:
+                reasons.append(f"Risk level `{risk_level}` matched frontier_plan_on_risk_levels")
+        if rework_triggered:
+            reasons.append("Rework cycle (`status:changes-requested`) routed to Frontier Plan")
+        if prior_failure_triggered:
+            cap_note = " (prior local cap exhausted)" if prior_local_cap_exhausted else ""
+            reasons.append(
+                f"Prior local failure history ({prior_failed_local_runs} failed local run(s){cap_note}) "
+                "routed to Frontier Plan"
+            )
+
+        base_tier: FrontierTierName = router_cfg.frontier_plan_tier
+        if risk_level == "high" or adv_paths_hit:
+            # High-risk / adversarial paths use at least `standard` (never auto-escalating to `deep` / neon high).
+            chosen_tier: FrontierTierName = "standard" if base_tier == "fast" else base_tier
+        else:
+            chosen_tier = base_tier
+
+        provider = (
+            provider_override
+            or router_cfg.frontier_plan_provider
+            or config.refinement.provider
+            or config.external_uat.provider
+            or DEFAULT_UAT_PROVIDER
+        )
+        model, effort = resolve_frontier_tier(
+            chosen_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+        )
+        reasons.append(
+            f"Planner-vs-Worker split: single read-only Frontier Plan (tier={chosen_tier}, "
+            f"{model}/{effort}) -> local Build"
+        )
+        route: PlanRoute = "frontier_plan"
+        return PlanRouteDecision(
+            route=route,
+            risk_level=risk_level,
+            frontier_tier=chosen_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            reasons=reasons,
+            matched_paths=matched_paths,
+            matched_risk_signals=matched_signals,
+            prior_failed_local_runs=prior_failed_local_runs,
+            is_rework=is_rework,
+        )
+
+    local_reasons = [
+        f"Risk level `{risk_level}` does not trigger Frontier Plan (0 Frontier tokens; using local Plan)"
+    ]
+    if medium_reasons:
+        local_reasons.append(medium_reasons[0])
+    return PlanRouteDecision(
+        route="local_plan",
+        risk_level=risk_level,
+        frontier_tier="none",
+        resolved_model="",
+        resolved_effort="",
+        reasons=local_reasons,
+        matched_paths=matched_paths,
+        matched_risk_signals=matched_signals,
+        prior_failed_local_runs=prior_failed_local_runs,
+        is_rework=is_rework,
     )
 
 

@@ -89,6 +89,8 @@ class RoleModelConfig(BaseModel):
     # Optional reasoning_effort override used by Build phase on fresh-context retries / rework
     # cycles. Leave unset (None) to keep `reasoning_effort` unchanged across retries.
     retry_reasoning_effort: str | None = None
+    # Optional per-role prompt-token threshold at which older tool outputs are compacted.
+    context_compaction_tokens: int | None = Field(default=None, ge=1000)
     extra_body: dict[str, Any] = Field(default_factory=dict)
 
 
@@ -165,6 +167,10 @@ class GuardrailsConfig(BaseModel):
     # When escalating to status:needs-human, save the worktree diff artifact and
     # checkpoint uncommitted edits on the local branch before removing the worktree dir.
     preserve_wip_on_escalation: bool = True
+    # Enforce Plan's files_to_modify (+ same-crate tests) as a hard write allowlist during Build.
+    enforce_plan_file_allowlist: bool = True
+    # Default prompt-token threshold at which older tool results are compacted in local loops.
+    default_context_compaction_tokens: int = Field(default=20_000, ge=1000)
     # Fail-closed verification hygiene & slow-test guardrails.
     max_single_test_seconds: float = Field(default=15.0, ge=0.0)
     fail_on_silent_skip_patterns: list[str] = Field(
@@ -700,10 +706,24 @@ def resolve_frontier_tier(
     )
 
 
+def _default_frontier_plan_risk_levels() -> list[Literal["low", "medium", "high"]]:
+    return ["high"]
+
+
 class RouterConfig(BaseModel):
     """Autonomous Local-First Complexity & Risk Router configuration."""
 
     enabled: bool = True
+
+    # Planner vs. Worker Split (Frontier Plan -> Local Build on high-risk / rework / prior-failure stories)
+    frontier_plan_enabled: bool = True
+    frontier_plan_on_risk_levels: list[Literal["low", "medium", "high"]] = Field(
+        default_factory=_default_frontier_plan_risk_levels
+    )
+    frontier_plan_tier: FrontierTierName = "fast"
+    frontier_plan_on_prior_failure: bool = True
+    frontier_plan_provider: str | None = None
+    frontier_plan_timeout_seconds: int = Field(default=300, ge=30)
 
     # Pre-Build Local Fit Limits
     local_max_files: int = Field(default=6, ge=1)

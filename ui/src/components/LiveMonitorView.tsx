@@ -797,7 +797,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         {liveProvenance.frontier_calls} calls (
                         {formatTokens(liveProvenance.frontier_uncached_tokens)} tok)
                         {liveProvenance.frontier_calls > 0 &&
-                          ` [unblock ${liveProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0}, adv sec ${liveProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0}, merge ${liveProvenance.frontier_calls_by_purpose?.merge ?? 0}, rescope ${liveProvenance.frontier_calls_by_purpose?.rescope ?? 0}]`}
+                          ` [plan ${liveProvenance.frontier_calls_by_purpose?.plan ?? 0}, unblock ${liveProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0}, adv sec ${liveProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0}, merge ${liveProvenance.frontier_calls_by_purpose?.merge ?? 0}, rescope ${liveProvenance.frontier_calls_by_purpose?.rescope ?? 0}]`}
                       </span>
                     </div>
                     <div className="provenance-bar">

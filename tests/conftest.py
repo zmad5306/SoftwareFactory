@@ -11,7 +11,12 @@ from typing import Any
 
 import pytest
 
-from vibefab.config import AdversarialSecurityConfig, FactoryConfig, GuardrailsConfig
+from vibefab.config import (
+    AdversarialSecurityConfig,
+    FactoryConfig,
+    GuardrailsConfig,
+    RouterConfig,
+)
 from vibefab.llm import LLMResponse
 from vibefab.models import RoleName, TokenUsage
 
@@ -131,4 +136,5 @@ def factory_config(tmp_path: Path, disposable_repo: tuple[Path, Path]) -> Factor
             command_timeout_seconds=60,
         ),
         adversarial_security=AdversarialSecurityConfig(enabled=False),
+        router=RouterConfig(frontier_plan_enabled=False),
     )

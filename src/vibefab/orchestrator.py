@@ -107,6 +107,7 @@ class FactoryOrchestrator:
         rescope_provider: RescopeProvider | None = None,
         frontier_registry: FrontierProviderRegistry | None = None,
         adversarial_security_provider: FrontierProvider | None = None,
+        plan_provider: FrontierProvider | None = None,
         auth: GitHubAuthProvider | None = None,
         notifications: NotificationService | None = None,
         system_audit_registry: FrontierProviderRegistry | None = None,
@@ -153,6 +154,7 @@ class FactoryOrchestrator:
         self.rescope_provider = rescope_provider
         self.frontier_registry = frontier_registry
         self.adversarial_security_provider = adversarial_security_provider
+        self.plan_provider = plan_provider
         self.notifications = notifications or NotificationService(
             audit=self.audit,
             config_provider=lambda: self.config.notifications,
@@ -445,6 +447,7 @@ class FactoryOrchestrator:
                 rescope_provider=self.rescope_provider,
                 frontier_registry=self.frontier_registry,
                 adversarial_security_provider=self.adversarial_security_provider,
+                plan_provider=self.plan_provider,
                 skip_external_uat=skip_external_uat,
                 uat_provider_name=uat_provider_name,
                 uat_model=uat_model,

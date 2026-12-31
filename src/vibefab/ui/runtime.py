@@ -598,7 +598,7 @@ class FactoryRuntimeManager:
             "qa_commands": [],
             "integrity_guard": None,
             "review_routing": None,
-            "router_decisions": {"pre_build": None, "pre_merge": None},
+            "router_decisions": {"plan": None, "pre_build": None, "pre_merge": None},
             "activities": [],
             "stages": [],
             "rework_events": [],
@@ -1441,10 +1441,10 @@ class FactoryRuntimeManager:
             elif ev_type == "router_decision" and self._active_run is not None:
                 phase = str(event.get("phase") or "").strip().lower()
                 decision_obj = event.get("decision")
-                if isinstance(decision_obj, dict) and phase in {"pre_build", "pre_merge"}:
+                if isinstance(decision_obj, dict) and phase in {"plan", "pre_build", "pre_merge"}:
                     rd = self._active_run.get("router_decisions")
                     if not isinstance(rd, dict):
-                        rd = {"pre_build": None, "pre_merge": None}
+                        rd = {"plan": None, "pre_build": None, "pre_merge": None}
                     rd[phase] = dict(decision_obj)
                     self._active_run["router_decisions"] = rd
                     self._active_run["last_activity_at"] = ts
@@ -1453,7 +1453,11 @@ class FactoryRuntimeManager:
                     risk_val = str(decision_obj.get("risk_level") or "low")
                     consolidated = bool(decision_obj.get("consolidated_adversarial_security", False))
                     reasons_list = [str(r) for r in (decision_obj.get("reasons") or []) if r]
-                    phase_label = "Pre-Build Router" if phase == "pre_build" else "Pre-Merge Router"
+                    phase_label = (
+                        "Plan Router"
+                        if phase == "plan"
+                        else ("Pre-Build Router" if phase == "pre_build" else "Pre-Merge Router")
+                    )
                     tier_tag = (
                         f"{tier_val} + Adversarial"
                         if consolidated
@@ -1506,7 +1510,9 @@ class FactoryRuntimeManager:
                     },
                     "provenance": dict(self._active_run.get("provenance") or {}),
                     "router_decisions": (
-                        dict(rd_raw) if isinstance(rd_raw, dict) else {"pre_build": None, "pre_merge": None}
+                        dict(rd_raw)
+                        if isinstance(rd_raw, dict)
+                        else {"plan": None, "pre_build": None, "pre_merge": None}
                     ),
                     "dev_commands": list(self._active_run["dev_commands"]),
                     "qa_commands": list(self._active_run["qa_commands"]),
@@ -1874,7 +1880,7 @@ class FactoryRuntimeManager:
                     "router_decisions": (
                         dict(rd_raw)
                         if isinstance(rd_raw, dict)
-                        else {"pre_build": None, "pre_merge": None}
+                        else {"plan": None, "pre_build": None, "pre_merge": None}
                     ),
                 }
             return {
@@ -2306,7 +2312,9 @@ class FactoryRuntimeManager:
                     "throughput": dict(self._active_run.get("throughput") or {}),
                     "provenance": dict(self._active_run.get("provenance") or {}),
                     "router_decisions": (
-                        dict(rd_raw) if isinstance(rd_raw, dict) else {"pre_build": None, "pre_merge": None}
+                        dict(rd_raw)
+                        if isinstance(rd_raw, dict)
+                        else {"plan": None, "pre_build": None, "pre_merge": None}
                     ),
                     "stages": list(self._active_run.get("stages") or []),
                     "rework_events": list(self._active_run.get("rework_events") or []),
@@ -2492,7 +2500,9 @@ class FactoryRuntimeManager:
             }
 
             live_rd = active_snapshot.get("router_decisions")
-            if isinstance(live_rd, dict) and not (live_rd.get("pre_build") or live_rd.get("pre_merge")):
+            if isinstance(live_rd, dict) and not (
+                live_rd.get("plan") or live_rd.get("pre_build") or live_rd.get("pre_merge")
+            ):
                 live_rd = None
 
             if target_entry is not None:
@@ -2709,7 +2719,9 @@ class FactoryRuntimeManager:
         latest_router_decisions: dict[str, Any] | None = None
         for r_item in reversed(lifecycle_runs):
             rd_item = r_item.get("router_decisions")
-            if isinstance(rd_item, dict) and (rd_item.get("pre_build") or rd_item.get("pre_merge")):
+            if isinstance(rd_item, dict) and (
+                rd_item.get("plan") or rd_item.get("pre_build") or rd_item.get("pre_merge")
+            ):
                 latest_router_decisions = rd_item
                 break
 

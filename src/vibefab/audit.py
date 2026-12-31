@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 ExecutionTier = Literal["local", "frontier", "deterministic"]
 ProvenanceBadge = Literal[
     "local_only",
+    "frontier_planned",
     "frontier_merged",
     "frontier_unblocked",
     "frontier_rescoped",
@@ -106,6 +107,11 @@ def classify_role_event(
             eff_summary = _peek_fallback_summary(transcript_path)
         if is_frontier_model or eff_summary.strip().startswith("[Fallback Unblock"):
             return "frontier", RoleName.FALLBACK_UNBLOCK.value
+
+    if role_lower in {"plan", "architect", "frontier_plan"} and (
+        role_lower == "frontier_plan" or model_lower.startswith(FRONTIER_MODEL_PREFIXES)
+    ):
+        return "frontier", RoleName.PLAN.value
 
     if role_lower in {"security_review", "security_reviewer"} and model_lower.startswith(
         FRONTIER_MODEL_PREFIXES
@@ -408,6 +414,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
     frontier_calls = 0
     deterministic_calls = 0
     frontier_by_purpose: dict[str, int] = {
+        "plan": 0,
         "fallback_unblock": 0,
         "adversarial_security": 0,
         "merge": 0,
@@ -452,7 +459,9 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
             frontier_cost_usd += cost
             if model and model not in frontier_models:
                 frontier_models.append(model)
-            if effective_role == RoleName.FALLBACK_UNBLOCK.value:
+            if effective_role in {RoleName.PLAN.value, "architect", "frontier_plan"}:
+                frontier_by_purpose["plan"] += 1
+            elif effective_role == RoleName.FALLBACK_UNBLOCK.value:
                 frontier_by_purpose["fallback_unblock"] += 1
             elif effective_role in {
                 RoleName.ADVERSARIAL_SECURITY.value,
@@ -483,6 +492,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         frontier_share_pct = 0.0
         local_share_pct = 0.0
 
+    used_frontier_plan = frontier_by_purpose["plan"] > 0
     used_fallback_unblock = frontier_by_purpose["fallback_unblock"] > 0
     used_adversarial_security = frontier_by_purpose["adversarial_security"] > 0
     used_frontier_merge = frontier_by_purpose["merge"] > 0
@@ -494,7 +504,11 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         badge = "frontier_rescoped"
     elif used_adversarial_security and not used_frontier_merge:
         badge = "frontier_security_audited"
-    elif used_frontier_merge or frontier_calls > 0:
+    elif used_frontier_merge:
+        badge = "frontier_merged"
+    elif used_frontier_plan:
+        badge = "frontier_planned"
+    elif frontier_calls > 0:
         badge = "frontier_merged"
     else:
         badge = "local_only"
@@ -512,6 +526,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         "frontier_cost_usd": round(frontier_cost_usd, 6),
         "local_share_pct": local_share_pct,
         "frontier_share_pct": frontier_share_pct,
+        "used_frontier_plan": used_frontier_plan,
         "used_fallback_unblock": used_fallback_unblock,
         "used_adversarial_security": used_adversarial_security,
         "used_frontier_merge": used_frontier_merge,
@@ -526,6 +541,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     """Aggregate per-run provenance payloads into a repo/window audit summary."""
     total_runs = len(provenances)
     local_only_runs = 0
+    frontier_planned_runs = 0
     fallback_unblocked_runs = 0
     adversarial_security_runs = 0
     frontier_merged_runs = 0
@@ -534,6 +550,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     frontier_calls = 0
     deterministic_calls = 0
     frontier_by_purpose: dict[str, int] = {
+        "plan": 0,
         "fallback_unblock": 0,
         "adversarial_security": 0,
         "merge": 0,
@@ -545,6 +562,8 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     for prov in provenances:
         if prov.get("badge") == "local_only":
             local_only_runs += 1
+        if prov.get("used_frontier_plan"):
+            frontier_planned_runs += 1
         if prov.get("used_fallback_unblock"):
             fallback_unblocked_runs += 1
         if prov.get("used_adversarial_security"):
@@ -558,7 +577,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         frontier_calls += int(prov.get("frontier_calls") or 0)
         deterministic_calls += int(prov.get("deterministic_calls") or 0)
         by_purpose = prov.get("frontier_calls_by_purpose") or {}
-        for key in ("fallback_unblock", "adversarial_security", "merge", "rescope"):
+        for key in ("plan", "fallback_unblock", "adversarial_security", "merge", "rescope"):
             frontier_by_purpose[key] += int(by_purpose.get(key) or 0)
         local_uncached_tokens += int(prov.get("local_uncached_tokens") or 0)
         frontier_uncached_tokens += int(prov.get("frontier_uncached_tokens") or 0)
@@ -580,6 +599,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     return {
         "total_runs": total_runs,
         "local_only_runs": local_only_runs,
+        "frontier_planned_runs": frontier_planned_runs,
         "fallback_unblocked_runs": fallback_unblocked_runs,
         "adversarial_security_runs": adversarial_security_runs,
         "frontier_merged_runs": frontier_merged_runs,
@@ -1746,7 +1766,7 @@ class AuditStore:
         run_id: str,
         decisions: RunRouterDecisions | dict[str, Any],
     ) -> Path:
-        """Persist `router_decisions` (pre_build + pre_merge) in run artifacts and SQLite."""
+        """Persist `router_decisions` (plan + pre_build + pre_merge) in run artifacts and SQLite."""
         run_dir = self._safe_run_artifact_dir(run_id)
         if run_dir is None:
             raise ValueError(f"Invalid run_id for router decisions artifact: '{run_id}'")
@@ -1758,6 +1778,7 @@ class AuditStore:
         )
         existing = self.get_router_decisions(run_id) or {}
         merged: dict[str, Any] = {
+            "plan": payload.get("plan") or existing.get("plan"),
             "pre_build": payload.get("pre_build") or existing.get("pre_build"),
             "pre_merge": payload.get("pre_merge") or existing.get("pre_merge"),
         }
@@ -1780,7 +1801,9 @@ class AuditStore:
         if row is not None and row["router_decisions_json"]:
             try:
                 loaded = json.loads(row["router_decisions_json"])
-                if isinstance(loaded, dict) and (loaded.get("pre_build") or loaded.get("pre_merge")):
+                if isinstance(loaded, dict) and (
+                    loaded.get("plan") or loaded.get("pre_build") or loaded.get("pre_merge")
+                ):
                     return loaded
             except (TypeError, ValueError):
                 pass
@@ -1792,7 +1815,9 @@ class AuditStore:
             return None
         try:
             loaded = json.loads(artifact_path.read_text(encoding="utf-8"))
-            if isinstance(loaded, dict) and (loaded.get("pre_build") or loaded.get("pre_merge")):
+            if isinstance(loaded, dict) and (
+                loaded.get("plan") or loaded.get("pre_build") or loaded.get("pre_merge")
+            ):
                 return loaded
         except (OSError, json.JSONDecodeError):
             return None
@@ -1820,7 +1845,7 @@ class AuditStore:
                 try:
                     loaded = json.loads(raw)
                     if isinstance(loaded, dict) and (
-                        loaded.get("pre_build") or loaded.get("pre_merge")
+                        loaded.get("plan") or loaded.get("pre_build") or loaded.get("pre_merge")
                     ):
                         result[rid] = loaded
                 except (TypeError, ValueError):

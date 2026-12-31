@@ -644,7 +644,15 @@ def test_protected_paths_specialists_and_agents_md_ingestion(
         if role == RoleName.ARCHITECT:
             if "constant-time token comparison" in messages[-1]["content"]:
                 saw_agents_in_architect = True
-            return _ok_architect()
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add auth token helper and accessible login form.",
+                    "files_to_modify": ["auth/tokens.py", "ui/LoginForm.tsx"],
+                    "test_plan": ["pytest -q"],
+                    "risk_surfaces": ["security", "ui"],
+                }
+            )
         if role == RoleName.DEVELOPER:
             if "constant-time token comparison" in messages[1]["content"]:
                 saw_agents_in_developer = True
