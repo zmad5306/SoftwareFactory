@@ -6,6 +6,7 @@ import {
   ChevronUp,
   Clock,
   Cpu,
+  GitBranch,
   History,
   Loader2,
   Play,
@@ -209,6 +210,19 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const integrityGuard = activeRun?.integrity_guard || null
   const routing = activeRun?.review_routing || null
 
+  const monitoredBoardIssue =
+    monitoredIssueNumber != null && board
+      ? board.issues.find((i) => i.number === monitoredIssueNumber) ?? null
+      : null
+  const monitoredParentStory =
+    monitoredBoardIssue?.split_from != null && board
+      ? board.issues.find((i) => i.number === monitoredBoardIssue.split_from) ?? null
+      : null
+  const monitoredTaskIndex =
+    monitoredParentStory?.sub_issues && monitoredIssueNumber != null
+      ? monitoredParentStory.sub_issues.findIndex((s) => s.number === monitoredIssueNumber) + 1
+      : 0
+
   return (
     <section aria-label="Live monitor">
       <div className="page-header">
@@ -224,29 +238,85 @@ export const LiveMonitorView = memo(function LiveMonitorView({
         {/* Left: Pipeline stepper, active status, budget gauges, activity feed, logs */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="panel">
-            <div className="panel-header">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
-                {isBusy ? (
-                  <Loader2
-                    size={16}
-                    className="spin"
-                    color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
-                    style={{ flexShrink: 0 }}
-                  />
-                ) : (
-                  <CheckCircle2
-                    size={16}
-                    color="var(--tone-emerald-fg)"
-                    style={{ flexShrink: 0 }}
-                  />
+            <div
+              className="panel-header"
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 10 }}
+            >
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, minWidth: 0 }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 10, minWidth: 0 }}>
+                  {isBusy ? (
+                    <Loader2
+                      size={16}
+                      className="spin"
+                      color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
+                      style={{ flexShrink: 0 }}
+                    />
+                  ) : (
+                    <CheckCircle2
+                      size={16}
+                      color="var(--tone-emerald-fg)"
+                      style={{ flexShrink: 0 }}
+                    />
+                  )}
+                  <h2
+                    className="panel-title"
+                    style={{ lineHeight: 1.35, minWidth: 0, overflowWrap: 'anywhere' }}
+                  >
+                    {activeRun
+                      ? `Running #${activeRun.issue_number}: ${activeRun.issue_title}`
+                      : runtime.last_run
+                        ? `Last run: #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
+                        : 'Idle'}
+                  </h2>
+                </div>
+
+                {monitoredParentStory && (
+                  <div
+                    id="live-parent-story-ref"
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      flexWrap: 'wrap',
+                      paddingLeft: 26,
+                      fontSize: 12.5,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
+                    <GitBranch
+                      size={13}
+                      color="var(--tone-teal-fg)"
+                      style={{ flexShrink: 0 }}
+                    />
+                    <span>Parent story:</span>
+                    <button
+                      type="button"
+                      className="link-btn"
+                      style={{
+                        fontWeight: 600,
+                        textAlign: 'left',
+                        display: 'inline-flex',
+                        alignItems: 'center',
+                        gap: 5,
+                      }}
+                      onClick={() => onSelectIssue?.(monitoredParentStory.number)}
+                      title={`Open parent story #${monitoredParentStory.number}`}
+                    >
+                      <span className="mono">#{monitoredParentStory.number}</span>
+                      <span>{monitoredParentStory.title}</span>
+                    </button>
+                    {monitoredParentStory.sub_issue_progress &&
+                      monitoredParentStory.sub_issue_progress.total > 0 && (
+                        <span className="badge badge-teal mono">
+                          {monitoredTaskIndex > 0
+                            ? `Task ${monitoredTaskIndex}/${monitoredParentStory.sub_issue_progress.total} · `
+                            : ''}
+                          {monitoredParentStory.sub_issue_progress.done}/
+                          {monitoredParentStory.sub_issue_progress.total} done
+                        </span>
+                      )}
+                  </div>
                 )}
-                <h2 className="panel-title">
-                  {activeRun
-                    ? `Running #${activeRun.issue_number}: ${activeRun.issue_title}`
-                    : runtime.last_run
-                      ? `Last run: #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
-                      : 'Idle'}
-                </h2>
               </div>
 
               {activeRun ? (
@@ -255,7 +325,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     display: 'flex',
                     alignItems: 'center',
                     gap: 8,
-                    flexShrink: 0,
                     flexWrap: 'wrap',
                   }}
                 >

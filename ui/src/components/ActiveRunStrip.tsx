@@ -1,4 +1,4 @@
-import { ArrowRight, Check, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, GitBranch, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
 import { memo, useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
@@ -10,8 +10,17 @@ import {
 import type { ActiveRunState } from '../types'
 import { CompactTpsMeter } from './ThroughputGauge'
 
+interface ActiveRunParentStory {
+  number: number
+  title: string
+  done?: number
+  total?: number
+}
+
 interface ActiveRunStripProps {
   activeRun: ActiveRunState
+  parentStory?: ActiveRunParentStory | null
+  onSelectIssue?: (issueNumber: number) => void
   onOpenMonitor: () => void
 }
 
@@ -24,6 +33,8 @@ function secondsSince(iso?: string, nowMs = Date.now()): number {
 
 export const ActiveRunStrip = memo(function ActiveRunStrip({
   activeRun,
+  parentStory,
+  onSelectIssue,
   onOpenMonitor,
 }: ActiveRunStripProps) {
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -72,6 +83,20 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
     >
       <div className="active-strip-info">
         <Loader2 size={16} className="spin" />
+        {parentStory && (
+          <button
+            type="button"
+            className="badge badge-teal mono"
+            style={{ cursor: onSelectIssue ? 'pointer' : 'default', border: 'none' }}
+            title={`Parent story #${parentStory.number}: ${parentStory.title}${
+              parentStory.total ? ` (${parentStory.done ?? 0}/${parentStory.total} done)` : ''
+            }`}
+            onClick={() => onSelectIssue?.(parentStory.number)}
+          >
+            <GitBranch size={11} />
+            Parent #{parentStory.number}
+          </button>
+        )}
         <span className="badge badge-cobalt mono">#{activeRun.issue_number}</span>
         <span className="active-strip-title">{activeRun.issue_title}</span>
         {isFallbackActive && (

@@ -28,6 +28,8 @@ interface TopBarProps {
   workerBusy: boolean
   daemonRunning: boolean
   activeRunIssueNumber: number | null
+  activeRunParentIssueNumber?: number | null
+  activeRunParentTitle?: string | null
   skillsStatus: SkillsStatusPayload | null
   connected: boolean
   selectedProfile: string
@@ -54,6 +56,8 @@ export const TopBar = memo(function TopBar({
   workerBusy,
   daemonRunning,
   activeRunIssueNumber,
+  activeRunParentIssueNumber,
+  activeRunParentTitle,
   skillsStatus,
   connected,
   selectedProfile,
@@ -209,7 +213,9 @@ export const TopBar = memo(function TopBar({
   const statusLabel = !connected
     ? 'Offline'
     : isRunning
-      ? `Running #${activeRunIssueNumber ?? ''}`
+      ? activeRunParentIssueNumber != null
+        ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
+        : `Running #${activeRunIssueNumber ?? ''}`
       : daemonRunning
         ? 'Polling'
         : 'Idle'
@@ -219,7 +225,9 @@ export const TopBar = memo(function TopBar({
       ? 'Disconnected — click to reconnect now'
       : 'Disconnected — reconnecting to live updates...'
     : isRunning
-      ? `Issue #${activeRunIssueNumber ?? ''} is running — click to open Live monitor`
+      ? activeRunParentIssueNumber != null
+        ? `Task #${activeRunIssueNumber ?? ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''} is running — click to open Live monitor`
+        : `Issue #${activeRunIssueNumber ?? ''} is running — click to open Live monitor`
       : daemonRunning
         ? 'Polling daemon active — connected to live updates'
         : 'Idle — connected to live updates'
