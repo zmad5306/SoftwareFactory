@@ -596,6 +596,8 @@ class FactoryRuntimeManager:
             "last_activity_at": ts,
             "dev_commands": [],
             "qa_commands": [],
+            "build_steps": [],
+            "active_build_step": None,
             "integrity_guard": None,
             "review_routing": None,
             "router_decisions": {"plan": None, "pre_build": None, "pre_merge": None},
@@ -979,6 +981,96 @@ class FactoryRuntimeManager:
                         "label": f"Response format retry {attempt}/{max_attempts}",
                         "detail": str(event.get("error") or ""),
                         "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "build_step_started" and self._active_run is not None:
+                step_idx = int(event.get("step_index") or 1)
+                total_steps = int(event.get("total_steps") or 1)
+                step_title = str(event.get("title") or event.get("step_id") or f"Step {step_idx}")
+                step_id = str(event.get("step_id") or f"step-{step_idx}")
+                retry_cycle = int(event.get("retry_cycle") or 0)
+                action_text = str(
+                    event.get("current_action")
+                    or f"Build step {step_idx}/{total_steps}: {step_title}"
+                )
+                steps_snap = event.get("build_steps")
+                if isinstance(steps_snap, list):
+                    self._active_run["build_steps"] = [
+                        dict(item) for item in steps_snap if isinstance(item, dict)
+                    ]
+                self._active_run["active_build_step"] = {
+                    "step_id": step_id,
+                    "step_index": step_idx,
+                    "total_steps": total_steps,
+                    "title": step_title,
+                    "status": "active",
+                    "retry_cycle": retry_cycle,
+                }
+                self._active_run["current_stage"] = "build"
+                self._active_run["current_phase"] = "build_step"
+                self._active_run["current_action"] = action_text
+                self._active_run["dev_commands"] = []
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "stage",
+                        "role": "build",
+                        "label": f"Build step {step_idx}/{total_steps}: {step_title}",
+                        "detail": (
+                            f"{step_id} (retry {retry_cycle})"
+                            if retry_cycle > 0
+                            else step_id
+                        ),
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "build_step_completed" and self._active_run is not None:
+                step_idx = int(event.get("step_index") or 1)
+                total_steps = int(event.get("total_steps") or 1)
+                step_title = str(event.get("title") or event.get("step_id") or f"Step {step_idx}")
+                step_id = str(event.get("step_id") or f"step-{step_idx}")
+                step_status = str(event.get("status") or "completed")
+                checkpoint_committed = bool(event.get("checkpoint_committed", False))
+                action_text = str(
+                    event.get("current_action")
+                    or f"Step {step_idx}/{total_steps} {step_status}: {step_title}"
+                )
+                steps_snap = event.get("build_steps")
+                if isinstance(steps_snap, list):
+                    self._active_run["build_steps"] = [
+                        dict(item) for item in steps_snap if isinstance(item, dict)
+                    ]
+                self._active_run["active_build_step"] = {
+                    "step_id": step_id,
+                    "step_index": step_idx,
+                    "total_steps": total_steps,
+                    "title": step_title,
+                    "status": step_status,
+                }
+                self._active_run["current_action"] = action_text
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                detail_note = (
+                    "checkpointed on branch"
+                    if step_status == "completed" and checkpoint_committed
+                    else (
+                        "passed locally"
+                        if step_status == "completed"
+                        else "; ".join(str(f) for f in (event.get("failures") or [])[:2])
+                    )
+                )
+                self._append_activity_unlocked(
+                    {
+                        "kind": "stage",
+                        "role": "build",
+                        "label": f"Step {step_idx}/{total_steps} {step_status}: {step_title}",
+                        "detail": detail_note,
+                        "status": "ok" if step_status == "completed" else "error",
                         "timestamp": ts,
                     }
                 )

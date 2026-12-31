@@ -124,6 +124,16 @@ export function resolveRouterBadge(
         tooltip,
       }
     }
+    if (preBuild.route === 'multi_step_local_build') {
+      const stepsCount = preBuild.build_steps_count ?? 0
+      const stepsSuffix = stepsCount > 0 ? ` (${stepsCount} steps)` : ''
+      return {
+        label: `Multi-Step Local Build${stepsSuffix}`,
+        tone: frontierPlanUsed ? 'teal' : 'emerald',
+        icon: frontierPlanUsed ? 'frontier' : 'local',
+        tooltip,
+      }
+    }
     if (frontierPlanUsed) {
       return {
         label: `Frontier Plan · ${plan.frontier_tier} → Local Build`,
@@ -253,6 +263,7 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
                 <span>
                   {preBuild.route} · risk={preBuild.risk_level} · score={preBuild.complexity_score}
                   /100
+                  {preBuild.build_steps_count ? ` · ${preBuild.build_steps_count} steps` : ''}
                   {preBuild.resolved_model
                     ? ` · ${preBuild.resolved_model} (${preBuild.resolved_effort})`
                     : ' · local'}

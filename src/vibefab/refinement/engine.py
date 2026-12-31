@@ -1530,15 +1530,15 @@ class RefinementEngine:
             "autonomous coding worker:\n"
             + "\n".join(bullet_lines)
             + "\n\n"
-            "**MANDATORY DECOMPOSITION REQUIREMENT:** Because single-shot autonomous execution of "
-            f"Issue #{issue_num} has ALREADY FAILED empirically (token exhaustion, step-budget "
-            "exhaustion, or incomplete deliverables/tests), do **NOT** keep it as 1 oversized "
-            "story — even if it only touches 2–3 files or if large peer PRs exist on `main`. "
-            "Split it into **2 to 4 smaller, independently green, mergeable stories (~250–500 LOC "
-            "each)** chained cleanly via `depends_on_keys` (e.g. types/config/parser + unit tests "
-            "-> core driver/service -> mock harness & conformance tests). Cold-context DoR Gate 1 "
-            "MUST **FAIL** (not merely warn) if a previously failed >600 LOC issue is still kept "
-            "as a single monolith story.\n"
+            "**PRIOR-FAILURE REFINEMENT GUIDANCE:** Split Issue "
+            f"#{issue_num} into separate GitHub stories **ONLY** if it genuinely bundles multiple "
+            "independent features or exceeds single-PR ceilings (>2,500 LOC, >3 unrelated "
+            "subsystems, or >1 DB migration). If it is a single cohesive human feature (e.g. one "
+            "storage driver or vertical capability up to ~2,000 LOC), keep it as **1 unified "
+            "human-recognizable Story** rather than shattering it into synthetic Part 1/Part 2 "
+            "micro-issues — instead annotate it to run with **Frontier `Plan` + Multi-Step Local "
+            "`Build`** (`plan:frontier` label if helpful, crisp seam boundaries in `contract_spec`, "
+            "and targeted verification commands).\n"
         )
 
     def _build_grounded_context_markdown(
@@ -2191,7 +2191,7 @@ class RefinementEngine:
                     f"- **Frontier Tier:** `{tier}` (single-shot; no follow-up audit loop)\n"
                     f"- **Max Stories:** {eff_max_stories}\n\n"
                     "### Fast Refine Sizing & Quality Rules (Mandatory)\n"
-                    "- Target **200–400 LOC per story** with concise **25–45 line specs** — no bloated pseudocode or essays.\n"
+                    "- Target **cohesive, human-recognizable stories** (~300–1,500 LOC, 1 complete capability / vertical slice) with concise specs — never shatter one feature into synthetic Part 1/Part 2 micro-issues (VibeFab's multi-step Build handles seam decomposition internally on one branch).\n"
                     "- Keep stories strictly scoped to verified repository paths from the GroundingReport below.\n"
                     "- For focused bug fixes, security patches, or narrow single-component work, set `epic.create_epic: false` when 1–2 atomic stories suffice.\n"
                     "- Satisfy ALL 10 deterministic Definition-of-Ready gates on the first pass:\n"

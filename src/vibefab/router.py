@@ -123,11 +123,11 @@ _PATH_HINT_RE = re.compile(
 )
 _LOC_RANGE_RE = re.compile(
     r"(?:estimated[_\s-]?loc|estimated[_\s-]?scope|loc|lines(?:\s+of\s+code)?)"
-    r"\s*[:=~≈]?\s*~?\s*(\d{2,6})(?:\s*[-–—to]+\s*~?\s*(\d{2,6}))?",
+    r"\s*[:=~≈]?\s*~?\s*(\d{1,3}(?:,\d{3})+|\d{2,6})(?:\s*[-–—to]+\s*~?\s*(\d{1,3}(?:,\d{3})+|\d{2,6}))?",
     re.IGNORECASE,
 )
 _INLINE_LOC_RE = re.compile(
-    r"~?\s*(\d{2,6})(?:\s*[-–—]\s*~?\s*(\d{2,6}))?\s*(?:loc|lines\s+of\s+code)\b",
+    r"~?\s*(\d{1,3}(?:,\d{3})+|\d{2,6})(?:\s*[-–—]\s*~?\s*(\d{1,3}(?:,\d{3})+|\d{2,6}))?\s*(?:loc|lines\s+of\s+code)\b",
     re.IGNORECASE,
 )
 _SPLIT_FROM_RE = re.compile(r"(?:split[_\s-]?from|parent)\s*:\s*#?(\d+)", re.IGNORECASE)
@@ -193,7 +193,10 @@ def _parse_int_loc(value: Any) -> int:
     if isinstance(value, float):
         return max(0, int(value))
     if isinstance(value, str):
-        nums = [int(m) for m in re.findall(r"\d{2,6}", value)]
+        nums = [
+            int(m.replace(",", ""))
+            for m in re.findall(r"\d{1,3}(?:,\d{3})+|\d{2,6}", value)
+        ]
         if nums:
             return max(nums)
     return 0
@@ -210,8 +213,8 @@ def parse_estimated_loc_hint(body: str, extra_meta: dict[str, Any] | None = None
     text = body or ""
     for pattern in (_LOC_RANGE_RE, _INLINE_LOC_RE):
         for match in pattern.finditer(text):
-            low = int(match.group(1))
-            high = int(match.group(2)) if match.group(2) else low
+            low = int(match.group(1).replace(",", ""))
+            high = int(match.group(2).replace(",", "")) if match.group(2) else low
             best = max(best, low, high)
     return best
 
@@ -463,8 +466,20 @@ def evaluate_plan_route(
         and (prior_failed_local_runs >= 1 or prior_local_cap_exhausted)
     )
     rework_triggered = bool(is_rework)
+    large_loc_triggered = bool(
+        router_cfg.frontier_plan_min_estimated_loc > 0
+        and estimated_loc >= router_cfg.frontier_plan_min_estimated_loc
+    )
+    large_files_triggered = len(path_hints) >= router_cfg.local_max_files
+    large_story_triggered = bool(large_loc_triggered or large_files_triggered)
 
-    if explicit_frontier or risk_triggered or rework_triggered or prior_failure_triggered:
+    if (
+        explicit_frontier
+        or risk_triggered
+        or rework_triggered
+        or prior_failure_triggered
+        or large_story_triggered
+    ):
         reasons: list[str] = []
         if explicit_frontier:
             reasons.append("Explicit `tier:frontier` / `plan:frontier` requested Frontier Plan")
@@ -472,6 +487,16 @@ def evaluate_plan_route(
             reasons.extend(risk_reasons if risk_level == "high" else medium_reasons)
             if not reasons:
                 reasons.append(f"Risk level `{risk_level}` matched frontier_plan_on_risk_levels")
+        if large_loc_triggered:
+            reasons.append(
+                f"Estimated LOC ({estimated_loc}) >= frontier_plan_min_estimated_loc "
+                f"({router_cfg.frontier_plan_min_estimated_loc}) -> Frontier Plan for seam-aligned build_steps"
+            )
+        if large_files_triggered:
+            reasons.append(
+                f"Path hints ({len(path_hints)}) >= local_max_files "
+                f"({router_cfg.local_max_files}) -> Frontier Plan for seam-aligned build_steps"
+            )
         if rework_triggered:
             reasons.append("Rework cycle (`status:changes-requested`) routed to Frontier Plan")
         if prior_failure_triggered:
@@ -552,13 +577,24 @@ def evaluate_pre_build_route(
 ) -> PreBuildRouteDecision:
     """Deterministic 0-token Pre-Build evaluator called right after Plan."""
     router_cfg = config.router
+    build_steps = list(architect_output.build_steps or [])
+    step_count = len(build_steps)
+    raw_planned_files = list(architect_output.files_to_modify)
+    if not raw_planned_files and build_steps:
+        raw_planned_files = [
+            f for bs in build_steps for f in bs.files_to_modify if str(f).strip()
+        ]
     planned_files = sorted(
-        {_normalize_rel_path(f) for f in architect_output.files_to_modify if str(f).strip()}
+        {_normalize_rel_path(f) for f in raw_planned_files if str(f).strip()}
     )
     file_count = len(planned_files)
     subsystems = extract_subsystems(planned_files)
     subsystem_count = len(subsystems)
     estimated_loc = parse_estimated_loc_hint(issue.body, metadata.extra)
+    step_loc_sum = sum(
+        bs.estimated_loc for bs in build_steps if bs.estimated_loc is not None and bs.estimated_loc > 0
+    )
+    effective_loc = max(estimated_loc, step_loc_sum)
 
     if not router_cfg.enabled:
         return PreBuildRouteDecision(
@@ -569,8 +605,9 @@ def evaluate_pre_build_route(
             reasons=["router.enabled=false; defaulting to local_build"],
             planned_files=file_count,
             subsystems=subsystems,
-            estimated_loc=estimated_loc,
+            estimated_loc=effective_loc,
             split_depth=split_depth,
+            build_steps_count=step_count,
         )
 
     risk_surfaces = {s.strip().lower() for s in architect_output.risk_surfaces if s.strip()}
@@ -603,8 +640,8 @@ def evaluate_pre_build_route(
     file_pts = min(40, int((file_count / max(1, router_cfg.local_max_files)) * 35))
     subsys_pts = min(25, max(0, subsystem_count - 1) * 12)
     loc_pts = (
-        min(20, int((estimated_loc / max(1, router_cfg.local_max_estimated_loc)) * 20))
-        if estimated_loc > 0
+        min(20, int((effective_loc / max(1, router_cfg.local_max_estimated_loc)) * 20))
+        if effective_loc > 0
         else 0
     )
     risk_pts = 15 if risk_level == "high" else (8 if risk_level == "medium" else 0)
@@ -617,8 +654,55 @@ def evaluate_pre_build_route(
     )
     is_indivisible = (split_depth >= router_cfg.max_split_depth) or (0 < file_count <= 2)
 
-    oversized_reasons: list[str] = []
+    # Validate whether Plan decomposed a cohesive human story into local-sized BuildSteps.
+    per_step_max_loc = 500
+    invalid_step_reasons: list[str] = []
+    if step_count >= 2:
+        for idx, bs in enumerate(build_steps):
+            sid = bs.step_id.strip() or f"step-{idx + 1}"
+            step_files_norm = {
+                _normalize_rel_path(f) for f in bs.files_to_modify if str(f).strip()
+            }
+            if len(step_files_norm) > router_cfg.local_max_files:
+                invalid_step_reasons.append(
+                    f"Build step `{sid}` touches {len(step_files_norm)} files "
+                    f"(exceeds local_max_files={router_cfg.local_max_files})"
+                )
+            if bs.estimated_loc is not None and bs.estimated_loc > per_step_max_loc:
+                invalid_step_reasons.append(
+                    f"Build step `{sid}` estimated LOC ({bs.estimated_loc}) "
+                    f"exceeds per-step ceiling ({per_step_max_loc})"
+                )
+
+    epic_oversized_reasons: list[str] = []
     if not is_rework:
+        if subsystem_count > router_cfg.max_single_pr_subsystems:
+            epic_oversized_reasons.append(
+                f"Touched subsystems ({subsystem_count}: {', '.join(subsystems)}) exceed "
+                f"max_single_pr_subsystems ({router_cfg.max_single_pr_subsystems})"
+            )
+        if effective_loc > router_cfg.max_single_pr_loc:
+            epic_oversized_reasons.append(
+                f"Estimated LOC ({effective_loc}) exceeds max_single_pr_loc "
+                f"({router_cfg.max_single_pr_loc})"
+            )
+        if step_count > router_cfg.max_build_steps:
+            epic_oversized_reasons.append(
+                f"Plan emitted {step_count} build_steps "
+                f"(exceeds max_build_steps={router_cfg.max_build_steps})"
+            )
+
+    can_multi_step_build = bool(
+        router_cfg.multi_step_build_enabled
+        and not is_rework
+        and 2 <= step_count <= router_cfg.max_build_steps
+        and not epic_oversized_reasons
+        and not invalid_step_reasons
+    )
+
+    oversized_reasons: list[str] = list(epic_oversized_reasons)
+    if not is_rework and not can_multi_step_build:
+        oversized_reasons.extend(invalid_step_reasons)
         planned_preview = ", ".join(planned_files[:15])
         if file_count > 15:
             planned_preview += f", ... (+{file_count - 15} more)"
@@ -636,19 +720,19 @@ def evaluate_pre_build_route(
                 f"(exceeds rescope.plan_max_files={config.rescope.plan_max_files}): "
                 f"{planned_preview}"
             )
-        if subsystem_count > router_cfg.local_max_subsystems:
+        if subsystem_count > router_cfg.local_max_subsystems and subsystem_count <= router_cfg.max_single_pr_subsystems:
             oversized_reasons.append(
                 f"Touched subsystems ({subsystem_count}: {', '.join(subsystems)}) exceed "
-                f"local_max_subsystems ({router_cfg.local_max_subsystems})"
+                f"local_max_subsystems ({router_cfg.local_max_subsystems}) without valid build_steps"
             )
-        if estimated_loc > router_cfg.local_max_estimated_loc:
+        if effective_loc > router_cfg.local_max_estimated_loc and effective_loc <= router_cfg.max_single_pr_loc:
             oversized_reasons.append(
-                f"Estimated LOC ({estimated_loc}) exceeds local_max_estimated_loc "
-                f"({router_cfg.local_max_estimated_loc})"
+                f"Estimated LOC ({effective_loc}) exceeds local_max_estimated_loc "
+                f"({router_cfg.local_max_estimated_loc}) without valid build_steps"
             )
         if prior_local_cap_exhausted and split_depth == 0:
             oversized_reasons.append(
-                "Prior local run exhausted token/rework cap without being split"
+                "Prior local run exhausted token/rework cap without being split or decomposed into build_steps"
             )
 
     daily_cap = router_cfg.max_frontier_builds_per_day
@@ -677,8 +761,9 @@ def evaluate_pre_build_route(
                 reasons=reasons,
                 planned_files=file_count,
                 subsystems=subsystems,
-                estimated_loc=estimated_loc,
+                estimated_loc=effective_loc,
                 split_depth=split_depth,
+                build_steps_count=step_count,
             )
         if not under_daily_cap:
             return PreBuildRouteDecision(
@@ -692,11 +777,33 @@ def evaluate_pre_build_route(
                 ],
                 planned_files=file_count,
                 subsystems=subsystems,
-                estimated_loc=estimated_loc,
+                estimated_loc=effective_loc,
                 split_depth=split_depth,
+                build_steps_count=step_count,
             )
 
-    # 2. Oversized story eligible for autonomous split into local-sized atomic children
+    # 2. Valid Multi-Step Local Build on ONE branch (preferred over GitHub auto-splitting for cohesive stories)
+    if can_multi_step_build:
+        loc_note = f", ~{effective_loc}/{router_cfg.max_single_pr_loc} LOC" if effective_loc > 0 else ""
+        reasons = [
+            f"Multi-step fresh-context local Build ({step_count} seam-aligned steps on 1 branch; "
+            f"{file_count} files, {subsystem_count}/{router_cfg.max_single_pr_subsystems} subsystems{loc_note})",
+            "Keeping cohesive human story as 1 PR instead of splitting into micro-issues",
+        ]
+        return PreBuildRouteDecision(
+            route="multi_step_local_build",
+            complexity_score=complexity_score,
+            risk_level=risk_level,
+            frontier_tier="none",
+            reasons=reasons,
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=effective_loc,
+            split_depth=split_depth,
+            build_steps_count=step_count,
+        )
+
+    # 3. Truly epic-sized or undecomposed oversized story -> autonomous GitHub split
     if oversized_reasons and router_cfg.auto_split_oversized and split_depth < router_cfg.max_split_depth:
         split_tier: FrontierTierName = (
             "standard" if subsystem_count > router_cfg.local_max_subsystems else "fast"
@@ -709,7 +816,7 @@ def evaluate_pre_build_route(
         )
         reasons = [
             *oversized_reasons,
-            f"Auto-splitting into local-sized atomic stories (split_depth={split_depth}/{router_cfg.max_split_depth}, tier={split_tier})",
+            f"Auto-splitting into human-sized stories (split_depth={split_depth}/{router_cfg.max_split_depth}, tier={split_tier})",
         ]
         return PreBuildRouteDecision(
             route="auto_split",
@@ -721,11 +828,12 @@ def evaluate_pre_build_route(
             reasons=reasons,
             planned_files=file_count,
             subsystems=subsystems,
-            estimated_loc=estimated_loc,
+            estimated_loc=effective_loc,
             split_depth=split_depth,
+            build_steps_count=step_count,
         )
 
-    # 3. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
+    # 4. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
     if prior_failed_local_runs >= 1 and (
         is_indivisible
         or split_depth >= router_cfg.max_split_depth
@@ -756,8 +864,9 @@ def evaluate_pre_build_route(
                 reasons=reasons,
                 planned_files=file_count,
                 subsystems=subsystems,
-                estimated_loc=estimated_loc,
+                estimated_loc=effective_loc,
                 split_depth=split_depth,
+                build_steps_count=step_count,
             )
         if router_cfg.allow_frontier_build_escape and not under_daily_cap:
             return PreBuildRouteDecision(
@@ -771,11 +880,12 @@ def evaluate_pre_build_route(
                 ],
                 planned_files=file_count,
                 subsystems=subsystems,
-                estimated_loc=estimated_loc,
+                estimated_loc=effective_loc,
                 split_depth=split_depth,
+                build_steps_count=step_count,
             )
 
-    # 4. Default: strong bias to local execution
+    # 5. Default: strong bias to local execution
     reasons = []
     if oversized_reasons and split_depth >= router_cfg.max_split_depth:
         reasons.extend(oversized_reasons)
@@ -787,8 +897,8 @@ def evaluate_pre_build_route(
             f"Within local fit limits ({file_count}/{router_cfg.local_max_files} files, "
             f"{subsystem_count}/{router_cfg.local_max_subsystems} subsystems"
             + (
-                f", ~{estimated_loc}/{router_cfg.local_max_estimated_loc} LOC"
-                if estimated_loc > 0
+                f", ~{effective_loc}/{router_cfg.local_max_estimated_loc} LOC"
+                if effective_loc > 0
                 else ""
             )
             + ")"
@@ -805,8 +915,9 @@ def evaluate_pre_build_route(
         reasons=reasons,
         planned_files=file_count,
         subsystems=subsystems,
-        estimated_loc=estimated_loc,
+        estimated_loc=effective_loc,
         split_depth=split_depth,
+        build_steps_count=step_count,
     )
 
 

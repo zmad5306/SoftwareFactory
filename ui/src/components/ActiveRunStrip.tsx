@@ -40,6 +40,22 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
     activeRun.current_step && activeRun.max_steps
       ? `Step ${activeRun.current_step}/${activeRun.max_steps}`
       : null
+  const buildSteps = activeRun.build_steps ?? []
+  const activeBuildStep =
+    activeRun.active_build_step ??
+    (() => {
+      const found =
+        buildSteps.find((s) => s.status === 'active') ??
+        buildSteps.find((s) => s.status === 'failed')
+      if (!found) return null
+      return {
+        step_id: found.step_id,
+        step_index: found.index,
+        total_steps: found.total,
+        title: found.title,
+        status: found.status,
+      }
+    })()
   const isFallbackActive = activeRun.current_stage === 'fallback_unblock'
   const prov = activeRun.provenance
   const usedFrontier = Boolean(
@@ -68,6 +84,30 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
           >
             <Sparkles size={11} />
             Fallback unblock
+          </span>
+        )}
+        {activeBuildStep && buildSteps.length >= 2 && (
+          <span
+            className={`badge badge-${
+              activeBuildStep.status === 'failed'
+                ? 'crimson'
+                : activeBuildStep.status === 'completed'
+                  ? 'emerald'
+                  : 'teal'
+            } mono`}
+            title={buildSteps
+              .map(
+                (s) =>
+                  `${s.status === 'completed' ? '✓' : s.status === 'active' ? '▶' : s.status === 'failed' ? '✗' : '○'} Step ${s.index}/${s.total}: ${s.title}`,
+              )
+              .join('\n')}
+          >
+            {activeBuildStep.status === 'completed'
+              ? '✓'
+              : activeBuildStep.status === 'failed'
+                ? '✗'
+                : '▶'}{' '}
+            Step {activeBuildStep.step_index}/{activeBuildStep.total_steps}: {activeBuildStep.title}
           </span>
         )}
         {stepLabel && <span className="badge badge-slate mono">{stepLabel}</span>}

@@ -217,6 +217,11 @@ def test_top_level_frontier_tiers_and_example_yaml() -> None:
 
     example = FactoryConfig.from_yaml(Path("vibefab.example.yml"))
     assert example.router.enabled is True
+    assert example.router.multi_step_build_enabled is True
+    assert example.router.max_build_steps == 6
+    assert example.router.max_single_pr_loc == 2500
+    assert example.router.max_single_pr_subsystems == 3
+    assert example.router.frontier_plan_min_estimated_loc == 500
     assert example.router.local_max_files == 6
     assert example.router.local_auto_merge_enabled is True
     assert example.router.consolidate_adversarial_and_merge is True

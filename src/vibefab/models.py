@@ -285,6 +285,18 @@ class ProductOwnerOutput(BaseModel):
     suggested_splits: list[str] = Field(default_factory=list)
 
 
+class BuildStep(BaseModel):
+    """Single seam-aligned implementation step executed in a fresh local Build context."""
+
+    step_id: str
+    title: str
+    goal: str
+    files_to_modify: list[str] = Field(default_factory=list)
+    invariants: list[str] = Field(default_factory=list)
+    targeted_test_command: str = ""
+    estimated_loc: int | None = None
+
+
 class ArchitectOutput(BaseModel):
     """Structured handoff produced by the Architect role."""
 
@@ -294,6 +306,7 @@ class ArchitectOutput(BaseModel):
     test_plan: list[str] = Field(default_factory=list)
     build_brief: list[str] = Field(default_factory=list)
     targeted_test_command: str = ""
+    build_steps: list[BuildStep] = Field(default_factory=list)
     risk_surfaces: list[str] = Field(default_factory=list)
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""
@@ -342,6 +355,7 @@ class DeveloperOutput(BaseModel):
     command_evidence: list[CommandEvidence] = Field(default_factory=list)
     failures: list[str] = Field(default_factory=list)
     notes: str = ""
+    completed_step_ids: list[str] = Field(default_factory=list)
 
 
 class CodeReviewFinding(BaseModel):
@@ -487,7 +501,13 @@ class InternalUATOutput(BaseModel):
 
 
 PlanRoute = Literal["local_plan", "frontier_plan"]
-PreBuildRoute = Literal["local_build", "auto_split", "frontier_build_escape", "needs_human"]
+PreBuildRoute = Literal[
+    "local_build",
+    "multi_step_local_build",
+    "auto_split",
+    "frontier_build_escape",
+    "needs_human",
+]
 PreMergeRoute = Literal["local_auto_merge", "frontier_merge"]
 RiskLevel = Literal["low", "medium", "high"]
 FrontierTier = Literal["none", "fast", "standard", "deep"]
@@ -523,6 +543,7 @@ class PreBuildRouteDecision(BaseModel):
     subsystems: list[str] = Field(default_factory=list)
     estimated_loc: int = 0
     split_depth: int = 0
+    build_steps_count: int = 0
 
 
 class PreMergeRouteDecision(BaseModel):

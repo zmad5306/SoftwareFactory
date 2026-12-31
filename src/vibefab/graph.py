@@ -104,6 +104,54 @@ def _git_head_sha(worktree_path: Path) -> str:
         pass
     return ""
 
+def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> bool:
+    """Soft-reset local unpushed `wip(step-...)` checkpoint commits so Publish creates one clean commit."""
+    merge_base = ""
+    for ref in (f"origin/{base_branch}", base_branch):
+        try:
+            proc = subprocess.run(
+                ["git", "merge-base", ref, "HEAD"],
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                merge_base = proc.stdout.strip()
+                break
+        except Exception:  # noqa: BLE001
+            continue
+    if not merge_base:
+        return False
+
+    try:
+        log_proc = subprocess.run(
+            ["git", "log", "--format=%s", f"{merge_base}..HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if log_proc.returncode != 0:
+            return False
+        subjects = [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
+        if not subjects or not all(subj.startswith("wip(step-") for subj in subjects):
+            return False
+        reset_proc = subprocess.run(
+            ["git", "reset", "--soft", merge_base],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        return reset_proc.returncode == 0
+    except Exception:  # noqa: BLE001
+        return False
+
+
 _GATE_STAGE_RANK: dict[str, int] = {
     "build_verification": 1,
     "test": 2,
@@ -134,6 +182,9 @@ class FactoryGraphState(TypedDict, total=False):
     current_stage: str
     rework_feedback: str
     last_rejecting_gate: str
+    completed_build_step_ids: list[str]
+    active_build_step_id: str
+    last_failed_build_step_id: str
     po_output: dict[str, Any] | None
     architect_output: dict[str, Any] | None
     developer_output: dict[str, Any] | None
@@ -811,6 +862,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 not state.get("is_rework", False)
                 and ctx.config.rescope.plan_max_files > 0
                 and len(output.files_to_modify) > ctx.config.rescope.plan_max_files
+                and not (
+                    ctx.config.router.multi_step_build_enabled
+                    and len(output.build_steps) >= 2
+                )
             ):
                 planned_preview = ", ".join(output.files_to_modify[:15])
                 if len(output.files_to_modify) > 15:
@@ -842,9 +897,342 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             }
 
     def node_build(state: FactoryGraphState) -> FactoryGraphState:
-        step = state.get("step_counter", 0) + 1
+        step = state.get("step_counter", 0)
         rework_cycles = state.get("rework_cycles", 0)
         dev_retry_cycles = state.get("dev_retry_cycles", 0)
+        po_out = (
+            ProductOwnerOutput.model_validate(state["po_output"])
+            if state.get("po_output")
+            else None
+        )
+        arch_out = ArchitectOutput.model_validate(state["architect_output"])
+        prev_dev_out = (
+            DeveloperOutput.model_validate(state["developer_output"])
+            if state.get("developer_output")
+            else None
+        )
+
+        use_multi_step = (
+            ctx.config.router.multi_step_build_enabled
+            and len(arch_out.build_steps) >= 2
+            and not state.get("is_rework", False)
+            and rework_cycles == 0
+        )
+
+        if use_multi_step:
+            build_steps = list(arch_out.build_steps)
+            total_steps = len(build_steps)
+            step_ids = [
+                (bs.step_id.strip() or f"step-{i + 1}")
+                for i, bs in enumerate(build_steps)
+            ]
+            completed_ids: list[str] = list(state.get("completed_build_step_ids") or [])
+            completed_set = set(completed_ids)
+
+            def _steps_snapshot(
+                active_idx: int | None = None,
+                failed_id: str | None = None,
+            ) -> list[dict[str, Any]]:
+                snap: list[dict[str, Any]] = []
+                for s_idx, (bs, sid_val) in enumerate(zip(build_steps, step_ids, strict=True)):
+                    if sid_val in completed_set:
+                        st_status = "completed"
+                    elif failed_id is not None and sid_val == failed_id:
+                        st_status = "failed"
+                    elif active_idx is not None and s_idx == active_idx:
+                        st_status = "active"
+                    else:
+                        st_status = "pending"
+                    snap.append(
+                        {
+                            "step_id": sid_val,
+                            "title": bs.title,
+                            "index": s_idx + 1,
+                            "total": total_steps,
+                            "status": st_status,
+                        }
+                    )
+                return snap
+
+            _update_issue_status(
+                ctx,
+                run_id=state["run_id"],
+                stage="build",
+                status=StatusLabel.IN_PROGRESS,
+                rework_cycles=rework_cycles,
+                detail=f"Multi-step local Build ({len(completed_ids)}/{total_steps} completed)...",
+            )
+
+            # Retry feedback and dev_retry_cycle apply ONLY to the currently failing step being
+            # resumed; once that step succeeds, subsequent steps start fresh at retry 0.
+            current_step_retry = dev_retry_cycles
+            current_feedback = state.get("rework_feedback", "")
+            current_prev_dev = prev_dev_out if dev_retry_cycles > 0 else None
+            step_summaries: list[str] = []
+            accumulated_files: set[str] = set()
+            any_conflicts_resolved = False
+            latest_evidence: list[Any] = []
+
+            try:
+                for idx, (build_step, sid) in enumerate(
+                    zip(build_steps, step_ids, strict=True)
+                ):
+                    if sid in completed_set:
+                        step_summaries.append(f"{sid}: {build_step.title}")
+                        continue
+
+                    step += 1
+                    completed_objs = [
+                        bs
+                        for bs, bs_id in zip(build_steps, step_ids, strict=True)
+                        if bs_id in completed_set
+                    ]
+                    upcoming_objs = build_steps[idx + 1 :]
+                    action_text = f"Build step {idx + 1}/{total_steps}: {build_step.title}"
+                    logger.info(
+                        "=== Phase %d: Build Step %d/%d [%s] '%s' (issue #%d, retry=%d) ===",
+                        step,
+                        idx + 1,
+                        total_steps,
+                        sid,
+                        build_step.title,
+                        ctx.issue.number,
+                        current_step_retry,
+                    )
+                    _emit_event(
+                        ctx,
+                        "build_step_started",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        step_id=sid,
+                        step_index=idx + 1,
+                        total_steps=total_steps,
+                        title=build_step.title,
+                        files_to_modify=list(build_step.files_to_modify),
+                        retry_cycle=current_step_retry,
+                        current_action=action_text,
+                        build_steps=_steps_snapshot(active_idx=idx),
+                    )
+                    step_output, transcript, usage = run_developer(
+                        gateway=ctx.gateway,
+                        config=ctx.config,
+                        workspace=ctx.workspace,
+                        handle=ctx.handle,
+                        target_config=ctx.target_config,
+                        issue=ctx.issue,
+                        po_output=po_out,
+                        architect_output=arch_out,
+                        conflict_info=ctx.handle.conflict_info,
+                        rework_feedback=current_feedback,
+                        rework_cycle=rework_cycles,
+                        dev_retry_cycle=current_step_retry,
+                        previous_developer_output=current_prev_dev,
+                        budget=ctx.budget,
+                        repo_instructions_source=ctx.repo_instructions_source,
+                        repo_instructions=ctx.repo_instructions,
+                        on_event=_role_event_forwarder(ctx, state["run_id"]),
+                        phase_skill=ctx.phase_skills.get("build"),
+                        active_build_step=build_step,
+                        build_step_index=idx,
+                        total_build_steps=total_steps,
+                        completed_build_steps=completed_objs,
+                        upcoming_build_steps=upcoming_objs,
+                    )
+                    if (
+                        ctx.target_config.stack == "generic"
+                        and ctx.config.target_repo_config_override is None
+                    ):
+                        refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
+                        if refreshed.stack != "generic":
+                            logger.info(
+                                "Detected stack after step %d/%d: %s (%s)",
+                                idx + 1,
+                                total_steps,
+                                refreshed.stack,
+                                refreshed.source,
+                            )
+                            ctx.target_config = refreshed
+
+                    if step_output.local_checks_passed:
+                        checkpoint_msg = (
+                            f"wip(step-{idx + 1}/{total_steps}): {build_step.title}"
+                        )
+                        checkpoint_committed = bool(
+                            ctx.workspace.commit_all(ctx.handle, checkpoint_msg)
+                        )
+                        completed_ids.append(sid)
+                        completed_set.add(sid)
+                        step_output.completed_step_ids = list(completed_ids)
+                        accumulated_files.update(step_output.files_changed)
+                        any_conflicts_resolved = (
+                            any_conflicts_resolved or step_output.conflicts_resolved
+                        )
+                        latest_evidence = list(step_output.command_evidence)
+                        step_summaries.append(
+                            f"{sid}: {step_output.summary or build_step.title}"
+                        )
+
+                        _record_role_step(
+                            ctx,
+                            run_id=state["run_id"],
+                            role=RoleName.BUILD,
+                            model=ctx.config.role_config(RoleName.BUILD).model,
+                            iteration=step,
+                            decision="completed",
+                            usage=usage,
+                            transcript=transcript,
+                            structured_output={
+                                **step_output.model_dump(),
+                                "build_step_id": sid,
+                                "build_step_index": idx + 1,
+                                "build_step_total": total_steps,
+                                "build_step_title": build_step.title,
+                                "checkpoint_committed": checkpoint_committed,
+                            },
+                            rework_cycles=rework_cycles,
+                            summary=(
+                                f"[Step {idx + 1}/{total_steps}: {build_step.title}] "
+                                f"{step_output.summary or 'completed'}"
+                            ),
+                        )
+                        _emit_event(
+                            ctx,
+                            "build_step_completed",
+                            run_id=state["run_id"],
+                            issue_number=ctx.issue.number,
+                            step_id=sid,
+                            step_index=idx + 1,
+                            total_steps=total_steps,
+                            title=build_step.title,
+                            status="completed",
+                            checkpoint_committed=checkpoint_committed,
+                            checkpoint_message=checkpoint_msg,
+                            files_changed=list(step_output.files_changed),
+                            current_action=f"Completed step {idx + 1}/{total_steps}: {build_step.title}",
+                            build_steps=_steps_snapshot(active_idx=None),
+                        )
+                        logger.info(
+                            "=== Build Step %d/%d [%s] PASSED (checkpoint=%s, tokens=%d) ===",
+                            idx + 1,
+                            total_steps,
+                            sid,
+                            checkpoint_committed,
+                            usage.total_tokens,
+                        )
+                        # Advance cleanly with zero stale retry state carried into the next step.
+                        current_step_retry = 0
+                        current_feedback = ""
+                        current_prev_dev = None
+                    else:
+                        step_output.completed_step_ids = list(completed_ids)
+                        _record_role_step(
+                            ctx,
+                            run_id=state["run_id"],
+                            role=RoleName.BUILD,
+                            model=ctx.config.role_config(RoleName.BUILD).model,
+                            iteration=step,
+                            decision="fail",
+                            usage=usage,
+                            transcript=transcript,
+                            structured_output={
+                                **step_output.model_dump(),
+                                "build_step_id": sid,
+                                "build_step_index": idx + 1,
+                                "build_step_total": total_steps,
+                                "build_step_title": build_step.title,
+                            },
+                            rework_cycles=rework_cycles,
+                            summary=(
+                                f"[Step {idx + 1}/{total_steps}: {build_step.title}] "
+                                "Local verification failed; retrying in fresh context."
+                            ),
+                        )
+                        _emit_event(
+                            ctx,
+                            "build_step_completed",
+                            run_id=state["run_id"],
+                            issue_number=ctx.issue.number,
+                            step_id=sid,
+                            step_index=idx + 1,
+                            total_steps=total_steps,
+                            title=build_step.title,
+                            status="failed",
+                            failures=list(step_output.failures),
+                            current_action=f"Step {idx + 1}/{total_steps} failed: {build_step.title}",
+                            build_steps=_steps_snapshot(active_idx=None, failed_id=sid),
+                        )
+                        logger.warning(
+                            "=== Build Step %d/%d [%s] FAILED (completed_steps=%d/%d, tokens=%d) ===",
+                            idx + 1,
+                            total_steps,
+                            sid,
+                            len(completed_ids),
+                            total_steps,
+                            usage.total_tokens,
+                        )
+                        return {
+                            "step_counter": step,
+                            "current_stage": "build",
+                            "completed_build_step_ids": completed_ids,
+                            "active_build_step_id": sid,
+                            "developer_output": step_output.model_dump(),
+                            "last_rejecting_gate": "build_verification",
+                            "rework_feedback": format_verification_failures(
+                                header=(
+                                    f"Build Step {idx + 1}/{total_steps} "
+                                    f"({sid}: {build_step.title}) Local Verification Failed"
+                                ),
+                                summary=(
+                                    f"Build step `{sid}` ({build_step.title}) failed local verification; "
+                                    "earlier checkpointed steps remain intact on the branch. "
+                                    "Retrying this step in a fresh context."
+                                ),
+                                failures=step_output.failures,
+                                evidence=step_output.command_evidence,
+                            ),
+                        }
+
+                # All steps succeeded! Aggregate branch-wide DeveloperOutput for Test/Publish.
+                branch_changed = ctx.workspace.get_changed_files(ctx.handle)
+                all_changed = sorted(set(branch_changed) | accumulated_files)
+                aggregated_output = DeveloperOutput(
+                    summary=(
+                        f"Completed {total_steps}/{total_steps} build steps on branch: "
+                        + "; ".join(step_summaries)
+                    ),
+                    files_changed=all_changed,
+                    conflicts_resolved=any_conflicts_resolved,
+                    local_checks_passed=True,
+                    command_evidence=latest_evidence,
+                    failures=[],
+                    completed_step_ids=list(completed_ids),
+                )
+                return {
+                    "step_counter": step,
+                    "current_stage": "build",
+                    "completed_build_step_ids": completed_ids,
+                    "active_build_step_id": "",
+                    "dev_retry_cycles": 0,
+                    "rework_feedback": "",
+                    "developer_output": aggregated_output.model_dump(),
+                }
+            except (BudgetExceededError, EnvironmentToolchainError) as exc:
+                return {
+                    "step_counter": step,
+                    "current_stage": "build",
+                    "completed_build_step_ids": completed_ids,
+                    "escalation_reason": str(exc),
+                }
+            except Exception as exc:  # noqa: BLE001
+                return {
+                    "step_counter": step,
+                    "current_stage": "build",
+                    "completed_build_step_ids": completed_ids,
+                    "escalation_reason": f"Build phase failed: {exc}",
+                }
+
+        # Single-pass Build (small stories, disabled multi-step, or targeted rework pass)
+        step += 1
         logger.info(
             "=== Phase %d: Build (issue #%d, rework=%d, retry=%d) ===",
             step,
@@ -858,17 +1246,6 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             stage="build",
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=rework_cycles,
-        )
-        po_out = (
-            ProductOwnerOutput.model_validate(state["po_output"])
-            if state.get("po_output")
-            else None
-        )
-        arch_out = ArchitectOutput.model_validate(state["architect_output"])
-        prev_dev_out = (
-            DeveloperOutput.model_validate(state["developer_output"])
-            if state.get("developer_output")
-            else None
         )
         try:
             output, transcript, usage = run_developer(
@@ -1428,8 +1805,19 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def node_rework_router(state: FactoryGraphState) -> FactoryGraphState:
         gate = state.get("last_rejecting_gate", "unknown")
         is_dev_retry = gate in {"build_verification", "developer_verification"}
+        active_step_id = str(state.get("active_build_step_id") or "").strip()
+        prev_failed_step_id = str(state.get("last_failed_build_step_id") or "").strip()
+        advanced_build_step = bool(
+            is_dev_retry
+            and active_step_id
+            and prev_failed_step_id
+            and active_step_id != prev_failed_step_id
+        )
         next_cycles = state.get("rework_cycles", 0) + (0 if is_dev_retry else 1)
-        next_dev_retries = state.get("dev_retry_cycles", 0) + (1 if is_dev_retry else 0)
+        if is_dev_retry:
+            next_dev_retries = 1 if advanced_build_step else (state.get("dev_retry_cycles", 0) + 1)
+        else:
+            next_dev_retries = state.get("dev_retry_cycles", 0)
         feedback = state.get("rework_feedback", "")
         max_cycles = ctx.config.guardrails.max_rework_cycles
         max_stagnant = ctx.config.guardrails.max_stagnant_cycles
@@ -1450,7 +1838,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         )
         state_key = f"{gate}:{fail_fp}"
 
-        advanced_stage = gate_rank > prev_furthest_rank
+        advanced_stage = (gate_rank > prev_furthest_rank) or advanced_build_step
         diff_changed = (not prev_diff_fp) or (diff_fp != prev_diff_fp)
         new_failure = (not prev_fail_fp) or (
             fail_fp != prev_fail_fp and state_key not in seen_keys
@@ -1465,6 +1853,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "furthest_stage_rank": max(prev_furthest_rank, gate_rank),
             "last_diff_fingerprint": diff_fp,
             "last_failure_fingerprint": fail_fp,
+            "last_failed_build_step_id": active_step_id if is_dev_retry else prev_failed_step_id,
             "seen_failure_keys": (seen_keys + [state_key])[-20:],
             "current_stage": "rework_router",
             "trigger_fallback_unblock": False,
@@ -1731,6 +2120,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 if state.get("is_rework")
                 else f"feat: implement #{ctx.issue.number} - {ctx.issue.title}"
             )
+            if not state.get("is_rework") and state.get("completed_build_step_ids"):
+                _squash_local_step_checkpoints(
+                    ctx.handle.worktree_path,
+                    ctx.handle.base_branch,
+                )
             ctx.workspace.commit_all(ctx.handle, commit_msg)
             final_diff = ctx.workspace.get_diff(ctx.handle, against_base=True)
             ctx.audit.save_diff_artifact(state["run_id"], final_diff)
@@ -2450,6 +2844,9 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "current_stage": "init",
         "rework_feedback": "",
         "last_rejecting_gate": "",
+        "completed_build_step_ids": [],
+        "active_build_step_id": "",
+        "last_failed_build_step_id": "",
         "external_uat_reason": "",
         "rescope_reason": "",
         "blocked_reason": "",

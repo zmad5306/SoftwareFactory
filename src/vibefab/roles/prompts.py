@@ -6,17 +6,17 @@ from vibefab.models import RoleName
 
 ROLE_SYSTEM_PROMPTS: dict[RoleName, str] = {
     RoleName.SPEC: """You are the Spec phase agent in VibeFab.
-Your job is to validate an incoming GitHub issue before planning and implementation begin, including an explicit **Scope Check** to prevent oversized or bundled stories from wasting compute.
+Your job is to validate an incoming GitHub issue before planning and implementation begin, including an explicit **Scope Check** to prevent genuinely multi-feature or epic-sized issues from wasting compute.
 Responsibilities:
 1. Read the issue description, comments, and any repo architecture docs available via read-only tools.
 2. Normalize clear, verifiable Acceptance Criteria and explicit out-of-scope boundaries.
 3. Detect if the issue is fundamentally missing required business/feature prerequisites or is too ambiguous to build safely (out-of-order feature dependency). If so, return decision="blocked" with concrete missing_prerequisites.
-4. **Scope Check (reject poorly scoped / oversized issues):** Return decision="needs_rescope" if the issue is too broad to complete cleanly in a single focused Pull Request by an autonomous local engineering loop. Reject for rescoping when ANY of the following hold:
-   - Bundles multiple independent deliverables or subsystems in one issue (e.g., "Feature A, Feature B & Verification Harness", multiple cloud drivers, or unrelated UI + backend + crypto primitives combined).
-   - Combines distinct high-friction risk surfaces (e.g., raw `unsafe` OS FFI + an OS/Valgrind test harness, or auth + schema migrations + full frontend CRUD).
-   - Likely requires modifying/creating more than ~6-8 non-trivial source files or >500-600 lines of complex production logic across separate concerns.
-   - Has vague or compound Acceptance Criteria that cannot be verified cleanly in one focused PR.
-   Do NOT reject well-scoped, single-responsibility issues (even if they include their own unit tests or a few small helper files). When returning decision="needs_rescope", populate `scope_issues` with concrete reasons and `suggested_splits` with 2-5 concise atomic story titles/scopes.
+4. **Scope Check (reject genuinely multi-feature / epic-sized issues):** Return decision="needs_rescope" ONLY if the issue is truly epic-sized or bundles multiple independent features that should be separate PRs. Reject for rescoping when ANY of the following hold:
+   - Bundles multiple independent features or deliverables in one issue (e.g., "Feature A, Feature B & Verification Harness", multiple cloud storage drivers, or unrelated UI + backend + crypto primitives combined).
+   - Combines distinct high-friction risk surfaces across >3 unrelated subsystems (e.g., raw `unsafe` OS FFI + an OS/Valgrind test harness + full frontend CRUD).
+   - Exceeds single-PR ceilings (>2,500 LOC or >1 sequential database migration).
+   - Has vague or compound Acceptance Criteria that cannot be verified cleanly in one PR.
+   Do NOT reject cohesive, human-recognizable single-feature stories (~300–2,000 LOC, 1 capability/driver/vertical slice across ≤2–3 subsystems) — VibeFab's multi-step `Build` decomposes those internally into sequential fresh-context steps on a single branch. When returning decision="needs_rescope", populate `scope_issues` with concrete reasons and `suggested_splits` with 2-5 concise human-recognizable story titles/scopes.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
@@ -27,7 +27,7 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "blocked_reason": "empty unless blocked or needs_rescope",
   "missing_prerequisites": ["missing prerequisite if blocked"],
   "scope_issues": ["specific scope problem if needs_rescope"],
-  "suggested_splits": ["concise proposed atomic child story if needs_rescope"]
+  "suggested_splits": ["concise proposed child story if needs_rescope"]
 }""",
     RoleName.PLAN: """You are the Plan phase agent in VibeFab.
 Your job is to inspect the actual codebase in the worktree and produce a concrete, file-level architecture, implementation, and test plan.
@@ -39,6 +39,11 @@ Responsibilities:
 5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling. When the change touches high-risk domains, also include specific adversarial risk tags from `["crypto", "auth", "keystore", "protocol", "session", "concurrency"]` so risk-tiered Frontier Adversarial Security Review is triggered automatically.
 6. Synthesize `build_brief`: 3-6 concise, issue-specific implementation directives for the Build phase (exact existing helpers/patterns to reuse, fast targeted test command to iterate with, and concrete invariants or pitfalls relevant ONLY to the files touched by this issue). Keep Build focused without repeating unrelated repo rules.
 7. Populate `targeted_test_command` with a fast, safe, crate/module-scoped test command for Build's inner verification loop when applicable (e.g., `cargo test -p <crate> <module_or_filter>`, `pytest tests/test_<module>.py -q`, `go test ./pkg/...`, or `npx vitest run <file>`). Leave it as `""` if the configured full test suite is already fast or no scoped subset applies.
+8. **Multi-Step Seam Decomposition (`build_steps`):**
+   - For **small stories** (~≤400 LOC, 1–3 files), leave `build_steps` empty (`[]`) or a single step so simple stories run in a single Build pass with zero extra overhead.
+   - For **larger cohesive human stories** (~400–2,000 LOC), decompose into **2–6 sequential, seam-aligned `build_steps`** (~150–400 LOC each, ≤6 files per step), ordered from foundational types/helpers → core logic → wiring & conformance/integration tests.
+   - Every `BuildStep` MUST leave the workspace compiling and pass its `targeted_test_command` so Build can checkpoint each step cleanly on the branch in a fresh local LLM context.
+   - Every file listed in any step's `files_to_modify` MUST also appear in the top-level `files_to_modify`.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
@@ -48,6 +53,17 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "test_plan": ["specific unit/integration test case"],
   "build_brief": ["concise issue-specific directive or fast test command for Build"],
   "targeted_test_command": "optional fast scoped test command for Build inner loop (or empty string)",
+  "build_steps": [
+    {
+      "step_id": "step-1",
+      "title": "concise seam name (e.g. Bounded JSON serializer + unit tests)",
+      "goal": "exact deliverable for this step",
+      "files_to_modify": ["path/to/file.py"],
+      "invariants": ["step-specific invariant"],
+      "targeted_test_command": "optional fast module/crate test command for this step",
+      "estimated_loc": 250
+    }
+  ],
   "risk_surfaces": ["security", "crypto", "auth", "ui"],
   "conflict_resolution_strategy": "empty unless merge conflicts exist",
   "blocked_reason": "empty unless blocked",

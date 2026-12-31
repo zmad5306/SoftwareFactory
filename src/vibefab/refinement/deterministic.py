@@ -29,6 +29,7 @@ from vibefab.refinement.models import (
     SequenceCounter,
     StoryDoRReport,
 )
+from vibefab.router import extract_subsystems, parse_estimated_loc_hint
 
 _VAGUE_AC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bworks?\s+well\b", re.IGNORECASE),
@@ -487,8 +488,13 @@ def run_deterministic_dor_checks(
     for st in draft.stories:
         gates: list[DoRGateResult] = []
 
-        # Gate 1: Single PR sized?
+        # Gate 1: Human-Story PR sized?
         mig_paths = [m for m in st.target_modules if _MIGRATION_PATH_RE.search(m)]
+        story_subsystems = extract_subsystems(st.target_modules)
+        story_est_loc = parse_estimated_loc_hint(
+            f"{st.problem_goal}\n{st.contract_spec}",
+            None,
+        )
         if len(mig_paths) > 1:
             gates.append(
                 DoRGateResult(
@@ -499,14 +505,43 @@ def run_deterministic_dor_checks(
                     fix_hint="Split into sequential stories with at most 1 migration each.",
                 )
             )
-        elif len(st.target_modules) > 8:
+        elif len(story_subsystems) > 3:
+            gates.append(
+                DoRGateResult(
+                    gate_id=1,
+                    status="fail",
+                    source="deterministic",
+                    evidence=(
+                        f"Story spans {len(story_subsystems)} subsystems "
+                        f"({', '.join(story_subsystems[:5])}); max 3 per single-PR human story."
+                    ),
+                    fix_hint="Split independent multi-subsystem features into separate Stories.",
+                )
+            )
+        elif story_est_loc > 2500:
+            gates.append(
+                DoRGateResult(
+                    gate_id=1,
+                    status="fail",
+                    source="deterministic",
+                    evidence=(
+                        f"Story estimated scope (~{story_est_loc} LOC) exceeds the 2,500 LOC "
+                        "single-PR ceiling."
+                    ),
+                    fix_hint="Split epic-sized scope into cohesive feature Stories (~300-1,500 LOC each).",
+                )
+            )
+        elif len(st.target_modules) > 12:
             gates.append(
                 DoRGateResult(
                     gate_id=1,
                     status="warn",
                     source="deterministic",
-                    evidence=f"Story lists {len(st.target_modules)} target modules (target is 2-5 focused files).",
-                    fix_hint="Consider splitting into smaller vertical or bottom-up stories.",
+                    evidence=(
+                        f"Story lists {len(st.target_modules)} target modules across "
+                        f"{len(story_subsystems)} subsystem(s)."
+                    ),
+                    fix_hint="Verify this represents one cohesive capability (multi-step Build handles seam steps internally).",
                 )
             )
         else:
@@ -515,7 +550,10 @@ def run_deterministic_dor_checks(
                     gate_id=1,
                     status="pass",
                     source="deterministic",
-                    evidence=f"Scoped to {len(st.target_modules)} module(s) and {len(mig_paths)} migration(s).",
+                    evidence=(
+                        f"Scoped to {len(st.target_modules)} module(s), "
+                        f"{len(story_subsystems)} subsystem(s), and {len(mig_paths)} migration(s)."
+                    ),
                 )
             )
 
