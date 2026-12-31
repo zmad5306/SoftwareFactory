@@ -460,13 +460,13 @@ _COMPACT_ERROR_LINE_RE = re.compile(
 def _compact_older_tool_messages(
     messages: list[dict[str, Any]],
     *,
-    keep_recent_tool_messages: int = 4,
+    keep_recent_tool_messages: int = 10,
     min_chars_to_compact: int = 600,
 ) -> tuple[int, int]:
     """Replace bulky older tool outputs with concise stubs preserving first, error, and last lines.
 
     Returns `(compacted_count, chars_saved)`. Leaves the most recent `keep_recent_tool_messages`
-    tool outputs intact so active debugging context is preserved.
+    tool outputs intact so active multi-file editing context is preserved without re-read thrashing.
     """
     tool_indices = [idx for idx, msg in enumerate(messages) if msg.get("role") == "tool"]
     if len(tool_indices) <= keep_recent_tool_messages:
@@ -499,7 +499,8 @@ def _compact_older_tool_messages(
             stub_parts.append(f"  {err_ln}")
         stub_parts.append(
             f"... [compacted {len(content)} chars from earlier `{tool_name}` output to preserve "
-            "context window; re-read or re-run if needed]"
+            "context window; avoid re-reading entire files—only read a narrow line range if "
+            "needed for your next edit]"
         )
         if last_line and last_line != first_line:
             stub_parts.append(last_line)
@@ -516,8 +517,9 @@ def _resolve_context_compaction_threshold(
 ) -> int:
     """Return prompt-token threshold at which older tool results should be compacted.
 
-    Defaults to 20,000 tokens (or `min(22_000, int(num_ctx * 0.40))` when `num_ctx` is configured),
-    honoring explicit per-role `context_compaction_tokens` and `guardrails.default_context_compaction_tokens`.
+    Defaults to 48,000 tokens (or `min(default_tokens, int(num_ctx * 0.65))` when `num_ctx` is
+    configured), honoring explicit per-role `context_compaction_tokens` and
+    `guardrails.default_context_compaction_tokens`.
     """
     if model_config.context_compaction_tokens is not None:
         return max(1000, int(model_config.context_compaction_tokens))
@@ -525,12 +527,11 @@ def _resolve_context_compaction_threshold(
     default_tokens = (
         int(guardrails.default_context_compaction_tokens)
         if guardrails is not None
-        else 20_000
+        else 48_000
     )
     raw_ctx = (model_config.extra_body or {}).get("num_ctx")
     if isinstance(raw_ctx, int) and raw_ctx >= 4096:
-        ceiling = 22_000 if default_tokens == 20_000 else default_tokens
-        return max(1000, min(ceiling, int(raw_ctx * 0.40)))
+        return max(1000, min(default_tokens, int(raw_ctx * 0.65)))
     return max(1000, default_tokens)
 
 
@@ -804,6 +805,14 @@ def run_bounded_tool_loop(
     consecutive_empty_turns = 0
     max_empty_turn_retries = 3
     last_prompt_tokens = 0
+    can_edit_files = bool(
+        toolbox is not None
+        and ({"edit_file", "write_file"} & set(toolbox.allowed_tools))
+        and max_steps >= 16
+    )
+    last_file_mutation_count = getattr(toolbox, "file_mutation_count", 0) if toolbox is not None else 0
+    steps_since_file_edit = 0
+    last_progress_nudge_step = -100
     compact_token_threshold = _resolve_context_compaction_threshold(
         model_config,
         guardrails=budget.guardrails,
@@ -988,6 +997,29 @@ def run_bounded_tool_loop(
                             "inspect whether a test script or side effect is reverting your files "
                             "(e.g., `git checkout -- .`), and try a different approach."
                         )
+                if idx == len(response.tool_calls) - 1 and can_edit_files:
+                    cur_file_mutations = getattr(toolbox, "file_mutation_count", 0)
+                    if cur_file_mutations > last_file_mutation_count:
+                        last_file_mutation_count = cur_file_mutations
+                        steps_since_file_edit = 0
+                    else:
+                        steps_since_file_edit += 1
+                        if (
+                            steps_since_file_edit >= 12
+                            and (step - last_progress_nudge_step) >= 8
+                        ):
+                            last_progress_nudge_step = step
+                            logger.warning(
+                                "[%s] %d consecutive tool steps without any file edit; injecting progress guard",
+                                role.value,
+                                steps_since_file_edit,
+                            )
+                            tool_result += (
+                                f"\n\n[PROGRESS GUARD] You have spent {steps_since_file_edit} "
+                                "consecutive tool steps inspecting without editing any files. "
+                                "Stop re-reading files — apply your next concrete `edit_file` or "
+                                "`write_file` change now, one file at a time."
+                            )
                 tool_elapsed = time.monotonic() - tool_t0
                 first_line = tool_result.splitlines()[0][:120] if tool_result else ""
                 _emit_progress(

@@ -108,7 +108,7 @@ TOOL_SCHEMAS: dict[str, dict[str, Any]] = {
                     },
                     "end_line": {
                         "type": "integer",
-                        "description": "1-indexed inclusive end line (default 250).",
+                        "description": "1-indexed inclusive end line (default 400).",
                     },
                 },
                 "required": ["path"],
@@ -357,6 +357,7 @@ class WorkspaceToolbox:
             if str(g or "").strip()
         ]
         self.mutation_count = 0
+        self.file_mutation_count = 0
 
     @property
     def write_allowlist_active(self) -> bool:
@@ -433,6 +434,8 @@ class WorkspaceToolbox:
                 "run_command",
             } and not result.startswith(("ERROR:", "SAFETY_ERROR:")):
                 self.mutation_count += 1
+                if tool_name in {"edit_file", "write_file", "delete_file"}:
+                    self.file_mutation_count += 1
             return result
         except SafetyViolationError as exc:
             return f"SAFETY_ERROR: {exc}"
@@ -541,7 +544,7 @@ class WorkspaceToolbox:
                         return "\n".join(matches)
         return "\n".join(matches) if matches else "(no matches)"
 
-    def _tool_read_file(self, path: str, start_line: int = 1, end_line: int = 250) -> str:
+    def _tool_read_file(self, path: str, start_line: int = 1, end_line: int = 400) -> str:
         target = resolve_safe_read_path(self.handle.worktree_path, path)
         if not target.is_file():
             return f"ERROR: File not found: {path}"

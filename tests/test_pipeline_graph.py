@@ -357,15 +357,36 @@ def test_max_rework_cycles_and_budget_cap_escalate_to_needs_human(
         labels=[StatusLabel.READY.value, "priority:P1"],
     )
 
+    dev_attempts = 0
+
     def always_reject_handler(
         role: RoleName, messages: list[dict[str, Any]], idx: int
     ) -> LLMResponse:
+        nonlocal dev_attempts
         if role == RoleName.PRODUCT_OWNER:
             return _ok_po()
         if role == RoleName.ARCHITECT:
             return _ok_architect()
         if role == RoleName.DEVELOPER:
-            return json_response({"summary": "attempted fix", "files_changed": []})
+            if len(messages) == 2:
+                dev_attempts += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"rej_edit_{dev_attempts}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    f"# attempt {dev_attempts}\n"
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response({"summary": "attempted fix", "files_changed": ["calculator.py"]})
         if role == RoleName.CODE_REVIEWER:
             return json_response(
                 {
@@ -1240,8 +1261,9 @@ def test_pipeline_allows_more_than_three_rework_cycles_when_progressing_and_stal
     assert stuck_summary.issue_number == 2
     assert stuck_summary.final_status == StatusLabel.NEEDS_HUMAN
     assert "Pipeline stalled" in stuck_summary.reason
-    # Cycle 1 reaches code_reviewer (stage advancement); cycles 2 & 3 are stagnant (max_stagnant=2).
-    assert stuck_summary.rework_cycles == 3
+    # Cycle 1 reaches code_reviewer (rework_cycles=1); subsequent zero-edit rework attempts
+    # are short-circuited at build_verification before wasting QA/Review tokens until stalled!
+    assert stuck_summary.rework_cycles == 1
 
 
 def test_developer_fresh_context_retries_skip_rework_cap_and_receive_worktree_state(
@@ -1544,20 +1566,39 @@ def test_developer_retry_reasoning_effort_only_escalates_when_configured(
 
         github = InMemoryGitHubControlPlane("sandbox/calculator")
         github.create_issue(
-            title="Check retry reasoning effort",
+            title=f"Check retry reasoning effort {retry_effort or 'default'}",
             labels=[StatusLabel.READY.value, "priority:P1"],
         )
         review_calls = 0
+        dev_edits = 0
 
         def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-            nonlocal review_calls
+            nonlocal review_calls, dev_edits
             if role == RoleName.PRODUCT_OWNER:
                 return _ok_po()
             if role == RoleName.ARCHITECT:
                 return _ok_architect()
             if role == RoleName.DEVELOPER:
+                if review_calls >= 1 and len(messages) == 2:
+                    dev_edits += 1
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id=f"retry_eff_{dev_edits}",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        '"""Calculator helpers."""\n'
+                                        "def add(a: int, b: int) -> int:\n"
+                                        "    return a + b\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
                 return json_response(
-                    {"summary": "done", "files_changed": [], "local_checks_passed": True}
+                    {"summary": "done", "files_changed": ["calculator.py"], "local_checks_passed": True}
                 )
             if role == RoleName.QA_TESTER:
                 return _ok_qa()
@@ -1590,9 +1631,13 @@ def test_developer_retry_reasoning_effort_only_escalates_when_configured(
         return gw.dev_efforts
 
     # Default (no retry_reasoning_effort): stays at "low" across initial + rework.
-    assert _run_with_retry_effort(None) == ["low", "low"]
+    efforts_default = _run_with_retry_effort(None)
+    assert efforts_default[0] == "low"
+    assert set(efforts_default[1:]) == {"low"}
     # Explicit retry_reasoning_effort="medium": "low" on initial, "medium" on rework.
-    assert _run_with_retry_effort("medium") == ["low", "medium"]
+    efforts_medium = _run_with_retry_effort("medium")
+    assert efforts_medium[0] == "low"
+    assert set(efforts_medium[1:]) == {"medium"}
 
 
 def test_escalation_saves_wip_diff_artifact_and_preserves_local_branch(

@@ -972,6 +972,19 @@ def run_developer(
         return False, failure_msg
 
     manifest_only_nudges = 0
+    no_edit_rework_nudges = 0
+    is_rework_pass = (rework_cycle > 0) or handle.is_rework
+    before_rework_diff = (
+        workspace.get_diff(handle, against_base=True) if is_rework_pass else ""
+    )
+
+    def _rework_has_zero_file_changes() -> bool:
+        if not is_rework_pass:
+            return False
+        if toolbox.file_mutation_count > 0:
+            return False
+        return workspace.get_diff(handle, against_base=True) == before_rework_diff
+
     _manifest_only_basenames = {
         "Cargo.toml",
         "Cargo.lock",
@@ -988,8 +1001,17 @@ def run_developer(
 
     def _completion_gate() -> str | None:
         nonlocal verify_attempts, last_failure_fingerprint, same_failure_streak
-        nonlocal manifest_only_nudges
+        nonlocal manifest_only_nudges, no_edit_rework_nudges
         budget.check()
+        # Guard against rework passes that try to finish without modifying any files
+        # (e.g., after exhausting reads or assuming the previous diff is already fine).
+        if _rework_has_zero_file_changes() and no_edit_rework_nudges < 1:
+            no_edit_rework_nudges += 1
+            return (
+                "[No Changes Applied] This is a rework pass responding to review/verification "
+                "feedback, but you have not modified any files yet. Apply the requested fixes "
+                "using `edit_file` or `write_file` and verify them before finishing."
+            )
         # Guard against initial Build runs that only edited dependency manifests/lockfiles
         # (e.g., adding crates to Cargo.toml) without writing any implementation or tests.
         if not handle.is_rework and manifest_only_nudges < 1:
@@ -1060,8 +1082,14 @@ def run_developer(
         completion_gate=_completion_gate,
     )
 
-    # Always verify the final workspace state deterministically so local_checks_passed is ground truth.
-    if last_verified_mutation is None or last_verified_mutation != toolbox.mutation_count:
+    # Never pass a rework Build through to Test/Review if it made zero file modifications.
+    if _rework_has_zero_file_changes():
+        last_verified_passed = False
+        latest_failures = [
+            "Rework Build pass made zero file modifications; skipping Test/Review on unchanged code."
+        ]
+    elif last_verified_mutation is None or last_verified_mutation != toolbox.mutation_count:
+        # Always verify the final workspace state deterministically so local_checks_passed is ground truth.
         _run_local_verification()
 
     output.local_checks_passed = last_verified_passed

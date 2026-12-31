@@ -1489,7 +1489,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             }
             if not output.local_checks_passed:
                 updates["last_rejecting_gate"] = "build_verification"
-                updates["rework_feedback"] = format_verification_failures(
+                build_failure_block = format_verification_failures(
                     header="Build Local Verification Failed",
                     summary=(
                         "Build exhausted its turn without passing local verification checks; "
@@ -1498,6 +1498,21 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     failures=output.failures,
                     evidence=output.command_evidence,
                 )
+                prior_feedback = str(state.get("rework_feedback") or "").strip()
+                # Preserve upstream Review/Accept feedback across build-retry loops so a
+                # fresh-context retry or Frontier fallback_unblock still sees the exact
+                # findings to fix.
+                prior_marker = "## Previous Unresolved Feedback"
+                if prior_marker in prior_feedback:
+                    prior_feedback = prior_feedback.split(prior_marker, 1)[1].strip()
+                if prior_feedback and not prior_feedback.startswith(
+                    "[Build Local Verification Failed]"
+                ):
+                    updates["rework_feedback"] = (
+                        f"{build_failure_block}\n\n{prior_marker}\n{prior_feedback}"
+                    )
+                else:
+                    updates["rework_feedback"] = build_failure_block
             return updates
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {

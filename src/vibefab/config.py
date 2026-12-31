@@ -174,7 +174,7 @@ class GuardrailsConfig(BaseModel):
     # Enforce Plan's files_to_modify (+ same-crate tests) as a hard write allowlist during Build.
     enforce_plan_file_allowlist: bool = True
     # Default prompt-token threshold at which older tool results are compacted in local loops.
-    default_context_compaction_tokens: int = Field(default=20_000, ge=1000)
+    default_context_compaction_tokens: int = Field(default=48_000, ge=1000)
     # Fail-closed verification hygiene & slow-test guardrails.
     max_single_test_seconds: float = Field(default=15.0, ge=0.0)
     fail_on_silent_skip_patterns: list[str] = Field(
