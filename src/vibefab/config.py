@@ -270,6 +270,13 @@ class RescopeConfig(BaseModel):
     # more than this many files, route straight to Rescope before burning Build tokens (0 = off).
     plan_max_files: int = 8
     on_provider_error: Literal["leave_needs_rescope", "needs_human"] = "leave_needs_rescope"
+    # Mandatory Frontier parent-level acceptance & integration verification before auto-closing
+    # an open `status:tracking` parent issue once all linked sub-issues complete.
+    verify_parent_on_complete: bool = True
+    parent_verify_tier: Literal["fast", "standard", "deep"] = "standard"
+    parent_verify_max_rounds: int = Field(default=2, ge=1, le=5)
+    parent_verify_max_followup_issues: int = Field(default=2, ge=1, le=4)
+    parent_verify_timeout_seconds: int = Field(default=600, ge=30, le=3600)
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_rescope_providers)
 
     @model_validator(mode="before")

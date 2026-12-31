@@ -288,8 +288,9 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
     with pytest.raises(ValueError, match="status:tracking"):
         validate_direct_run_eligibility(parent)
 
-    # Board places the open tracking parent #10 in waiting_on_dependencies (never Done or Untracked),
-    # showing live sub-issue progress while keeping real completed #9 in Done.
+    # Board rolls up the open tracking parent #10 dynamically from its sub-issues
+    # (#12 is ready_eligible -> parent rolls up to ready_eligible, NOT Done or Untracked),
+    # keeping its external PO `depends_on` clean ([9]) and exposing dangling `sub_issues`.
     from vibefab.ui.board import build_board_payload
 
     board = build_board_payload(
@@ -302,9 +303,28 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
     assert 9 in done_nums
     assert 10 not in done_nums
     parent_card = next(i for i in board["issues"] if i["number"] == 10)
-    assert parent_card["bucket"] == "waiting_on_dependencies"
+    assert parent_card["bucket"] == "ready_eligible"
     assert parent_card["status_label"] == StatusLabel.TRACKING.value
-    assert "Tracking sub-issues (0/3 done)" in parent_card["reason"]
+    assert parent_card["depends_on"] == [9]
+    assert parent_card["sub_issue_progress"]["total"] == 3
+    assert parent_card["sub_issue_progress"]["done"] == 0
+    assert [s["number"] for s in parent_card["sub_issues"]] == [12, 13, 14]
+    assert "0/3 sub-issues done" in parent_card["reason"]
+    child_card = next(i for i in board["issues"] if i["number"] == 12)
+    assert child_card["split_from"] == 10
+
+    # When child #12 enters in-progress, parent #10 rolls up directly into `in_progress`!
+    github.set_status_label(12, StatusLabel.IN_PROGRESS)
+    board_running = build_board_payload(
+        github.list_issues(state="all"),
+        open_prs=[],
+        audit=orch.audit,
+        target_repo=factory_config.target_repo,
+    )
+    parent_running = next(i for i in board_running["issues"] if i["number"] == 10)
+    assert parent_running["bucket"] == "in_progress"
+    assert "Running #12" in parent_running["reason"]
+    github.set_status_label(12, StatusLabel.READY)
 
     # Children #12, #13, #14 created with proper DAG chaining and inherited labels.
     c1, c2, c3 = github.get_issue(12), github.get_issue(13), github.get_issue(14)
@@ -391,3 +411,177 @@ def test_rescope_dry_run_proposes_split_without_mutating_issues(
     assert github.get_issue(10).state == "open"
     assert parse_issue_metadata(github.get_issue(11)).depends_on == [10]
     assert any("Proposed Child Issues" in c.body for c in github.get_issue(10).comments)
+
+
+def test_frontier_parent_acceptance_gate_approves_followups_and_fails_closed(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.frontier import (
+        FrontierProviderError,
+        FrontierTurnRequest,
+        FrontierTurnResult,
+        MockFrontierProvider,
+    )
+
+    factory_config.rescope.verify_parent_on_complete = True
+    factory_config.rescope.parent_verify_tier = "standard"
+    factory_config.rescope.parent_verify_max_rounds = 2
+    factory_config.rescope.parent_verify_max_followup_issues = 2
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    audit = AuditStore(tmp_path / "audit.sqlite", tmp_path / "runs")
+    audit.start_run("run-parent-accept", "sandbox/calculator", 13, "Sub 2", "vibefab/sub-2", False)
+
+    # 1) PO parent #10 (P0 -> escalates parent verification to `deep`), 2 completed sub-issues, 1 downstream #11.
+    github.create_issue(
+        number=10,
+        title="[User Story] End-to-End Encrypted Sync",
+        body="### Acceptance Criteria\n- [ ] Encrypt blobs\n- [ ] Verify pin store end-to-end",
+        labels=["story", "priority:P0", StatusLabel.TRACKING.value],
+    )
+    github.add_issue_comment(10, "<!-- vibefab-sub-issues: [12, 13] -->\nCreated sub-issues")
+    github.create_issue(
+        number=11,
+        title="[User Story] Downstream Feature",
+        body="<!-- vibefab-meta\ndepends_on: [#10]\n-->\n",
+        labels=["story", "priority:P1", StatusLabel.READY.value],
+    )
+    github.create_issue(
+        number=12,
+        title="[Story] Crypto Core",
+        body="<!-- vibefab-meta\nsplit_from: #10\n-->\n",
+        state="closed",
+        labels=["story", "priority:P0", StatusLabel.DONE.value],
+    )
+    github.create_issue(
+        number=13,
+        title="[Story] Pin Store",
+        body="<!-- vibefab-meta\nsplit_from: #10\n-->\n",
+        state="closed",
+        labels=["story", "priority:P0", StatusLabel.DONE.value],
+    )
+
+    seen_requests: list[FrontierTurnRequest] = []
+
+    def _verifier(req: FrontierTurnRequest) -> FrontierTurnResult:
+        seen_requests.append(req)
+        assert req.read_only is True
+        assert req.stage == "parent_accept"
+        if len(seen_requests) == 1:
+            return FrontierTurnResult(
+                provider="mock",
+                model="gemini-4-neon",
+                effort="high",
+                payload={
+                    "decision": "needs_followup",
+                    "summary": "Pin store is not wired into blob decryption path.",
+                    "verified_criteria": ["Encrypt blobs"],
+                    "gaps": [
+                        {
+                            "title": "Wire pin store into blob open path",
+                            "severity": "critical",
+                            "summary": "Call verify_pin() before AEAD open in veil-cli.",
+                            "acceptance_criteria": ["Tampered blob fails pre-decrypt check."],
+                            "files": ["crates/veil-cli/src/open.rs"],
+                        }
+                    ],
+                    "confidence": "high",
+                },
+                usage=TokenUsage(prompt_tokens=1200, completion_tokens=300),
+            )
+        return FrontierTurnResult(
+            provider="mock",
+            model="gemini-4-neon",
+            effort="high",
+            payload={
+                "decision": "approve",
+                "summary": "All PO acceptance criteria and cross-crate wiring verified.",
+                "verified_criteria": ["Encrypt blobs", "Verify pin store end-to-end"],
+                "gaps": [],
+                "confidence": "high",
+            },
+            usage=TokenUsage(prompt_tokens=1000, completion_tokens=200),
+        )
+
+    provider = MockFrontierProvider(handler=_verifier)
+
+    # Round 1: needs_followup -> parent stays open as status:tracking and remediation #14 is filed!
+    closed_r1 = maybe_complete_tracking_parent(
+        github,
+        github.get_issue(13),
+        config=factory_config,
+        worktree_path=tmp_path,
+        audit=audit,
+        run_id="run-parent-accept",
+        iteration=1,
+        frontier_provider_override=provider,
+    )
+    assert closed_r1 == []
+    parent_r1 = github.get_issue(10)
+    assert parent_r1.state == "open"
+    assert parent_r1.has_label(StatusLabel.TRACKING.value)
+    assert parent_r1.body == "### Acceptance Criteria\n- [ ] Encrypt blobs\n- [ ] Verify pin store end-to-end"
+    # P0 parent escalated to `deep` tier (gemini-4-neon / high)
+    assert seen_requests[0].effort == "high"
+    # Remediation sub-issue #14 created, ready, and linked natively under #10
+    followup = github.get_issue(14)
+    assert followup.has_label(StatusLabel.READY.value)
+    assert followup.has_label("priority:P0")
+    assert "split_from: #10" in followup.body
+    assert 100_014 in github._sub_issues[10]
+    # Downstream #11 still blocked while #10 is open
+    assert [w.issue.number for w in build_queue_snapshot(github.list_issues(state="all")).ready_eligible] == [14]
+
+    # Round 2: complete remediation #14 -> Frontier approves -> #10 closes & #11 unblocks!
+    github.set_status_label(14, StatusLabel.DONE)
+    github.close_issue(14)
+    closed_r2 = maybe_complete_tracking_parent(
+        github,
+        github.get_issue(14),
+        config=factory_config,
+        worktree_path=tmp_path,
+        audit=audit,
+        run_id="run-parent-accept",
+        iteration=2,
+        frontier_provider_override=provider,
+    )
+    assert closed_r2 == [10]
+    parent_done = github.get_issue(10)
+    assert parent_done.state == "closed"
+    assert parent_done.has_label(StatusLabel.DONE.value)
+    assert any("Parent Story Verified & Complete" in c.body for c in parent_done.comments)
+    assert [w.issue.number for w in build_queue_snapshot(github.list_issues(state="all")).ready_eligible] == [11]
+
+    # 2) Fail-closed on Frontier provider error -> keeps parent open and escalates to status:needs-human!
+    github.create_issue(
+        number=20,
+        title="[User Story] Provider Error Test",
+        body="AC",
+        labels=["story", "priority:P1", StatusLabel.TRACKING.value],
+    )
+    github.add_issue_comment(20, "<!-- vibefab-sub-issues: [21] -->")
+    github.create_issue(
+        number=21,
+        title="[Story] Only Sub",
+        body="<!-- vibefab-meta\nsplit_from: #20\n-->\n",
+        state="closed",
+        labels=["story", "priority:P1", StatusLabel.DONE.value],
+    )
+
+    def _failing_verifier(_req: FrontierTurnRequest) -> FrontierTurnResult:
+        raise FrontierProviderError("CLI offline")
+
+    closed_err = maybe_complete_tracking_parent(
+        github,
+        github.get_issue(21),
+        config=factory_config,
+        worktree_path=tmp_path,
+        frontier_provider_override=MockFrontierProvider(handler=_failing_verifier),
+    )
+    assert closed_err == []
+    parent_err = github.get_issue(20)
+    assert parent_err.state == "open"
+    assert parent_err.has_label(StatusLabel.NEEDS_HUMAN.value)
+    assert any("ESCALATED (Verification Error)" in c.body for c in parent_err.comments)

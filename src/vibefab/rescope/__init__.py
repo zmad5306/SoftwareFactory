@@ -16,6 +16,7 @@ from vibefab.rescope.custom_command import (
     MockRescopeProvider,
 )
 from vibefab.rescope.executor import (
+    build_parent_acceptance_prompt,
     build_rescope_prompt,
     discover_issue_planner_skill,
     execute_rescope,
@@ -28,7 +29,11 @@ from vibefab.rescope.executor import (
     rewrite_issue_depends_on,
 )
 from vibefab.rescope.models import (
+    PARENT_ACCEPT_COMMENT_MARKER,
     RESCOPE_COMMENT_MARKER,
+    ParentAcceptanceGap,
+    ParentAcceptanceOutcome,
+    ParentAcceptanceVerdict,
     RescopedChildIssue,
     RescopeExecutionOutcome,
     RescopePlan,
@@ -72,12 +77,16 @@ def create_default_rescope_registry() -> RescopeProviderRegistry:
 
 
 __all__ = [
+    "PARENT_ACCEPT_COMMENT_MARKER",
     "RESCOPE_COMMENT_MARKER",
     "AntigravityRescopeProvider",
     "ClaudeRescopeProvider",
     "CodexRescopeProvider",
     "CustomCommandRescopeProvider",
     "MockRescopeProvider",
+    "ParentAcceptanceGap",
+    "ParentAcceptanceOutcome",
+    "ParentAcceptanceVerdict",
     "RescopeExecutionOutcome",
     "RescopePlan",
     "RescopeProvider",
@@ -88,6 +97,7 @@ __all__ = [
     "RescopedChildIssue",
     "ResolvedRescopeSettings",
     "ResolvedRescopeSkill",
+    "build_parent_acceptance_prompt",
     "build_rescope_prompt",
     "create_default_rescope_registry",
     "discover_issue_planner_skill",

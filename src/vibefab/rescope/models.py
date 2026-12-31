@@ -17,6 +17,7 @@ from vibefab.models import (
 
 RESCOPE_COMMENT_MARKER = "<!-- vibefab-rescope -->"
 LEGACY_RESCOPE_COMMENT_MARKER = "<!-- software-factory-rescope -->"
+PARENT_ACCEPT_COMMENT_MARKER = "<!-- vibefab-parent-acceptance -->"
 
 
 class RescopeProviderError(RuntimeError):
@@ -123,3 +124,41 @@ class RescopeExecutionOutcome:
     rewired_dependents: list[int] = field(default_factory=list)
     result: RescopeRunResult | None = None
     settings: ResolvedRescopeSettings | None = None
+
+
+class ParentAcceptanceGap(BaseModel):
+    """Concrete missing parent acceptance criterion or cross-sub-issue integration gap."""
+
+    title: str = Field(..., min_length=1)
+    severity: Literal["critical", "high", "medium"] = "high"
+    summary: str = Field(..., min_length=1)
+    acceptance_criteria: list[str] = Field(default_factory=list)
+    files: list[str] = Field(default_factory=list)
+
+
+class ParentAcceptanceVerdict(BaseModel):
+    """Structured read-only Frontier verdict verifying a `status:tracking` parent before closing."""
+
+    decision: Literal["approve", "needs_followup"]
+    summary: str = Field(..., min_length=1)
+    verified_criteria: list[str] = Field(default_factory=list)
+    gaps: list[ParentAcceptanceGap] = Field(default_factory=list)
+    confidence: Literal["low", "medium", "high"] = "high"
+
+
+@dataclass
+class ParentAcceptanceOutcome:
+    """Outcome of running parent-level acceptance & integration verification."""
+
+    parent_number: int
+    status: Literal[
+        "approved_and_closed",
+        "followup_created",
+        "escalated_needs_human",
+        "skipped",
+    ]
+    summary: str = ""
+    followup_issues: list[GitHubIssue] = field(default_factory=list)
+    verdict: ParentAcceptanceVerdict | None = None
+    usage: TokenUsage = field(default_factory=TokenUsage)
+    model_label: str = ""

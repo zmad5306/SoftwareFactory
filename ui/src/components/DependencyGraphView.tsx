@@ -132,12 +132,16 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   onRunIssue,
   onDemoMergePr,
 }: DependencyGraphViewProps) {
+  const [showSubIssues, setShowSubIssues] = useState(false)
   const [selectedNum, setSelectedNum] = useState<number | null>(() => {
+    const idSet = new Set(board.issues.map((i) => i.number))
+    const primary = board.issues.filter((i) => !(i.split_from != null && idSet.has(i.split_from)))
+    const pool = primary.length > 0 ? primary : board.issues
     const active =
-      board.issues.find((i) => i.bucket === 'in_progress') ||
-      board.issues.find((i) => i.bucket === 'waiting_on_dependencies') ||
-      board.issues.find((i) => i.depends_on.length > 0 || i.dependents.length > 0)
-    return active?.number ?? board.issues[0]?.number ?? null
+      pool.find((i) => i.bucket === 'in_progress') ||
+      pool.find((i) => i.bucket === 'waiting_on_dependencies') ||
+      pool.find((i) => i.depends_on.length > 0 || i.dependents.length > 0)
+    return active?.number ?? pool[0]?.number ?? null
   })
   const [onlyBlockers, setOnlyBlockers] = useState(false)
   const [connectedOnly, setConnectedOnly] = useState(() => board.edges.length > 0)
@@ -168,8 +172,19 @@ export const DependencyGraphView = memo(function DependencyGraphView({
     return map
   }, [board.issues])
 
+  const hiddenSubIssueCount = useMemo(
+    () =>
+      board.issues.filter(
+        (i) => i.split_from != null && issuesByNum.has(i.split_from),
+      ).length,
+    [board.issues, issuesByNum],
+  )
+
   const visibleIssues = useMemo(() => {
     return board.issues.filter((issue) => {
+      if (!showSubIssues && issue.split_from != null && issuesByNum.has(issue.split_from)) {
+        return false
+      }
       if (connectedOnly && issue.depends_on.length === 0 && issue.dependents.length === 0) {
         return false
       }
@@ -178,7 +193,7 @@ export const DependencyGraphView = memo(function DependencyGraphView({
       }
       return true
     })
-  }, [board.issues, connectedOnly, phaseFilter])
+  }, [board.issues, connectedOnly, phaseFilter, showSubIssues, issuesByNum])
 
   const layout = useMemo(() => computeDagLayout(visibleIssues), [visibleIssues])
   const nodePosMap = useMemo(() => {
@@ -352,6 +367,21 @@ export const DependencyGraphView = memo(function DependencyGraphView({
               >
                 <span>{connectedOnly ? 'Connected only' : 'All issues'}</span>
               </button>
+              {hiddenSubIssueCount > 0 && (
+                <button
+                  id="btn-dag-toggle-sub-issues"
+                  type="button"
+                  className={`toggle-chip ${showSubIssues ? 'active' : ''}`}
+                  onClick={() => setShowSubIssues((v) => !v)}
+                  title="Toggle internal sub-issues decomposed from parent stories"
+                >
+                  <span>
+                    {showSubIssues
+                      ? `Showing sub-issues (${hiddenSubIssueCount})`
+                      : `Sub-issues (${hiddenSubIssueCount})`}
+                  </span>
+                </button>
+              )}
               {phaseLabels.length > 0 && (
                 <select
                   id="dag-phase-filter"
@@ -547,7 +577,9 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                         fontWeight={700}
                         fontFamily="var(--font-sans)"
                       >
-                        {meta.shortLabel}
+                        {issue.sub_issue_progress && issue.sub_issue_progress.total > 0
+                          ? `${issue.sub_issue_progress.done}/${issue.sub_issue_progress.total} · ${meta.shortLabel}`
+                          : meta.shortLabel}
                       </text>
 
                       <foreignObject x={12} y={27} width={NODE_W - 22} height={36}>
@@ -632,6 +664,36 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                   }`}
                 >
                   {selectedIssue.reason}
+                </div>
+              )}
+
+              {selectedIssue.sub_issues && selectedIssue.sub_issues.length > 0 && (
+                <div>
+                  <div className="drawer-section-title">
+                    Internal sub-issues (
+                    {selectedIssue.sub_issue_progress
+                      ? `${selectedIssue.sub_issue_progress.done}/${selectedIssue.sub_issue_progress.total} done`
+                      : selectedIssue.sub_issues.length}
+                    )
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {selectedIssue.sub_issues.map((sub) => (
+                      <button
+                        key={sub.number}
+                        type="button"
+                        className="btn btn-sm"
+                        style={{ justifyContent: 'space-between', textAlign: 'left' }}
+                        onClick={() => onSelectIssue(sub.number)}
+                      >
+                        <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          <strong className="mono">#{sub.number}</strong> {sub.title}
+                        </span>
+                        <span className={`badge badge-${BUCKET_META[sub.bucket].tone}`}>
+                          {BUCKET_META[sub.bucket].shortLabel}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
                 </div>
               )}
 

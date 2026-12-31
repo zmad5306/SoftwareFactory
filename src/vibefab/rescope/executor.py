@@ -21,7 +21,10 @@ from vibefab.models import (
 )
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.models import (
+    PARENT_ACCEPT_COMMENT_MARKER,
     RESCOPE_COMMENT_MARKER,
+    ParentAcceptanceGap,
+    ParentAcceptanceVerdict,
     RescopedChildIssue,
     RescopeExecutionOutcome,
     RescopePlan,
@@ -98,16 +101,132 @@ def extract_tracked_sub_issues(
     return sorted(found)
 
 
+def _count_prior_parent_acceptance_rounds(parent: GitHubIssue) -> int:
+    """Count prior Frontier parent-acceptance verification comments posted on `parent`."""
+    return sum(
+        1 for c in parent.comments if PARENT_ACCEPT_COMMENT_MARKER in (c.body or "")
+    )
+
+
+def build_parent_acceptance_prompt(
+    *,
+    repo_name: str,
+    parent: GitHubIssue,
+    sub_issues: list[GitHubIssue],
+    completed_issue: GitHubIssue,
+    prior_rounds: int = 0,
+) -> str:
+    """Build the read-only Frontier verification prompt checking a `status:tracking` parent story."""
+    lines = [
+        f"# VibeFab Parent-Story Acceptance & Integration Verification — {repo_name} #{parent.number}",
+        "",
+        "All linked sub-issues for this PO-authored parent story have merged. Before VibeFab closes "
+        f"parent story #{parent.number} and unblocks downstream stories, perform a strict, read-only "
+        "integration and acceptance verification against the live repository.",
+        "",
+        "## Hard Rules",
+        "- **Read-only inspection ONLY:** Do NOT modify files, run `git commit`/`git push`, or run `gh`.",
+        "- Verify **every Acceptance Criterion** in the PO's parent story below is genuinely implemented "
+        "and covered by real automated tests in the codebase (no stubs, mocks echoing wrong protocols, "
+        "or silently dropped criteria).",
+        "- Verify **cross-sub-issue integration & wiring**: confirm the sub-issues connect cleanly "
+        "end-to-end with zero orphaned traits, unused SQL migrations, unmounted routes, or missing "
+        "InMemory/Postgres conformance parity.",
+        "- Return `decision: \"approve\"` ONLY if every parent Acceptance Criterion and cross-sub-issue "
+        "integration check passes.",
+        "- If real gaps remain, return `decision: \"needs_followup\"` with **1 to 2** concrete, "
+        "cohesive follow-up remediation `gaps` (each actionable as a standalone follow-up sub-issue).",
+        "",
+        f"## Original PO Parent Story #{parent.number}: {parent.title}",
+        f"- **Labels:** {', '.join(parent.labels) or '(none)'}",
+        f"- **Verification Round:** {prior_rounds + 1}",
+        f"- **Final Completed Sub-Issue:** #{completed_issue.number} ({completed_issue.title})",
+        "",
+        "### PO Parent Story Body (Authoritative)",
+        parent.body or "(empty)",
+        "",
+        "## Completed Linked Sub-Issues",
+    ]
+    for sub in sub_issues:
+        summary_snippet = (sub.body or "").strip().splitlines()
+        preview = " ".join(ln.strip() for ln in summary_snippet[:6] if ln.strip())[:240]
+        lines.append(f"- **#{sub.number}** ({sub.state}): {sub.title}")
+        if preview:
+            lines.append(f"  - _{preview}_")
+
+    lines.extend(
+        [
+            "",
+            "## Required Output",
+            "Inspect the repository files and tests relevant to this parent story, then respond ONLY "
+            "with valid JSON matching `ParentAcceptanceVerdict` (`decision`, `summary`, "
+            "`verified_criteria`, `gaps`, `confidence`).",
+        ]
+    )
+    return "\n".join(lines)
+
+
+def _render_followup_sub_issue_body(
+    parent: GitHubIssue,
+    gap: ParentAcceptanceGap,
+    *,
+    parent_split_depth: int = 0,
+) -> str:
+    """Render a targeted remediation sub-issue created by failed parent acceptance."""
+    lines = [
+        "<!-- vibefab-meta",
+        "depends_on: []",
+        f"split_from: #{parent.number}",
+        f"split_depth: {max(0, int(parent_split_depth)) + 1}",
+        "parent_acceptance_followup: true",
+        "-->",
+        "",
+        f"> Follow-up integration/acceptance fix for parent story #{parent.number} (`{parent.title}`)",
+        f"> Severity: `{gap.severity}`",
+        "",
+        "## Summary",
+        gap.summary.strip() or gap.title,
+        "",
+        "## Acceptance Criteria",
+    ]
+    if gap.acceptance_criteria:
+        lines.extend(f"- [ ] {ac}" for ac in gap.acceptance_criteria)
+    else:
+        lines.append(
+            "- [ ] Close the parent acceptance gap described above with automated verification tests."
+        )
+    if gap.files:
+        lines.extend(["", "## Relevant Files"])
+        lines.extend(f"- `{f}`" for f in gap.files)
+    return "\n".join(lines).strip() + "\n"
+
+
 def maybe_complete_tracking_parent(
     github: GitHubControlPlane,
     completed_issue: GitHubIssue,
     *,
+    config: FactoryConfig | None = None,
+    target_config: TargetRepoConfig | None = None,
+    worktree_path: Path | None = None,
+    audit: AuditStore | None = None,
+    run_id: str = "",
+    iteration: int = 1,
+    frontier_registry: Any | None = None,
+    frontier_provider_override: Any | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
     _visited: set[int] | None = None,
 ) -> list[int]:
-    """Auto-close an open `status:tracking` parent issue once all of its sub-issues are complete.
+    """Verify and auto-close an open `status:tracking` parent issue once all sub-issues complete.
 
-    Never modifies the parent issue's title or body. Returns the list of parent issue
-    numbers closed (supporting nested multi-level splits).
+    When `config` (with `rescope.verify_parent_on_complete=True`) and `worktree_path` are provided,
+    runs a mandatory read-only Frontier Parent-Acceptance & Integration Verification pass before
+    closing the parent:
+    - `approve`: posts verification summary, sets `status:done`, closes parent, unblocks dependents.
+    - `needs_followup`: keeps parent open as `status:tracking` and creates linked remediation
+      sub-issue(s) (or escalates to `status:needs-human` once `parent_verify_max_rounds` is hit).
+    - Provider error: fails closed by keeping parent open and escalating to `status:needs-human`.
+
+    Never modifies the parent issue's title or body. Returns the list of parent issue numbers closed.
     """
     visited = set(_visited or set())
     visited.add(completed_issue.number)
@@ -156,12 +275,281 @@ def maybe_complete_tracking_parent(
     if not all(_is_sub_complete(num) for num in sub_nums):
         return []
 
-    lines = [
-        RESCOPE_COMMENT_MARKER,
-        "### VibeFab Sub-Issues Complete",
-        f"All {len(sub_nums)} linked sub-issue(s) have completed (final: #{completed_issue.number}):",
-        "",
+    sub_issue_objs = [
+        issues_by_num[n]
+        for n in sub_nums
+        if n in issues_by_num
     ]
+    verdict: ParentAcceptanceVerdict | None = None
+    model_label = ""
+
+    should_verify_frontier = (
+        config is not None
+        and config.rescope.verify_parent_on_complete
+        and worktree_path is not None
+    )
+
+    if should_verify_frontier:
+        assert config is not None and worktree_path is not None
+        from fnmatch import fnmatch
+        from pathlib import PurePosixPath
+
+        from vibefab.config import (
+            DEFAULT_UAT_PROVIDER,
+            FrontierTierName,
+            resolve_frontier_tier,
+        )
+        from vibefab.frontier import FrontierTurnRequest, default_frontier_registry
+        from vibefab.router import (
+            compute_split_depth,
+            escalate_frontier_tier,
+            extract_path_hints,
+        )
+
+        prior_rounds = _count_prior_parent_acceptance_rounds(parent)
+        parent_meta = parse_issue_metadata(parent)
+        base_tier: FrontierTierName = config.rescope.parent_verify_tier
+        tier: FrontierTierName = base_tier
+
+        # Escalate parent acceptance to `deep` on P0 stories, follow-up rounds, or protected paths.
+        path_hints = extract_path_hints(f"{parent.title}\n{parent.body}")
+        high_risk_globs = (
+            [*(target_config.protected_paths), *(target_config.adversarial_security_paths)]
+            if target_config is not None
+            else []
+        )
+        hits_high_risk = bool(
+            high_risk_globs
+            and any(
+                fnmatch(p, g) or PurePosixPath(p).match(g)
+                for p in path_hints
+                for g in high_risk_globs
+            )
+        )
+        if parent_meta.priority == Priority.P0 or hits_high_risk:
+            tier = "deep"
+        elif prior_rounds >= 1:
+            tier = escalate_frontier_tier(base_tier, steps=1)
+
+        provider_name = (
+            config.rescope.provider
+            or config.external_uat.provider
+            or DEFAULT_UAT_PROVIDER
+        ).strip().lower()
+        resolved_model, resolved_effort = resolve_frontier_tier(
+            tier,
+            provider_name,
+            tiers=config.router.frontier_tiers,
+        )
+
+        registry = frontier_registry or default_frontier_registry
+        try:
+            if frontier_provider_override is not None:
+                provider = frontier_provider_override
+            else:
+                provider_opts = config.rescope.provider_options(provider_name)
+                provider = registry.create(provider_name, options=provider_opts)
+
+            prompt = build_parent_acceptance_prompt(
+                repo_name=config.target_repo,
+                parent=parent,
+                sub_issues=sub_issue_objs,
+                completed_issue=completed_issue,
+                prior_rounds=prior_rounds,
+            )
+            request = FrontierTurnRequest(
+                prompt=prompt,
+                worktree_path=worktree_path,
+                model=provider.normalize_model(resolved_model),
+                effort=provider.normalize_effort(resolved_effort),
+                json_schema=ParentAcceptanceVerdict.model_json_schema(),
+                required_keys=("decision", "summary"),
+                timeout_seconds=config.rescope.parent_verify_timeout_seconds,
+                read_only=True,
+                repo_name=config.target_repo,
+                stage="parent_accept",
+            )
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": "parent_acceptance_started",
+                        "parent_issue": parent.number,
+                        "completed_issue": completed_issue.number,
+                        "provider": provider.name,
+                        "model": request.model,
+                        "effort": request.effort,
+                        "tier": tier,
+                    }
+                )
+            result = provider.run_turn(request, on_event=on_event)
+            verdict = ParentAcceptanceVerdict.model_validate(result.payload)
+            model_label = f"{result.provider}/{result.model} ({result.effort})"
+            if audit is not None and run_id:
+                audit.record_role_event(
+                    run_id=run_id,
+                    role=RoleName.ACCEPT,
+                    model=model_label,
+                    iteration=iteration,
+                    decision=f"parent_{verdict.decision}",
+                    usage=result.usage,
+                    transcript=[
+                        {"role": "user", "content": prompt[:12_000]},
+                        {
+                            "role": "assistant",
+                            "content": (result.raw_text or "")[:16_000]
+                            or str(result.payload)[:16_000],
+                        },
+                    ],
+                    structured_output={
+                        "parent_issue": parent.number,
+                        "completed_sub_issues": sub_nums,
+                        "tier": tier,
+                        "verdict": verdict.model_dump(),
+                    },
+                )
+        except Exception as exc:  # noqa: BLE001
+            # Fail closed: never rubber-stamp a tracking parent when verification fails.
+            err_msg = f"Frontier parent-acceptance verification failed for #{parent.number}: {exc}"
+            logger.error(err_msg)
+            github.add_issue_comment(
+                parent.number,
+                "\n".join(
+                    [
+                        PARENT_ACCEPT_COMMENT_MARKER,
+                        "### VibeFab Parent Acceptance — **ESCALATED (Verification Error)**",
+                        f"All {len(sub_nums)} sub-issue(s) merged, but mandatory parent-level "
+                        "acceptance verification could not complete (fail-closed):",
+                        "",
+                        f"- **Error:** `{exc}`",
+                        "",
+                        "Leaving this parent issue **open** and escalating to `status:needs-human`.",
+                    ]
+                ),
+            )
+            github.set_status_label(parent.number, StatusLabel.NEEDS_HUMAN)
+            return []
+
+        if verdict.decision == "needs_followup":
+            next_round = prior_rounds + 1
+            if next_round > config.rescope.parent_verify_max_rounds or not verdict.gaps:
+                gap_lines = [
+                    f"- **[{g.severity.upper()}] {g.title}**: {g.summary}"
+                    for g in verdict.gaps
+                ] or ["- (Reviewer did not emit actionable follow-up gaps.)"]
+                github.add_issue_comment(
+                    parent.number,
+                    "\n".join(
+                        [
+                            PARENT_ACCEPT_COMMENT_MARKER,
+                            "### VibeFab Parent Acceptance — **NEEDS HUMAN**",
+                            f"- **Reviewer:** `{model_label}` (round {next_round}/{config.rescope.parent_verify_max_rounds})",
+                            f"- **Summary:** {verdict.summary}",
+                            "",
+                            "**Remaining Gaps:**",
+                            *gap_lines,
+                            "",
+                            "Parent acceptance round cap reached (or no structured follow-up gaps). "
+                            "Leaving parent **open** and escalating to `status:needs-human`.",
+                        ]
+                    ),
+                )
+                github.set_status_label(parent.number, StatusLabel.NEEDS_HUMAN)
+                return []
+
+            max_followups = max(1, int(config.rescope.parent_verify_max_followup_issues))
+            selected_gaps = verdict.gaps[:max_followups]
+            parent_split_depth = compute_split_depth(
+                parent,
+                parent_meta,
+                github=github,
+                all_issues=all_issues,
+            )
+            followup_issues: list[GitHubIssue] = []
+            linked_followups: list[int] = []
+
+            for idx, gap in enumerate(selected_gaps, start=1):
+                child_spec = RescopedChildIssue(
+                    key=f"parent-accept-fix-{next_round}-{idx}",
+                    title=(
+                        gap.title
+                        if gap.title.lstrip().startswith("[")
+                        else f"[Fix] {gap.title}"
+                    ),
+                    summary=gap.summary,
+                    acceptance_criteria=gap.acceptance_criteria,
+                )
+                followup_labels = _inherited_labels(parent, child_spec)
+                followup_body = _render_followup_sub_issue_body(
+                    parent,
+                    gap,
+                    parent_split_depth=parent_split_depth,
+                )
+                created = github.create_issue(
+                    title=child_spec.title,
+                    body=followup_body,
+                    labels=followup_labels,
+                )
+                followup_issues.append(created)
+                if created.database_id is not None and hasattr(github, "link_sub_issue"):
+                    try:
+                        if github.link_sub_issue(parent.number, created.database_id):
+                            linked_followups.append(created.number)
+                    except Exception as link_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to link follow-up sub-issue #%d under parent #%d: %s",
+                            created.number,
+                            parent.number,
+                            link_exc,
+                        )
+
+            followup_nums = [f.number for f in followup_issues]
+            followup_lines = [
+                PARENT_ACCEPT_COMMENT_MARKER,
+                "### VibeFab Parent Acceptance — **FOLLOW-UP SUB-ISSUES FILED**",
+                f"- **Reviewer:** `{model_label}` (round {next_round}/{config.rescope.parent_verify_max_rounds})",
+                f"- **Summary:** {verdict.summary}",
+                f"<!-- vibefab-sub-issues: [{', '.join(str(n) for n in followup_nums)}] -->",
+                "",
+                "**Created Remediation Sub-Issues:**",
+            ]
+            for f_iss in followup_issues:
+                ref = f"[#{f_iss.number}]({f_iss.html_url})" if f_iss.html_url else f"#{f_iss.number}"
+                followup_lines.append(f"- [ ] {ref} — {f_iss.title}")
+            followup_lines.append("")
+            followup_lines.append(
+                f"Linked {len(linked_followups)}/{len(followup_issues)} follow-up sub-issue(s). "
+                "Keeping parent issue **open** (`status:tracking`) until follow-up(s) merge and "
+                "parent acceptance passes."
+            )
+            github.add_issue_comment(parent.number, "\n".join(followup_lines))
+            github.set_status_label(parent.number, StatusLabel.TRACKING)
+            logger.info(
+                "Parent acceptance for #%d found %d gap(s); created follow-up sub-issue(s) %s.",
+                parent.number,
+                len(followup_issues),
+                followup_nums,
+            )
+            return []
+
+    # Approved (or deterministic completion when called without Frontier config): close parent!
+    lines = [
+        PARENT_ACCEPT_COMMENT_MARKER if verdict is not None else RESCOPE_COMMENT_MARKER,
+        "### VibeFab Parent Story Verified & Complete"
+        if verdict is not None
+        else "### VibeFab Sub-Issues Complete",
+    ]
+    if verdict is not None:
+        lines.append(f"- **Verified by:** `{model_label}` (confidence: `{verdict.confidence}`)")
+        lines.append(f"- **Summary:** {verdict.summary}")
+        if verdict.verified_criteria:
+            lines.append("")
+            lines.append("**Verified Parent Acceptance Criteria:**")
+            lines.extend(f"- [x] {item}" for item in verdict.verified_criteria)
+        lines.append("")
+    lines.append(
+        f"All {len(sub_nums)} linked sub-issue(s) have completed (final: #{completed_issue.number}):"
+    )
+    lines.append("")
     for num in sub_nums:
         sub = issues_by_num.get(num)
         if sub is not None:
@@ -172,7 +560,8 @@ def maybe_complete_tracking_parent(
     lines.extend(
         [
             "",
-            "Closing parent tracking issue now that every sub-issue is done.",
+            "Closing parent tracking issue now that every sub-issue is done"
+            + (" and parent acceptance passed." if verdict is not None else "."),
         ]
     )
 
@@ -180,15 +569,29 @@ def maybe_complete_tracking_parent(
     github.set_status_label(parent.number, StatusLabel.DONE)
     github.update_issue(parent.number, state="closed")
     logger.info(
-        "Auto-closed tracking parent #%d after final sub-issue #%d completed (%d sub-issues).",
+        "Auto-closed tracking parent #%d after final sub-issue #%d completed (%d sub-issues%s).",
         parent.number,
         completed_issue.number,
         len(sub_nums),
+        f", verified by {model_label}" if model_label else "",
     )
 
     closed_parents = [parent.number]
     closed_parents.extend(
-        maybe_complete_tracking_parent(github, parent, _visited=visited)
+        maybe_complete_tracking_parent(
+            github,
+            parent,
+            config=config,
+            target_config=target_config,
+            worktree_path=worktree_path,
+            audit=audit,
+            run_id=run_id,
+            iteration=iteration,
+            frontier_registry=frontier_registry,
+            frontier_provider_override=frontier_provider_override,
+            on_event=on_event,
+            _visited=visited,
+        )
     )
     return closed_parents
 

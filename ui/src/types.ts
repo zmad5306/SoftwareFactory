@@ -77,6 +77,28 @@ export interface IssueUATOverrides {
   skill: string | null
 }
 
+export interface BoardSubIssue {
+  number: number
+  title: string
+  state: 'open' | 'closed'
+  status_label: string | null
+  bucket: IssueBucket
+  priority: 'P0' | 'P1' | 'P2' | 'P3'
+  existing_pr?: PullRequestBrief | null
+}
+
+export interface BoardSubIssueProgress {
+  done: number
+  in_progress: number
+  ready_for_merge: number
+  changes_requested: number
+  blocked: number
+  needs_human: number
+  ready: number
+  waiting: number
+  total: number
+}
+
 export interface BoardIssue {
   number: number
   title: string
@@ -90,6 +112,9 @@ export interface BoardIssue {
   depends_on: number[]
   unmet_dependencies: number[]
   dependents: number[]
+  split_from?: number | null
+  sub_issues?: BoardSubIssue[]
+  sub_issue_progress?: BoardSubIssueProgress | null
   acceptance_criteria_count: number
   uat_overrides?: IssueUATOverrides | null
   html_url: string
