@@ -480,7 +480,6 @@ export function NotificationsModal({
                               className="btn btn-sm btn-primary"
                               onClick={() => {
                                 onInspectIssue(item.issue_number!, item.target_repo, item.id)
-                                onClose()
                               }}
                             >
                               <AlertTriangle size={13} />

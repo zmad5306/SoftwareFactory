@@ -161,7 +161,6 @@ export function IssueDrawer({
                   issueNumber={issueNumber}
                   compact
                   onInspectRun={(runId, eventId) => {
-                    onClose()
                     onInspectRun(runId, eventId)
                   }}
                   onSelectIssue={onSelectIssue}
@@ -519,7 +518,6 @@ export function IssueDrawer({
                       className="btn"
                       onClick={() => {
                         onRefineIssue(detail.number)
-                        onClose()
                       }}
                     >
                       <Sparkles size={14} />

@@ -31,6 +31,15 @@ import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
 import { formatStatusLabel } from './format'
+import {
+  createHistoryNavigator,
+  parseRouteFromLocation,
+  routesEqual,
+  type ActiveModal,
+  type ActiveView,
+  type AppRoute,
+  type NavigateOptions,
+} from './navigation'
 import type {
   BoardPayload,
   DaemonState,
@@ -53,8 +62,6 @@ import type {
   SystemStatsSnapshot,
 } from './types'
 
-type ActiveView = 'refine' | 'audit' | 'board' | 'dag' | 'monitor' | 'history'
-
 interface BannerState {
   kind: 'error' | 'info' | 'urgent'
   message: string
@@ -63,56 +70,62 @@ interface BannerState {
 }
 
 function readInitialGitHubCallback(): {
-  openModal: boolean
+  initialRoute: AppRoute
   banner: BannerState | null
-  initialIssue: number | null
   initialRepo: string | null
 } {
   const params = new URLSearchParams(window.location.search)
-  const rawIssue = params.get('issue')
-  const parsedIssue = rawIssue ? Number.parseInt(rawIssue, 10) : Number.NaN
-  const initialIssue = Number.isFinite(parsedIssue) && parsedIssue > 0 ? parsedIssue : null
   const initialRepo = params.get('repo')?.trim() || null
 
   const ghStatus = params.get('github_app')
   if (ghStatus === 'connected') {
     const slug = params.get('slug')
     return {
-      openModal: true,
+      initialRoute: parseRouteFromLocation(window.location.pathname, window.location.search, 'github'),
       banner: {
         kind: 'info',
         message: `Connected GitHub App${slug ? ` (${slug})` : ''}. Install it on your repositories to start running issues.`,
       },
-      initialIssue,
       initialRepo,
     }
   }
   if (ghStatus === 'error') {
     return {
-      openModal: true,
+      initialRoute: parseRouteFromLocation(window.location.pathname, window.location.search, 'github'),
       banner: {
         kind: 'error',
         message: params.get('message') || 'GitHub App setup failed.',
       },
-      initialIssue,
       initialRepo,
     }
   }
-  return { openModal: false, banner: null, initialIssue, initialRepo }
+  return {
+    initialRoute: parseRouteFromLocation(window.location.pathname, window.location.search, null),
+    banner: null,
+    initialRepo,
+  }
 }
 
 const DEFAULT_PAGE_TITLE = 'VibeFab'
 
 export function App() {
   const [initialCallback] = useState(readInitialGitHubCallback)
-  const [view, setView] = useState<ActiveView>('board')
+  const [navigator] = useState(() => createHistoryNavigator(initialCallback.initialRoute))
+  const [route, setRoute] = useState<AppRoute>(initialCallback.initialRoute)
+  const view = route.view
+  const selectedIssue = route.issue
+  const inspectRunId = route.runId
+  const inspectEventId = route.eventId
+  const refineSessionId = route.sessionId
+  const selectedAuditId = route.auditId
+  const repoModalOpen = route.modal === 'repos'
+  const githubModalOpen = route.modal === 'github'
+  const skillsModalOpen = route.modal === 'skills'
+  const notificationsModalOpen = route.modal === 'notifications'
+
   const [overview, setOverview] = useState<OverviewPayload | null>(null)
   const [reposData, setReposData] = useState<ReposPayload | null>(null)
-  const [repoModalOpen, setRepoModalOpen] = useState<boolean>(false)
-  const [githubModalOpen, setGithubModalOpen] = useState<boolean>(initialCallback.openModal)
-  const [skillsModalOpen, setSkillsModalOpen] = useState<boolean>(false)
   const [skillsStatus, setSkillsStatus] = useState<SkillsStatusPayload | null>(null)
-  const [notificationsModalOpen, setNotificationsModalOpen] = useState<boolean>(false)
   const [notifications, setNotifications] = useState<NotificationItem[]>([])
   const [unreadNotifications, setUnreadNotifications] = useState<number>(0)
   const [browserNotifEnabled, setBrowserNotifEnabled] = useState<boolean>(() => {
@@ -134,9 +147,7 @@ export function App() {
   const [reconnectEpoch, setReconnectEpoch] = useState<number>(0)
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [busyAction, setBusyAction] = useState<boolean>(false)
-  const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
   const [refineIssueNumber, setRefineIssueNumber] = useState<number | null>(null)
-  const [refineSessionId, setRefineSessionId] = useState<string | null>(null)
   const [liveRefineSessionsById, setLiveRefineSessionsById] = useState<
     Record<string, RefinementSession>
   >({})
@@ -153,13 +164,63 @@ export function App() {
   const resyncInFlightRef = useRef<boolean>(false)
   const overviewRef = useRef<OverviewPayload | null>(null)
   const boardRef = useRef<BoardPayload | null>(null)
-  const [inspectRunId, setInspectRunId] = useState<string | null>(null)
-  const [inspectEventId, setInspectEventId] = useState<number | null>(null)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
     return saved === 'dark' ? 'dark' : 'light'
   })
+
+  const navigateRoute = useCallback(
+    (partial: Partial<AppRoute>, opts?: NavigateOptions) => {
+      navigator.navigate(partial, opts)
+    },
+    [navigator],
+  )
+
+  const navigateToView = useCallback(
+    (nextView: ActiveView, extra?: Partial<AppRoute>, opts?: NavigateOptions) => {
+      const replace = opts?.replace ?? navigator.isEphemeralModal()
+      navigator.navigate(
+        {
+          view: nextView,
+          issue: null,
+          runId: null,
+          eventId: null,
+          sessionId: null,
+          auditId: null,
+          modal: null,
+          ...extra,
+        },
+        { ...opts, replace },
+      )
+    },
+    [navigator],
+  )
+
+  const openModal = useCallback(
+    (modal: Exclude<ActiveModal, null>) => {
+      navigator.openModal(modal)
+    },
+    [navigator],
+  )
+
+  const closeModal = useCallback(() => {
+    navigator.closeModal()
+  }, [navigator])
+
+  const selectIssue = useCallback(
+    (issueNumber: number | null) => {
+      if (issueNumber === null) {
+        navigator.navigate({ issue: null })
+      } else {
+        navigator.navigate(
+          { issue: issueNumber, modal: null },
+          { replace: navigator.isEphemeralModal() },
+        )
+      }
+    },
+    [navigator],
+  )
 
   const browserNotifEnabledRef = useRef(browserNotifEnabled)
   useEffect(() => {
@@ -191,13 +252,14 @@ export function App() {
     notifyAndroidBridgeReady()
   }, [])
 
-  // Clean callback query params from the URL bar after GitHub App Manifest or deep-link redirect
+  // Sync canonical route URL (stripping transient callback params) and subscribe to browser Back/Forward
   useEffect(() => {
-    const params = new URLSearchParams(window.location.search)
-    if (params.has('github_app') || params.has('issue') || params.has('repo')) {
-      window.history.replaceState({}, document.title, window.location.pathname)
-    }
-  }, [])
+    const unsubscribe = navigator.subscribe((next) => {
+      setRoute((prev) => (routesEqual(prev, next) ? prev : next))
+    })
+    navigator.syncInitial(navigator.getRoute())
+    return unsubscribe
+  }, [navigator])
 
   useEffect(() => {
     setAndroidSwipeRefreshEnabled(
@@ -234,16 +296,10 @@ export function App() {
 
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (notificationsModalOpen) {
-        setNotificationsModalOpen(false)
-      } else if (skillsModalOpen) {
-        setSkillsModalOpen(false)
-      } else if (githubModalOpen) {
-        setGithubModalOpen(false)
-      } else if (repoModalOpen) {
-        setRepoModalOpen(false)
+      if (route.modal !== null) {
+        closeModal()
       } else if (selectedIssue !== null) {
-        setSelectedIssue(null)
+        selectIssue(null)
       }
     }
     window.addEventListener('keydown', onKeyDown)
@@ -254,40 +310,23 @@ export function App() {
       body.style.paddingRight = prevBodyPaddingRight
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [notificationsModalOpen, skillsModalOpen, githubModalOpen, repoModalOpen, selectedIssue])
+  }, [
+    notificationsModalOpen,
+    skillsModalOpen,
+    githubModalOpen,
+    repoModalOpen,
+    selectedIssue,
+    route.modal,
+    closeModal,
+    selectIssue,
+  ])
 
   useEffect(() => {
-    window.__sfHandleBack = () => {
-      if (notificationsModalOpen) {
-        setNotificationsModalOpen(false)
-        return true
-      }
-      if (skillsModalOpen) {
-        setSkillsModalOpen(false)
-        return true
-      }
-      if (githubModalOpen) {
-        setGithubModalOpen(false)
-        return true
-      }
-      if (repoModalOpen) {
-        setRepoModalOpen(false)
-        return true
-      }
-      if (selectedIssue !== null) {
-        setSelectedIssue(null)
-        return true
-      }
-      if (view !== 'board') {
-        setView('board')
-        return true
-      }
-      return false
-    }
+    window.__sfHandleBack = () => navigator.handleBack()
     return () => {
       delete window.__sfHandleBack
     }
-  }, [notificationsModalOpen, skillsModalOpen, githubModalOpen, repoModalOpen, selectedIssue, view])
+  }, [navigator])
 
   const loadNotifications = useCallback(async () => {
     try {
@@ -345,13 +384,13 @@ export function App() {
           kind: 'info',
           message: `${next.repo_full_name}: ${next.summary_line}`,
           actionLabel: 'Open Onboarding Wizard',
-          onAction: () => setSkillsModalOpen(true),
+          onAction: () => openModal('skills'),
         })
       }
     } catch {
       // ignore transient skills probe errors
     }
-  }, [])
+  }, [openModal])
 
   const reloadOverviewAndRepos = useCallback(
     async (opts?: { silent?: boolean }): Promise<boolean> => {
@@ -399,6 +438,7 @@ export function App() {
 
   const handleOpenIssueFromNotification = useCallback(
     async (issueNumber: number, targetRepo?: string | null, notificationId?: number | null) => {
+      const validIssue = Number.isFinite(issueNumber) && issueNumber > 0 ? issueNumber : null
       if (notificationId != null) {
         void api
           .ackNotification(notificationId)
@@ -410,6 +450,7 @@ export function App() {
           })
           .catch(() => {})
       }
+      navigateToView('board', { issue: validIssue })
       if (
         targetRepo &&
         activeRepoRef.current &&
@@ -422,12 +463,10 @@ export function App() {
         } catch {
           // If repo switch fails (e.g. worker busy), still open issue if possible
         }
+        navigateToView('board', { issue: validIssue }, { replace: true })
       }
-      setNotificationsModalOpen(false)
-      setView('board')
-      setSelectedIssue(issueNumber)
     },
-    [loadBoardAndRuns, reloadOverviewAndRepos],
+    [loadBoardAndRuns, navigateToView, reloadOverviewAndRepos],
   )
 
   // Expose deep-link opener for Android notifications tapping straight to an issue
@@ -440,14 +479,14 @@ export function App() {
       if (Number.isFinite(issueNumber) && issueNumber > 0) {
         void handleOpenIssueFromNotification(issueNumber, targetRepo, notificationId)
       } else {
-        setNotificationsModalOpen(true)
+        openModal('notifications')
         void loadNotifications()
       }
     }
     return () => {
       delete window.__sfOpenIssue
     }
-  }, [handleOpenIssueFromNotification, loadNotifications])
+  }, [handleOpenIssueFromNotification, loadNotifications, openModal])
 
   const refreshSystemStats = useCallback(async (force = true) => {
     setRefreshingSystemStats(true)
@@ -481,13 +520,13 @@ export function App() {
     initialRepoHandledRef.current = true
     if (initialCallback.initialRepo.toLowerCase() !== overview.target_repo.toLowerCase()) {
       void handleOpenIssueFromNotification(
-        initialCallback.initialIssue ?? 0,
+        initialCallback.initialRoute.issue ?? 0,
         initialCallback.initialRepo,
         null,
       )
     }
   }, [
-    initialCallback.initialIssue,
+    initialCallback.initialRoute.issue,
     initialCallback.initialRepo,
     overview?.target_repo,
     handleOpenIssueFromNotification,
@@ -502,6 +541,8 @@ export function App() {
     handleOpenIssueFromNotification,
     loadBoardAndRuns,
     loadNotifications,
+    navigateRoute,
+    openModal,
     reloadOverviewAndRepos,
     resyncWorkspaceState,
   })
@@ -510,6 +551,8 @@ export function App() {
       handleOpenIssueFromNotification,
       loadBoardAndRuns,
       loadNotifications,
+      navigateRoute,
+      openModal,
       reloadOverviewAndRepos,
       resyncWorkspaceState,
     }
@@ -517,6 +560,8 @@ export function App() {
     handleOpenIssueFromNotification,
     loadBoardAndRuns,
     loadNotifications,
+    navigateRoute,
+    openModal,
     reloadOverviewAndRepos,
     resyncWorkspaceState,
   ])
@@ -678,8 +723,10 @@ export function App() {
           setLiveRefineStartedAtById({})
           setLiveAuditsById({})
           setLiveAuditActivitiesById({})
-          setSelectedIssue(null)
-          setInspectRunId(null)
+          sseHandlersRef.current.navigateRoute(
+            { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
+            { replace: true, ephemeralModal: navigator.isEphemeralModal() },
+          )
           if (typeof ev.target_repo === 'string') {
             setBanner({
               kind: 'info',
@@ -758,7 +805,7 @@ export function App() {
                   notif.id,
                 )
               } else {
-                setNotificationsModalOpen(true)
+                sseHandlersRef.current.openModal('notifications')
               }
             },
           })
@@ -792,7 +839,7 @@ export function App() {
                     notif.id,
                   )
                 } else {
-                  setNotificationsModalOpen(true)
+                  sseHandlersRef.current.openModal('notifications')
                 }
                 browserNotif.close()
               }
@@ -863,14 +910,14 @@ export function App() {
       sseSubRef.current = null
       subscription.unsubscribe()
     }
-  }, [])
+  }, [navigator])
 
   const handleRunNext = async () => {
     setBusyAction(true)
     setBanner(null)
     try {
       await api.runNext(selectedProfile)
-      setView('monitor')
+      navigateToView('monitor')
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -887,7 +934,7 @@ export function App() {
       setBanner(null)
       try {
         await api.runIssue(issueNumber, forceRework, selectedProfile)
-        setView('monitor')
+        navigateToView('monitor')
       } catch (err) {
         setBanner({
           kind: 'error',
@@ -897,7 +944,7 @@ export function App() {
         setBusyAction(false)
       }
     },
-    [selectedProfile],
+    [navigateToView, selectedProfile],
   )
 
   const handleMarkIssueReady = useCallback(
@@ -929,8 +976,8 @@ export function App() {
 
   const handleNavigateBoardFromRefine = useCallback(() => {
     void loadBoardAndRuns(true)
-    setView('board')
-  }, [loadBoardAndRuns])
+    navigateToView('board')
+  }, [loadBoardAndRuns, navigateToView])
 
   const handleRunIssueFromRefine = useCallback(
     (issueNum: number, rework?: boolean) => {
@@ -966,7 +1013,7 @@ export function App() {
     setBanner(null)
     try {
       await api.runUat(issueNumber)
-      setView('monitor')
+      navigateToView('monitor')
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -1044,11 +1091,12 @@ export function App() {
     }
   }
 
-  const handleInspectRun = (runId: string, eventId?: number | null) => {
-    setInspectRunId(runId)
-    setInspectEventId(eventId ?? null)
-    setView('history')
-  }
+  const handleInspectRun = useCallback(
+    (runId: string, eventId?: number | null) => {
+      navigateToView('history', { runId, eventId: eventId ?? null })
+    },
+    [navigateToView],
+  )
 
   const handleReposChanged = (updated: ReposPayload, switched: boolean) => {
     setReposData(updated)
@@ -1067,9 +1115,10 @@ export function App() {
       setLiveRefineSessionsById({})
       setLiveRefineActivitiesById({})
       setLiveRefineStartedAtById({})
-      setSelectedIssue(null)
-      setInspectRunId(null)
-      setInspectEventId(null)
+      navigateRoute(
+        { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
+        { replace: true, ephemeralModal: navigator.isEphemeralModal() },
+      )
       setBanner({
         kind: 'info',
         message: `Switched repository to ${updated.active_repo}`,
@@ -1159,7 +1208,7 @@ export function App() {
         onProfileChange={handleProfileChange}
         onOpenRepoModal={() => {
           void api.listRepos().then(setReposData).catch(() => {})
-          setRepoModalOpen(true)
+          openModal('repos')
         }}
         onOpenGitHubModal={() => {
           void api
@@ -1168,14 +1217,14 @@ export function App() {
               setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev)),
             )
             .catch(() => {})
-          setGithubModalOpen(true)
+          openModal('github')
         }}
         onOpenSkillsModal={() => {
           void loadSkillsStatus(false)
-          setSkillsModalOpen(true)
+          openModal('skills')
         }}
-        onOpenAudit={() => setView('audit')}
-        onOpenMonitor={() => setView('monitor')}
+        onOpenAudit={() => navigateToView('audit')}
+        onOpenMonitor={() => navigateToView('monitor')}
         onReconnect={() => {
           sseSubRef.current?.reconnectNow('manual')
         }}
@@ -1185,7 +1234,7 @@ export function App() {
             .getNotificationSettings()
             .then((ns) => setOverview((prev) => (prev ? { ...prev, notifications: ns } : prev)))
             .catch(() => {})
-          setNotificationsModalOpen(true)
+          openModal('notifications')
         }}
         unreadNotifications={unreadNotifications}
         onRunNext={handleRunNext}
@@ -1213,7 +1262,7 @@ export function App() {
             id="nav-tab-refine"
             type="button"
             className={`nav-tab ${view === 'refine' ? 'active' : ''}`}
-            onClick={() => setView('refine')}
+            onClick={() => navigateToView('refine')}
           >
             <Sparkles size={15} />
             <span>Refine</span>
@@ -1237,7 +1286,7 @@ export function App() {
             id="nav-tab-audit"
             type="button"
             className={`nav-tab ${view === 'audit' ? 'active' : ''}`}
-            onClick={() => setView('audit')}
+            onClick={() => navigateToView('audit')}
           >
             <ShieldCheck size={15} />
             <span>Audit</span>
@@ -1252,7 +1301,7 @@ export function App() {
             id="nav-tab-board"
             type="button"
             className={`nav-tab ${view === 'board' ? 'active' : ''}`}
-            onClick={() => setView('board')}
+            onClick={() => navigateToView('board')}
           >
             <KanbanSquare size={15} />
             <span>Board</span>
@@ -1263,7 +1312,7 @@ export function App() {
             id="nav-tab-dag"
             type="button"
             className={`nav-tab ${view === 'dag' ? 'active' : ''}`}
-            onClick={() => setView('dag')}
+            onClick={() => navigateToView('dag')}
           >
             <GitFork size={15} />
             <span>Dependencies</span>
@@ -1278,7 +1327,7 @@ export function App() {
             id="nav-tab-monitor"
             type="button"
             className={`nav-tab ${view === 'monitor' ? 'active' : ''}`}
-            onClick={() => setView('monitor')}
+            onClick={() => navigateToView('monitor')}
           >
             <Activity size={15} />
             <span>Live monitor</span>
@@ -1289,7 +1338,7 @@ export function App() {
             id="nav-tab-history"
             type="button"
             className={`nav-tab ${view === 'history' ? 'active' : ''}`}
-            onClick={() => setView('history')}
+            onClick={() => navigateToView('history')}
           >
             <History size={15} />
             <span>Run history</span>
@@ -1301,7 +1350,7 @@ export function App() {
           <CompactServerStatsStrip
             stats={systemStats}
             onOpenMonitor={() => {
-              setView('monitor')
+              navigateToView('monitor')
               window.requestAnimationFrame(() => {
                 document
                   .getElementById('server-telemetry-panel')
@@ -1329,7 +1378,7 @@ export function App() {
       {runtime?.active_run && view !== 'monitor' && (
         <ActiveRunStrip
           activeRun={runtime.active_run}
-          onOpenMonitor={() => setView('monitor')}
+          onOpenMonitor={() => navigateToView('monitor')}
         />
       )}
 
@@ -1378,7 +1427,9 @@ export function App() {
                 initialIssueNumber={refineIssueNumber}
                 onClearInitialIssue={handleClearRefineIssue}
                 initialSessionId={refineSessionId}
-                onClearInitialSession={() => setRefineSessionId(null)}
+                onSelectSession={(sessionId, opts) =>
+                  navigateRoute({ view: 'refine', sessionId }, opts)
+                }
                 onNavigateBoard={handleNavigateBoardFromRefine}
                 onRunIssue={handleRunIssueFromRefine}
                 liveSessionsById={liveRefineSessionsById}
@@ -1395,9 +1446,10 @@ export function App() {
                 demoMode={overview.demo_mode}
                 liveAuditsById={liveAuditsById}
                 liveActivitiesById={liveAuditActivitiesById}
+                selectedAuditId={selectedAuditId}
+                onSelectAudit={(auditId) => navigateRoute({ view: 'audit', auditId })}
                 onOpenRefinementSession={(sessionId) => {
-                  setRefineSessionId(sessionId)
-                  setView('refine')
+                  navigateToView('refine', { sessionId })
                 }}
                 reconnectEpoch={reconnectEpoch}
               />
@@ -1408,7 +1460,7 @@ export function App() {
                 board={board}
                 demoMode={overview.demo_mode}
                 workerBusy={runtime.worker_state === 'running'}
-                onSelectIssue={setSelectedIssue}
+                onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
               />
@@ -1419,7 +1471,7 @@ export function App() {
                 board={board}
                 demoMode={overview.demo_mode}
                 workerBusy={runtime.worker_state === 'running'}
-                onSelectIssue={setSelectedIssue}
+                onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
               />
@@ -1441,7 +1493,7 @@ export function App() {
                 onStartDaemon={handleStartDaemon}
                 onStopDaemon={handleStopDaemon}
                 onInspectRun={handleInspectRun}
-                onSelectIssue={setSelectedIssue}
+                onSelectIssue={selectIssue}
               />
             )}
 
@@ -1455,7 +1507,10 @@ export function App() {
                 runScope={runScope}
                 activeRepo={overview.target_repo}
                 onRunScopeChange={setRunScope}
-                onSelectIssue={setSelectedIssue}
+                onSelectIssue={selectIssue}
+                onSelectRun={(runId, eventId) =>
+                  navigateRoute({ view: 'history', runId, eventId: eventId ?? null })
+                }
               />
             )}
           </>
@@ -1468,8 +1523,8 @@ export function App() {
           demoMode={overview.demo_mode}
           workerBusy={runtime.worker_state === 'running'}
           externalUatDefaults={overview.external_uat}
-          onClose={() => setSelectedIssue(null)}
-          onSelectIssue={(num) => setSelectedIssue(num)}
+          onClose={() => selectIssue(null)}
+          onSelectIssue={(num) => selectIssue(num)}
           onRunIssue={handleRunIssue}
           onMarkReady={handleMarkIssueReady}
           onRunUat={handleRunUat}
@@ -1477,7 +1532,7 @@ export function App() {
           onInspectRun={handleInspectRun}
           onRefineIssue={(issueNum) => {
             setRefineIssueNumber(issueNum)
-            setView('refine')
+            navigateToView('refine')
           }}
           reconnectEpoch={reconnectEpoch}
         />
@@ -1488,7 +1543,7 @@ export function App() {
           reposData={reposData}
           demoMode={overview.demo_mode}
           workerBusy={runtime?.worker_state === 'running'}
-          onClose={() => setRepoModalOpen(false)}
+          onClose={closeModal}
           onReposChanged={handleReposChanged}
         />
       )}
@@ -1497,7 +1552,7 @@ export function App() {
         <GitHubAppModal
           authStatus={overview.github_auth ?? null}
           demoMode={overview.demo_mode}
-          onClose={() => setGithubModalOpen(false)}
+          onClose={closeModal}
           onAuthChanged={(updated) => {
             setOverview((prev) => (prev ? { ...prev, github_auth: updated } : prev))
             void loadBoardAndRuns(true)
@@ -1509,7 +1564,7 @@ export function App() {
       {skillsModalOpen && overview && (
         <SkillsOnboardingModal
           skillsStatus={skillsStatus}
-          onClose={() => setSkillsModalOpen(false)}
+          onClose={closeModal}
           onStatusUpdated={(updated) => setSkillsStatus(updated)}
         />
       )}
@@ -1522,7 +1577,7 @@ export function App() {
           activeRepo={overview.target_repo}
           browserNotificationsEnabled={browserNotifEnabled}
           onToggleBrowserNotifications={handleToggleBrowserNotifications}
-          onClose={() => setNotificationsModalOpen(false)}
+          onClose={closeModal}
           onInspectIssue={(issueNum, repo, notifId) =>
             void handleOpenIssueFromNotification(issueNum, repo, notifId)
           }
