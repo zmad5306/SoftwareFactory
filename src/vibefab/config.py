@@ -119,8 +119,34 @@ class ModelProfile(BaseModel):
         return RoleModelConfig(**base_data)
 
 
+def _default_fail_on_silent_skip_patterns() -> list[str]:
+    return [
+        r"valgrind not found",
+        r"skipping.*missing",
+        r"command not found.*skip",
+        r"SKIPPED \(missing tool\)",
+        r"not found[,;:\s-]+skipping",
+        r"not installed[,;:\s-]+skipping",
+        r"skipping\b.*\bnot (?:found|installed|available)",
+    ]
+
+
+def _validate_regex_patterns(patterns: list[str]) -> list[str]:
+    cleaned: list[str] = []
+    for raw in patterns:
+        pattern = raw.strip()
+        if not pattern:
+            continue
+        try:
+            re.compile(pattern, re.IGNORECASE)
+        except re.error as exc:
+            raise ValueError(f"Invalid silent-skip regex pattern '{pattern}': {exc}") from exc
+        cleaned.append(pattern)
+    return cleaned
+
+
 class GuardrailsConfig(BaseModel):
-    """Execution, cost, wall-clock, and progress/stagnation safety limits."""
+    """Execution, cost, wall-clock, progress/stagnation, and verification hygiene limits."""
 
     max_stagnant_cycles: int = 3
     max_consecutive_same_local_failures: int = 2
@@ -136,6 +162,17 @@ class GuardrailsConfig(BaseModel):
     # When escalating to status:needs-human, save the worktree diff artifact and
     # checkpoint uncommitted edits on the local branch before removing the worktree dir.
     preserve_wip_on_escalation: bool = True
+    # Fail-closed verification hygiene & slow-test guardrails.
+    max_single_test_seconds: float = Field(default=15.0, ge=0.0)
+    fail_on_silent_skip_patterns: list[str] = Field(
+        default_factory=_default_fail_on_silent_skip_patterns
+    )
+    strict_verification_hygiene: bool = False
+
+    @field_validator("fail_on_silent_skip_patterns")
+    @classmethod
+    def _check_silent_skip_patterns(cls, value: list[str]) -> list[str]:
+        return _validate_regex_patterns(value)
 
 
 def _default_uat_providers(*, read_only: bool = False) -> dict[str, dict[str, Any]]:
@@ -731,6 +768,87 @@ class UIVerificationConfig(BaseModel):
         return cleaned
 
 
+_SERVICE_NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,62}$")
+_ENV_VAR_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _validate_env_mapping(value: dict[str, str], field_label: str) -> dict[str, str]:
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_val in value.items():
+        key = str(raw_key).strip()
+        if not _ENV_VAR_NAME_RE.match(key):
+            raise ValueError(f"Invalid environment variable name '{raw_key}' in {field_label}")
+        val = str(raw_val)
+        if "\x00" in val or "\n" in val or "\r" in val:
+            raise ValueError(
+                f"Environment variable '{key}' in {field_label} must not contain control characters"
+            )
+        cleaned[key] = val
+    return cleaned
+
+
+class SandboxServiceConfig(BaseModel):
+    """Ephemeral sidecar container attached to an isolated per-run internal bridge network."""
+
+    image: str
+    env: dict[str, str] = Field(default_factory=dict)
+    ports: list[int] = Field(default_factory=list)
+    cmd: list[str] = Field(default_factory=list)
+    healthcheck_cmd: list[str] = Field(default_factory=list)
+    startup_timeout_seconds: int = Field(default=30, ge=1, le=600)
+    expose_env: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("image")
+    @classmethod
+    def _check_image(cls, value: str) -> str:
+        cleaned = value.strip()
+        if not cleaned or any(ch.isspace() or ord(ch) < 32 for ch in cleaned):
+            raise ValueError(f"Invalid sandbox service image '{value}'")
+        return cleaned
+
+    @field_validator("ports")
+    @classmethod
+    def _check_ports(cls, value: list[int]) -> list[int]:
+        deduped: list[int] = []
+        for port in value:
+            if not isinstance(port, int) or isinstance(port, bool) or not (1 <= port <= 65535):
+                raise ValueError(
+                    f"Invalid sandbox service port '{port}' (expected integer 1..65535)"
+                )
+            if port not in deduped:
+                deduped.append(port)
+        return deduped
+
+    @field_validator("env")
+    @classmethod
+    def _check_env(cls, value: dict[str, str]) -> dict[str, str]:
+        return _validate_env_mapping(value, "sandbox.services.*.env")
+
+    @field_validator("expose_env")
+    @classmethod
+    def _check_expose_env(cls, value: dict[str, str]) -> dict[str, str]:
+        return _validate_env_mapping(value, "sandbox.services.*.expose_env")
+
+
+def _validate_sandbox_services(
+    services: dict[str, SandboxServiceConfig] | None,
+) -> dict[str, SandboxServiceConfig] | None:
+    if services is None:
+        return None
+    normalized: dict[str, SandboxServiceConfig] = {}
+    for raw_name, cfg in services.items():
+        name = str(raw_name).strip().lower()
+        if not _SERVICE_NAME_RE.match(name):
+            raise ValueError(
+                f"Invalid sandbox service name '{raw_name}' "
+                "(must match ^[a-z0-9][a-z0-9_-]{0,62}$ for DNS alias compatibility)"
+            )
+        if name in normalized:
+            raise ValueError(f"Duplicate sandbox service name '{name}'")
+        normalized[name] = cfg
+    return normalized
+
+
 def _default_allowed_backends() -> list[SandboxBackend]:
     return ["worktree", "docker", "podman"]
 
@@ -754,6 +872,7 @@ class SandboxConfig(BaseModel):
     pids_limit: int = Field(default=512, ge=32)
     mount_caches: list[SandboxCacheKind] = Field(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list)
+    services: dict[str, SandboxServiceConfig] = Field(default_factory=dict)
     ui_verification: UIVerificationConfig = Field(default_factory=UIVerificationConfig)
     runtime_binary: str | None = None
     pull_policy: Literal["missing", "always", "never"] = "missing"
@@ -769,6 +888,13 @@ class SandboxConfig(BaseModel):
     def _check_dockerfile(cls, value: str) -> str:
         return validate_relative_dockerfile(value)
 
+    @field_validator("services")
+    @classmethod
+    def _check_services(
+        cls, value: dict[str, SandboxServiceConfig]
+    ) -> dict[str, SandboxServiceConfig]:
+        return _validate_sandbox_services(value) or {}
+
 
 class TargetRepoSandboxConfig(BaseModel):
     """Per-repository sandbox overrides loaded from `.factory.yml`."""
@@ -783,6 +909,7 @@ class TargetRepoSandboxConfig(BaseModel):
     pids_limit: int | None = Field(default=None, ge=32)
     mount_caches: list[SandboxCacheKind] | None = None
     env_passthrough: list[str] | None = None
+    services: dict[str, SandboxServiceConfig] | None = None
     ui_verification: UIVerificationConfig | None = None
 
     @field_validator("memory")
@@ -800,6 +927,13 @@ class TargetRepoSandboxConfig(BaseModel):
             return None
         return validate_relative_dockerfile(value)
 
+    @field_validator("services")
+    @classmethod
+    def _check_services(
+        cls, value: dict[str, SandboxServiceConfig] | None
+    ) -> dict[str, SandboxServiceConfig] | None:
+        return _validate_sandbox_services(value)
+
 
 class ResolvedSandboxConfig(BaseModel):
     """Effective sandbox configuration after merging repo overrides under server ceilings."""
@@ -815,14 +949,27 @@ class ResolvedSandboxConfig(BaseModel):
     pids_limit: int = 512
     mount_caches: list[SandboxCacheKind] = Field(default_factory=list)
     env_passthrough: list[str] = Field(default_factory=list)
+    services: dict[str, SandboxServiceConfig] = Field(default_factory=dict)
     ui_verification: UIVerificationConfig = Field(default_factory=UIVerificationConfig)
     pull_policy: Literal["missing", "always", "never"] = "missing"
     clamped_fields: list[str] = Field(default_factory=list)
     blocked_env_vars: list[str] = Field(default_factory=list)
 
+    @field_validator("services")
+    @classmethod
+    def _check_services(
+        cls, value: dict[str, SandboxServiceConfig]
+    ) -> dict[str, SandboxServiceConfig]:
+        return _validate_sandbox_services(value) or {}
+
     @property
     def is_containerized(self) -> bool:
         return self.backend in {"docker", "podman"}
+
+    @property
+    def active_service_names(self) -> list[str]:
+        """Ordered sidecar service names active when running in a containerized sandbox."""
+        return list(self.services.keys()) if self.is_containerized else []
 
 
 def resolve_sandbox_config(
@@ -927,6 +1074,15 @@ def resolve_sandbox_config(
         if cleaned not in safe_env:
             safe_env.append(cleaned)
 
+    raw_services = (
+        repo.services
+        if (repo is not None and repo.services is not None)
+        else server.services
+    )
+    resolved_services = {
+        name: svc.model_copy(deep=True) for name, svc in raw_services.items()
+    }
+
     ui_cfg = (
         repo.ui_verification
         if (repo is not None and repo.ui_verification is not None)
@@ -951,6 +1107,7 @@ def resolve_sandbox_config(
         pids_limit=eff_pids,
         mount_caches=mount_caches,
         env_passthrough=safe_env,
+        services=resolved_services,
         ui_verification=ui_cfg,
         pull_policy=server.pull_policy,
         clamped_fields=clamped,
@@ -1196,6 +1353,16 @@ class TargetRepoSkillsConfig(BaseModel):
     phases: dict[str, str] = Field(default_factory=dict)
 
 
+class ResolvedVerificationHygieneConfig(BaseModel):
+    """Effective verification hygiene & slow-test guardrail settings for a run."""
+
+    max_single_test_seconds: float = 15.0
+    fail_on_silent_skip_patterns: list[str] = Field(
+        default_factory=_default_fail_on_silent_skip_patterns
+    )
+    strict_verification_hygiene: bool = False
+
+
 class TargetRepoConfig(BaseModel):
     """Contract loaded from `.factory.yml` or auto-detected from repository files."""
 
@@ -1207,6 +1374,9 @@ class TargetRepoConfig(BaseModel):
     refinement: TargetRepoRefinementConfig = Field(default_factory=TargetRepoRefinementConfig)
     skills: TargetRepoSkillsConfig = Field(default_factory=TargetRepoSkillsConfig)
     sandbox: TargetRepoSandboxConfig | None = None
+    max_single_test_seconds: float | None = Field(default=None, ge=0.0)
+    fail_on_silent_skip_patterns: list[str] | None = None
+    strict_verification_hygiene: bool | None = None
     source: str = "auto-detected"
 
     @model_validator(mode="before")
@@ -1217,7 +1387,23 @@ class TargetRepoConfig(BaseModel):
         data = dict(value)
         if "merge" in data and "uat" not in data:
             data["uat"] = data.pop("merge")
+        vh = data.get("verification_hygiene")
+        if isinstance(vh, dict):
+            for key in (
+                "max_single_test_seconds",
+                "fail_on_silent_skip_patterns",
+                "strict_verification_hygiene",
+            ):
+                if key in vh and key not in data:
+                    data[key] = vh[key]
         return data
+
+    @field_validator("fail_on_silent_skip_patterns")
+    @classmethod
+    def _check_silent_skip_patterns(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        return _validate_regex_patterns(value)
 
     @property
     def merge(self) -> TargetRepoUATConfig:
@@ -1310,6 +1496,34 @@ class TargetRepoConfig(BaseModel):
             )
 
         return cls(stack="generic", commands=TargetRepoCommands(), source="auto-detected:generic")
+
+
+def resolve_verification_hygiene(
+    guardrails: GuardrailsConfig | None = None,
+    target_config: TargetRepoConfig | None = None,
+) -> ResolvedVerificationHygieneConfig:
+    """Resolve effective verification hygiene settings from `GuardrailsConfig` + `TargetRepoConfig`."""
+    base = guardrails or GuardrailsConfig()
+    max_single = (
+        target_config.max_single_test_seconds
+        if (target_config is not None and target_config.max_single_test_seconds is not None)
+        else base.max_single_test_seconds
+    )
+    patterns = (
+        list(target_config.fail_on_silent_skip_patterns)
+        if (target_config is not None and target_config.fail_on_silent_skip_patterns is not None)
+        else list(base.fail_on_silent_skip_patterns)
+    )
+    strict = (
+        target_config.strict_verification_hygiene
+        if (target_config is not None and target_config.strict_verification_hygiene is not None)
+        else base.strict_verification_hygiene
+    )
+    return ResolvedVerificationHygieneConfig(
+        max_single_test_seconds=max_single,
+        fail_on_silent_skip_patterns=patterns,
+        strict_verification_hygiene=strict,
+    )
 
 
 def load_repo_agent_instructions(repo_path: Path, max_chars: int = 6000) -> tuple[str, str]:

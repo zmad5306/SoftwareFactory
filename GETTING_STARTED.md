@@ -360,17 +360,61 @@ refinement:
     - "All new endpoints require unit tests covering 2xx, 400, and 401/403 responses."
     - "Zero network I/O inside DB transactions."
 
+# Optional: Verification hygiene & slow-test guardrails (overrides `guardrails:` in vibefab.yml)
+# max_single_test_seconds: 15.0     # Flag individual tests slower than N seconds (0 disables)
+# strict_verification_hygiene: false # true fails local checks & Test on silent skips or slow tests
+# fail_on_silent_skip_patterns:
+#   - "valgrind not found"
+#   - "skipping.*missing"
+#   - "command not found.*skip"
+#   - "SKIPPED \\(missing tool\\)"
+
 # Optional: Isolated Testing Sandbox (bounded by server ceilings in `vibefab.yml`)
 # sandbox:
 #   backend: "docker"               # worktree | docker | podman
 #   image: "python"                 # Preset aliases: playwright | rust-desktop | node | python | or any image tag
 #   # dockerfile: ".factory/Dockerfile.sandbox"  # Requires `sandbox.allow_custom_dockerfile: true` in vibefab.yml
-#   network: "bridge"               # bridge | none
+#   network: "bridge"               # bridge | none (when `services` is set, VibeFab uses a per-run `--internal` bridge with zero outbound internet)
 #   xvfb: false                     # Set true for headless desktop/GUI tests
 #   cpus: 2
 #   memory: "4g"
 #   pids_limit: 512
 #   mount_caches: ["pip"]           # Opt-in named volumes: cargo | npm | pip
+#   # Ephemeral protocol-conformance sidecar containers (eliminates self-authored mock-echo bugs):
+#   services:
+#     postgres:
+#       image: "postgres:16-alpine"
+#       env:
+#         POSTGRES_USER: "postgres"
+#         POSTGRES_PASSWORD: "test"
+#         POSTGRES_DB: "test"
+#       ports: [5432]
+#       healthcheck_cmd: ["pg_isready", "-U", "postgres", "-d", "test"]
+#       startup_timeout_seconds: 30
+#       expose_env:
+#         DATABASE_URL: "postgres://postgres:test@postgres:5432/test"
+#     minio:
+#       image: "minio/minio:latest"
+#       cmd: ["server", "/data", "--address", ":9000"]
+#       env:
+#         MINIO_ROOT_USER: "minioadmin"
+#         MINIO_ROOT_PASSWORD: "minioadmin"
+#       ports: [9000]
+#       startup_timeout_seconds: 30
+#       expose_env:
+#         S3_ENDPOINT: "http://minio:9000"
+#         AWS_ACCESS_KEY_ID: "minioadmin"
+#         AWS_SECRET_ACCESS_KEY: "minioadmin"
+#     webdav:
+#       image: "bytemark/webdav:latest"
+#       env:
+#         AUTH_TYPE: "Basic"
+#         USERNAME: "davuser"
+#         PASSWORD: "davpassword"
+#       ports: [80]
+#       startup_timeout_seconds: 20
+#       expose_env:
+#         WEBDAV_ENDPOINT: "http://webdav:80"
 #   ui_verification:
 #     enabled: false
 #     mode: "web"                   # web | desktop

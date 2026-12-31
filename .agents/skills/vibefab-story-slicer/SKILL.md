@@ -37,6 +37,13 @@ Decompose the grounded, decision-locked specification into a clean **Epic → St
 2. **`problem_goal`:** 2–3 crisp sentences explaining why this change exists and its concrete outcome.
 3. **`target_modules`:** Exact repository paths verified against `origin/<default_branch>`.
 4. **`contract_spec`:** Exact endpoints, HTTP status codes, JSON/binary fields, migration filename/number, or error codes.
+   - **Mandatory "Wire-Protocol Ground Truth" Table (External Protocols):** Whenever a Story implements an external HTTP/API/storage/auth/crypto protocol driver (e.g., S3, Microsoft Graph / OneDrive, Google Drive, Nextcloud / WebDAV, OAuth/OIDC, RFC 6238 TOTP), `contract_spec` MUST include an explicit **"Wire-Protocol Ground Truth"** table pinning:
+     - Exact endpoints/paths and HTTP methods
+     - Required headers, auth flows, and redirect handling (e.g., Graph `302` download redirect vs. fail-closed redirects)
+     - Payload size thresholds & session protocols (e.g., >4 MiB upload sessions, `conflictBehavior` semantics, `MKCOL` collection creation)
+     - Idempotent and error status codes (e.g., S3 `DELETE` → `204` on missing keys, `412`/`409` CAS collisions)
+     - Official RFC / vendor test vectors (never invented ad-hoc fixtures)
+   - **Prefer Sidecar Conformance Over Self-Authored Mocks:** When `sandbox.services` is configured in `.vibefab.yml` (e.g., `postgres`, `minio`, `webdav`), target the real sidecar container (using its `expose_env` variables) for protocol conformance tests instead of asking the coding agent to hand-roll a mock server that can echo its own wrong assumptions.
 5. **`invariants`:** Concurrency/lock ordering, secret/memory hygiene, fail-closed error semantics, and UX/copy rules (incorporating all repo standing invariants).
 6. **`non_goals` & `frozen_boundaries`:** Explicitly list what is out of scope and every untouchable security/config file or crate so autonomous agents never over-engineer or loosen security configs.
 7. **`adversarial_edge_cases` (3–6 Concrete Failure Modes):** Every story MUST require negative tests for concrete failure, race, cancellation, tamper/abuse, and boundary inputs (with expected error codes/statuses).

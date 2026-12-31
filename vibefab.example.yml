@@ -117,6 +117,14 @@ guardrails:
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
+  # Fail-closed verification hygiene & slow-test guardrails:
+  max_single_test_seconds: 15.0 # Flag individual tests slower than N seconds (0 disables)
+  strict_verification_hygiene: false # false = warn Test/Security/Merge & UI; true = fail local checks & Test immediately
+  # fail_on_silent_skip_patterns:    # Override default regexes catching silent exit-0 skips (e.g. missing valgrind)
+  #   - "valgrind not found"
+  #   - "skipping.*missing"
+  #   - "command not found.*skip"
+  #   - "SKIPPED \\(missing tool\\)"
 
 # Isolated Testing Sandbox (ephemeral Docker/Podman containers + headless Xvfb / Playwright UI verification).
 # Defaults to `worktree` (host execution) when omitted so existing setups keep working with zero changes.
@@ -141,6 +149,44 @@ sandbox:
   pids_limit: 512
   mount_caches: []                    # Opt-in named container volumes: ["cargo", "npm", "pip"]
   env_passthrough: []                 # Non-secret env var allowlist only (tokens/keys/SSH are always stripped)
+  # Optional ephemeral sidecar services attached to a per-run `--internal` bridge network
+  # (zero outbound internet; containers resolve each other by service name alias):
+  # services:
+  #   postgres:
+  #     image: "postgres:16-alpine"
+  #     env:
+  #       POSTGRES_USER: "postgres"
+  #       POSTGRES_PASSWORD: "test"
+  #       POSTGRES_DB: "test"
+  #     ports: [5432]
+  #     healthcheck_cmd: ["pg_isready", "-U", "postgres", "-d", "test"]
+  #     startup_timeout_seconds: 30
+  #     expose_env:
+  #       DATABASE_URL: "postgres://postgres:test@postgres:5432/test"
+  #   minio:
+  #     image: "minio/minio:latest"
+  #     cmd: ["server", "/data", "--address", ":9000"]
+  #     env:
+  #       MINIO_ROOT_USER: "minioadmin"
+  #       MINIO_ROOT_PASSWORD: "minioadmin"
+  #     ports: [9000]
+  #     startup_timeout_seconds: 30
+  #     expose_env:
+  #       S3_ENDPOINT: "http://minio:9000"
+  #       AWS_ACCESS_KEY_ID: "minioadmin"
+  #       AWS_SECRET_ACCESS_KEY: "minioadmin"
+  #   webdav:
+  #     image: "bytemark/webdav:latest"
+  #     env:
+  #       AUTH_TYPE: "Basic"
+  #       USERNAME: "davuser"
+  #       PASSWORD: "davpassword"
+  #     ports: [80]
+  #     startup_timeout_seconds: 20
+  #     expose_env:
+  #       WEBDAV_ENDPOINT: "http://webdav:80"
+  #       WEBDAV_USERNAME: "davuser"
+  #       WEBDAV_PASSWORD: "davpassword"
   # Example 1 — Headless Web UI Verification (Playwright inside Docker):
   # ui_verification:
   #   enabled: true

@@ -11,6 +11,7 @@ from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, TargetRepoConfig
 from vibefab.github_client import GitHubControlPlane
 from vibefab.models import (
+    CommandEvidence,
     GitHubIssue,
     ParsedIssueMetadata,
     PullRequestInfo,
@@ -173,6 +174,7 @@ def execute_external_uat(
     cli_effort: str | None = None,
     cli_skill: str | None = None,
     force_enabled: bool = False,
+    qa_command_evidence: list[CommandEvidence] | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
@@ -221,6 +223,7 @@ def execute_external_uat(
         diff_text=diff_text,
         target_config=target_config,
         skill=settings.skill,
+        qa_command_evidence=qa_command_evidence,
     )
     request = ExternalUATRequest(
         repo_name=config.target_repo,

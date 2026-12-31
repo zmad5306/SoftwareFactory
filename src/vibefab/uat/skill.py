@@ -17,13 +17,14 @@ from vibefab.config import (
     canonical_provider_name,
     default_model_for_provider,
 )
-from vibefab.models import GitHubIssue, ParsedIssueMetadata, PullRequestInfo
+from vibefab.models import CommandEvidence, GitHubIssue, ParsedIssueMetadata, PullRequestInfo
 from vibefab.uat.models import (
     UAT_CONTRACT_VERSION,
     ResolvedUATSettings,
     ResolvedUATSkill,
     uat_verdict_json_schema,
 )
+from vibefab.verification_hygiene import format_hygiene_warnings_block
 
 # Convention paths checked in order inside a target repository worktree.
 CONVENTION_SKILL_PATHS: tuple[str, ...] = (
@@ -329,6 +330,7 @@ def build_uat_prompt(
     diff_text: str,
     target_config: TargetRepoConfig,
     skill: ResolvedUATSkill | None,
+    qa_command_evidence: list[CommandEvidence] | None = None,
     max_diff_chars: int = 24_000,
 ) -> str:
     """Assemble the complete UAT prompt with skill activation and strict JSON contract."""
@@ -402,6 +404,12 @@ def build_uat_prompt(
             ]
         )
     )
+
+    hygiene_block = (
+        format_hygiene_warnings_block(qa_command_evidence) if qa_command_evidence else ""
+    )
+    if hygiene_block:
+        sections.append(f"## Verification Hygiene Alerts\n{hygiene_block}")
 
     if changed_files:
         files_preview = "\n".join(f"- `{f}`" for f in changed_files[:80])

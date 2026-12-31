@@ -306,6 +306,8 @@ class CommandEvidence(BaseModel):
     stdout: str = ""
     stderr: str = ""
     duration_seconds: float = 0.0
+    hygiene_warnings: list[str] = Field(default_factory=list)
+    slow_tests: list[dict[str, Any]] = Field(default_factory=list)
 
     @property
     def passed(self) -> bool:
@@ -457,6 +459,7 @@ class RunSummary(BaseModel):
     throughput: ThroughputStats = Field(default_factory=ThroughputStats)
     reason: str = ""
     sandbox_backend: str = "worktree"
+    sandbox_services: list[str] = Field(default_factory=list)
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 

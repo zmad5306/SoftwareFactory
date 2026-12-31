@@ -649,6 +649,7 @@ class AuditStore:
             migrations = (
                 ("target_repo", "TEXT NOT NULL DEFAULT ''"),
                 ("sandbox_backend", "TEXT NOT NULL DEFAULT 'worktree'"),
+                ("sandbox_services_json", "TEXT NOT NULL DEFAULT '[]'"),
                 ("avg_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
                 ("max_tokens_per_second", "REAL NOT NULL DEFAULT 0.0"),
                 ("generation_seconds", "REAL NOT NULL DEFAULT 0.0"),
@@ -668,15 +669,17 @@ class AuditStore:
         branch_name: str,
         target_repo: str = "",
         sandbox_backend: str = "worktree",
+        sandbox_services: list[str] | None = None,
     ) -> None:
         now = datetime.now(UTC).isoformat()
+        services_json = json.dumps(list(sandbox_services or []))
         with self._connect() as conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO runs (
                     run_id, target_repo, issue_number, issue_title, is_rework, branch_name,
-                    final_status, sandbox_backend, started_at, finished_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '')
+                    final_status, sandbox_backend, sandbox_services_json, started_at, finished_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')
                 """,
                 (
                     run_id,
@@ -687,6 +690,7 @@ class AuditStore:
                     branch_name,
                     StatusLabel.IN_PROGRESS.value,
                     sandbox_backend or "worktree",
+                    services_json,
                     now,
                 ),
             )
@@ -774,6 +778,7 @@ class AuditStore:
                     tps_samples = ?,
                     reason = ?,
                     sandbox_backend = ?,
+                    sandbox_services_json = ?,
                     started_at = ?,
                     finished_at = ?
                 WHERE run_id = ?
@@ -797,6 +802,7 @@ class AuditStore:
                     summary.throughput.samples,
                     summary.reason,
                     summary.sandbox_backend or "worktree",
+                    json.dumps(list(summary.sandbox_services)),
                     summary.started_at,
                     summary.finished_at,
                     summary.run_id,
@@ -806,6 +812,14 @@ class AuditStore:
     @staticmethod
     def _row_to_run_summary(row: sqlite3.Row) -> RunSummary:
         keys = row.keys()
+        raw_services: list[str] = []
+        if "sandbox_services_json" in keys and row["sandbox_services_json"]:
+            try:
+                loaded = json.loads(row["sandbox_services_json"])
+                if isinstance(loaded, list):
+                    raw_services = [str(item) for item in loaded if str(item).strip()]
+            except (TypeError, ValueError):
+                raw_services = []
         return RunSummary(
             run_id=row["run_id"],
             target_repo=row["target_repo"] if "target_repo" in keys else "",
@@ -842,6 +856,7 @@ class AuditStore:
             sandbox_backend=(
                 row["sandbox_backend"] if "sandbox_backend" in keys and row["sandbox_backend"] else "worktree"
             ),
+            sandbox_services=raw_services,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
         )

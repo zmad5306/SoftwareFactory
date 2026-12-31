@@ -1,7 +1,9 @@
 import {
+  AlertTriangle,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Clock,
   Copy,
   FileDiff,
   GitPullRequest,
@@ -32,6 +34,7 @@ import type {
   RoleEventArtifact,
   RunDetailPayload,
   RunSummary,
+  SlowTestEntry,
 } from '../types'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
@@ -244,6 +247,22 @@ export function RunHistoryView({
 
   const qaEvents = (detail?.events || []).filter((e) =>
     ['test', 'qa_tester', 'qa_gate'].includes(e.effective_role || e.role),
+  )
+  const qaHygieneSummary = qaEvents.reduce(
+    (acc, ev) => {
+      const cmdEvs =
+        (
+          ev.structured_output as {
+            command_evidence?: { hygiene_warnings?: string[]; slow_tests?: SlowTestEntry[] }[]
+          }
+        )?.command_evidence || []
+      for (const cmd of cmdEvs) {
+        acc.warnings += cmd.hygiene_warnings?.length || 0
+        acc.slowTests += cmd.slow_tests?.length || 0
+      }
+      return acc
+    },
+    { warnings: 0, slowTests: 0 },
   )
   const reviewerEvents = (detail?.events || []).filter((e) =>
     [
@@ -484,7 +503,10 @@ export function RunHistoryView({
                           </span>
                         )}
                         {r.sandbox_backend && (
-                          <SandboxBackendBadge backend={r.sandbox_backend} />
+                          <SandboxBackendBadge
+                            backend={r.sandbox_backend}
+                            services={r.sandbox_services}
+                          />
                         )}
                         {r.is_rework && <span className="badge badge-amber">Rework</span>}
                         {r.has_diff && (
@@ -590,7 +612,10 @@ export function RunHistoryView({
                         PR #{detail.run.pr_number}
                       </span>
                     )}
-                    <SandboxBackendBadge backend={detail.run.sandbox_backend || 'worktree'} />
+                    <SandboxBackendBadge
+                      backend={detail.run.sandbox_backend || 'worktree'}
+                      services={detail.run.sandbox_services}
+                    />
                     <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                       {detail.run.run_id}
                     </span>
@@ -702,8 +727,19 @@ export function RunHistoryView({
                   aria-selected={activeTab === 'qa'}
                   className={`inspector-tab ${activeTab === 'qa' ? 'active' : ''}`}
                   onClick={() => setActiveTab('qa')}
+                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
                 >
-                  Test ({qaEvents.length})
+                  <span>Test ({qaEvents.length})</span>
+                  {(qaHygieneSummary.warnings > 0 || qaHygieneSummary.slowTests > 0) && (
+                    <span
+                      className="badge badge-amber mono"
+                      title={`${qaHygieneSummary.warnings} verification hygiene warning(s), ${qaHygieneSummary.slowTests} slow test(s)`}
+                      style={{ padding: '1px 5px', fontSize: 10.5 }}
+                    >
+                      <AlertTriangle size={10} />
+                      {qaHygieneSummary.warnings || qaHygieneSummary.slowTests}
+                    </span>
+                  )}
                 </button>
                 <button
                   id="tab-run-reviews"
@@ -880,8 +916,18 @@ export function RunHistoryView({
                             stdout?: string
                             stderr?: string
                             duration_seconds?: number
+                            hygiene_warnings?: string[]
+                            slow_tests?: SlowTestEntry[]
                           }[]
                         }
+                        const stepWarnings = (out.command_evidence || []).reduce(
+                          (n, c) => n + (c.hygiene_warnings?.length || 0),
+                          0,
+                        )
+                        const stepSlowTests = (out.command_evidence || []).reduce(
+                          (n, c) => n + (c.slow_tests?.length || 0),
+                          0,
+                        )
                         return (
                           <div
                             key={ev.id}
@@ -897,13 +943,27 @@ export function RunHistoryView({
                                 justifyContent: 'space-between',
                                 alignItems: 'center',
                                 marginBottom: 10,
+                                flexWrap: 'wrap',
+                                gap: 8,
                               }}
                             >
-                              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                                 <strong>Step #{ev.iteration} — Test</strong>
                                 <span className={`badge badge-${statusTone(ev.decision)}`}>
                                   {ev.decision}
                                 </span>
+                                {stepWarnings > 0 && (
+                                  <span className="badge badge-amber mono">
+                                    <AlertTriangle size={11} />
+                                    {stepWarnings} hygiene warning{stepWarnings === 1 ? '' : 's'}
+                                  </span>
+                                )}
+                                {stepSlowTests > 0 && (
+                                  <span className="badge badge-amber mono">
+                                    <Clock size={11} />
+                                    {stepSlowTests} slow test{stepSlowTests === 1 ? '' : 's'}
+                                  </span>
+                                )}
                                 <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
                                   {ev.model}
                                 </span>
@@ -916,33 +976,91 @@ export function RunHistoryView({
                               </p>
                             )}
 
-                            {(out.command_evidence || []).map((cmd, idx) => (
-                              <div key={idx} style={{ marginBottom: 10 }}>
-                                <div
-                                  style={{
-                                    display: 'flex',
-                                    justifyContent: 'space-between',
-                                    alignItems: 'center',
-                                    marginBottom: 4,
-                                    fontSize: 12.5,
-                                  }}
-                                >
-                                  <span className="mono">
-                                    <strong>{cmd.name}</strong> · {cmd.command}
-                                  </span>
-                                  <span
-                                    className={`badge badge-${cmd.exit_code === 0 ? 'emerald' : 'crimson'} mono`}
+                            {(out.command_evidence || []).map((cmd, idx) => {
+                              const cmdWarnings = cmd.hygiene_warnings || []
+                              const cmdSlow = cmd.slow_tests || []
+                              return (
+                                <div key={idx} style={{ marginBottom: 10 }}>
+                                  <div
+                                    style={{
+                                      display: 'flex',
+                                      justifyContent: 'space-between',
+                                      alignItems: 'center',
+                                      marginBottom: 4,
+                                      fontSize: 12.5,
+                                      gap: 8,
+                                      flexWrap: 'wrap',
+                                    }}
                                   >
-                                    exit {cmd.exit_code} · {cmd.duration_seconds ?? 0}s
-                                  </span>
+                                    <span className="mono">
+                                      <strong>{cmd.name}</strong> · {cmd.command}
+                                    </span>
+                                    <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                      {cmdWarnings.length > 0 && (
+                                        <span className="badge badge-amber mono">
+                                          <AlertTriangle size={11} />
+                                          {cmdWarnings.length} warning{cmdWarnings.length === 1 ? '' : 's'}
+                                        </span>
+                                      )}
+                                      {cmdSlow.length > 0 && (
+                                        <span className="badge badge-amber mono">
+                                          <Clock size={11} />
+                                          {cmdSlow.length} slow
+                                        </span>
+                                      )}
+                                      <span
+                                        className={`badge badge-${cmd.exit_code === 0 ? 'emerald' : 'crimson'} mono`}
+                                      >
+                                        exit {cmd.exit_code} · {cmd.duration_seconds ?? 0}s
+                                      </span>
+                                    </div>
+                                  </div>
+                                  {(cmdWarnings.length > 0 || cmdSlow.length > 0) && (
+                                    <div
+                                      className="issue-reason ochre"
+                                      style={{ marginBottom: 6, fontSize: 12 }}
+                                    >
+                                      {cmdWarnings.length > 0 && (
+                                        <div style={{ display: 'flex', flexDirection: 'column', gap: 3 }}>
+                                          {cmdWarnings.map((w, wIdx) => (
+                                            <div key={wIdx} style={{ display: 'flex', alignItems: 'flex-start', gap: 6 }}>
+                                              <AlertTriangle size={12} style={{ marginTop: 2, flexShrink: 0 }} />
+                                              <span className="mono">{w}</span>
+                                            </div>
+                                          ))}
+                                        </div>
+                                      )}
+                                      {cmdSlow.length > 0 && (
+                                        <div
+                                          style={{
+                                            display: 'flex',
+                                            flexWrap: 'wrap',
+                                            gap: 6,
+                                            marginTop: cmdWarnings.length > 0 ? 6 : 0,
+                                          }}
+                                        >
+                                          {cmdSlow.map((st, sIdx) => (
+                                            <span
+                                              key={sIdx}
+                                              className="badge badge-amber mono"
+                                              title={`Runner: ${st.runner || 'unknown'} · Threshold: ${st.threshold_seconds ?? '?'}s`}
+                                            >
+                                              <Clock size={10} />
+                                              {st.test} · {st.stalled ? `>${st.duration_seconds}s (stalled)` : `${st.duration_seconds}s`}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      )}
+                                    </div>
+                                  )}
+                                  {(cmd.stdout || cmd.stderr) && (
+                                    <pre className="code-block">
+                                      {[cmd.stdout, cmd.stderr].filter(Boolean).join('\n')}
+                                    </pre>
+                                  )}
                                 </div>
-                                {(cmd.stdout || cmd.stderr) && (
-                                  <pre className="code-block">
-                                    {[cmd.stdout, cmd.stderr].filter(Boolean).join('\n')}
-                                  </pre>
-                                )}
-                              </div>
-                            ))}
+                              )
+                            })}
                           </div>
                         )
                       })

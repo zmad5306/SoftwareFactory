@@ -175,12 +175,22 @@ export interface ActiveStageRecord {
   timestamp: string
 }
 
+export interface SlowTestEntry {
+  test: string
+  duration_seconds: number
+  runner?: string
+  threshold_seconds?: number
+  stalled?: boolean
+}
+
 export interface QaCommandProgress {
   name: string
   command: string
   status: 'running' | 'passed' | 'failed'
   exit_code: number | null
   duration_seconds: number | null
+  hygiene_warnings?: string[]
+  slow_tests?: SlowTestEntry[]
 }
 
 export interface ReviewRoutingLive {
@@ -272,6 +282,8 @@ export interface ActiveRunState {
   branch_name: string
   is_rework: boolean
   profile: string
+  sandbox_backend?: 'worktree' | 'docker' | 'podman' | string
+  sandbox_services?: string[]
   current_stage: string
   current_phase?: string
   current_action?: string
@@ -348,6 +360,7 @@ export interface RunSummary {
   started_at: string
   finished_at: string
   sandbox_backend?: 'worktree' | 'docker' | 'podman' | string
+  sandbox_services?: string[]
   has_diff?: boolean
   has_ui_verification?: boolean
   provenance?: RunProvenance
@@ -1225,6 +1238,7 @@ export interface LifecycleRun {
   pr_number: number | null
   pr_url: string
   sandbox_backend: string
+  sandbox_services?: string[]
   reason: string
   started_at: string
   finished_at: string

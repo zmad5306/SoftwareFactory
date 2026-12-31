@@ -4,22 +4,31 @@ import type { UIVerificationReport, UIVerificationScreenshot } from '../types'
 
 export function SandboxBackendBadge({
   backend,
+  services,
   title,
 }: {
   backend?: string | null
+  services?: string[] | null
   title?: string
 }) {
   const normalized = (backend || 'worktree').toLowerCase()
+  const activeServices = (services || []).filter((s) => Boolean(s && s.trim()))
   const tone =
     normalized === 'docker' ? 'cobalt' : normalized === 'podman' ? 'teal' : 'slate'
+  const label =
+    activeServices.length > 0 ? `${normalized} + ${activeServices.join(', ')}` : normalized
+  const defaultTitle =
+    activeServices.length > 0
+      ? `Execution sandbox backend: ${normalized} with isolated sidecars (${activeServices.join(', ')})`
+      : `Execution sandbox backend: ${normalized}`
   return (
     <span
       className={`badge badge-${tone} mono`}
-      title={title || `Execution sandbox backend: ${normalized}`}
+      title={title || defaultTitle}
       style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
     >
       <Box size={11} aria-hidden="true" />
-      <span>{normalized}</span>
+      <span>{label}</span>
     </span>
   )
 }

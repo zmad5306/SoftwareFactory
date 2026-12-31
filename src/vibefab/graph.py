@@ -56,6 +56,7 @@ from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
 from vibefab.uat.executor import execute_external_uat
 from vibefab.ui_verification import format_ui_verification_summary
 from vibefab.unblock import FallbackUnblockError, run_fallback_unblock
+from vibefab.verification_hygiene import format_hygiene_warnings_block
 from vibefab.workspace.base import (
     WIP_CHECKPOINT_COMMIT_PREFIX,
     WorkspaceHandle,
@@ -308,9 +309,17 @@ def render_pr_description(
             lines.append(f"- **Summary:** {qa.summary}")
         for ev in qa.command_evidence:
             badge = "PASS" if ev.passed else "FAIL"
-            lines.append(
-                f"- `{ev.name}` (`{ev.command}`): **{badge}** (exit {ev.exit_code}, {ev.duration_seconds}s)"
+            warn_suffix = (
+                f" — ⚠️ {len(ev.hygiene_warnings)} hygiene warning(s)"
+                if ev.hygiene_warnings
+                else ""
             )
+            lines.append(
+                f"- `{ev.name}` (`{ev.command}`): **{badge}** (exit {ev.exit_code}, {ev.duration_seconds}s){warn_suffix}"
+            )
+        hygiene_block = format_hygiene_warnings_block(qa.command_evidence)
+        if hygiene_block:
+            lines.extend(["", "> [!WARNING]", *[f"> {ln}" for ln in hygiene_block.splitlines()]])
         if qa.ui_verification is not None and qa.ui_verification.executed:
             lines.extend(["", "### Headless UI Verification", format_ui_verification_summary(qa.ui_verification)])
     else:
@@ -826,6 +835,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             else None
         )
         arch_out = ArchitectOutput.model_validate(state["architect_output"])
+        qa_out = (
+            QATestOutput.model_validate(state["qa_output"])
+            if state.get("qa_output")
+            else None
+        )
         ui_ver = (
             UIVerificationReport.model_validate(state["ui_verification"])
             if state.get("ui_verification")
@@ -881,6 +895,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     protected_paths_hit=routing.protected_paths_hit,
                     trigger_reason=routing.reasons.get(reviewer_role.value, ""),
                     ui_verification=ui_ver,
+                    qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
                     on_event=_role_event_forwarder(ctx, state["run_id"]),
                     phase_skill=ctx.phase_skills.get(reviewer_role.value),
                 )
@@ -1212,6 +1227,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 timeout=timeout,
                 role=RoleName.FALLBACK_UNBLOCK,
                 event_prefix="dev_command",
+                guardrails=ctx.config.guardrails,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
         except EnvironmentToolchainError as exc:
@@ -1555,6 +1571,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "external_uat_reason": reason,
             }
 
+        qa_out = (
+            QATestOutput.model_validate(state["qa_output"])
+            if state.get("qa_output")
+            else None
+        )
         outcome = execute_external_uat(
             config=ctx.config,
             target_config=ctx.target_config,
@@ -1573,6 +1594,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             cli_model=ctx.uat_model,
             cli_effort=ctx.uat_effort,
             cli_skill=ctx.uat_skill,
+            qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
             on_event=_role_event_forwarder(ctx, state["run_id"]),
         )
 
@@ -1865,6 +1887,11 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         if ctx.sandbox_config is not None
         else (ctx.handle.sandbox_backend or "worktree")
     )
+    sandbox_services = (
+        list(ctx.sandbox_config.active_service_names)
+        if ctx.sandbox_config is not None
+        else list(ctx.handle.sandbox_services)
+    )
     ctx.config.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
     ctx.audit.start_run(
         run_id=run_id,
@@ -1874,6 +1901,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         branch_name=ctx.handle.branch_name,
         target_repo=ctx.config.target_repo,
         sandbox_backend=sandbox_backend,
+        sandbox_services=sandbox_services,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
     _emit_event(
@@ -1886,6 +1914,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         is_rework=ctx.handle.is_rework,
         branch_name=ctx.handle.branch_name,
         sandbox_backend=sandbox_backend,
+        sandbox_services=sandbox_services,
         max_rework_cycles=ctx.config.guardrails.max_rework_cycles,
         max_stagnant_cycles=ctx.config.guardrails.max_stagnant_cycles,
         max_wall_time_seconds=ctx.config.guardrails.max_wall_time_seconds,
@@ -1948,6 +1977,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         throughput=ctx.budget.throughput,
         reason=reason,
         sandbox_backend=sandbox_backend,
+        sandbox_services=sandbox_services,
         started_at=started_at,
         finished_at=datetime.now(UTC).isoformat(),
     )

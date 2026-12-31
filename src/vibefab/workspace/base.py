@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Protocol
 
@@ -26,6 +26,9 @@ class WorkspaceHandle:
     conflict_info: MergeConflictInfo | None = None
     preserve_branch: bool = False
     sandbox_backend: str = "worktree"
+    sandbox_services: list[str] = field(default_factory=list)
+    sandbox_network: str | None = None
+    service_container_ids: list[str] = field(default_factory=list)
     container_id: str | None = None
     container_name: str | None = None
     sandbox_image: str = ""

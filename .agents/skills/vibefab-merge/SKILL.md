@@ -42,8 +42,9 @@ Evaluate each item strictly:
 
 1. **Acceptance Criteria Completeness:** Map every acceptance criterion from the issue to concrete code and test evidence in `criteria_results`. If any criterion is partially met or untested, mark `passed: false` and reject.
 2. **Architectural & Contract Alignment:** Verify the implementation conforms to `ARCHITECTURE.md`, preserves backwards compatibility for existing configs/tests, and avoids brittle hacks.
-3. **Test Quality:** Verify tests exercise real behavior and edge cases (not trivial tautologies or broken mocks).
-4. **Security & Safety:** Check shell/path validation, error handling, and sensitive/protected paths (CI workflows, auth, credentials, merge gates).
+3. **Test Quality & Verification Hygiene:** Verify tests exercise real behavior and edge cases (not trivial tautologies or broken mocks). Inspect any **Verification Hygiene Alerts** in the prompt/PR description — NEVER approve a PR if a required verification script silently exited `0` due to a missing tool (e.g., `valgrind not found`) or if an individual unit test stalled/exceeded single-test latency ceilings due to an unbounded DoS parameter (e.g., excessive Argon2id memory/iterations).
+4. **Mock-Echo Audit Rule (Mandatory for Protocol Drivers & Mocks):** Whenever a PR adds or modifies BOTH an external protocol client/driver (e.g., S3, Microsoft Graph / OneDrive, Google Drive, Nextcloud / WebDAV, OAuth/OIDC, RFC 6238 TOTP) AND a mock server in the same diff, you MUST independently audit the mock server's HTTP routes, methods, status codes, headers, redirects, payload thresholds, and error semantics against real vendor/RFC specifications — do NOT merely verify that the client and mock agree with each other. Specifically check for classic mock-echo bugs (e.g., missing Graph `302` download redirect handling, >4 MiB upload sessions, ignored `conflictBehavior` on simple PUT, Nextcloud `/dav/files/<user>` + `MKCOL` semantics, S3 `DELETE` returning `204` on missing keys, or fabricated RFC test vectors). Return `decision: "request_changes"` if the mock encodes inaccurate protocol assumptions or masks a real-world wire-protocol bug.
+5. **Security & Safety:** Check shell/path validation, error handling, and sensitive/protected paths (CI workflows, auth, credentials, merge gates).
 
 ## Step 4 — Return Structured Verdict JSON
 
