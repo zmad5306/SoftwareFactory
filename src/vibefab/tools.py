@@ -612,7 +612,15 @@ class WorkspaceToolbox:
 
     def _tool_git_diff(self) -> str:
         diff = self.workspace.get_diff(self.handle, against_base=True)
-        return diff[:16000] if diff else "(empty diff)"
+        if not diff:
+            return "(empty diff)"
+        if len(diff) <= 16000:
+            return diff
+        return (
+            diff[:16000]
+            + f"\n\n[TRUNCATED: showing 16,000 of {len(diff):,} chars. "
+            "Use `read_file` or `search_code` to inspect files beyond this preview.]"
+        )
 
     def _tool_git_log(self, limit: int = 10) -> str:
         return self.workspace.get_recent_commits(self.handle, limit=limit) or "(no commits)"

@@ -413,3 +413,119 @@ def test_fallback_unblock_recovers_stalled_local_build_and_publishes_pr(
     assert unblock_called, "Fallback unblock should have fired after 2 failed local Build retries"
     assert summary.final_status == StatusLabel.READY_FOR_MERGE
     assert summary.pr_number is not None
+
+
+def test_review_diff_block_prioritizes_planned_files_and_warns_on_truncation(
+    tmp_path: Path,
+) -> None:
+    from vibefab.roles.runner import _format_review_diff_block
+
+    class _FakeWorkspace:
+        def get_changed_files(self, handle: WorkspaceHandle) -> list[str]:
+            return [
+                "Cargo.lock",
+                "crates/veil-core/src/lib.rs",
+                "scripts/audit-unsafe.sh",
+            ]
+
+        def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
+            return (
+                "diff --git a/Cargo.lock b/Cargo.lock\n"
+                + ("+lockline = 1\n" * 400)
+                + "diff --git a/crates/veil-core/src/lib.rs b/crates/veil-core/src/lib.rs\n"
+                + "+pub fn core() {}\n"
+                + "diff --git a/scripts/audit-unsafe.sh b/scripts/audit-unsafe.sh\n"
+                + "+echo 'audit ok'\n"
+            )
+
+    handle = WorkspaceHandle(
+        issue_number=36, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    changed_md, diff_md = _format_review_diff_block(
+        _FakeWorkspace(),  # type: ignore[arg-type]
+        handle,
+        planned_files=["scripts/audit-unsafe.sh"],
+        max_chars=1200,
+    )
+    assert "Changed Files (3 total in worktree)" in changed_md
+    assert "`scripts/audit-unsafe.sh` (planned target)" in changed_md
+    assert "`Cargo.lock`" in changed_md
+    # Planned target file appears in the prioritized preview ahead of bulky Cargo.lock!
+    assert "echo 'audit ok'" in diff_md
+    assert "[INLINE DIFF PREVIEW TRUNCATED:" in diff_md
+    assert "NEVER reject a PR" in diff_md
+
+
+def test_validate_shell_command_allows_container_workspace_cd_but_blocks_escape(
+    tmp_path: Path,
+) -> None:
+    from vibefab.safety import SafetyViolationError, validate_shell_command
+
+    (tmp_path / "crates" / "veil-crypto").mkdir(parents=True)
+
+    # Host mode still blocks `/workspace`.
+    with pytest.raises(SafetyViolationError, match="escaping worktree root"):
+        validate_shell_command("cd /workspace && ls", tmp_path)
+
+    # Container mode allows `/workspace` and subpaths inside `/workspace`.
+    validate_shell_command(
+        "cd /workspace && cargo test -p veil-crypto",
+        tmp_path,
+        container_worktree_root="/workspace",
+    )
+    validate_shell_command(
+        "cd /workspace/crates/veil-crypto && ls",
+        tmp_path,
+        container_worktree_root="/workspace",
+    )
+
+    # Container mode STILL blocks escaping `/workspace` via `..` or absolute host paths.
+    with pytest.raises(SafetyViolationError, match="escaping worktree root"):
+        validate_shell_command(
+            "cd /workspace/../etc && ls",
+            tmp_path,
+            container_worktree_root="/workspace",
+        )
+    with pytest.raises(SafetyViolationError, match="escaping worktree root"):
+        validate_shell_command(
+            "cd /etc && ls",
+            tmp_path,
+            container_worktree_root="/workspace",
+        )
+
+
+def test_progress_guard_does_not_fire_for_test_role(tmp_path: Path) -> None:
+    (tmp_path / "src.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=88, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=WRITE_EXEC_TOOLS)
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx < 13:
+            assert "[PROGRESS GUARD]" not in str(messages[-1].get("content") or "")
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"q{idx}",
+                        name="read_file",
+                        arguments={"path": "src.txt", "start_line": 1, "end_line": 2},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=1000, completion_tokens=20),
+            )
+        assert "[PROGRESS GUARD]" not in str(messages[-1].get("content") or "")
+        return json_response({"ok": True})
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    run_bounded_tool_loop(
+        gateway=gateway,
+        role=RoleName.TEST,
+        model_config=RoleModelConfig(max_tool_steps=20),
+        system_prompt="Verify.",
+        user_prompt="Inspect src.txt.",
+        budget=budget,
+        toolbox=toolbox,
+    )

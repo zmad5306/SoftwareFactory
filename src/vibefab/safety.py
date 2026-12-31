@@ -1024,7 +1024,34 @@ def _validate_pip_install(
         )
 
 
-def _validate_shell_command_impl(command: str, worktree_root: Path, *, depth: int) -> None:
+def _resolve_cd_target(
+    cleaned_target: str,
+    current_dir: Path,
+    root_resolved: Path,
+    container_worktree_root: str | None = None,
+) -> Path:
+    """Resolve a `cd` target path, mapping container worktree paths (e.g. `/workspace/...`) to `root_resolved`."""
+    if container_worktree_root:
+        croot = container_worktree_root.rstrip("/")
+        if cleaned_target == croot:
+            return root_resolved
+        if cleaned_target.startswith(croot + "/"):
+            rel_sub = cleaned_target[len(croot) + 1 :]
+            return (root_resolved / rel_sub).resolve()
+    return (
+        Path(cleaned_target).resolve()
+        if Path(cleaned_target).is_absolute()
+        else (current_dir / cleaned_target).resolve()
+    )
+
+
+def _validate_shell_command_impl(
+    command: str,
+    worktree_root: Path,
+    *,
+    depth: int,
+    container_worktree_root: str | None = None,
+) -> None:
     stripped = command.strip()
     if not stripped:
         raise SafetyViolationError("Command must not be empty")
@@ -1054,10 +1081,11 @@ def _validate_shell_command_impl(command: str, worktree_root: Path, *, depth: in
             cleaned = target_dir.strip("'\"")
             if cleaned.startswith("~") or cleaned == "-" or _HOME_ENV_REF_RE.search(cleaned):
                 raise SafetyViolationError(f"Blocked `cd` target outside worktree: {cleaned}") from None
-            resolved = (
-                Path(cleaned).resolve()
-                if Path(cleaned).is_absolute()
-                else (root_resolved / cleaned).resolve()
+            resolved = _resolve_cd_target(
+                cleaned,
+                root_resolved,
+                root_resolved,
+                container_worktree_root=container_worktree_root,
             )
             if not _is_path_within(resolved, root_resolved):
                 raise SafetyViolationError(
@@ -1176,10 +1204,11 @@ def _validate_shell_command_impl(command: str, worktree_root: Path, *, depth: in
                 or _HOME_ENV_REF_RE.search(cleaned_cd)
             ):
                 raise SafetyViolationError(f"Blocked `cd` target outside worktree: {cleaned_cd}")
-            resolved_cd = (
-                Path(cleaned_cd).resolve()
-                if Path(cleaned_cd).is_absolute()
-                else (current_dir / cleaned_cd).resolve()
+            resolved_cd = _resolve_cd_target(
+                cleaned_cd,
+                current_dir,
+                root_resolved,
+                container_worktree_root=container_worktree_root,
             )
             if not _is_path_within(resolved_cd, root_resolved):
                 raise SafetyViolationError(f"Blocked `cd` escaping worktree root: {cleaned_cd}")
@@ -1479,13 +1508,24 @@ def _validate_shell_command_impl(command: str, worktree_root: Path, *, depth: in
                         args[a_idx + 1],
                         worktree_root,
                         depth=depth + 1,
+                        container_worktree_root=container_worktree_root,
                     )
                     break
 
 
-def validate_shell_command(command: str, worktree_root: Path) -> None:
+def validate_shell_command(
+    command: str,
+    worktree_root: Path,
+    *,
+    container_worktree_root: str | None = None,
+) -> None:
     """Validate a shell command against worktree-scoped safety policies."""
-    _validate_shell_command_impl(command, worktree_root, depth=0)
+    _validate_shell_command_impl(
+        command,
+        worktree_root,
+        depth=0,
+        container_worktree_root=container_worktree_root,
+    )
 
 
 _VOLATILE_HEX_RE = re.compile(r"0x[0-9a-fA-F]+")

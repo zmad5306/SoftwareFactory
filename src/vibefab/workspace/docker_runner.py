@@ -960,7 +960,11 @@ class DockerWorkspaceRunner:
         wrap_xvfb: bool | None = None,
         extra_env: Mapping[str, str] | None = None,
     ) -> CommandEvidence:
-        validate_shell_command(command, handle.worktree_path)
+        validate_shell_command(
+            command,
+            handle.worktree_path,
+            container_worktree_root="/workspace",
+        )
         container_id = self.ensure_container(handle)
 
         use_xvfb = (
