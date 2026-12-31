@@ -1484,6 +1484,7 @@ export interface LifecycleRescopeChild {
   number: number
   title: string
   state: string
+  status_label?: string | null
 }
 
 export interface LifecycleRescopeLineage {

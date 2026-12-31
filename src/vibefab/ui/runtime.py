@@ -2769,6 +2769,23 @@ class FactoryRuntimeManager:
                     split_from = int(g_ev["superseded_source_issue"])
                     break
 
+        active_issue_num: int | None = None
+        with self._lock:
+            if self._active_run and self._active_run.get("issue_number") is not None:
+                active_issue_num = int(self._active_run["issue_number"])
+
+        def _child_status_label(known_issue: GitHubIssue | None, num: int) -> str | None:
+            if active_issue_num is not None and num == active_issue_num:
+                return StatusLabel.IN_PROGRESS.value
+            if known_issue is None:
+                return None
+            lbl = _extract_issue_status_label(known_issue)
+            if lbl:
+                return lbl
+            if known_issue.state == "closed":
+                return StatusLabel.DONE.value
+            return None
+
         superseded_by_map: dict[int, dict[str, Any]] = {}
         for other in issues_by_num.values():
             if other.number == issue_number:
@@ -2779,6 +2796,7 @@ class FactoryRuntimeManager:
                     "number": other.number,
                     "title": other.title,
                     "state": other.state,
+                    "status_label": _child_status_label(other, other.number),
                 }
         for g_ev in refinement_events:
             if g_ev.get("superseded_source_issue") == issue_number:
@@ -2792,6 +2810,7 @@ class FactoryRuntimeManager:
                             "number": c_num,
                             "title": known.title if known else str(ref.get("title") or f"Issue #{c_num}"),
                             "state": known.state if known else "open",
+                            "status_label": _child_status_label(known, c_num),
                         }
         for run_item in lifecycle_runs:
             m_child = _RESCOPE_CHILDREN_RE.search(str(run_item.get("reason") or ""))
@@ -2804,6 +2823,7 @@ class FactoryRuntimeManager:
                             "number": c_num,
                             "title": known.title if known else f"Issue #{c_num}",
                             "state": known.state if known else "open",
+                            "status_label": _child_status_label(known, c_num),
                         }
 
         rescope_lineage: dict[str, Any] | None = None
