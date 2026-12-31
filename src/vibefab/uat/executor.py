@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, TargetRepoConfig
-from vibefab.github_client import GitHubControlPlane
+from vibefab.github_client import GitHubControlPlane, PRCIStatus
 from vibefab.integrity import format_integrity_violations, run_diff_integrity_guards
 from vibefab.models import (
     CommandEvidence,
@@ -208,6 +209,32 @@ def render_local_auto_merge_pr_comment(
     return "\n".join(lines)
 
 
+def _should_wait_for_pr_ci(ci_status: PRCIStatus) -> bool:
+    """Return True when PR CI checks or mergeability are still in-flight."""
+    if ci_status.state == "failed":
+        return False
+    if ci_status.state == "pending":
+        return True
+    mergeable_state = (ci_status.mergeable_state or "").strip().lower()
+    if mergeable_state == "unknown":
+        return True
+    return mergeable_state == "blocked" and (
+        bool(ci_status.pending_checks) or ci_status.state == "none"
+    )
+
+
+def _format_ci_check_bullets(ci_status: PRCIStatus, *, kind: str) -> list[str]:
+    items = ci_status.failing_checks if kind == "failed" else ci_status.pending_checks
+    lines: list[str] = []
+    for item in items:
+        suffix = f" ({item.conclusion})" if item.conclusion else ""
+        if item.details_url:
+            lines.append(f"- [{item.name}]({item.details_url}){suffix}")
+        else:
+            lines.append(f"- `{item.name}`{suffix}")
+    return lines
+
+
 def execute_local_auto_merge(
     *,
     config: FactoryConfig,
@@ -223,6 +250,8 @@ def execute_local_auto_merge(
     iteration: int,
     pre_merge_decision: PreMergeRouteDecision,
     qa_command_evidence: list[CommandEvidence] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> ExternalUATExecutionOutcome:
     """Deterministically merge a clean low-risk PR locally with 0 Frontier calls."""
     settings = resolve_uat_settings(
@@ -278,6 +307,139 @@ def execute_local_auto_merge(
             settings=settings,
         )
 
+    # Wait briefly for in-flight GitHub CI checks before attempting to merge.
+    ci_status: PRCIStatus | None = None
+    get_ci_fn = getattr(github, "get_pr_ci_status", None)
+    if settings.auto_merge and callable(get_ci_fn):
+        wait_seconds = max(0, int(config.router.local_auto_merge_ci_wait_seconds))
+        poll_interval = max(1, int(config.router.local_auto_merge_poll_interval_seconds))
+        try:
+            raw_ci = get_ci_fn(pr.number)
+            if isinstance(raw_ci, PRCIStatus):
+                ci_status = raw_ci
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not inspect GitHub CI status for PR #%d: %s", pr.number, exc)
+
+        deadline = monotonic_fn() + wait_seconds
+        while ci_status is not None and _should_wait_for_pr_ci(ci_status):
+            remaining = deadline - monotonic_fn()
+            if remaining <= 0:
+                break
+            pending_names = [c.name for c in ci_status.pending_checks]
+            logger.info(
+                "Local Auto-Merge waiting for pending GitHub CI on PR #%d "
+                "(state=%s, mergeable_state=%s, pending=%s, remaining=%.0fs)...",
+                pr.number,
+                ci_status.state,
+                ci_status.mergeable_state or "unknown",
+                ", ".join(pending_names) if pending_names else "none",
+                remaining,
+            )
+            sleep_fn(min(float(poll_interval), remaining))
+            try:
+                raw_ci = get_ci_fn(pr.number)
+                if isinstance(raw_ci, PRCIStatus):
+                    ci_status = raw_ci
+                else:
+                    break
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("CI status poll failed for PR #%d: %s", pr.number, exc)
+                break
+
+        if ci_status is not None and ci_status.state == "failed":
+            failing_bullets = _format_ci_check_bullets(ci_status, kind="failed")
+            failing_names = ", ".join(c.name for c in ci_status.failing_checks) or "GitHub CI"
+            reason = (
+                f"Local Auto-Merge blocked: GitHub CI check(s) failed on PR #{pr.number} "
+                f"({failing_names})."
+            )
+            details_block = "\n".join(failing_bullets) if failing_bullets else f"- {failing_names}"
+            audit.record_role_event(
+                run_id=run_id,
+                role=RoleName.MERGE,
+                model="deterministic-local-auto-merge",
+                iteration=iteration,
+                decision="request_changes",
+                usage=TokenUsage(),
+                transcript=[{"role": "system", "content": f"{reason}\n{details_block}"}],
+                structured_output={
+                    "local_auto_merge": True,
+                    "decision": "request_changes",
+                    "summary": reason,
+                    "ci_status": ci_status.model_dump(),
+                    "router_decision": pre_merge_decision.model_dump(),
+                    "integrity_report": integrity_report.model_dump(),
+                },
+            )
+            github.add_pr_comment(
+                pr.number,
+                f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+                f"### Local Auto-Merge Blocked — **CHANGES REQUESTED (CI Failed)**\n"
+                f"{reason}\n\n"
+                f"#### Failing GitHub Checks\n{details_block}\n\n"
+                "Transitioned issue to `status:changes-requested` for automatic local Build rework.",
+            )
+            github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+            return ExternalUATExecutionOutcome(
+                final_status=StatusLabel.CHANGES_REQUESTED,
+                decision="request_changes",
+                merged=False,
+                local_auto_merged=False,
+                reason=reason,
+                settings=settings,
+            )
+
+        if ci_status is not None and _should_wait_for_pr_ci(ci_status):
+            pending_bullets = _format_ci_check_bullets(ci_status, kind="pending")
+            pending_summary = (
+                ", ".join(c.name for c in ci_status.pending_checks)
+                or f"mergeable_state={ci_status.mergeable_state or 'unknown'}"
+            )
+            reason = (
+                f"Local Auto-Merge deferred: GitHub CI checks still pending on PR #{pr.number} "
+                f"after waiting {wait_seconds}s ({pending_summary}). "
+                "Leaving in `status:ready-for-merge` for the next poll."
+            )
+            details_block = (
+                "\n".join(pending_bullets)
+                if pending_bullets
+                else f"- `mergeable_state`: `{ci_status.mergeable_state or 'unknown'}`"
+            )
+            audit.record_role_event(
+                run_id=run_id,
+                role=RoleName.MERGE,
+                model="deterministic-local-auto-merge",
+                iteration=iteration,
+                decision="pending_ci",
+                usage=TokenUsage(),
+                transcript=[{"role": "system", "content": f"{reason}\n{details_block}"}],
+                structured_output={
+                    "local_auto_merge": True,
+                    "decision": "pending_ci",
+                    "summary": reason,
+                    "merged": False,
+                    "ci_status": ci_status.model_dump(),
+                    "router_decision": pre_merge_decision.model_dump(),
+                    "integrity_report": integrity_report.model_dump(),
+                },
+            )
+            github.add_pr_comment(
+                pr.number,
+                f"{UAT_COMMENT_MARKER}\n"
+                f"### Autonomous Local Auto-Merge — **WAITING FOR GITHUB CI**\n"
+                f"{reason}\n\n"
+                f"#### Pending Checks\n{details_block}",
+            )
+            github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
+            return ExternalUATExecutionOutcome(
+                final_status=StatusLabel.READY_FOR_MERGE,
+                decision="pending_ci",
+                merged=False,
+                local_auto_merged=False,
+                reason=reason,
+                settings=settings,
+            )
+
     merged = False
     merge_error = ""
     if settings.auto_merge:
@@ -316,6 +478,7 @@ def execute_local_auto_merge(
             "summary": summary_text,
             "merged": merged,
             "merge_method": settings.merge_method,
+            "ci_status": ci_status.model_dump() if ci_status is not None else None,
             "router_decision": pre_merge_decision.model_dump(),
             "integrity_report": integrity_report.model_dump(),
         },

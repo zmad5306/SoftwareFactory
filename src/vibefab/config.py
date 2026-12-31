@@ -162,6 +162,10 @@ class GuardrailsConfig(BaseModel):
     max_wall_time_seconds: int = 2700
     # Uncached token cap across all phases + rework cycles (0 = unlimited).
     max_tokens_per_issue: int = 1_000_000
+    # Additional uncached token budget per extra BuildStep on multi-step human stories (0 disables scaling).
+    tokens_per_additional_build_step: int = Field(default=600_000, ge=0)
+    # Hard safety ceiling for step-scaled uncached token budget (0 = no extra ceiling).
+    max_scaled_tokens_per_issue: int = Field(default=5_000_000, ge=0)
     max_cost_usd_per_issue: float = 2.50
     command_timeout_seconds: int = 120
     # When escalating to status:needs-human, save the worktree diff artifact and
@@ -182,6 +186,18 @@ class GuardrailsConfig(BaseModel):
     @classmethod
     def _check_silent_skip_patterns(cls, value: list[str]) -> list[str]:
         return _validate_regex_patterns(value)
+
+    def effective_max_tokens_for_steps(self, build_step_count: int) -> int:
+        """Compute effective uncached token cap for an issue with `build_step_count` Build steps."""
+        base = self.max_tokens_per_issue
+        if base <= 0:
+            return 0
+        if build_step_count < 2 or self.tokens_per_additional_build_step <= 0:
+            return base
+        scaled = base + (build_step_count - 1) * self.tokens_per_additional_build_step
+        if self.max_scaled_tokens_per_issue > 0:
+            return min(self.max_scaled_tokens_per_issue, scaled)
+        return scaled
 
 
 def _default_uat_providers(*, read_only: bool = False) -> dict[str, dict[str, Any]]:
@@ -743,9 +759,11 @@ class RouterConfig(BaseModel):
 
     # Pre-Merge Local Auto-Merge & Risk Thresholds
     local_auto_merge_enabled: bool = True
-    local_auto_merge_max_loc: int = Field(default=500, ge=0)
-    local_auto_merge_max_files: int = Field(default=8, ge=0)
+    local_auto_merge_max_loc: int = Field(default=1000, ge=0)
+    local_auto_merge_max_files: int = Field(default=12, ge=0)
     local_auto_merge_max_rework_cycles: int = Field(default=1, ge=0)
+    local_auto_merge_ci_wait_seconds: int = Field(default=120, ge=0, le=900)
+    local_auto_merge_poll_interval_seconds: int = Field(default=10, ge=2, le=60)
     consolidate_adversarial_and_merge: bool = True
     skip_frontier_test_rerun_when_verified: bool = True
     escalate_tier_on_retry: bool = True

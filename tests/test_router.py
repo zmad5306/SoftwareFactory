@@ -436,14 +436,29 @@ def test_pre_merge_low_medium_high_escalation_overrides_and_disabled() -> None:
     assert d_low.resolved_model == ""
     assert d_low.consolidated_adversarial_security is False
 
-    # Medium Risk (size > 500 LOC) -> Frontier Merge at fast tier
+    # Clean human-sized low-risk PR (850 LOC <= 1000, 10 files <= 12) -> Local Auto-Merge
+    d_low_human = evaluate_pre_merge_route(
+        config=cfg,
+        target_config=target,
+        issue=issue,
+        metadata=meta,
+        changed_files=[f"src/mod_{i}.py" for i in range(10)],
+        diff_text=_make_diff(additions=700, deletions=150, filename="src/mod_0.py"),
+        rework_cycles=0,
+        merge_round=1,
+    )
+    assert d_low_human.route == "local_auto_merge"
+    assert d_low_human.risk_level == "low"
+    assert d_low_human.frontier_tier == "none"
+
+    # Medium Risk (size > 1000 LOC) -> Frontier Merge at fast tier
     d_med_size = evaluate_pre_merge_route(
         config=cfg,
         target_config=target,
         issue=issue,
         metadata=meta,
         changed_files=["src/feature.py"],
-        diff_text=_make_diff(additions=420, deletions=120, filename="src/feature.py"),
+        diff_text=_make_diff(additions=920, deletions=180, filename="src/feature.py"),
         merge_round=1,
     )
     assert d_med_size.route == "frontier_merge"
@@ -453,6 +468,20 @@ def test_pre_merge_low_medium_high_escalation_overrides_and_disabled() -> None:
     assert d_med_size.resolved_effort == "low"
     assert d_med_size.consolidated_adversarial_security is False
 
+    # Medium Risk (files > 12) -> Frontier Merge at fast tier
+    d_med_files = evaluate_pre_merge_route(
+        config=cfg,
+        target_config=target,
+        issue=issue,
+        metadata=meta,
+        changed_files=[f"src/file_{i}.py" for i in range(13)],
+        diff_text=_make_diff(additions=50, deletions=10, filename="src/file_0.py"),
+        merge_round=1,
+    )
+    assert d_med_files.route == "frontier_merge"
+    assert d_med_files.risk_level == "medium"
+    assert d_med_files.frontier_tier == "fast"
+
     # Round 2 escalation: fast -> standard
     d_med_round2 = evaluate_pre_merge_route(
         config=cfg,
@@ -460,7 +489,7 @@ def test_pre_merge_low_medium_high_escalation_overrides_and_disabled() -> None:
         issue=issue,
         metadata=meta,
         changed_files=["src/feature.py"],
-        diff_text=_make_diff(additions=420, deletions=120, filename="src/feature.py"),
+        diff_text=_make_diff(additions=920, deletions=180, filename="src/feature.py"),
         merge_round=2,
     )
     assert d_med_round2.frontier_tier == "standard"

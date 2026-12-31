@@ -310,6 +310,36 @@ class GitWorktreeRunner:
             raw_output=merge_output.strip(),
         )
 
+    def _has_resumable_step_checkpoints(self, branch_ref: str, base_ref: str) -> bool:
+        """Return True if `branch_ref` has 1+ commits ahead of `base_ref`, all with `VibeFab-Build-Step:` trailers."""
+        mb_proc = self._run_git(
+            ["merge-base", base_ref, branch_ref],
+            cwd=self.base_clone_path,
+            check=False,
+        )
+        merge_base = (mb_proc.stdout or "").strip() if mb_proc.returncode == 0 else ""
+        if not merge_base:
+            return False
+        log_proc = self._run_git(
+            ["log", "--format=%B%x1e", f"{merge_base}..{branch_ref}"],
+            cwd=self.base_clone_path,
+            check=False,
+        )
+        if log_proc.returncode != 0:
+            return False
+        commits = [rec.strip() for rec in (log_proc.stdout or "").split("\x1e") if rec.strip()]
+        if not commits:
+            return False
+        for commit_msg in commits:
+            has_trailer = any(
+                line.strip().lower().startswith("vibefab-build-step:")
+                and line.strip()[len("vibefab-build-step:") :].strip()
+                for line in commit_msg.splitlines()
+            )
+            if not has_trailer:
+                return False
+        return True
+
     def prepare_issue_workspace(
         self,
         issue_number: int,
@@ -353,6 +383,35 @@ class GitWorktreeRunner:
                     ["worktree", "add", str(worktree_path), branch_name],
                     cwd=self.base_clone_path,
                 )
+        elif self._branch_exists(local_branch) and self._has_resumable_step_checkpoints(
+            branch_name, base_ref
+        ):
+            logger.info(
+                "Preserving resumable multi-step WIP checkpoints on local branch %s",
+                branch_name,
+            )
+            self._run_git(
+                ["worktree", "add", str(worktree_path), branch_name],
+                cwd=self.base_clone_path,
+            )
+        elif self._branch_exists(remote_branch) and self._has_resumable_step_checkpoints(
+            f"origin/{branch_name}", base_ref
+        ):
+            logger.info(
+                "Preserving resumable multi-step WIP checkpoints on remote branch origin/%s",
+                branch_name,
+            )
+            self._run_git(
+                [
+                    "worktree",
+                    "add",
+                    "-B",
+                    branch_name,
+                    str(worktree_path),
+                    f"origin/{branch_name}",
+                ],
+                cwd=self.base_clone_path,
+            )
         else:
             self._run_git(
                 ["worktree", "add", "-B", branch_name, str(worktree_path), base_ref],

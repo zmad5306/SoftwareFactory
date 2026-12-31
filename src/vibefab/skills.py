@@ -2336,6 +2336,9 @@ def onboard_repo_and_open_pr(
     branch_name: str = ONBOARD_BRANCH_NAME,
 ) -> SkillOnboardingResult:
     """Onboard a remote target repository in an isolated worktree and open/update a PR."""
+    from vibefab.github_client import ensure_default_labels_best_effort
+
+    ensure_default_labels_best_effort(github, repo_name=config.target_repo)
     handle = workspace.prepare_issue_workspace(
         issue_number=0,
         branch_name=branch_name,

@@ -114,6 +114,8 @@ guardrails:
   max_rework_cycles: 0 # 0 = unbounded (bounded by stagnation, wall-time & budget)
   max_wall_time_seconds: 2700 # 45 minutes per issue (0 = unlimited)
   max_tokens_per_issue: 1000000 # Uncached tokens across all phases + rework (0 = unlimited)
+  tokens_per_additional_build_step: 600000 # Extra uncached token budget per additional BuildStep (0 disables scaling)
+  max_scaled_tokens_per_issue: 5000000 # Hard safety ceiling for step-scaled uncached token budget (0 = no ceiling)
   max_cost_usd_per_issue: 2.50
   command_timeout_seconds: 120
   preserve_wip_on_escalation: true # Save diff artifact & keep local WIP branch on needs-human
@@ -244,10 +246,12 @@ router:
   max_split_depth: 2                    # Prevents infinite auto-split loops via split_from lineage
   allow_frontier_build_escape: true     # Only after max_split_depth or indivisible story fails local
   max_frontier_builds_per_day: 3        # Daily safety cap on Frontier build escapes
-  # Pre-Merge local auto-merge & risk thresholds:
+  # Pre-Merge local auto-merge & risk thresholds (strictly for risk_level=low PRs):
   local_auto_merge_enabled: true        # Squash-merge clean low-risk PRs locally (0 Frontier calls)
-  local_auto_merge_max_loc: 500
-  local_auto_merge_max_files: 8
+  local_auto_merge_max_loc: 1000
+  local_auto_merge_max_files: 12
+  local_auto_merge_ci_wait_seconds: 120 # Wait up to N seconds for pending GitHub CI checks before merging
+  local_auto_merge_poll_interval_seconds: 10
   local_auto_merge_max_rework_cycles: 1
   consolidate_adversarial_and_merge: true       # Single consolidated Frontier pass for high-risk PRs
   skip_frontier_test_rerun_when_verified: true  # Inject verified Test CommandEvidence into Merge prompt

@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import logging
 import re
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 import httpx
+from pydantic import BaseModel, Field
 
 from vibefab.config import GitHubConfig
 from vibefab.github_auth import (
@@ -23,6 +26,8 @@ from vibefab.models import (
     StatusLabel,
 )
 
+logger = logging.getLogger(__name__)
+
 __all__ = [
     "FACTORY_LABEL_SPECS",
     "LEGACY_STATUS_COMMENT_MARKER",
@@ -30,7 +35,11 @@ __all__ = [
     "STATUS_COMMENT_MARKERS",
     "GitHubControlPlane",
     "InMemoryGitHubControlPlane",
+    "PRCIStatus",
+    "PRCheckItem",
     "RestGitHubClient",
+    "default_vibefab_label_specs",
+    "ensure_default_labels_best_effort",
     "resolve_github_token",
 ]
 
@@ -38,24 +47,83 @@ STATUS_COMMENT_MARKER = "<!-- vibefab-status -->"
 LEGACY_STATUS_COMMENT_MARKER = "<!-- software-factory-status -->"
 STATUS_COMMENT_MARKERS = (STATUS_COMMENT_MARKER, LEGACY_STATUS_COMMENT_MARKER)
 
-FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
-    StatusLabel.BACKLOG.value: ("6e7781", "Refined draft parked in backlog"),
-    StatusLabel.READY.value: ("0e8a16", "Queued and ready for VibeFab pickup"),
-    StatusLabel.IN_PROGRESS.value: ("1d76db", "Actively worked by VibeFab"),
-    StatusLabel.READY_FOR_MERGE.value: ("5319e7", "PR open and ready for final review & merge"),
-    StatusLabel.CHANGES_REQUESTED.value: ("d93f0b", "Merge gate or human review requested rework"),
-    StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
-    StatusLabel.NEEDS_RESCOPE.value: (
-        "e07a5f",
-        "Oversized or poorly scoped issue; needs decomposition into atomic stories",
-    ),
-    StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
-    StatusLabel.DONE.value: ("1f883d", "Accepted and merged"),
-    Priority.P0.label: ("b60205", "Critical priority"),
-    Priority.P1.label: ("d93f0b", "High priority"),
-    Priority.P2.label: ("fbca04", "Normal priority"),
-    Priority.P3.label: ("c5def5", "Low priority"),
-}
+
+class PRCheckItem(BaseModel):
+    """Normalized GitHub check-run or commit status entry for a PR head commit."""
+
+    name: str
+    state: Literal["passed", "pending", "failed", "neutral"]
+    conclusion: str = ""
+    details_url: str = ""
+
+
+class PRCIStatus(BaseModel):
+    """Aggregated GitHub CI checks & mergeability snapshot for a Pull Request."""
+
+    head_sha: str = ""
+    mergeable: bool | None = None
+    mergeable_state: str = ""
+    state: Literal["passed", "pending", "failed", "none"] = "none"
+    checks: list[PRCheckItem] = Field(default_factory=list)
+    pending_checks: list[PRCheckItem] = Field(default_factory=list)
+    failing_checks: list[PRCheckItem] = Field(default_factory=list)
+
+
+def default_vibefab_label_specs() -> dict[str, tuple[str, str]]:
+    """Return the canonical VibeFab GitHub label specs (`name -> (hex_color, description)`)."""
+    return {
+        StatusLabel.READY.value: ("0e8a16", "Queued and ready for VibeFab pickup"),
+        StatusLabel.BACKLOG.value: ("6e7781", "Refined draft parked in backlog"),
+        StatusLabel.IN_PROGRESS.value: ("1d76db", "Actively worked by VibeFab"),
+        StatusLabel.CHANGES_REQUESTED.value: (
+            "d93f0b",
+            "Merge gate, CI, or human review requested rework",
+        ),
+        StatusLabel.READY_FOR_MERGE.value: (
+            "5319e7",
+            "PR open and ready for final review & merge",
+        ),
+        StatusLabel.BLOCKED.value: ("fbca04", "Missing prerequisite or out-of-order issue"),
+        StatusLabel.NEEDS_HUMAN.value: ("b60205", "Escalated for human triage"),
+        StatusLabel.NEEDS_RESCOPE.value: (
+            "e07a5f",
+            "Oversized or poorly scoped issue; needs decomposition into stories",
+        ),
+        StatusLabel.DONE.value: ("1f883d", "Accepted and merged"),
+        Priority.P0.label: ("b60205", "Critical priority"),
+        Priority.P1.label: ("d93f0b", "High priority"),
+        Priority.P2.label: ("fbca04", "Normal priority"),
+        Priority.P3.label: ("c5def5", "Low priority"),
+        "story": ("0075ca", "Human-recognizable delivery story managed by VibeFab"),
+        "epic": ("5319e7", "Parent epic grouping related VibeFab stories"),
+    }
+
+
+FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = default_vibefab_label_specs()
+
+
+def ensure_default_labels_best_effort(
+    github: Any,
+    *,
+    repo_name: str = "",
+) -> list[str]:
+    """Idempotently create missing VibeFab labels on a repository without failing on read-only errors."""
+    if github is None:
+        return []
+    target = repo_name or str(getattr(github, "repo", "") or "target repository")
+    try:
+        ensure_labels_fn = getattr(github, "ensure_labels", None)
+        if callable(ensure_labels_fn):
+            created = ensure_labels_fn(default_vibefab_label_specs())
+            return list(created) if isinstance(created, list) else []
+        ensure_factory_fn = getattr(github, "ensure_factory_labels", None)
+        if callable(ensure_factory_fn):
+            created = ensure_factory_fn()
+            return list(created) if isinstance(created, list) else []
+        return []
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Best-effort VibeFab label bootstrap skipped for %s: %s", target, exc)
+        return []
 
 
 class GitHubControlPlane(Protocol):
@@ -529,8 +597,106 @@ class RestGitHubClient:
                     raise
         return merged
 
+    def get_pr_ci_status(self, pr_number: int) -> PRCIStatus:
+        """Fetch PR mergeability state plus check-runs and commit statuses for the head commit."""
+        pr_raw = self._request("GET", f"/repos/{self.repo}/pulls/{pr_number}")
+        head_sha = str((pr_raw.get("head") or {}).get("sha") or "")
+        mergeable_raw = pr_raw.get("mergeable")
+        mergeable = bool(mergeable_raw) if isinstance(mergeable_raw, bool) else None
+        mergeable_state = str(pr_raw.get("mergeable_state") or "").strip().lower()
+
+        checks: list[PRCheckItem] = []
+        if head_sha:
+            try:
+                runs_raw = self._request(
+                    "GET",
+                    f"/repos/{self.repo}/commits/{head_sha}/check-runs",
+                    params={"per_page": 100},
+                )
+                for run in (runs_raw or {}).get("check_runs") or []:
+                    name = str(run.get("name") or "check-run").strip()
+                    status = str(run.get("status") or "").strip().lower()
+                    conclusion = str(run.get("conclusion") or "").strip().lower()
+                    details_url = str(run.get("html_url") or run.get("details_url") or "").strip()
+                    if status != "completed":
+                        norm_state: Literal["passed", "pending", "failed", "neutral"] = "pending"
+                    elif conclusion in {
+                        "failure",
+                        "timed_out",
+                        "cancelled",
+                        "action_required",
+                        "startup_failure",
+                        "stale",
+                    }:
+                        norm_state = "failed"
+                    elif conclusion in {"neutral", "skipped"}:
+                        norm_state = "neutral"
+                    elif conclusion == "success":
+                        norm_state = "passed"
+                    else:
+                        norm_state = "pending"
+                    checks.append(
+                        PRCheckItem(
+                            name=name,
+                            state=norm_state,
+                            conclusion=conclusion or status,
+                            details_url=details_url,
+                        )
+                    )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {403, 404}:
+                    raise
+
+            try:
+                status_raw = self._request(
+                    "GET",
+                    f"/repos/{self.repo}/commits/{head_sha}/status",
+                )
+                for st in (status_raw or {}).get("statuses") or []:
+                    name = str(st.get("context") or "status").strip()
+                    raw_st = str(st.get("state") or "").strip().lower()
+                    details_url = str(st.get("target_url") or "").strip()
+                    if raw_st == "success":
+                        st_state: Literal["passed", "pending", "failed", "neutral"] = "passed"
+                    elif raw_st in {"failure", "error"}:
+                        st_state = "failed"
+                    else:
+                        st_state = "pending"
+                    checks.append(
+                        PRCheckItem(
+                            name=name,
+                            state=st_state,
+                            conclusion=raw_st,
+                            details_url=details_url,
+                        )
+                    )
+            except httpx.HTTPStatusError as exc:
+                if exc.response.status_code not in {403, 404}:
+                    raise
+
+        failing_checks = [c for c in checks if c.state == "failed"]
+        pending_checks = [c for c in checks if c.state == "pending"]
+        if failing_checks:
+            overall: Literal["passed", "pending", "failed", "none"] = "failed"
+        elif pending_checks:
+            overall = "pending"
+        elif checks:
+            overall = "passed"
+        else:
+            overall = "none"
+
+        return PRCIStatus(
+            head_sha=head_sha,
+            mergeable=mergeable,
+            mergeable_state=mergeable_state,
+            state=overall,
+            checks=checks,
+            pending_checks=pending_checks,
+            failing_checks=failing_checks,
+        )
+
     def ensure_factory_labels(self) -> list[str]:
-        return self.ensure_labels(FACTORY_LABEL_SPECS)
+        return self.ensure_labels(default_vibefab_label_specs())
 
     def ensure_labels(self, specs: dict[str, tuple[str, str]]) -> list[str]:
         existing_raw = self._request(
@@ -660,6 +826,7 @@ class InMemoryGitHubControlPlane:
         self._issues: dict[int, GitHubIssue] = {}
         self._prs: dict[int, PullRequestInfo] = {}
         self._pr_files: dict[int, list[str]] = {}
+        self._pr_ci_statuses: dict[int, list[PRCIStatus]] = {}
         self._milestones: dict[str, int] = {}
         self._sub_issues: dict[int, list[int]] = {}
         self._next_issue_number = 1
@@ -838,8 +1005,26 @@ class InMemoryGitHubControlPlane:
                 issue.state = "closed"
         return True
 
+    def get_pr_ci_status(self, pr_number: int) -> PRCIStatus:
+        queue = self._pr_ci_statuses.get(pr_number)
+        if not queue:
+            return PRCIStatus(mergeable=True, mergeable_state="clean", state="none")
+        if len(queue) > 1:
+            return queue.pop(0).model_copy(deep=True)
+        return queue[0].model_copy(deep=True)
+
+    def set_pr_ci_status(
+        self,
+        pr_number: int,
+        status: PRCIStatus | Sequence[PRCIStatus],
+    ) -> None:
+        if isinstance(status, PRCIStatus):
+            self._pr_ci_statuses[pr_number] = [status.model_copy(deep=True)]
+        else:
+            self._pr_ci_statuses[pr_number] = [item.model_copy(deep=True) for item in status]
+
     def ensure_factory_labels(self) -> list[str]:
-        return self.ensure_labels(FACTORY_LABEL_SPECS)
+        return self.ensure_labels(default_vibefab_label_specs())
 
     def ensure_labels(self, specs: dict[str, tuple[str, str]]) -> list[str]:
         created: list[str] = []

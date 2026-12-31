@@ -42,7 +42,11 @@ from vibefab.github_auth import (
     resolve_webhook_secret,
     verify_github_webhook_signature,
 )
-from vibefab.github_client import GitHubControlPlane, RestGitHubClient
+from vibefab.github_client import (
+    GitHubControlPlane,
+    RestGitHubClient,
+    ensure_default_labels_best_effort,
+)
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import (
     GitHubIssue,
@@ -985,12 +989,61 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "budget_updated" and self._active_run is not None:
+                raw_max_tokens = event.get("max_tokens")
+                if raw_max_tokens is not None:
+                    new_max = int(raw_max_tokens)
+                    self._active_run["max_tokens"] = new_max
+                    self._active_run["last_activity_at"] = ts
+                    step_count = int(event.get("build_step_count") or 1)
+                    base_max = int(
+                        event.get("base_max_tokens")
+                        or self.config.guardrails.max_tokens_per_issue
+                    )
+                    self._append_activity_unlocked(
+                        {
+                            "kind": "stage",
+                            "role": "router",
+                            "label": f"Scaled token budget to {new_max:,} ({step_count} build steps)",
+                            "detail": f"base={base_max:,}",
+                            "status": "ok",
+                            "timestamp": ts,
+                        }
+                    )
+
+            elif ev_type == "build_step_resumed" and self._active_run is not None:
+                raw_max_tokens = event.get("max_tokens")
+                if raw_max_tokens is not None:
+                    self._active_run["max_tokens"] = int(raw_max_tokens)
+                steps_snap = event.get("build_steps")
+                if isinstance(steps_snap, list):
+                    self._active_run["build_steps"] = [
+                        dict(item) for item in steps_snap if isinstance(item, dict)
+                    ]
+                resume_msg = str(event.get("message") or "Resumed checkpointed build steps")
+                self._active_run["current_stage"] = "build"
+                self._active_run["current_action"] = resume_msg
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "stage",
+                        "role": "build",
+                        "label": resume_msg,
+                        "detail": ", ".join(str(x) for x in (event.get("completed_step_ids") or [])),
+                        "status": "ok",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "build_step_started" and self._active_run is not None:
                 step_idx = int(event.get("step_index") or 1)
                 total_steps = int(event.get("total_steps") or 1)
                 step_title = str(event.get("title") or event.get("step_id") or f"Step {step_idx}")
                 step_id = str(event.get("step_id") or f"step-{step_idx}")
                 retry_cycle = int(event.get("retry_cycle") or 0)
+                raw_max_tokens = event.get("max_tokens")
+                if raw_max_tokens is not None:
+                    self._active_run["max_tokens"] = int(raw_max_tokens)
                 action_text = str(
                     event.get("current_action")
                     or f"Build step {step_idx}/{total_steps}: {step_title}"
@@ -3144,12 +3197,27 @@ class FactoryRuntimeManager:
             self._last_run = recent[0].model_dump() if recent else None
             self._save_ui_settings_unlocked()
 
+        created_labels: list[str] = []
+        try:
+            created_labels = ensure_default_labels_best_effort(
+                self.github,
+                repo_name=canonical,
+            )
+        except Exception as label_exc:  # noqa: BLE001
+            logger.debug("Best-effort label bootstrap skipped on repo switch: %s", label_exc)
+
+        label_note = (
+            f" Bootstrapped {len(created_labels)} missing VibeFab label(s)."
+            if created_labels
+            else ""
+        )
         self.push_log(
             level="info",
             logger_name="vibefab.ui",
             message=(
                 f"Switched active repository to {canonical} (branch={resolved_branch})"
                 + (" — daemon paused." if daemon_was_running else ".")
+                + label_note
             ),
         )
         result = self.list_repos()

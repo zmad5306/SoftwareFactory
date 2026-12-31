@@ -1076,11 +1076,11 @@ def evaluate_pre_merge_route(
     # Deterministic complexity score (0-100)
     loc_pts = min(
         35,
-        int((diff_loc / max(1, router_cfg.local_auto_merge_max_loc or 500)) * 30),
+        int((diff_loc / max(1, router_cfg.local_auto_merge_max_loc or 1000)) * 30),
     )
     file_pts = min(
         25,
-        int((file_count / max(1, router_cfg.local_auto_merge_max_files or 8)) * 20),
+        int((file_count / max(1, router_cfg.local_auto_merge_max_files or 12)) * 20),
     )
     rework_pts = min(15, rework_cycles * 7)
     risk_pts = 30 if high_risk_reasons else (15 if medium_standard_reasons else (5 if medium_fast_reasons else 0))
