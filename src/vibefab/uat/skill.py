@@ -339,9 +339,17 @@ def build_uat_prompt(
     skill: ResolvedUATSkill | None,
     qa_command_evidence: list[CommandEvidence] | None = None,
     integrity_report: IntegrityCheckReport | None = None,
+    consolidated_adversarial_security: bool = False,
+    adversarial_security_paths_hit: list[str] | None = None,
+    adversarial_security_reasons: list[str] | None = None,
+    skip_test_rerun_when_verified: bool = False,
+    verified_head_sha: str = "",
+    sandbox_services: list[str] | None = None,
     max_diff_chars: int = 24_000,
 ) -> str:
     """Assemble the complete UAT prompt with skill activation and strict JSON contract."""
+    from vibefab.roles.prompts import ADVERSARIAL_SECURITY_CHECKLIST
+
     sections: list[str] = []
 
     if skill is not None:
@@ -355,14 +363,26 @@ def build_uat_prompt(
             "Perform a strict final UAT acceptance review on this Pull Request produced by VibeFab."
         )
 
+    all_qa_passed = bool(qa_command_evidence) and all(ev.passed for ev in (qa_command_evidence or []))
+    skip_rerun_active = bool(skip_test_rerun_when_verified and all_qa_passed)
+
+    review_instruction = (
+        "Inspect the code and diff, verify every Acceptance Criterion, and decide whether this PR "
+        "should be **approved and merged** (`approve`) or sent back to VibeFab for rework (`request_changes`)."
+        if skip_rerun_active
+        else (
+            "Inspect the code, verify every Acceptance Criterion, run any required repository checks/tests, "
+            "and decide whether this PR should be **approved and merged** (`approve`) or sent back to "
+            "VibeFab for rework (`request_changes`)."
+        )
+    )
+
     sections.append(
         "\n".join(
             [
                 f"## VibeFab External UAT Contract (v{UAT_CONTRACT_VERSION})",
                 "You are running inside the checked-out PR worktree for the branch under review.",
-                "Inspect the code, verify every Acceptance Criterion, run any required repository checks/tests, "
-                "and decide whether this PR should be **approved and merged** (`approve`) or sent back to "
-                "VibeFab for rework (`request_changes`).",
+                review_instruction,
                 "",
                 "**CRITICAL — Control Plane Ownership:**",
                 "- Do **NOT** run `gh pr merge`, `git push`, `gh pr comment`, or edit GitHub issue labels yourself.",
@@ -373,6 +393,28 @@ def build_uat_prompt(
             ]
         )
     )
+
+    if consolidated_adversarial_security:
+        adv_context_lines = [
+            "## Consolidated Adversarial Security + Merge Review (Mandatory)",
+            "This PR was routed as **High Risk** and consolidated into a single Frontier pass "
+            "(standalone pre-Accept Frontier adversarial security was consolidated into this review).",
+            "You MUST perform BOTH the full acceptance review AND the Attacker-Mindset Adversarial "
+            "Security audit below before issuing your verdict. Return `decision: \"request_changes\"` "
+            "if ANY critical or major cryptographic, authentication, DoS, concurrency, or secret-hygiene "
+            "vulnerability is found.",
+        ]
+        if adversarial_security_reasons:
+            adv_context_lines.append(
+                f"- **High-Risk Triggers:** {'; '.join(adversarial_security_reasons)}"
+            )
+        if adversarial_security_paths_hit:
+            adv_context_lines.append(
+                "- **High-Risk Paths Touched:** "
+                + ", ".join(f"`{p}`" for p in adversarial_security_paths_hit[:12])
+            )
+        adv_context_lines.extend(["", ADVERSARIAL_SECURITY_CHECKLIST.strip()])
+        sections.append("\n".join(adv_context_lines))
 
     if skill is not None and skill.instructions:
         bundled_note = ""
@@ -412,6 +454,34 @@ def build_uat_prompt(
             ]
         )
     )
+
+    if skip_rerun_active and qa_command_evidence:
+        ev_lines = ["## Verified Deterministic Test Evidence (Already Passed on PR HEAD)"]
+        if verified_head_sha:
+            ev_lines.append(f"- **Verified HEAD SHA:** `{verified_head_sha}`")
+        if sandbox_services:
+            ev_lines.append(
+                "- **Active Sandbox Sidecars:** "
+                + ", ".join(f"`{svc}`" for svc in sandbox_services)
+            )
+        ev_lines.append("")
+        ev_lines.append("| Step | Command | Exit | Duration |")
+        ev_lines.append("| --- | --- | --- | --- |")
+        for ev in qa_command_evidence:
+            ev_lines.append(
+                f"| `{ev.name}` | `{ev.command}` | `{ev.exit_code}` (PASS) | `{ev.duration_seconds:.2f}s` |"
+            )
+        ev_lines.extend(
+            [
+                "",
+                "> **Token-Efficiency Instruction:** Every deterministic command above already passed "
+                "on this exact PR HEAD commit. Focus your review on inspecting the diff, implementation "
+                "correctness, security invariants, and test coverage directly — do **NOT** re-run the "
+                "full workspace test suite (e.g., `cargo test --workspace` / `pytest`) unless you identify "
+                "a specific verification gap or suspect an untested edge case.",
+            ]
+        )
+        sections.append("\n".join(ev_lines))
 
     hygiene_block = (
         format_hygiene_warnings_block(qa_command_evidence) if qa_command_evidence else ""

@@ -6,12 +6,15 @@ import json
 import logging
 import re
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 import yaml
 from pydantic import BaseModel, Field, field_validator, model_validator
 
 from vibefab.models import RoleName
+
+if TYPE_CHECKING:
+    from vibefab.models import ParsedIssueMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -547,6 +550,198 @@ class SystemAuditConfig(BaseModel):
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in read-only streaming defaults."""
         return _merge_provider_options(_default_refinement_providers(), self.providers, provider_name)
+
+
+FrontierTierName = Literal["fast", "standard", "deep"]
+
+DEFAULT_FRONTIER_TIERS_BY_PROVIDER: dict[str, dict[FrontierTierName, tuple[str, str]]] = {
+    "antigravity": {
+        "fast": ("gemini-helium", "low"),
+        "standard": ("gemini-helium", "medium"),
+        "deep": ("gemini-4-neon", "high"),
+    },
+    "claude": {
+        "fast": ("haiku", "low"),
+        "standard": ("sonnet", "medium"),
+        "deep": ("opus", "high"),
+    },
+    "codex": {
+        "fast": ("default", "low"),
+        "standard": ("default", "medium"),
+        "deep": ("default", "high"),
+    },
+    "command": {
+        "fast": ("default", "low"),
+        "standard": ("default", "medium"),
+        "deep": ("default", "high"),
+    },
+    "mock": {
+        "fast": ("mock-fast", "low"),
+        "standard": ("mock-standard", "medium"),
+        "deep": ("mock-deep", "high"),
+    },
+}
+
+
+class FrontierTierSpec(BaseModel):
+    """Model and effort specification for a single Frontier tier (`fast` / `standard` / `deep`)."""
+
+    provider: str | None = None
+    model: str
+    effort: str = "medium"
+
+
+class FrontierTiersConfig(BaseModel):
+    """3-tier Frontier model/effort profiles (`fast` / `standard` / `deep`) with per-provider defaults."""
+
+    fast: FrontierTierSpec | None = None
+    standard: FrontierTierSpec | None = None
+    deep: FrontierTierSpec | None = None
+    providers: dict[str, dict[str, FrontierTierSpec]] = Field(default_factory=dict)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _normalize_provider_sections(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        data = dict(value)
+        known_tiers = {"fast", "standard", "deep"}
+        providers_map: dict[str, dict[str, Any]] = {}
+        raw_providers = data.get("providers")
+        if isinstance(raw_providers, dict):
+            for prov_key, tiers_obj in raw_providers.items():
+                if isinstance(tiers_obj, dict):
+                    canon = canonical_provider_name(str(prov_key))
+                    providers_map[canon] = {
+                        str(k).strip().lower(): v for k, v in tiers_obj.items() if str(k).strip().lower() in known_tiers
+                    }
+        for key in list(data.keys()):
+            if key in known_tiers or key == "providers":
+                continue
+            canon = canonical_provider_name(str(key))
+            if canon in DEFAULT_FRONTIER_TIERS_BY_PROVIDER and isinstance(data[key], dict):
+                tiers_obj = data.pop(key)
+                providers_map[canon] = {
+                    str(k).strip().lower(): v for k, v in tiers_obj.items() if str(k).strip().lower() in known_tiers
+                }
+        data["providers"] = providers_map
+        return data
+
+    def resolve_frontier_tier(
+        self,
+        tier_name: FrontierTierName,
+        provider: str,
+        *,
+        issue_metadata: ParsedIssueMetadata | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+    ) -> tuple[str, str]:
+        """Resolve `(model, effort)` for a Frontier tier & provider, honoring issue/CLI overrides."""
+        canonical = canonical_provider_name(provider) or DEFAULT_UAT_PROVIDER
+        defaults_for_provider = DEFAULT_FRONTIER_TIERS_BY_PROVIDER.get(
+            canonical,
+            DEFAULT_FRONTIER_TIERS_BY_PROVIDER[DEFAULT_UAT_PROVIDER],
+        )
+        model, effort = defaults_for_provider[tier_name]
+
+        # 1. Per-provider explicit tier spec override in config
+        prov_specs = (
+            self.providers.get(provider)
+            or self.providers.get(canonical)
+            or {}
+        )
+        prov_spec = prov_specs.get(tier_name)
+        if prov_spec is not None:
+            model = prov_spec.model.strip() or model
+            effort = prov_spec.effort.strip() or effort
+        else:
+            # 2. Top-level tier spec (`fast`/`standard`/`deep`) when unscoped or matching provider
+            tier_spec: FrontierTierSpec | None = getattr(self, tier_name, None)
+            if tier_spec is not None and (
+                tier_spec.provider is None
+                or canonical_provider_name(tier_spec.provider) == canonical
+            ):
+                model = tier_spec.model.strip() or model
+                effort = tier_spec.effort.strip() or effort
+
+        # 3. Per-issue `<!-- vibefab-meta -->` or `merge-model:*` / `merge-effort:*` label overrides
+        if issue_metadata is not None:
+            if issue_metadata.uat.model and issue_metadata.uat.model.strip():
+                model = issue_metadata.uat.model.strip()
+            if issue_metadata.uat.effort and issue_metadata.uat.effort.strip():
+                effort = issue_metadata.uat.effort.strip()
+
+        # 4. Explicit caller / CLI overrides
+        if model_override and model_override.strip():
+            model = model_override.strip()
+        if effort_override and effort_override.strip():
+            effort = effort_override.strip()
+
+        return model, effort
+
+
+def resolve_frontier_tier(
+    tier_name: FrontierTierName,
+    provider: str,
+    *,
+    tiers: FrontierTiersConfig | None = None,
+    issue_metadata: ParsedIssueMetadata | None = None,
+    model_override: str | None = None,
+    effort_override: str | None = None,
+) -> tuple[str, str]:
+    """Resolve `(model, effort)` for a Frontier tier & provider with per-issue override support."""
+    cfg = tiers if tiers is not None else FrontierTiersConfig()
+    return cfg.resolve_frontier_tier(
+        tier_name,
+        provider,
+        issue_metadata=issue_metadata,
+        model_override=model_override,
+        effort_override=effort_override,
+    )
+
+
+class RouterConfig(BaseModel):
+    """Autonomous Local-First Complexity & Risk Router configuration."""
+
+    enabled: bool = True
+
+    # Pre-Build Local Fit Limits
+    local_max_files: int = Field(default=6, ge=1)
+    local_max_subsystems: int = Field(default=2, ge=1)
+    local_max_estimated_loc: int = Field(default=600, ge=1)
+    auto_split_oversized: bool = True
+    max_split_depth: int = Field(default=2, ge=0)
+    allow_frontier_build_escape: bool = True
+    max_frontier_builds_per_day: int = Field(default=3, ge=0)
+
+    # Pre-Merge Local Auto-Merge & Risk Thresholds
+    local_auto_merge_enabled: bool = True
+    local_auto_merge_max_loc: int = Field(default=500, ge=0)
+    local_auto_merge_max_files: int = Field(default=8, ge=0)
+    local_auto_merge_max_rework_cycles: int = Field(default=1, ge=0)
+    consolidate_adversarial_and_merge: bool = True
+    skip_frontier_test_rerun_when_verified: bool = True
+    escalate_tier_on_retry: bool = True
+
+    # 3-Tier Frontier Model/Effort Profiles
+    frontier_tiers: FrontierTiersConfig = Field(default_factory=FrontierTiersConfig)
+
+    def resolve_frontier_tier(
+        self,
+        tier_name: FrontierTierName,
+        provider: str,
+        *,
+        issue_metadata: ParsedIssueMetadata | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+    ) -> tuple[str, str]:
+        return self.frontier_tiers.resolve_frontier_tier(
+            tier_name,
+            provider,
+            issue_metadata=issue_metadata,
+            model_override=model_override,
+            effort_override=effort_override,
+        )
 
 
 
@@ -1288,6 +1483,7 @@ class FactoryConfig(BaseModel):
     adversarial_security: AdversarialSecurityConfig = Field(
         default_factory=AdversarialSecurityConfig
     )
+    router: RouterConfig = Field(default_factory=RouterConfig)
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     system_audit: SystemAuditConfig = Field(default_factory=SystemAuditConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
@@ -1304,7 +1500,20 @@ class FactoryConfig(BaseModel):
         data = dict(value)
         if "merge" in data and "external_uat" not in data:
             data["external_uat"] = data.pop("merge")
+        if "frontier_tiers" in data:
+            top_tiers = data.pop("frontier_tiers")
+            if isinstance(top_tiers, dict):
+                router_raw = data.get("router")
+                if router_raw is None:
+                    data["router"] = {"frontier_tiers": top_tiers}
+                elif isinstance(router_raw, dict) and "frontier_tiers" not in router_raw:
+                    data["router"] = {**router_raw, "frontier_tiers": top_tiers}
         return data
+
+    @property
+    def frontier_tiers(self) -> FrontierTiersConfig:
+        """Convenience alias for `router.frontier_tiers`."""
+        return self.router.frontier_tiers
 
     @property
     def merge(self) -> ExternalUATConfig:

@@ -31,10 +31,12 @@ from vibefab.graph import (
     execute_issue_pipeline,
     render_status_comment,
 )
+from vibefab.integrity import run_diff_integrity_guards
 from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
 from vibefab.llm import LiteLLMGateway, LLMGateway
 from vibefab.models import (
     RoleName,
+    RunRouterDecisions,
     RunSummary,
     ScheduledWorkItem,
     StatusLabel,
@@ -45,6 +47,7 @@ from vibefab.refinement.engine import RefinementEngine
 from vibefab.refinement.store import RefinementStore
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.executor import execute_rescope
+from vibefab.router import evaluate_pre_merge_route
 from vibefab.safety import CostBudgetTracker
 from vibefab.scheduler import (
     QueueSnapshot,
@@ -60,7 +63,11 @@ from vibefab.skills import (
 )
 from vibefab.system_audit import AuditTrigger, SystemAuditEngine, SystemAuditReport
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
-from vibefab.uat.executor import execute_external_uat
+from vibefab.uat.executor import (
+    count_prior_uat_rejections,
+    execute_external_uat,
+    execute_local_auto_merge,
+)
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
 from vibefab.workspace.docker_runner import (
     DockerWorkspaceRunner,
@@ -568,12 +575,46 @@ class FactoryOrchestrator:
                 override_path=self.config.target_repo_config_override,
             )
             diff_text = self.workspace.get_diff(handle, against_base=True)
+            changed_files = self.workspace.get_changed_files(handle)
             self.audit.save_diff_artifact(run_id, diff_text)
 
             effective_config = self.config
             if auto_merge is not None:
                 effective_config = self.config.model_copy(deep=True)
                 effective_config.external_uat.auto_merge = auto_merge
+
+            integrity_report = run_diff_integrity_guards(
+                diff_text,
+                conformance_suites=target_config.conformance_suites,
+                ban_production_stubs=target_config.ban_production_stubs,
+                worktree_path=handle.worktree_path,
+            )
+            prior_rejections = count_prior_uat_rejections(issue, pr)
+            pre_merge = evaluate_pre_merge_route(
+                config=effective_config,
+                target_config=target_config,
+                issue=issue,
+                metadata=metadata,
+                changed_files=changed_files,
+                diff_text=diff_text,
+                integrity_report=integrity_report,
+                merge_round=prior_rejections + 1,
+                provider_override=provider,
+                cli_model=model,
+                cli_effort=effort,
+            )
+            router_decisions = RunRouterDecisions(pre_merge=pre_merge)
+            try:
+                self.audit.save_router_decisions(run_id, router_decisions)
+            except Exception as save_exc:  # noqa: BLE001
+                logger.debug("Could not persist run_uat router decision: %s", save_exc)
+            self._emit(
+                "router_decision",
+                run_id=run_id,
+                issue_number=issue.number,
+                phase="pre_merge",
+                decision=pre_merge.model_dump(),
+            )
 
             self._emit(
                 "stage_started",
@@ -597,37 +638,64 @@ class FactoryOrchestrator:
                 ),
             )
 
-            outcome = execute_external_uat(
-                config=effective_config,
-                target_config=target_config,
-                github=self.github,
-                workspace=self.workspace,
-                handle=handle,
-                audit=self.audit,
-                issue=issue,
-                metadata=metadata,
-                pr=pr,
-                run_id=run_id,
-                iteration=1,
-                registry=self.uat_registry,
-                provider_override=self.uat_provider,
-                cli_provider=provider,
-                cli_model=model,
-                cli_effort=effort,
-                cli_skill=skill,
-                force_enabled=True,
-                on_event=self.on_event,
+            use_local_auto_merge = (
+                pre_merge.route == "local_auto_merge"
+                and effective_config.router.enabled
+                and provider is None
+                and model is None
+                and effort is None
             )
-            usage = outcome.result.usage if outcome.result is not None else TokenUsage()
-            model_label = (
-                f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
-                if outcome.result is not None
-                else (
-                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
-                    if outcome.settings is not None
-                    else "merge"
+            if use_local_auto_merge:
+                outcome = execute_local_auto_merge(
+                    config=effective_config,
+                    target_config=target_config,
+                    github=self.github,
+                    workspace=self.workspace,
+                    handle=handle,
+                    audit=self.audit,
+                    issue=issue,
+                    metadata=metadata,
+                    pr=pr,
+                    run_id=run_id,
+                    iteration=1,
+                    pre_merge_decision=pre_merge,
                 )
-            )
+            else:
+                outcome = execute_external_uat(
+                    config=effective_config,
+                    target_config=target_config,
+                    github=self.github,
+                    workspace=self.workspace,
+                    handle=handle,
+                    audit=self.audit,
+                    issue=issue,
+                    metadata=metadata,
+                    pr=pr,
+                    run_id=run_id,
+                    iteration=1,
+                    registry=self.uat_registry,
+                    provider_override=self.uat_provider,
+                    cli_provider=provider,
+                    cli_model=model,
+                    cli_effort=effort,
+                    cli_skill=skill,
+                    force_enabled=True,
+                    pre_merge_decision=pre_merge,
+                    on_event=self.on_event,
+                )
+            usage = outcome.result.usage if outcome.result is not None else TokenUsage()
+            if outcome.local_auto_merged or use_local_auto_merge:
+                model_label = "deterministic-local-auto-merge"
+            elif outcome.result is not None:
+                model_label = (
+                    f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
+                )
+            elif outcome.settings is not None:
+                model_label = (
+                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
+                )
+            else:
+                model_label = "merge"
             self._emit(
                 "stage_completed",
                 run_id=run_id,
@@ -669,6 +737,7 @@ class FactoryOrchestrator:
                 rework_cycles=0,
                 usage=usage,
                 reason=outcome.reason,
+                router_decisions=router_decisions,
                 started_at=started_at,
                 finished_at=datetime.now(UTC).isoformat(),
             )

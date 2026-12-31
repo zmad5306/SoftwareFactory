@@ -37,6 +37,7 @@ import type {
   SlowTestEntry,
 } from '../types'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
+import { RouterBadge } from './RouterBadge'
 import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
 
 interface RunHistoryViewProps {
@@ -533,6 +534,7 @@ export const RunHistoryView = memo(function RunHistoryView({
                             {provBadge.label}
                           </span>
                         )}
+                        <RouterBadge decisions={r.router_decisions} expandable={false} />
                         {r.sandbox_backend && (
                           <SandboxBackendBadge
                             backend={r.sandbox_backend}
@@ -637,6 +639,10 @@ export const RunHistoryView = memo(function RunHistoryView({
                         </span>
                       )
                     })()}
+                    <RouterBadge
+                      id="run-detail-router-badge"
+                      decisions={detail.router_decisions ?? detail.run.router_decisions}
+                    />
                     {detail.run.pr_number && (
                       <span className="badge badge-teal mono">
                         <GitPullRequest size={11} />

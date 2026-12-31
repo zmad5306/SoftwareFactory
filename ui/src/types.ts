@@ -230,6 +230,51 @@ export type ProvenanceBadge =
   | 'frontier_rescoped'
   | 'frontier_security_audited'
 
+export type PreBuildRoute =
+  | 'local_build'
+  | 'auto_split'
+  | 'frontier_build_escape'
+  | 'needs_human'
+
+export type PreMergeRoute = 'local_auto_merge' | 'frontier_merge'
+export type RouterRiskLevel = 'low' | 'medium' | 'high'
+export type RouterFrontierTier = 'none' | 'fast' | 'standard' | 'deep'
+
+export interface PreBuildRouteDecision {
+  route: PreBuildRoute
+  complexity_score: number
+  risk_level: RouterRiskLevel
+  frontier_tier: RouterFrontierTier
+  resolved_model: string
+  resolved_effort: string
+  consolidated_adversarial_security: boolean
+  reasons: string[]
+  planned_files?: number
+  subsystems?: string[]
+  estimated_loc?: number
+  split_depth?: number
+}
+
+export interface PreMergeRouteDecision {
+  route: PreMergeRoute
+  complexity_score: number
+  risk_level: RouterRiskLevel
+  frontier_tier: RouterFrontierTier
+  resolved_model: string
+  resolved_effort: string
+  consolidated_adversarial_security: boolean
+  reasons: string[]
+  diff_loc?: number
+  changed_files_count?: number
+  rework_cycles?: number
+  merge_round?: number
+}
+
+export interface RunRouterDecisions {
+  pre_build: PreBuildRouteDecision | null
+  pre_merge: PreMergeRouteDecision | null
+}
+
 export interface RunProvenance {
   local_calls: number
   frontier_calls: number
@@ -338,6 +383,7 @@ export interface ActiveRunState {
   qa_commands?: QaCommandProgress[]
   integrity_guard?: IntegrityCheckReport | null
   review_routing?: ReviewRoutingLive | null
+  router_decisions?: RunRouterDecisions | null
   activities?: LiveActivityItem[]
   stages: ActiveStageRecord[]
   rework_events: {
@@ -392,6 +438,7 @@ export interface RunSummary {
   has_diff?: boolean
   has_ui_verification?: boolean
   provenance?: RunProvenance
+  router_decisions?: RunRouterDecisions | null
 }
 
 export interface RunsListPayload {
@@ -630,6 +677,23 @@ export interface OverviewPayload {
     command_timeout_seconds: number
   }
   sandbox?: SandboxOverview
+  router?: {
+    enabled: boolean
+    local_max_files: number
+    local_max_subsystems: number
+    local_max_estimated_loc: number
+    auto_split_oversized: boolean
+    max_split_depth: number
+    allow_frontier_build_escape: boolean
+    max_frontier_builds_per_day: number
+    local_auto_merge_enabled: boolean
+    local_auto_merge_max_loc: number
+    local_auto_merge_max_files: number
+    local_auto_merge_max_rework_cycles: number
+    consolidate_adversarial_and_merge: boolean
+    skip_frontier_test_rerun_when_verified: boolean
+    escalate_tier_on_retry: boolean
+  }
   external_uat?: ExternalUATOverview
   fallback?: {
     enabled: boolean
@@ -705,6 +769,7 @@ export interface RoleEventArtifact extends RoleEventSummary {
 export interface RunDetailPayload {
   run: RunSummary
   provenance?: RunProvenance
+  router_decisions?: RunRouterDecisions | null
   has_diff: boolean
   has_ui_verification?: boolean
   ui_verification?: UIVerificationReport | null
@@ -1308,6 +1373,7 @@ export interface LifecycleRun {
   usage: LifecycleUsage
   throughput: ThroughputStats
   provenance: RunProvenance
+  router_decisions?: RunRouterDecisions | null
   current_stage: string | null
   current_action: string | null
   steps: LifecycleStep[]
@@ -1387,6 +1453,7 @@ export interface IssueLifecyclePayload {
   usage: LifecycleUsage
   throughput: IssueThroughput | null
   provenance: RunProvenance
+  router_decisions?: RunRouterDecisions | null
   refinement_events: LifecycleRefinementEvent[]
   rescope_lineage: LifecycleRescopeLineage | null
   runs: LifecycleRun[]

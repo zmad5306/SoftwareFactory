@@ -484,6 +484,53 @@ class InternalUATOutput(BaseModel):
     feedback: str = ""
 
 
+PreBuildRoute = Literal["local_build", "auto_split", "frontier_build_escape", "needs_human"]
+PreMergeRoute = Literal["local_auto_merge", "frontier_merge"]
+RiskLevel = Literal["low", "medium", "high"]
+FrontierTier = Literal["none", "fast", "standard", "deep"]
+
+
+class PreBuildRouteDecision(BaseModel):
+    """Deterministic 0-token Pre-Build Complexity & Risk Router decision record."""
+
+    route: PreBuildRoute = "local_build"
+    complexity_score: int = Field(default=0, ge=0, le=100)
+    risk_level: RiskLevel = "low"
+    frontier_tier: FrontierTier = "none"
+    resolved_model: str = ""
+    resolved_effort: str = ""
+    consolidated_adversarial_security: bool = False
+    reasons: list[str] = Field(default_factory=list)
+    planned_files: int = 0
+    subsystems: list[str] = Field(default_factory=list)
+    estimated_loc: int = 0
+    split_depth: int = 0
+
+
+class PreMergeRouteDecision(BaseModel):
+    """Deterministic 0-token Pre-Merge Complexity & Risk Router decision record."""
+
+    route: PreMergeRoute = "local_auto_merge"
+    complexity_score: int = Field(default=0, ge=0, le=100)
+    risk_level: RiskLevel = "low"
+    frontier_tier: FrontierTier = "none"
+    resolved_model: str = ""
+    resolved_effort: str = ""
+    consolidated_adversarial_security: bool = False
+    reasons: list[str] = Field(default_factory=list)
+    diff_loc: int = 0
+    changed_files_count: int = 0
+    rework_cycles: int = 0
+    merge_round: int = 1
+
+
+class RunRouterDecisions(BaseModel):
+    """Container persisting both Pre-Build and Pre-Merge router decisions for a run."""
+
+    pre_build: PreBuildRouteDecision | None = None
+    pre_merge: PreMergeRouteDecision | None = None
+
+
 class RunSummary(BaseModel):
     """Summary of a completed factory run for a single issue."""
 
@@ -502,6 +549,7 @@ class RunSummary(BaseModel):
     reason: str = ""
     sandbox_backend: str = "worktree"
     sandbox_services: list[str] = Field(default_factory=list)
+    router_decisions: RunRouterDecisions | None = None
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
 

@@ -557,6 +557,7 @@ def test_inline_external_uat_request_changes_triggers_rework_then_merges(
     factory_config.external_uat.enabled = True
     factory_config.external_uat.run_inline = True
     factory_config.external_uat.max_uat_rounds = 2
+    factory_config.router.local_auto_merge_enabled = False
 
     github = InMemoryGitHubControlPlane("sandbox/calculator")
     github.create_issue(
@@ -638,6 +639,7 @@ def test_external_uat_escalates_after_max_uat_rounds_and_handles_provider_error(
     factory_config.external_uat.enabled = True
     factory_config.external_uat.run_inline = True
     factory_config.external_uat.max_uat_rounds = 1
+    factory_config.router.local_auto_merge_enabled = False
 
     github = InMemoryGitHubControlPlane("sandbox/calculator")
     github.create_issue(

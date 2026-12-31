@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import logging
+import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any, Literal, TypedDict
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -15,7 +17,7 @@ from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, GitHubControlPlane
-from vibefab.integrity import format_integrity_report_markdown
+from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
 from vibefab.llm import LLMGateway
 from vibefab.models import (
     ArchitectOutput,
@@ -24,10 +26,13 @@ from vibefab.models import (
     GitHubIssue,
     InternalUATOutput,
     ParsedIssueMetadata,
+    PreBuildRouteDecision,
+    PreMergeRouteDecision,
     ProductOwnerOutput,
     PullRequestInfo,
     QATestOutput,
     RoleName,
+    RunRouterDecisions,
     RunSummary,
     SpecialistReviewBundle,
     StatusLabel,
@@ -46,6 +51,12 @@ from vibefab.roles.runner import (
     run_qa_tester,
     run_specialist_reviewer,
 )
+from vibefab.router import (
+    compute_split_depth,
+    evaluate_pre_build_route,
+    evaluate_pre_merge_route,
+    should_suppress_standalone_adversarial_security,
+)
 from vibefab.routing import plan_specialist_reviews
 from vibefab.safety import (
     BudgetExceededError,
@@ -56,7 +67,11 @@ from vibefab.safety import (
 )
 from vibefab.skills import RepoSkillValidationReport, ResolvedPhaseSkill
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
-from vibefab.uat.executor import execute_external_uat
+from vibefab.uat.executor import (
+    count_prior_uat_rejections,
+    execute_external_uat,
+    execute_local_auto_merge,
+)
 from vibefab.ui_verification import format_ui_verification_summary
 from vibefab.unblock import FallbackUnblockError, run_fallback_unblock
 from vibefab.verification_hygiene import format_hygiene_warnings_block
@@ -67,6 +82,24 @@ from vibefab.workspace.base import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _git_head_sha(worktree_path: Path) -> str:
+    """Return short/full git HEAD SHA for verified evidence headers, or empty string."""
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return (proc.stdout or "").strip()
+    except Exception:  # noqa: BLE001
+        pass
+    return ""
 
 _GATE_STAGE_RANK: dict[str, int] = {
     "build_verification": 1,
@@ -108,6 +141,12 @@ class FactoryGraphState(TypedDict, total=False):
     external_uat_reason: str
     rescope_reason: str
     plan_scope_issues: list[str]
+    pre_build_route: dict[str, Any] | None
+    pre_merge_route: dict[str, Any] | None
+    router_rescope_model: str
+    router_rescope_effort: str
+    router_escape_model: str
+    router_escape_effort: str
     fallback_attempts: int
     trigger_fallback_unblock: bool
     fallback_reason: str
@@ -456,6 +495,13 @@ def _record_role_step(
 def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph: StateGraph = StateGraph(FactoryGraphState)
 
+    def _inline_merge_gate_enabled() -> bool:
+        if ctx.skip_external_uat or not ctx.config.external_uat.run_inline:
+            return False
+        if ctx.target_config.uat.enabled is not None:
+            return ctx.target_config.uat.enabled
+        return ctx.config.external_uat.enabled
+
     def node_spec(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         logger.info("=== Phase %d: Spec (issue #%d) ===", step, ctx.issue.number)
@@ -585,6 +631,64 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if output.decision == "blocked":
                 updates["blocked_reason"] = output.blocked_reason or "Blocked in Plan phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
+            elif ctx.config.router.enabled:
+                split_depth = compute_split_depth(ctx.issue, ctx.metadata, github=ctx.github)
+                prior_failed, prior_cap = ctx.audit.get_issue_local_failure_stats(
+                    ctx.issue.number,
+                    target_repo=ctx.config.target_repo,
+                )
+                frontier_builds_today = ctx.audit.count_frontier_build_escapes_since(
+                    hours=24,
+                    target_repo=ctx.config.target_repo,
+                )
+                pre_build = evaluate_pre_build_route(
+                    config=ctx.config,
+                    target_config=ctx.target_config,
+                    issue=ctx.issue,
+                    metadata=ctx.metadata,
+                    architect_output=output,
+                    is_rework=bool(state.get("is_rework", False)),
+                    split_depth=split_depth,
+                    prior_failed_local_runs=prior_failed,
+                    prior_local_cap_exhausted=prior_cap,
+                    frontier_builds_today=frontier_builds_today,
+                )
+                updates["pre_build_route"] = pre_build.model_dump()
+                try:
+                    ctx.audit.save_router_decisions(
+                        state["run_id"],
+                        RunRouterDecisions(pre_build=pre_build),
+                    )
+                except Exception as save_exc:  # noqa: BLE001
+                    logger.debug("Could not persist pre_build router decision: %s", save_exc)
+                _emit_event(
+                    ctx,
+                    "router_decision",
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    phase="pre_build",
+                    decision=pre_build.model_dump(),
+                )
+                logger.info(
+                    "=== Pre-Build Router: route=%s tier=%s risk=%s score=%d (%s) ===",
+                    pre_build.route,
+                    pre_build.frontier_tier,
+                    pre_build.risk_level,
+                    pre_build.complexity_score,
+                    "; ".join(pre_build.reasons[:2]),
+                )
+                if pre_build.route == "auto_split":
+                    updates["plan_scope_issues"] = list(pre_build.reasons)
+                    updates["rescope_reason"] = "; ".join(pre_build.reasons)
+                    updates["router_rescope_model"] = pre_build.resolved_model
+                    updates["router_rescope_effort"] = pre_build.resolved_effort
+                elif pre_build.route == "frontier_build_escape":
+                    updates["trigger_fallback_unblock"] = True
+                    updates["fallback_reason"] = "; ".join(pre_build.reasons)
+                    updates["router_escape_model"] = pre_build.resolved_model
+                    updates["router_escape_effort"] = pre_build.resolved_effort
+                elif pre_build.route == "needs_human":
+                    updates["escalation_reason"] = "; ".join(pre_build.reasons)
             elif (
                 not state.get("is_rework", False)
                 and ctx.config.rescope.plan_max_files > 0
@@ -872,6 +976,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             trigger_on_protected_paths=adv_cfg.trigger_on_protected_paths,
             adversarial_risk_surfaces=adv_cfg.trigger_on_risk_surfaces,
         )
+        suppress_standalone_adv = should_suppress_standalone_adversarial_security(
+            ctx.config,
+            inline_merge_enabled=_inline_merge_gate_enabled(),
+        )
         _emit_event(
             ctx,
             "review_routing",
@@ -881,7 +989,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             touched_files=routing.touched_files,
             protected_paths_hit=routing.protected_paths_hit,
             reasons=routing.reasons,
-            adversarial_security_required=routing.adversarial_security_required and adv_cfg.enabled,
+            adversarial_security_required=(
+                routing.adversarial_security_required
+                and adv_cfg.enabled
+                and not suppress_standalone_adv
+            ),
+            adversarial_security_consolidated=(
+                routing.adversarial_security_required and suppress_standalone_adv
+            ),
             adversarial_security_paths_hit=routing.adversarial_security_paths_hit,
             adversarial_security_reasons=routing.adversarial_security_reasons,
         )
@@ -955,9 +1070,21 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     )
 
             # Risk-tiered Frontier Adversarial Security Review runs immediately after local
-            # specialist reviews pass so high-risk diffs receive an attacker-mindset frontier audit
-            # before Accept/Publish without spending Frontier tokens on locally failing diffs.
-            if not rejection_blocks and routing.adversarial_security_required and adv_cfg.enabled:
+            # specialist reviews pass UNLESS consolidated into the single-pass Frontier Merge gate
+            # (`router.consolidate_adversarial_and_merge=True` with inline merge enabled) so we
+            # never double-bill Frontier on the same PR.
+            if (
+                not rejection_blocks
+                and routing.adversarial_security_required
+                and adv_cfg.enabled
+                and suppress_standalone_adv
+            ):
+                logger.info(
+                    "Consolidating Frontier Adversarial Security Review into the single-pass "
+                    "Frontier Merge gate for issue #%d (router.consolidate_adversarial_and_merge=True).",
+                    ctx.issue.number,
+                )
+            elif not rejection_blocks and routing.adversarial_security_required and adv_cfg.enabled:
                 step += 1
                 logger.info(
                     "=== Phase %d: Frontier Adversarial Security Review (issue #%d, provider=%s/%s) ===",
@@ -1286,6 +1413,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         step = state.get("step_counter", 0) + 1
         attempts = state.get("fallback_attempts", 0) + 1
         fallback_cfg = ctx.config.fallback
+        escape_model = str(state.get("router_escape_model") or "").strip()
+        escape_effort = str(state.get("router_escape_effort") or "").strip()
+        if escape_model or escape_effort:
+            fallback_cfg = fallback_cfg.model_copy(
+                update={
+                    "model": escape_model or fallback_cfg.model,
+                    "effort": escape_effort or fallback_cfg.effort,
+                }
+            )
         stall_reason = (
             state.get("fallback_reason")
             or f"Local Build stalled at `{state.get('last_rejecting_gate', 'build')}`."
@@ -1660,13 +1796,6 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "needs_human",
         }
 
-    def _inline_merge_gate_enabled() -> bool:
-        if ctx.skip_external_uat or not ctx.config.external_uat.run_inline:
-            return False
-        if ctx.target_config.uat.enabled is not None:
-            return ctx.target_config.uat.enabled
-        return ctx.config.external_uat.enabled
-
     def node_merge(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         rework_cycles = state.get("rework_cycles", 0)
@@ -1680,7 +1809,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             status=StatusLabel.IN_PROGRESS,
             rework_cycles=rework_cycles,
             pr_url=pr_url,
-            detail="Running automated Merge gate acceptance review...",
+            detail="Evaluating Pre-Merge Complexity & Risk Router...",
         )
 
         # Refresh issue & PR so prior rejection counts and PR body/comments are up to date.
@@ -1710,41 +1839,155 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if state.get("qa_output")
             else None
         )
-        outcome = execute_external_uat(
+        arch_out = (
+            ArchitectOutput.model_validate(state["architect_output"])
+            if state.get("architect_output")
+            else None
+        )
+        review_bundle = (
+            SpecialistReviewBundle.model_validate(state["review_bundle"])
+            if state.get("review_bundle")
+            else None
+        )
+        changed_files = ctx.workspace.get_changed_files(ctx.handle)
+        diff_text = ctx.workspace.get_diff(ctx.handle, against_base=True)
+        integrity_report = (
+            qa_out.integrity_report
+            if (qa_out is not None and qa_out.integrity_report is not None)
+            else run_diff_integrity_guards(
+                diff_text,
+                conformance_suites=ctx.target_config.conformance_suites,
+                ban_production_stubs=ctx.target_config.ban_production_stubs,
+                worktree_path=ctx.handle.worktree_path,
+            )
+        )
+        prior_rejections = count_prior_uat_rejections(fresh_issue, pr)
+        merge_round = prior_rejections + 1
+        used_fallback_unblock = bool(state.get("fallback_attempts", 0) > 0)
+
+        pre_merge = evaluate_pre_merge_route(
             config=ctx.config,
             target_config=ctx.target_config,
-            github=ctx.github,
-            workspace=ctx.workspace,
-            handle=ctx.handle,
-            audit=ctx.audit,
             issue=fresh_issue,
             metadata=ctx.metadata,
-            pr=pr,
-            run_id=state["run_id"],
-            iteration=step,
-            registry=ctx.uat_registry,
-            provider_override=ctx.uat_provider,
-            cli_provider=ctx.uat_provider_name,
+            changed_files=changed_files,
+            diff_text=diff_text,
+            architect_output=arch_out,
+            integrity_report=integrity_report,
+            qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
+            rework_cycles=rework_cycles,
+            used_fallback_unblock=used_fallback_unblock,
+            merge_round=merge_round,
+            provider_override=ctx.uat_provider_name,
             cli_model=ctx.uat_model,
             cli_effort=ctx.uat_effort,
-            cli_skill=ctx.uat_skill,
-            qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
-            on_event=_role_event_forwarder(ctx, state["run_id"]),
         )
+        pre_build_obj = (
+            PreBuildRouteDecision.model_validate(state["pre_build_route"])
+            if state.get("pre_build_route")
+            else None
+        )
+        try:
+            ctx.audit.save_router_decisions(
+                state["run_id"],
+                RunRouterDecisions(pre_build=pre_build_obj, pre_merge=pre_merge),
+            )
+        except Exception as save_exc:  # noqa: BLE001
+            logger.debug("Could not persist pre_merge router decision: %s", save_exc)
+        _emit_event(
+            ctx,
+            "router_decision",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            phase="pre_merge",
+            decision=pre_merge.model_dump(),
+        )
+        logger.info(
+            "=== Pre-Merge Router: route=%s tier=%s risk=%s score=%d consolidated_adv=%s (%s) ===",
+            pre_merge.route,
+            pre_merge.frontier_tier,
+            pre_merge.risk_level,
+            pre_merge.complexity_score,
+            pre_merge.consolidated_adversarial_security,
+            "; ".join(pre_merge.reasons[:2]),
+        )
+
+        if pre_merge.route == "local_auto_merge":
+            outcome = execute_local_auto_merge(
+                config=ctx.config,
+                target_config=ctx.target_config,
+                github=ctx.github,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                audit=ctx.audit,
+                issue=fresh_issue,
+                metadata=ctx.metadata,
+                pr=pr,
+                run_id=state["run_id"],
+                iteration=step,
+                pre_merge_decision=pre_merge,
+                qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
+            )
+        else:
+            adv_paths_hit = (
+                list(review_bundle.routing.adversarial_security_paths_hit)
+                if review_bundle is not None
+                else []
+            )
+            adv_reasons = (
+                list(review_bundle.routing.adversarial_security_reasons)
+                if review_bundle is not None
+                else list(pre_merge.reasons)
+            )
+            verified_head_sha = _git_head_sha(ctx.handle.worktree_path)
+            sandbox_services = (
+                list(ctx.sandbox_config.active_service_names)
+                if ctx.sandbox_config is not None
+                else list(ctx.handle.sandbox_services)
+            )
+            outcome = execute_external_uat(
+                config=ctx.config,
+                target_config=ctx.target_config,
+                github=ctx.github,
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                audit=ctx.audit,
+                issue=fresh_issue,
+                metadata=ctx.metadata,
+                pr=pr,
+                run_id=state["run_id"],
+                iteration=step,
+                registry=ctx.uat_registry,
+                provider_override=ctx.uat_provider,
+                cli_provider=ctx.uat_provider_name,
+                cli_model=ctx.uat_model,
+                cli_effort=ctx.uat_effort,
+                cli_skill=ctx.uat_skill,
+                qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
+                pre_merge_decision=pre_merge,
+                adversarial_security_paths_hit=adv_paths_hit,
+                adversarial_security_reasons=adv_reasons,
+                verified_head_sha=verified_head_sha,
+                sandbox_services=sandbox_services,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
+            )
 
         if outcome.result is not None:
             ctx.budget.usage = ctx.budget.usage.add(outcome.result.usage)
 
         if not outcome.skipped:
-            model_label = (
-                f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
-                if outcome.result is not None
-                else (
-                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
-                    if outcome.settings is not None
-                    else "merge"
+            if outcome.local_auto_merged or pre_merge.route == "local_auto_merge":
+                model_label = "deterministic-local-auto-merge"
+            elif outcome.result is not None:
+                model_label = (
+                    f"{outcome.result.provider}/{outcome.result.model} ({outcome.result.effort})"
                 )
-            )
+            elif outcome.settings is not None:
+                model_label = (
+                    f"{outcome.settings.provider}/{outcome.settings.model} ({outcome.settings.effort})"
+                )
+            else:
+                model_label = "merge"
             _emit_event(
                 ctx,
                 "stage_completed",
@@ -1775,6 +2018,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "merge",
             "final_status": outcome.final_status.value,
             "external_uat_reason": outcome.reason,
+            "pre_merge_route": pre_merge.model_dump(),
         }
 
     def node_rescope(state: FactoryGraphState) -> FactoryGraphState:
@@ -1825,6 +2069,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             rework_cycles=state.get("rework_cycles", 0),
             detail="Handing oversized issue to extensible Rescoper for atomic decomposition...",
         )
+        rescope_model = str(state.get("router_rescope_model") or "").strip() or None
+        rescope_effort = str(state.get("router_rescope_effort") or "").strip() or None
         outcome = execute_rescope(
             config=ctx.config,
             target_config=ctx.target_config,
@@ -1839,6 +2085,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             suggested_splits=suggested_splits,
             registry=ctx.rescope_registry,
             provider_override=ctx.rescope_provider,
+            cli_model=rescope_model,
+            cli_effort=rescope_effort,
             on_event=_role_event_forwarder(ctx, state["run_id"]),
         )
         if outcome.result is not None:
@@ -1919,6 +2167,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             return "mark_blocked"
         if state.get("plan_scope_issues"):
             return "rescope"
+        if state.get("trigger_fallback_unblock"):
+            return "fallback_unblock"
         return "build"
 
     def route_after_build(state: FactoryGraphState) -> str:
@@ -1974,7 +2224,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         "spec", route_after_spec, ["plan", "rescope", "mark_blocked", "mark_needs_human"]
     )
     graph.add_conditional_edges(
-        "plan", route_after_plan, ["build", "rescope", "mark_blocked", "mark_needs_human"]
+        "plan",
+        route_after_plan,
+        ["build", "fallback_unblock", "rescope", "mark_blocked", "mark_needs_human"],
     )
     graph.add_conditional_edges(
         "build", route_after_build, ["test", "rework_router", "mark_needs_human"]
@@ -2096,6 +2348,18 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         or final_state.get("external_uat_reason")
         or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
     )
+    router_decisions: RunRouterDecisions | None = None
+    pre_build_raw = final_state.get("pre_build_route")
+    pre_merge_raw = final_state.get("pre_merge_route")
+    if pre_build_raw or pre_merge_raw:
+        router_decisions = RunRouterDecisions(
+            pre_build=(
+                PreBuildRouteDecision.model_validate(pre_build_raw) if pre_build_raw else None
+            ),
+            pre_merge=(
+                PreMergeRouteDecision.model_validate(pre_merge_raw) if pre_merge_raw else None
+            ),
+        )
     summary = RunSummary(
         run_id=run_id,
         target_repo=ctx.config.target_repo,
@@ -2112,6 +2376,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         reason=reason,
         sandbox_backend=sandbox_backend,
         sandbox_services=sandbox_services,
+        router_decisions=router_decisions,
         started_at=started_at,
         finished_at=datetime.now(UTC).isoformat(),
     )

@@ -215,6 +215,44 @@ sandbox:
   #     test_command: "bash scripts/verify-ui-sandbox.sh"
   #     capture_screenshots: true
 
+# Autonomous Local-First Complexity & Risk Router + 3-Tier Frontier Profiles.
+# Keeps ~75-85% of work on local AI: auto-splits oversized issues before Build, auto-merges clean
+# low-risk PRs with 0 Frontier calls, and consolidates high-risk Adversarial Security + Merge into
+# a single Frontier pass.
+router:
+  enabled: true
+  # Pre-Build local fit limits (oversized stories auto-split into local-sized atomic children):
+  local_max_files: 6
+  local_max_subsystems: 2
+  local_max_estimated_loc: 600
+  auto_split_oversized: true
+  max_split_depth: 2                    # Prevents infinite auto-split loops via split_from lineage
+  allow_frontier_build_escape: true     # Only after max_split_depth or indivisible story fails local
+  max_frontier_builds_per_day: 3        # Daily safety cap on Frontier build escapes
+  # Pre-Merge local auto-merge & risk thresholds:
+  local_auto_merge_enabled: true        # Squash-merge clean low-risk PRs locally (0 Frontier calls)
+  local_auto_merge_max_loc: 500
+  local_auto_merge_max_files: 8
+  local_auto_merge_max_rework_cycles: 1
+  consolidate_adversarial_and_merge: true       # Single consolidated Frontier pass for high-risk PRs
+  skip_frontier_test_rerun_when_verified: true  # Inject verified Test CommandEvidence into Merge prompt
+  escalate_tier_on_retry: true                  # Escalate +1 tier on Merge round 2+
+  # 3-Tier Frontier model/effort profiles (also configurable as top-level `frontier_tiers:`):
+  # Defaults by provider:
+  #   antigravity -> fast: gemini-helium/low, standard: gemini-helium/medium, deep: gemini-4-neon/high
+  #   claude      -> fast: haiku/low,         standard: sonnet/medium,        deep: opus/high
+  #   codex       -> fast: default/low,       standard: default/medium,       deep: default/high
+  frontier_tiers:
+    fast:
+      model: "gemini-helium"
+      effort: "low"
+    standard:
+      model: "gemini-helium"
+      effort: "medium"
+    deep:
+      model: "gemini-4-neon"
+      effort: "high"
+
 # Automated Merge gate (final acceptance review & merge via an installed CLI agent).
 # Built-in providers: `antigravity` (`agy`), `claude` (`claude`), `codex` (`codex`), `command`, `mock`.
 # Smart defaults: Antigravity CLI (`agy`) using Gemini Neon (`gemini-4-neon`) at `high` effort.

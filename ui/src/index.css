@@ -6563,3 +6563,87 @@ body {
   }
 }
 
+/* Complexity & Risk Router Badge + Expandable Audit Trail */
+.router-badge-wrap {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+.router-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.router-badge-btn {
+  cursor: pointer;
+  font: inherit;
+  border: 1px solid currentColor;
+  transition: opacity 0.15s ease, transform 0.1s ease;
+}
+
+.router-badge-btn:hover {
+  opacity: 0.9;
+}
+
+.router-reasons-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 320px;
+  max-width: 440px;
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-strong);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.24);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  text-align: left;
+  white-space: normal;
+}
+
+.router-reasons-section {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.router-reasons-section + .router-reasons-section {
+  padding-top: 8px;
+  border-top: 1px solid var(--border-subtle);
+}
+
+.router-reasons-head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.router-reasons-head strong {
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+
+.router-reasons-list {
+  margin: 0;
+  padding-left: 16px;
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.router-reasons-list li + li {
+  margin-top: 2px;
+}
+
+
