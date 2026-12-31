@@ -154,12 +154,12 @@ export function IssueDrawer({
 
           {detail && !loading && (
             <>
-              {/* Complete Issue Lifecycle Diagram */}
+              {/* Issue History Summary (always opens full view in spacious modal) */}
               <div id="issue-drawer-lifecycle">
-                <h3 className="drawer-section-title">Issue lifecycle</h3>
+                <h3 className="drawer-section-title">Issue history</h3>
                 <IssueLifecycleDiagram
                   issueNumber={issueNumber}
-                  compact
+                  summaryCardOnly
                   onInspectRun={(runId, eventId) => {
                     onInspectRun(runId, eventId)
                   }}
