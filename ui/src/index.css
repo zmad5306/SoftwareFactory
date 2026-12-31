@@ -6723,4 +6723,54 @@ body {
   margin-top: 2px;
 }
 
+/* Repository Onboarding Grill Me Option Cards */
+.onboard-option-btn {
+  width: 100%;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1.5px solid var(--border-subtle);
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  cursor: pointer;
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-start;
+  gap: 10px;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.onboard-option-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--bg-hover);
+}
+
+.onboard-option-btn:focus-visible {
+  outline: 2px solid var(--border-focus);
+  outline-offset: 2px;
+}
+
+.onboard-option-btn.selected {
+  border-color: var(--border-focus);
+  background: var(--tone-cobalt-bg);
+}
+
+.onboard-option-label {
+  font-weight: 600;
+  font-size: 13.5px;
+  color: var(--text-primary);
+}
+
+.onboard-option-desc {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 3px;
+}
+
+.onboard-option-check {
+  flex-shrink: 0;
+  color: var(--tone-cobalt-fg);
+}
+
 

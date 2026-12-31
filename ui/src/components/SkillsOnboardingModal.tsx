@@ -602,24 +602,12 @@ export function SkillsOnboardingModal({
                           <button
                             key={opt.id}
                             type="button"
+                            className={`onboard-option-btn${selected ? ' selected' : ''}`}
+                            aria-pressed={selected}
                             onClick={() => setSelectedOptionId(opt.id)}
-                            style={{
-                              textAlign: 'left',
-                              padding: '10px 12px',
-                              borderRadius: 'var(--radius-sm)',
-                              border: `1.5px solid ${
-                                selected ? 'var(--accent)' : 'var(--border-subtle)'
-                              }`,
-                              background: selected ? 'var(--accent-soft, var(--bg-subtle))' : 'transparent',
-                              cursor: 'pointer',
-                              display: 'flex',
-                              justifyContent: 'space-between',
-                              alignItems: 'flex-start',
-                              gap: 10,
-                            }}
                           >
                             <div>
-                              <div style={{ fontWeight: 600, fontSize: 13.5 }}>
+                              <div className="onboard-option-label">
                                 {opt.label}{' '}
                                 {opt.recommended && (
                                   <span className="badge badge-emerald" style={{ marginLeft: 6 }}>
@@ -628,18 +616,10 @@ export function SkillsOnboardingModal({
                                 )}
                               </div>
                               {opt.description && (
-                                <div
-                                  style={{
-                                    fontSize: 12,
-                                    color: 'var(--text-secondary)',
-                                    marginTop: 3,
-                                  }}
-                                >
-                                  {opt.description}
-                                </div>
+                                <div className="onboard-option-desc">{opt.description}</div>
                               )}
                             </div>
-                            {selected && <Check size={16} style={{ flexShrink: 0 }} />}
+                            {selected && <Check size={16} className="onboard-option-check" />}
                           </button>
                         )
                       })}
