@@ -23,7 +23,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
 import { formatRelativeTime } from '../format'
 import type {
@@ -103,7 +103,7 @@ function formatTriggerLabel(trigger: SystemAuditReport['trigger']): string {
   return 'Manual run'
 }
 
-export function SystemAuditView({
+export const SystemAuditView = memo(function SystemAuditView({
   activeRepo,
   demoMode,
   liveAuditsById,
@@ -1081,4 +1081,4 @@ export function SystemAuditView({
       )}
     </div>
   )
-}
+})

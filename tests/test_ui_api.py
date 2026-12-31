@@ -1611,4 +1611,410 @@ def test_system_audit_api_demo_and_refinement_handoff() -> None:
         runtime.close()
 
 
+def test_board_cache_single_flight_and_stale_while_revalidate(tmp_path: Any) -> None:
+    import threading
+    from pathlib import Path
+
+    from vibefab.audit import AuditStore
+    from vibefab.models import GitHubIssue
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    base_dir = Path(tmp_path)
+
+    # 1. Verify default non-demo TTL is 30.0s
+    default_cfg = FactoryConfig(
+        target_repo="acme/big-repo",
+        state_dir=base_dir / "default-state",
+    )
+    default_rt = FactoryRuntimeManager(
+        config=default_cfg,
+        github=InMemoryGitHubControlPlane("acme/big-repo"),
+        audit=AuditStore(
+            db_path=default_cfg.audit_db_path,
+            artifacts_dir=default_cfg.audit_artifacts_dir,
+        ),
+        demo_mode=False,
+    )
+    try:
+        assert default_rt._board_cache_ttl == 30.0
+    finally:
+        default_rt.close()
+
+    # 2. Controlled GitHub client to assert single-flight & SWR behavior
+    class _CountingGitHub(InMemoryGitHubControlPlane):
+        def __init__(self, repo: str) -> None:
+            super().__init__(repo)
+            self.list_issues_calls = 0
+            self.block_event: threading.Event | None = None
+            self.entered_event: threading.Event | None = None
+
+        def list_issues(self, state: str = "all") -> list[GitHubIssue]:
+            self.list_issues_calls += 1
+            if self.entered_event is not None:
+                self.entered_event.set()
+            if self.block_event is not None:
+                self.block_event.wait(timeout=5.0)
+            return super().list_issues(state=state)
+
+    gh = _CountingGitHub("acme/big-repo")
+    gh.create_issue(
+        number=1,
+        title="Initial issue",
+        body="Body",
+        labels=["story", "status:ready"],
+    )
+    cfg = FactoryConfig(
+        target_repo="acme/big-repo",
+        state_dir=base_dir / "swr-state",
+    )
+    runtime = FactoryRuntimeManager(
+        config=cfg,
+        github=gh,
+        audit=AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir),
+        demo_mode=False,
+        board_cache_ttl_seconds=0.15,
+        board_updated_debounce_seconds=0.2,
+    )
+
+    events: list[dict[str, Any]] = []
+    events_lock = threading.Lock()
+    orig_broadcast = runtime.broadcast
+
+    def _capture(ev: dict[str, Any]) -> None:
+        with events_lock:
+            events.append(ev)
+        orig_broadcast(ev)
+
+    runtime.broadcast = _capture  # type: ignore[method-assign]
+    try:
+        # 2a. Cold-cache single-flight deduplication: 4 concurrent callers -> 1 GitHub fetch
+        gh.entered_event = threading.Event()
+        gh.block_event = threading.Event()
+        results: list[dict[str, Any]] = []
+        errors: list[BaseException] = []
+
+        def _fetch() -> None:
+            try:
+                results.append(runtime.get_board(force_refresh=False))
+            except BaseException as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(target=_fetch) for _ in range(4)]
+        for t in threads:
+            t.start()
+        assert gh.entered_event.wait(timeout=2.0)
+        time.sleep(0.05)  # allow sibling threads to join the same flight
+        gh.block_event.set()
+        for t in threads:
+            t.join(timeout=3.0)
+
+        assert not errors
+        assert len(results) == 4
+        assert gh.list_issues_calls == 1
+        assert all(not r.get("stale") for r in results)
+        assert all(len(r["issues"]) == 1 for r in results)
+
+        # 2b. Fresh cache hit makes zero GitHub calls
+        gh.entered_event = None
+        gh.block_event = None
+        cached_board = runtime.get_board(force_refresh=False)
+        assert gh.list_issues_calls == 1
+        assert not cached_board.get("stale")
+
+        # 2c. After TTL expiry, SWR returns stale immediately & runs ONE background refresh
+        time.sleep(0.18)
+        gh.create_issue(
+            number=2,
+            title="Second issue added after expiry",
+            body="Body",
+            labels=["story", "status:ready"],
+        )
+        gh.entered_event = threading.Event()
+        gh.block_event = threading.Event()
+
+        t0 = time.monotonic()
+        stale_1 = runtime.get_board(force_refresh=False)
+        stale_2 = runtime.get_board(force_refresh=False)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 0.5, f"SWR call blocked unexpectedly ({elapsed:.2f}s)"
+        assert stale_1.get("stale") is True
+        assert stale_2.get("stale") is True
+        assert len(stale_1["issues"]) == 1
+
+        assert gh.entered_event.wait(timeout=2.0)
+        assert gh.list_issues_calls == 2, "concurrent stale hits must share one background refresh"
+
+        # Release background refresh and wait for cache_refresh broadcast
+        gh.block_event.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            with events_lock:
+                if any(
+                    e.get("type") == "board_updated" and e.get("source") == "cache_refresh"
+                    for e in events
+                ):
+                    break
+            time.sleep(0.02)
+        else:
+            raise AssertionError("Expected board_updated cache_refresh broadcast after SWR")
+
+        fresh = runtime.get_board(force_refresh=False)
+        assert not fresh.get("stale")
+        assert len(fresh["issues"]) == 2
+        assert gh.list_issues_calls == 2
+
+        # 2d. Explicit force_refresh=True bypasses fresh cache and returns latest synchronously
+        gh.entered_event = None
+        gh.block_event = None
+        gh.create_issue(
+            number=3,
+            title="Third issue",
+            body="Body",
+            labels=["story", "status:ready"],
+        )
+        forced = runtime.get_board(force_refresh=True)
+        assert not forced.get("stale")
+        assert len(forced["issues"]) == 3
+        assert gh.list_issues_calls == 3
+
+        # 2e. clear_stale=True (repo switch) drops stale cache so next read fetches synchronously
+        runtime.invalidate_board_cache(clear_stale=True)
+        after_clear = runtime.get_board(force_refresh=False)
+        assert not after_clear.get("stale")
+        assert gh.list_issues_calls == 4
+
+        # 2f. Debounced board_updated coalesces rapid mutations
+        with events_lock:
+            events.clear()
+        runtime._board_updated_last_broadcast = 0.0
+        for _ in range(5):
+            runtime._broadcast_board_updated(source="rapid")
+        time.sleep(0.35)
+        with events_lock:
+            rapid_events = [
+                e for e in events if e.get("type") == "board_updated" and e.get("source") == "rapid"
+            ]
+        # Leading edge + single trailing edge = 2 broadcasts for 5 rapid calls
+        assert len(rapid_events) == 2
+    finally:
+        runtime.close()
+
+
+def test_refinement_sessions_list_returns_lightweight_summaries_vs_full_detail(
+    tmp_path: Any,
+) -> None:
+    import json
+    from pathlib import Path
+
+    from vibefab.audit import AuditStore
+    from vibefab.models import TokenUsage
+    from vibefab.refinement.models import (
+        CreatedIssueRef,
+        DoRAuditReport,
+        DoRGateResult,
+        DraftEpic,
+        DraftStory,
+        GroundingReport,
+        PublishResult,
+        RefinementDraft,
+        RefinementTurnRecord,
+        StoryDoRReport,
+    )
+    from vibefab.ui.runtime import FactoryRuntimeManager
+
+    base_dir = Path(tmp_path)
+    cfg = FactoryConfig(
+        target_repo="acme/big-repo",
+        state_dir=base_dir / "refine-state",
+    )
+    runtime = FactoryRuntimeManager(
+        config=cfg,
+        github=InMemoryGitHubControlPlane("acme/big-repo"),
+        audit=AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir),
+        demo_mode=True,
+    )
+    broadcast_events: list[dict[str, Any]] = []
+    orig_broadcast = runtime.broadcast
+
+    def _capture(ev: dict[str, Any]) -> None:
+        broadcast_events.append(ev)
+        orig_broadcast(ev)
+
+    runtime.broadcast = _capture  # type: ignore[method-assign]
+    try:
+        created = runtime.create_refinement_session(
+            {
+                "title": "Large Initiative",
+                "raw_input": "X" * 8000,
+                "mode": "idea",
+                "grill_enabled": True,
+                "adr_policy": "adr_pr_first",
+            }
+        )
+        sid = created["id"]
+        sess = runtime.refinement_store.get_session(sid)
+        assert sess is not None
+        sess.stage = "published"
+        sess.grounding = GroundingReport(
+            repo_full_name="acme/big-repo",
+            base_branch="main",
+            base_sha="abc1234",
+            summary="G" * 5000,
+        )
+        sess.draft = RefinementDraft(
+            epic=DraftEpic(create_epic=True, title="Big Epic", summary="E" * 2000),
+            stories=[
+                DraftStory(
+                    key=f"S{i}",
+                    title=f"Story {i}",
+                    problem_goal="P" * 1500,
+                    target_modules=[f"src/mod_{i}.py"],
+                    acceptance_criteria=[f"AC {i}"],
+                )
+                for i in range(1, 5)
+            ],
+            rationale="R" * 2000,
+        )
+        sess.dor_report = DoRAuditReport(
+            overall_passed=True,
+            failing_gate_count=0,
+            warning_gate_count=0,
+            stories=[
+                StoryDoRReport(
+                    story_key="S1",
+                    passed=True,
+                    gates=[
+                        DoRGateResult(
+                            gate_id=1,
+                            status="pass",
+                            source="auditor",
+                            evidence="OK " * 500,
+                        )
+                    ],
+                )
+            ],
+            summary="All passed",
+            auditor_model="gemini-4-neon",
+        )
+        sess.publish_result = PublishResult(
+            dry_run=False,
+            epic_issue=CreatedIssueRef(
+                key="EPIC", number=100, title="Big Epic", html_url="https://example.com/100", is_epic=True
+            ),
+            story_issues=[
+                CreatedIssueRef(
+                    key=f"S{i}",
+                    number=100 + i,
+                    title=f"Story {i}",
+                    html_url=f"https://example.com/{100 + i}",
+                    is_epic=False,
+                )
+                for i in range(1, 5)
+            ],
+        )
+        sess.activities = [
+            {
+                "stage": "slicing",
+                "kind": "tool",
+                "label": f"Tool step {i} " + ("D" * 150),
+                "status": "ok",
+                "timestamp": "2026-01-01T00:00:00+00:00",
+            }
+            for i in range(60)
+        ]
+        sess.total_usage = TokenUsage(prompt_tokens=1200, completion_tokens=400, estimated_cost_usd=0.02)
+        runtime.refinement_store.save_session(sess)
+        runtime.refinement_store.record_turn(
+            RefinementTurnRecord(
+                session_id=sid,
+                stage="slicing",
+                provider="antigravity",
+                model="gemini-4-neon",
+                effort="high",
+            )
+        )
+
+        client = TestClient(create_app(runtime))
+
+        # 1. Default GET /api/refinement/sessions returns lightweight summaries
+        summary_resp = client.get("/api/refinement/sessions")
+        assert summary_resp.status_code == 200
+        summary_bytes = len(summary_resp.content)
+        summary_items = summary_resp.json()["sessions"]
+        assert len(summary_items) == 1
+        item = summary_items[0]
+
+        for required_key in (
+            "id",
+            "title",
+            "mode",
+            "stage",
+            "active_stage_running",
+            "repo_full_name",
+            "source_issue_number",
+            "provider",
+            "model",
+            "effort",
+            "grill_enabled",
+            "adr_policy",
+            "last_error",
+            "created_at",
+            "updated_at",
+            "story_count",
+            "dor_passed",
+            "published_issue_count",
+            "total_usage",
+        ):
+            assert required_key in item, f"Missing summary field {required_key}"
+
+        for excluded_key in (
+            "grounding",
+            "refinement",
+            "draft",
+            "dor_report",
+            "publish_result",
+            "turns",
+            "activities",
+            "raw_input",
+        ):
+            assert excluded_key not in item, f"Summary unexpectedly embedded bulky key {excluded_key}"
+
+        assert item["story_count"] == 4
+        assert item["dor_passed"] is True
+        assert item["published_issue_count"] == 5  # 1 epic + 4 stories
+        assert item["total_usage"]["prompt_tokens"] == 1200
+
+        # 2. Backward-compatible ?summary=false and GET /api/refinement/sessions/{id} return full detail
+        full_list_resp = client.get("/api/refinement/sessions?summary=false")
+        assert full_list_resp.status_code == 200
+        full_list_bytes = len(full_list_resp.content)
+        assert summary_bytes < full_list_bytes / 10
+
+        detail_resp = client.get(f"/api/refinement/sessions/{sid}")
+        assert detail_resp.status_code == 200
+        detail = detail_resp.json()
+        assert detail["grounding"] is not None
+        assert len(detail["draft"]["stories"]) == 4
+        assert detail["dor_report"]["overall_passed"] is True
+        assert len(detail["activities"]) == 60
+        assert len(detail["turns"]) == 1
+
+        # 3. SSE refinement_session_updated broadcasts lightweight summary (no bulky blobs)
+        broadcast_events.clear()
+        runtime._broadcast_refinement_session(detail)
+        assert len(broadcast_events) == 1
+        sse_sess = broadcast_events[0]["session"]
+        assert "grounding" not in sse_sess
+        assert "draft" not in sse_sess
+        assert "turns" not in sse_sess
+        assert "activities" not in sse_sess
+        assert sse_sess["story_count"] == 4
+        assert sse_sess["dor_passed"] is True
+        assert sse_sess["published_issue_count"] == 5
+        assert len(json.dumps(broadcast_events[0])) < 1500
+    finally:
+        runtime.close()
+
+
+
 

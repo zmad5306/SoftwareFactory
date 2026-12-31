@@ -6,6 +6,7 @@ import type {
   RefinementContextPayload,
   RefinementLesson,
   RefinementSession,
+  RefinementSessionSummary,
   IssueDetail,
   IssueLifecyclePayload,
   ManifestStartResponse,
@@ -265,7 +266,7 @@ export const api = {
   // Refinement Studio API
   getRefinementContext: () => requestJson<RefinementContextPayload>('/api/refinement/context'),
   listRefinementSessions: (limit = 50) =>
-    requestJson<{ repo_full_name: string; sessions: RefinementSession[] }>(
+    requestJson<{ repo_full_name: string; sessions: RefinementSessionSummary[] }>(
       `/api/refinement/sessions?limit=${limit}`,
     ),
   getRefinementSession: (sessionId: string) =>

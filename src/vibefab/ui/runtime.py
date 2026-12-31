@@ -167,6 +167,24 @@ class _RuntimeLogHandler(logging.Handler):
             pass
 
 
+class _BoardFetchFlight:
+    """Single-flight state for an in-progress GitHub board fetch."""
+
+    def __init__(
+        self,
+        *,
+        repo_generation: int,
+        version: int,
+        broadcast_on_finish: bool,
+    ) -> None:
+        self.repo_generation = repo_generation
+        self.version = version
+        self.broadcast_on_finish = broadcast_on_finish
+        self.done = threading.Event()
+        self.result: dict[str, Any] | None = None
+        self.error: BaseException | None = None
+
+
 class FactoryRuntimeManager:
     """Manages active runs, polling daemon lifecycle, board caching, and live SSE streaming."""
 
@@ -184,6 +202,7 @@ class FactoryRuntimeManager:
         demo_mode: bool = False,
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
         board_cache_ttl_seconds: float | None = None,
+        board_updated_debounce_seconds: float | None = None,
         auth: GitHubAuthProvider | None = None,
         system_audit_registry: FrontierProviderRegistry | None = None,
     ) -> None:
@@ -260,7 +279,18 @@ class FactoryRuntimeManager:
         self._github_instance: GitHubControlPlane | None = github
         self._manifest_states: dict[str, dict[str, Any]] = {}
         self._board_cache_ttl = (
-            0.0 if demo_mode else (board_cache_ttl_seconds if board_cache_ttl_seconds is not None else 5.0)
+            0.0
+            if demo_mode
+            else (board_cache_ttl_seconds if board_cache_ttl_seconds is not None else 30.0)
+        )
+        self._board_updated_debounce_seconds = (
+            0.0
+            if demo_mode
+            else (
+                board_updated_debounce_seconds
+                if board_updated_debounce_seconds is not None
+                else 1.0
+            )
         )
 
         self._lock = threading.RLock()
@@ -301,6 +331,14 @@ class FactoryRuntimeManager:
 
         self._board_cache: dict[str, Any] | None = None
         self._board_cache_at: float = 0.0
+        self._board_stale_cache: dict[str, Any] | None = None
+        self._board_repo_generation: int = 0
+        self._board_version: int = 0
+        self._board_refresh_lock = threading.Lock()
+        self._board_refresh_in_flight: _BoardFetchFlight | None = None
+        self._board_updated_last_broadcast: float = 0.0
+        self._board_updated_timer: threading.Timer | None = None
+        self._board_updated_pending_payload: dict[str, Any] | None = None
         self._refinement_sync_lock = threading.Lock()
         self._refinement_fetch_timestamps: dict[str, float] = {}
 
@@ -361,6 +399,11 @@ class FactoryRuntimeManager:
         with self._lock:
             self._closed = True
             subscribers = list(self._subscribers)
+            pending_timer = self._board_updated_timer
+            self._board_updated_timer = None
+            self._board_updated_pending_payload = None
+        if pending_timer is not None:
+            pending_timer.cancel()
         for loop, queue in subscribers:
             if loop.is_closed():
                 continue
@@ -1436,7 +1479,7 @@ class FactoryRuntimeManager:
             except Exception:  # noqa: BLE001
                 logger.debug("Failed to process run_finished notification", exc_info=True)
         if ev_type in {"run_started", "run_finished"}:
-            self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+            self._broadcast_board_updated()
 
     # ------------------------------------------------------------------
     # Human-Needed Notifications
@@ -1557,13 +1600,77 @@ class FactoryRuntimeManager:
     # Queries
     # ------------------------------------------------------------------
 
-    def _invalidate_board_cache_unlocked(self) -> None:
+    def _invalidate_board_cache_unlocked(self, *, clear_stale: bool = False) -> None:
         self._board_cache = None
         self._board_cache_at = 0.0
+        self._board_version += 1
+        if clear_stale:
+            self._board_stale_cache = None
+            self._board_repo_generation += 1
 
-    def invalidate_board_cache(self) -> None:
+    def invalidate_board_cache(self, *, clear_stale: bool = False) -> None:
         with self._lock:
-            self._invalidate_board_cache_unlocked()
+            self._invalidate_board_cache_unlocked(clear_stale=clear_stale)
+
+    def _broadcast_board_updated(
+        self,
+        *,
+        immediate: bool = False,
+        **extra: Any,
+    ) -> None:
+        """Broadcast `board_updated` with leading+trailing debounce to coalesce rapid mutations."""
+        payload: dict[str, Any] = {
+            "type": "board_updated",
+            "timestamp": datetime.now(UTC).isoformat(),
+            **extra,
+        }
+        debounce = self._board_updated_debounce_seconds
+        now = time.monotonic()
+
+        with self._lock:
+            if self._closed:
+                return
+            if immediate or debounce <= 0.0:
+                if self._board_updated_timer is not None:
+                    self._board_updated_timer.cancel()
+                    self._board_updated_timer = None
+                self._board_updated_pending_payload = None
+                self._board_updated_last_broadcast = now
+                send_now = True
+            else:
+                elapsed = now - self._board_updated_last_broadcast
+                if self._board_updated_last_broadcast == 0.0 or elapsed >= debounce:
+                    if self._board_updated_timer is not None:
+                        self._board_updated_timer.cancel()
+                        self._board_updated_timer = None
+                    self._board_updated_pending_payload = None
+                    self._board_updated_last_broadcast = now
+                    send_now = True
+                else:
+                    self._board_updated_pending_payload = payload
+                    send_now = False
+                    if self._board_updated_timer is None:
+                        delay = max(0.05, debounce - elapsed)
+                        timer = threading.Timer(delay, self._flush_debounced_board_updated)
+                        timer.daemon = True
+                        self._board_updated_timer = timer
+                        timer.start()
+
+        if send_now:
+            self.broadcast(payload)
+
+    def _flush_debounced_board_updated(self) -> None:
+        with self._lock:
+            self._board_updated_timer = None
+            if self._closed:
+                self._board_updated_pending_payload = None
+                return
+            payload = self._board_updated_pending_payload
+            self._board_updated_pending_payload = None
+            if payload is None:
+                return
+            self._board_updated_last_broadcast = time.monotonic()
+        self.broadcast(payload)
 
     def get_overview(self) -> dict[str, Any]:
         from vibefab.uat.executor import default_uat_registry
@@ -1708,8 +1815,49 @@ class FactoryRuntimeManager:
                 "unread_notifications": self.audit.count_unread_notifications(),
             }
 
+    def _execute_board_fetch(self, flight: _BoardFetchFlight) -> None:
+        should_broadcast = False
+        try:
+            issues = self.github.list_issues(state="all")
+            open_prs = self.github.list_open_prs()
+            with self._lock:
+                target_repo = self.config.target_repo
+            payload = build_board_payload(
+                issues=issues,
+                open_prs=open_prs,
+                audit=self.audit,
+                target_repo=target_repo,
+            )
+            payload["fetched_at"] = datetime.now(UTC).isoformat()
+            fetched_mono = time.monotonic()
+            flight.result = payload
+            with self._lock:
+                if self._board_repo_generation == flight.repo_generation:
+                    self._board_stale_cache = payload
+                    if self._board_version == flight.version:
+                        self._board_cache = payload
+                        self._board_cache_at = fetched_mono
+                    should_broadcast = flight.broadcast_on_finish and not self._closed
+        except BaseException as exc:  # noqa: BLE001
+            flight.error = exc
+            if flight.broadcast_on_finish:
+                logger.warning("Background board cache refresh failed: %s", exc)
+        finally:
+            with self._lock:
+                if self._board_refresh_in_flight is flight:
+                    self._board_refresh_in_flight = None
+            flight.done.set()
+
+        if should_broadcast:
+            self._broadcast_board_updated(source="cache_refresh")
+
     def get_board(self, force_refresh: bool = False) -> dict[str, Any]:
         now = time.monotonic()
+        wait_flight: _BoardFetchFlight | None = None
+        run_flight: _BoardFetchFlight | None = None
+        bg_flight: _BoardFetchFlight | None = None
+        stale_response: dict[str, Any] | None = None
+
         with self._lock:
             if (
                 not force_refresh
@@ -1719,20 +1867,65 @@ class FactoryRuntimeManager:
             ):
                 return self._board_cache
 
-        issues = self.github.list_issues(state="all")
-        open_prs = self.github.list_open_prs()
-        payload = build_board_payload(
-            issues=issues,
-            open_prs=open_prs,
-            audit=self.audit,
-            target_repo=self.config.target_repo,
-        )
-        payload["fetched_at"] = datetime.now(UTC).isoformat()
+            if (
+                not force_refresh
+                and self._board_cache_ttl > 0
+                and self._board_stale_cache is not None
+            ):
+                stale_response = {**self._board_stale_cache, "stale": True}
+                existing = self._board_refresh_in_flight
+                if (
+                    existing is None
+                    or existing.repo_generation != self._board_repo_generation
+                    or existing.version != self._board_version
+                ):
+                    bg_flight = _BoardFetchFlight(
+                        repo_generation=self._board_repo_generation,
+                        version=self._board_version,
+                        broadcast_on_finish=True,
+                    )
+                    self._board_refresh_in_flight = bg_flight
+            else:
+                existing = self._board_refresh_in_flight
+                if (
+                    existing is not None
+                    and existing.repo_generation == self._board_repo_generation
+                    and existing.version == self._board_version
+                ):
+                    wait_flight = existing
+                else:
+                    run_flight = _BoardFetchFlight(
+                        repo_generation=self._board_repo_generation,
+                        version=self._board_version,
+                        broadcast_on_finish=False,
+                    )
+                    self._board_refresh_in_flight = run_flight
 
-        with self._lock:
-            self._board_cache = payload
-            self._board_cache_at = now
-        return payload
+        if stale_response is not None:
+            if bg_flight is not None and not self._closed:
+                threading.Thread(
+                    target=self._execute_board_fetch,
+                    args=(bg_flight,),
+                    name="vibefab-board-refresh",
+                    daemon=True,
+                ).start()
+            return stale_response
+
+        if wait_flight is not None:
+            wait_flight.done.wait()
+            if wait_flight.error is not None:
+                raise wait_flight.error
+            if wait_flight.result is None:
+                raise RuntimeError("Board refresh completed without a payload.")
+            return wait_flight.result
+
+        assert run_flight is not None
+        self._execute_board_fetch(run_flight)
+        if run_flight.error is not None:
+            raise run_flight.error
+        if run_flight.result is None:
+            raise RuntimeError("Board refresh completed without a payload.")
+        return run_flight.result
 
     def get_issue_detail(self, issue_number: int) -> dict[str, Any]:
         issue = self.github.get_issue(issue_number)
@@ -1766,9 +1959,7 @@ class FactoryRuntimeManager:
         self.github.set_status_label(issue_number, StatusLabel.READY)
         with self._lock:
             self._invalidate_board_cache_unlocked()
-        self.broadcast(
-            {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
-        )
+        self._broadcast_board_updated()
         return self.get_issue_detail(issue_number)
 
     def _collect_refinement_events_for_issue(
@@ -2746,7 +2937,7 @@ class FactoryRuntimeManager:
                 self.config.repo_clone_url = None
             else:
                 self.config.repo_clone_url = self._initial_clone_url
-            self._invalidate_board_cache_unlocked()
+            self._invalidate_board_cache_unlocked(clear_stale=True)
             self._last_error = None
             recent = self.audit.list_runs(limit=1, target_repo=canonical)
             self._last_run = recent[0].model_dump() if recent else None
@@ -2770,7 +2961,7 @@ class FactoryRuntimeManager:
                 "timestamp": datetime.now(UTC).isoformat(),
             }
         )
-        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        self._broadcast_board_updated(immediate=True)
         return result
 
     # ------------------------------------------------------------------
@@ -2911,9 +3102,7 @@ class FactoryRuntimeManager:
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
                 )
-                self.broadcast(
-                    {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
-                )
+                self._broadcast_board_updated()
 
         thread = threading.Thread(target=_worker, name="factory-ui-worker", daemon=True)
         self._worker_thread = thread
@@ -3040,9 +3229,7 @@ class FactoryRuntimeManager:
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
                 )
-                self.broadcast(
-                    {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
-                )
+                self._broadcast_board_updated()
 
         thread = threading.Thread(target=_uat_worker, name="factory-ui-uat-worker", daemon=True)
         self._worker_thread = thread
@@ -3169,9 +3356,7 @@ class FactoryRuntimeManager:
                                 "timestamp": datetime.now(UTC).isoformat(),
                             }
                         )
-                        self.broadcast(
-                            {"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()}
-                        )
+                        self._broadcast_board_updated()
 
                 if self._daemon_stop.is_set():
                     break
@@ -3333,7 +3518,7 @@ class FactoryRuntimeManager:
                 self._auth_provider = None
             elif self._auth_provider is not None:
                 self._auth_provider.invalidate_caches()
-            self._invalidate_board_cache_unlocked()
+            self._invalidate_board_cache_unlocked(clear_stale=True)
 
         status = self.get_github_auth_status(verify=verify)
         self.broadcast(
@@ -3343,7 +3528,7 @@ class FactoryRuntimeManager:
                 "timestamp": datetime.now(UTC).isoformat(),
             }
         )
-        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        self._broadcast_board_updated(immediate=True)
         return status
 
     def start_github_app_manifest(
@@ -3579,14 +3764,10 @@ class FactoryRuntimeManager:
                 + f" for {repo_full_name or self.config.target_repo} — refreshed board."
             ),
         )
-        self.broadcast(
-            {
-                "type": "board_updated",
-                "source": "webhook",
-                "event": event,
-                "action": action,
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
+        self._broadcast_board_updated(
+            source="webhook",
+            event=event,
+            action=action,
         )
 
         with self._lock:
@@ -3641,7 +3822,7 @@ class FactoryRuntimeManager:
             logger_name="vibefab.demo",
             message=f"Simulated out-of-band merge for issue #{issue_number} — closed issue and refreshed DAG.",
         )
-        self.broadcast({"type": "board_updated", "timestamp": datetime.now(UTC).isoformat()})
+        self._broadcast_board_updated(immediate=True)
         return result
 
     # ------------------------------------------------------------------
@@ -3791,14 +3972,19 @@ class FactoryRuntimeManager:
                     return candidate
         return None
 
-    def _broadcast_refinement_session(self, session_dict: dict[str, Any], event_name: str = "refinement_session_updated") -> None:
+    def _broadcast_refinement_session(
+        self,
+        session_dict: dict[str, Any],
+        event_name: str = "refinement_session_updated",
+    ) -> None:
+        summary = self.refinement_store.session_to_summary(session_dict)
         self.broadcast(
             {
                 "type": event_name,
-                "session_id": session_dict.get("id"),
-                "stage": session_dict.get("stage"),
-                "active_stage_running": session_dict.get("active_stage_running"),
-                "session": session_dict,
+                "session_id": summary.get("id"),
+                "stage": summary.get("stage"),
+                "active_stage_running": summary.get("active_stage_running"),
+                "session": summary,
                 "timestamp": datetime.now(UTC).isoformat(),
             }
         )
@@ -3866,7 +4052,15 @@ class FactoryRuntimeManager:
     def get_refinement_context(self) -> dict[str, Any]:
         return self.refinement_engine.inspect_repo_context(self.config.target_repo)
 
-    def list_refinement_sessions(self, limit: int = 50) -> dict[str, Any]:
+    def list_refinement_sessions(self, limit: int = 50, *, summary: bool = True) -> dict[str, Any]:
+        if summary:
+            return {
+                "repo_full_name": self.config.target_repo,
+                "sessions": self.refinement_store.list_session_summaries(
+                    repo_full_name=self.config.target_repo,
+                    limit=limit,
+                ),
+            }
         sessions = self.refinement_store.list_sessions(
             repo_full_name=self.config.target_repo,
             limit=limit,
@@ -4061,7 +4255,7 @@ class FactoryRuntimeManager:
             raise
         if not dry_run:
             self.invalidate_board_cache()
-            self.broadcast({"type": "board_updated", "source": "refinement_publish", "timestamp": datetime.now(UTC).isoformat()})
+            self._broadcast_board_updated(source="refinement_publish")
             self._broadcast_refinement_session(session.model_dump(mode="json"))
         return {
             "session": session.model_dump(mode="json"),

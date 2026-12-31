@@ -28,7 +28,7 @@ import {
   X,
   Zap,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { formatRelativeTime } from '../format'
 import type {
@@ -39,6 +39,7 @@ import type {
   RefinementLesson,
   RefinementMode,
   RefinementSession,
+  RefinementSessionSummary,
   PublishResult,
 } from '../types'
 
@@ -51,7 +52,7 @@ interface RefinementStudioViewProps {
   onClearInitialSession?: () => void
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
-  liveSessionsById?: Record<string, RefinementSession>
+  liveSessionsById?: Record<string, RefinementSessionSummary>
   liveActivitiesById?: Record<string, RefinementActivity[]>
   liveStageStartedAtById?: Record<string, number>
   onSessionDeleted?: (sessionId: string) => void
@@ -162,11 +163,39 @@ function stageStepMissingData(session: RefinementSession | null, step: number): 
   return false
 }
 
+function toSessionSummary(sess: RefinementSession): RefinementSessionSummary {
+  const pub = sess.publish_result
+  const publishedCount = pub
+    ? pub.story_issues.length + (pub.epic_issue ? 1 : 0)
+    : 0
+  return {
+    id: sess.id,
+    title: sess.title,
+    mode: sess.mode,
+    stage: sess.stage,
+    active_stage_running: sess.active_stage_running,
+    repo_full_name: sess.repo_full_name,
+    source_issue_number: sess.source_issue_number,
+    provider: sess.provider,
+    model: sess.model,
+    effort: sess.effort,
+    grill_enabled: Boolean(sess.grill_enabled),
+    adr_policy: sess.adr_policy,
+    last_error: sess.last_error,
+    created_at: sess.created_at,
+    updated_at: sess.updated_at,
+    story_count: sess.draft?.stories.length ?? 0,
+    dor_passed: sess.dor_report ? Boolean(sess.dor_report.overall_passed) : null,
+    published_issue_count: publishedCount,
+    total_usage: sess.total_usage,
+  }
+}
+
 function mergeSessionUpdates(
-  prev: RefinementSession[],
-  changed: RefinementSession[],
-): RefinementSession[] {
-  const byId = new Map<string, RefinementSession>()
+  prev: RefinementSessionSummary[],
+  changed: RefinementSessionSummary[],
+): RefinementSessionSummary[] {
+  const byId = new Map<string, RefinementSessionSummary>()
   for (const updated of changed) {
     byId.set(updated.id, updated)
   }
@@ -277,7 +306,7 @@ function renderStoryPreviewMarkdown(story: DraftStory, epicTitle: string): strin
     .join('\n')
 }
 
-export function RefinementStudioView({
+export const RefinementStudioView = memo(function RefinementStudioView({
   activeRepo,
   demoMode,
   initialIssueNumber,
@@ -293,7 +322,7 @@ export function RefinementStudioView({
   reconnectEpoch = 0,
 }: RefinementStudioViewProps) {
   const [context, setContext] = useState<RefinementContextPayload | null>(null)
-  const [sessions, setSessions] = useState<RefinementSession[]>([])
+  const [sessions, setSessions] = useState<RefinementSessionSummary[]>([])
   const [activeSession, setActiveSession] = useState<RefinementSession | null>(null)
   const [activeStep, setActiveStep] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(true)
@@ -419,12 +448,16 @@ export function RefinementStudioView({
   const stageTokenRef = useRef<number>(0)
   const draftTokenRef = useRef<number>(0)
 
-  const liveSessionsByIdRef = useRef<Record<string, RefinementSession> | undefined>(liveSessionsById)
+  const liveSessionsByIdRef = useRef<Record<string, RefinementSessionSummary> | undefined>(
+    liveSessionsById,
+  )
   useEffect(() => {
     liveSessionsByIdRef.current = liveSessionsById
   }, [liveSessionsById])
 
-  const appliedLiveSessionsRef = useRef<Map<string, RefinementSession>>(new Map())
+  const appliedLiveSessionsRef = useRef<Map<string, RefinementSessionSummary>>(new Map())
+  const fullSessionsCacheRef = useRef<Map<string, RefinementSession>>(new Map())
+  const detailRequestIdRef = useRef<number>(0)
 
   const beginPendingStage = useCallback(
     (
@@ -470,6 +503,7 @@ export function RefinementStudioView({
     (sess: RefinementSession, opts?: { preserveFormEdits?: boolean }) => {
       const isSameSession = activeSessionIdRef.current === sess.id
       activeSessionIdRef.current = sess.id
+      fullSessionsCacheRef.current.set(sess.id, sess)
       setActiveSession(sess)
 
       if (opts?.preserveFormEdits && isSameSession) {
@@ -548,6 +582,68 @@ export function RefinementStudioView({
     [],
   )
 
+  const selectSessionById = useCallback(
+    async (
+      sessionId: string,
+      opts?: {
+        summary?: RefinementSessionSummary
+        targetStep?: number
+        preserveFormEdits?: boolean
+        forceFetch?: boolean
+      },
+    ): Promise<RefinementSession | null> => {
+      activeSessionIdRef.current = sessionId
+      if (opts?.targetStep !== undefined) {
+        setActiveStep(opts.targetStep)
+      }
+
+      const cached = fullSessionsCacheRef.current.get(sessionId)
+      const summary = opts?.summary
+      const cacheFresh =
+        Boolean(cached) &&
+        !opts?.forceFetch &&
+        (!summary ||
+          (cached!.updated_at === summary.updated_at &&
+            cached!.stage === summary.stage &&
+            cached!.active_stage_running === summary.active_stage_running &&
+            cached!.last_error === summary.last_error))
+
+      if (cached && cacheFresh) {
+        syncFromSession(cached, { preserveFormEdits: opts?.preserveFormEdits })
+        return cached
+      }
+
+      const reqId = ++detailRequestIdRef.current
+      try {
+        const full = await api.getRefinementSession(sessionId)
+        fullSessionsCacheRef.current.set(full.id, full)
+        setSessions((prev) => mergeSessionUpdates(prev, [toSessionSummary(full)]))
+        if (detailRequestIdRef.current !== reqId || activeSessionIdRef.current !== sessionId) {
+          return full
+        }
+        syncFromSession(full, { preserveFormEdits: opts?.preserveFormEdits })
+        if (
+          opts?.targetStep === undefined &&
+          !full.active_stage_running &&
+          full.last_error &&
+          stageStepMissingData(full, activeStepRef.current)
+        ) {
+          setActiveStep(stageToStepNumber(full.stage))
+        }
+        return full
+      } catch (err) {
+        if (detailRequestIdRef.current === reqId) {
+          setGlobalNotice({
+            kind: 'error',
+            message: err instanceof Error ? err.message : 'Failed to load refinement session',
+          })
+        }
+        return null
+      }
+    },
+    [syncFromSession],
+  )
+
   // Load repo context, sessions, and lessons only on mount or when activeRepo changes
   useEffect(() => {
     let canceled = false
@@ -563,6 +659,8 @@ export function RefinementStudioView({
       setDraftErrorMsg(null)
       setDryRunState(null)
       appliedLiveSessionsRef.current = new Map()
+      fullSessionsCacheRef.current = new Map()
+      detailRequestIdRef.current += 1
       try {
         const [ctx, sessRes, lesRes] = await Promise.all([
           api.getRefinementContext(),
@@ -573,7 +671,7 @@ export function RefinementStudioView({
 
         // Merge any fresher SSE snapshots cached in App while tab was unmounted
         const cachedLive = liveSessionsByIdRef.current ?? {}
-        const mergedById = new Map<string, RefinementSession>()
+        const mergedById = new Map<string, RefinementSessionSummary>()
         for (const sess of sessRes.sessions) {
           mergedById.set(sess.id, sess)
         }
@@ -614,10 +712,14 @@ export function RefinementStudioView({
           const requestedId = initialSessionIdRef.current
           const target =
             (requestedId && mergedSessions.find((s) => s.id === requestedId)) || mergedSessions[0]
-          syncFromSession(target)
-          setActiveStep(
-            runningStageToStepNumber(target.active_stage_running) ?? stageToStepNumber(target.stage),
-          )
+          const targetStep =
+            runningStageToStepNumber(target.active_stage_running) ?? stageToStepNumber(target.stage)
+          await selectSessionById(target.id, {
+            summary: target,
+            targetStep,
+            forceFetch: true,
+          })
+          if (canceled) return
           if (requestedId && target.id === requestedId) {
             onClearInitialSessionRef.current?.()
           }
@@ -644,46 +746,39 @@ export function RefinementStudioView({
     return () => {
       canceled = true
     }
-  }, [activeRepo, syncFromSession])
+  }, [activeRepo, selectSessionById])
 
   // Select a specific session when handed off from System Audit View
   useEffect(() => {
     if (!initialSessionId) return
     let canceled = false
     const match = sessions.find((s) => s.id === initialSessionId)
-    if (match) {
-      syncFromSession(match)
-      setActiveStep(
-        runningStageToStepNumber(match.active_stage_running) ?? stageToStepNumber(match.stage),
-      )
-      onClearInitialSessionRef.current?.()
-      return
-    }
-    void api
-      .getRefinementSession(initialSessionId)
-      .then((sess) => {
-        if (canceled) return
-        setSessions((prev) =>
-          prev.some((s) => s.id === sess.id)
-            ? prev.map((s) => (s.id === sess.id ? sess : s))
-            : [sess, ...prev],
-        )
-        syncFromSession(sess)
+    const targetStep = match
+      ? (runningStageToStepNumber(match.active_stage_running) ?? stageToStepNumber(match.stage))
+      : undefined
+    void selectSessionById(initialSessionId, {
+      summary: match,
+      targetStep,
+      forceFetch: !match,
+    }).then((full) => {
+      if (canceled || !full) return
+      if (targetStep === undefined) {
         setActiveStep(
-          runningStageToStepNumber(sess.active_stage_running) ?? stageToStepNumber(sess.stage),
+          runningStageToStepNumber(full.active_stage_running) ?? stageToStepNumber(full.stage),
         )
-        onClearInitialSessionRef.current?.()
-      })
-      .catch(() => {})
+      }
+      onClearInitialSessionRef.current?.()
+    })
     return () => {
       canceled = true
     }
-  }, [initialSessionId, sessions, syncFromSession])
+  }, [initialSessionId, sessions, selectSessionById])
 
   // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
   useEffect(() => {
     if (!initialIssueNumber) return
     draftTokenRef.current += 1
+    detailRequestIdRef.current += 1
     activeSessionIdRef.current = null
     setActiveSession(null)
     setIntakeMode('existing_issue')
@@ -709,7 +804,7 @@ export function RefinementStudioView({
   // Apply live SSE session updates for EVERY changed session without cross-session hijacking
   useEffect(() => {
     if (!liveSessionsById) return
-    const changed: RefinementSession[] = []
+    const changed: RefinementSessionSummary[] = []
     for (const sess of Object.values(liveSessionsById)) {
       if (appliedLiveSessionsRef.current.get(sess.id) === sess) continue
       appliedLiveSessionsRef.current.set(sess.id, sess)
@@ -724,17 +819,39 @@ export function RefinementStudioView({
 
     for (const updated of changed) {
       if (activeSessionIdRef.current && updated.id === activeSessionIdRef.current) {
-        syncFromSession(updated, { preserveFormEdits: Boolean(updated.active_stage_running) })
-        if (
-          !updated.active_stage_running &&
-          updated.last_error &&
-          stageStepMissingData(updated, activeStepRef.current)
-        ) {
-          setActiveStep(stageToStepNumber(updated.stage))
+        const cached = fullSessionsCacheRef.current.get(updated.id)
+        const alreadySynced =
+          Boolean(cached) &&
+          cached!.updated_at === updated.updated_at &&
+          cached!.stage === updated.stage &&
+          cached!.active_stage_running === updated.active_stage_running &&
+          cached!.last_error === updated.last_error
+
+        // Immediately patch lightweight status fields on the active session so spinners/pills update instantly
+        setActiveSession((prev) =>
+          prev && prev.id === updated.id
+            ? {
+                ...prev,
+                title: updated.title,
+                stage: updated.stage,
+                active_stage_running: updated.active_stage_running,
+                last_error: updated.last_error,
+                updated_at: updated.updated_at,
+                total_usage: updated.total_usage,
+              }
+            : prev,
+        )
+
+        if (!alreadySynced) {
+          void selectSessionById(updated.id, {
+            summary: updated,
+            preserveFormEdits: Boolean(updated.active_stage_running),
+            forceFetch: true,
+          })
         }
       }
     }
-  }, [liveSessionsById, syncFromSession])
+  }, [liveSessionsById, selectSessionById])
 
   // Quietly reconcile refinement sessions & lessons after SSE reconnects (e.g. laptop wake)
   const activeSessionRef = useRef<RefinementSession | null>(activeSession)
@@ -761,7 +878,11 @@ export function RefinementStudioView({
             latest.stage !== prev.stage ||
             latest.active_stage_running !== prev.active_stage_running)
         ) {
-          syncFromSession(latest, { preserveFormEdits: Boolean(latest.active_stage_running) })
+          void selectSessionById(latest.id, {
+            summary: latest,
+            preserveFormEdits: Boolean(latest.active_stage_running),
+            forceFetch: true,
+          })
         }
       })
       .catch(() => {
@@ -770,7 +891,7 @@ export function RefinementStudioView({
     return () => {
       canceled = true
     }
-  }, [reconnectEpoch, syncFromSession])
+  }, [reconnectEpoch, selectSessionById])
 
   // Tick elapsed seconds once per second while any refinement session is running
   const hasAnyRunningSession = useMemo(
@@ -818,10 +939,12 @@ export function RefinementStudioView({
 
   const upsertSessionInList = useCallback(
     (updated: RefinementSession, syncIfActive: boolean) => {
+      fullSessionsCacheRef.current.set(updated.id, updated)
+      const summary = toSessionSummary(updated)
       setSessions((prev) => {
-        const exists = prev.some((s) => s.id === updated.id)
-        if (!exists) return [updated, ...prev]
-        return prev.map((s) => (s.id === updated.id ? updated : s))
+        const exists = prev.some((s) => s.id === summary.id)
+        if (!exists) return [summary, ...prev]
+        return prev.map((s) => (s.id === summary.id ? summary : s))
       })
       if (syncIfActive) {
         syncFromSession(updated)
@@ -1333,6 +1456,7 @@ export function RefinementStudioView({
       await api.deleteRefinementSession(sessionId)
       onSessionDeleted?.(sessionId)
       appliedLiveSessionsRef.current.delete(sessionId)
+      fullSessionsCacheRef.current.delete(sessionId)
       setPendingStagesBySession((prev) => {
         if (!(sessionId in prev)) return prev
         const next = { ...prev }
@@ -1346,14 +1470,13 @@ export function RefinementStudioView({
       setSessions(next)
       if (activeSession?.id === sessionId) {
         if (next.length > 0) {
-          syncFromSession(next[0])
           const nextPending = pendingStagesBySession[next[0].id]
           const nextRunningStage = nextPending?.stageKey ?? next[0].active_stage_running
-          setActiveStep(
+          const nextStep =
             nextPending?.step ??
-              runningStageToStepNumber(nextRunningStage) ??
-              stageToStepNumber(next[0].stage),
-          )
+            runningStageToStepNumber(nextRunningStage) ??
+            stageToStepNumber(next[0].stage)
+          void selectSessionById(next[0].id, { summary: next[0], targetStep: nextStep })
         } else {
           handleNewDraft()
         }
@@ -1945,15 +2068,13 @@ export function RefinementStudioView({
                     key={sess.id}
                     className={`refine-session-card ${isSel ? 'active' : ''}`}
                     onClick={() => {
-                      syncFromSession(sess)
-                      setActiveStep(targetStep)
+                      void selectSessionById(sess.id, { summary: sess, targetStep })
                     }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
-                        syncFromSession(sess)
-                        setActiveStep(targetStep)
+                        void selectSessionById(sess.id, { summary: sess, targetStep })
                       }
                     }}
                   >
@@ -1987,7 +2108,7 @@ export function RefinementStudioView({
                         <span>{sess.stage}</span>
                       )}
                       <span>
-                        {sess.draft ? `${sess.draft.stories.length} stories` : sess.mode}
+                        {sess.story_count > 0 ? `${sess.story_count} stories` : sess.mode}
                       </span>
                     </div>
                   </div>
@@ -3949,4 +4070,4 @@ export function RefinementStudioView({
       )}
     </div>
   )
-}
+})

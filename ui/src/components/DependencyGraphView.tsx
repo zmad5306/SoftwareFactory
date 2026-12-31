@@ -6,7 +6,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react'
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BUCKET_META, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 
@@ -42,11 +42,11 @@ function computeDagLayout(issues: BoardIssue[]): {
   issues.forEach((i) => byNum.set(i.number, i))
 
   // Compute topological depth (longest path from root dependencies).
-  const memo = new Map<number, number>()
+  const depthCache = new Map<number, number>()
   const visiting = new Set<number>()
 
   const getDepth = (num: number): number => {
-    if (memo.has(num)) return memo.get(num)!
+    if (depthCache.has(num)) return depthCache.get(num)!
     if (visiting.has(num)) return 0
     visiting.add(num)
     const issue = byNum.get(num)
@@ -54,7 +54,7 @@ function computeDagLayout(issues: BoardIssue[]): {
     const deps = issue.depends_on.filter((d) => byNum.has(d))
     const depth = deps.length === 0 ? 0 : 1 + Math.max(...deps.map(getDepth))
     visiting.delete(num)
-    memo.set(num, depth)
+    depthCache.set(num, depth)
     return depth
   }
 
@@ -124,7 +124,7 @@ function collectChain(
   return visited
 }
 
-export function DependencyGraphView({
+export const DependencyGraphView = memo(function DependencyGraphView({
   board,
   demoMode,
   workerBusy,
@@ -780,4 +780,4 @@ export function DependencyGraphView({
       </div>
     </section>
   )
-}
+})

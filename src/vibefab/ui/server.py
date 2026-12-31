@@ -691,8 +691,9 @@ def create_app(
     @app.get("/api/refinement/sessions")
     def api_list_refinement_sessions(
         limit: int = Query(default=50, ge=1, le=200),
+        summary: bool = Query(default=True),
     ) -> dict[str, Any]:
-        return runtime.list_refinement_sessions(limit=limit)
+        return runtime.list_refinement_sessions(limit=limit, summary=summary)
 
     @app.post("/api/refinement/sessions")
     async def api_create_refinement_session(request: Request) -> dict[str, Any]:

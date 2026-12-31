@@ -227,6 +227,97 @@ class RefinementStore:
             ).fetchone()
         return self._row_to_session(row) if row is not None else None
 
+    @staticmethod
+    def session_to_summary(session: RefinementSession | dict[str, Any]) -> dict[str, Any]:
+        """Project a RefinementSession (or serialized dict) into a lightweight sidebar summary."""
+        if isinstance(session, RefinementSession):
+            draft = session.draft
+            story_count = len(draft.stories) if draft is not None else 0
+            dor_passed = (
+                bool(session.dor_report.overall_passed)
+                if session.dor_report is not None
+                else None
+            )
+            pub = session.publish_result
+            published_issue_count = (
+                len(pub.story_issues) + (1 if pub.epic_issue is not None else 0)
+                if pub is not None
+                else 0
+            )
+            return {
+                "id": session.id,
+                "title": session.title,
+                "mode": session.mode,
+                "stage": session.stage,
+                "active_stage_running": session.active_stage_running,
+                "repo_full_name": session.repo_full_name,
+                "source_issue_number": session.source_issue_number,
+                "provider": session.provider,
+                "model": session.model,
+                "effort": session.effort,
+                "grill_enabled": session.grill_enabled,
+                "adr_policy": session.adr_policy,
+                "last_error": session.last_error,
+                "created_at": session.created_at,
+                "updated_at": session.updated_at,
+                "story_count": story_count,
+                "dor_passed": dor_passed,
+                "published_issue_count": published_issue_count,
+                "total_usage": session.total_usage.model_dump(mode="json"),
+            }
+
+        draft_dict = session.get("draft")
+        if isinstance(draft_dict, dict) and isinstance(draft_dict.get("stories"), list):
+            story_count = len(draft_dict["stories"])
+        else:
+            story_count = int(session.get("story_count") or 0)
+
+        dor_dict = session.get("dor_report")
+        if isinstance(dor_dict, dict) and "overall_passed" in dor_dict:
+            dor_passed = bool(dor_dict["overall_passed"])
+        else:
+            raw_dor = session.get("dor_passed")
+            dor_passed = None if raw_dor is None else bool(raw_dor)
+
+        pub_dict = session.get("publish_result")
+        if isinstance(pub_dict, dict):
+            story_issues = pub_dict.get("story_issues")
+            published_issue_count = (
+                (len(story_issues) if isinstance(story_issues, list) else 0)
+                + (1 if pub_dict.get("epic_issue") is not None else 0)
+            )
+        else:
+            published_issue_count = int(session.get("published_issue_count") or 0)
+
+        raw_usage = session.get("total_usage")
+        usage_dict = (
+            raw_usage
+            if isinstance(raw_usage, dict)
+            else TokenUsage().model_dump(mode="json")
+        )
+
+        return {
+            "id": session.get("id", ""),
+            "title": session.get("title", ""),
+            "mode": session.get("mode", "idea"),
+            "stage": session.get("stage", "intake"),
+            "active_stage_running": session.get("active_stage_running"),
+            "repo_full_name": session.get("repo_full_name", ""),
+            "source_issue_number": session.get("source_issue_number"),
+            "provider": session.get("provider", "antigravity"),
+            "model": session.get("model", "gemini-4-neon"),
+            "effort": session.get("effort", "high"),
+            "grill_enabled": bool(session.get("grill_enabled", False)),
+            "adr_policy": session.get("adr_policy", "auto"),
+            "last_error": session.get("last_error"),
+            "created_at": session.get("created_at", ""),
+            "updated_at": session.get("updated_at", ""),
+            "story_count": story_count,
+            "dor_passed": dor_passed,
+            "published_issue_count": published_issue_count,
+            "total_usage": usage_dict,
+        }
+
     def list_sessions(
         self,
         *,
@@ -250,6 +341,99 @@ class RefinementStore:
                     (limit,),
                 ).fetchall()
         return [self._row_to_session(r) for r in rows]
+
+    def list_session_summaries(
+        self,
+        *,
+        repo_full_name: str | None = None,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        """Return lightweight summary dicts without loading bulky grounding/draft/activities blobs."""
+        select_cols = """
+            id,
+            title,
+            mode,
+            stage,
+            active_stage_running,
+            repo_full_name,
+            source_issue_number,
+            provider,
+            model,
+            effort,
+            grill_enabled,
+            adr_policy,
+            last_error,
+            total_usage_json,
+            created_at,
+            updated_at,
+            CASE
+                WHEN draft_json IS NOT NULL AND draft_json != ''
+                THEN COALESCE(json_array_length(draft_json, '$.stories'), 0)
+                ELSE 0
+            END AS story_count,
+            CASE
+                WHEN dor_report_json IS NOT NULL AND dor_report_json != ''
+                THEN json_extract(dor_report_json, '$.overall_passed')
+                ELSE NULL
+            END AS dor_passed,
+            CASE
+                WHEN publish_result_json IS NOT NULL AND publish_result_json != ''
+                THEN COALESCE(json_array_length(publish_result_json, '$.story_issues'), 0)
+                     + CASE WHEN json_extract(publish_result_json, '$.epic_issue') IS NOT NULL THEN 1 ELSE 0 END
+                ELSE 0
+            END AS published_issue_count
+        """
+        with self._connect() as conn:
+            if repo_full_name:
+                rows = conn.execute(
+                    f"""
+                    SELECT {select_cols}
+                    FROM refinement_sessions
+                    WHERE lower(repo_full_name) = lower(?)
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (repo_full_name, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    f"""
+                    SELECT {select_cols}
+                    FROM refinement_sessions
+                    ORDER BY updated_at DESC
+                    LIMIT ?
+                    """,
+                    (limit,),
+                ).fetchall()
+
+        summaries: list[dict[str, Any]] = []
+        for row in rows:
+            raw_dor = row["dor_passed"]
+            usage = TokenUsage.model_validate(json.loads(row["total_usage_json"] or "{}"))
+            summaries.append(
+                {
+                    "id": row["id"],
+                    "title": row["title"],
+                    "mode": row["mode"],
+                    "stage": row["stage"],
+                    "active_stage_running": row["active_stage_running"],
+                    "repo_full_name": row["repo_full_name"],
+                    "source_issue_number": row["source_issue_number"],
+                    "provider": row["provider"],
+                    "model": row["model"],
+                    "effort": row["effort"],
+                    "grill_enabled": bool(row["grill_enabled"]),
+                    "adr_policy": row["adr_policy"],
+                    "last_error": row["last_error"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    "story_count": int(row["story_count"] or 0),
+                    "dor_passed": None if raw_dor is None else bool(raw_dor),
+                    "published_issue_count": int(row["published_issue_count"] or 0),
+                    "total_usage": usage.model_dump(mode="json"),
+                }
+            )
+        return summaries
 
     def delete_session(self, session_id: str) -> bool:
         with self._connect() as conn:
