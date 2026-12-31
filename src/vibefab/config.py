@@ -731,6 +731,7 @@ class RouterConfig(BaseModel):
 
     # Planner vs. Worker Split (Frontier Plan -> Local Build on high-risk / rework / prior-failure stories)
     frontier_plan_enabled: bool = True
+    cache_plans: bool = True
     frontier_plan_on_risk_levels: list[Literal["low", "medium", "high"]] = Field(
         default_factory=_default_frontier_plan_risk_levels
     )
@@ -1585,6 +1586,10 @@ class FactoryConfig(BaseModel):
     @property
     def audit_artifacts_dir(self) -> Path:
         return self.state_dir / "runs"
+
+    @property
+    def plan_cache_dir(self) -> Path:
+        return self.state_dir / "plan-cache"
 
     @property
     def system_audits_dir(self) -> Path:

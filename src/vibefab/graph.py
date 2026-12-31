@@ -37,7 +37,14 @@ from vibefab.models import (
     RunSummary,
     SpecialistReviewBundle,
     StatusLabel,
+    TokenUsage,
     UIVerificationReport,
+)
+from vibefab.plan_cache import (
+    compute_plan_input_fingerprint,
+    load_cached_plan,
+    resolve_base_branch_sha,
+    save_cached_plan,
 )
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.executor import execute_rescope
@@ -348,6 +355,7 @@ class PipelineContext:
     sandbox_config: ResolvedSandboxConfig | None = None
     phase_skills: dict[str, ResolvedPhaseSkill] = field(default_factory=dict)
     skill_report: RepoSkillValidationReport | None = None
+    bypass_plan_cache: bool = False
 
 
 def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
@@ -786,7 +794,78 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
             plan_model_label = ctx.config.role_config(RoleName.PLAN).model
             ran_frontier_plan = False
-            if plan_route.route == "frontier_plan":
+            reused_cached_plan = False
+            plan_fingerprint = compute_plan_input_fingerprint(
+                target_repo=ctx.config.target_repo,
+                issue=ctx.issue,
+                existing_pr=ctx.existing_pr,
+                conflict_info=ctx.handle.conflict_info,
+                is_rework=is_rework_run,
+                base_branch_sha=resolve_base_branch_sha(
+                    ctx.handle.worktree_path, ctx.handle.base_branch
+                ),
+                target_config=ctx.target_config,
+                repo_instructions_source=ctx.repo_instructions_source,
+                repo_instructions=ctx.repo_instructions,
+                phase_skill=ctx.phase_skills.get("plan"),
+            )
+            if ctx.config.router.cache_plans and not ctx.bypass_plan_cache:
+                cached = load_cached_plan(
+                    ctx.config.plan_cache_dir,
+                    target_repo=ctx.config.target_repo,
+                    issue_number=ctx.issue.number,
+                    expected_fingerprint=plan_fingerprint,
+                )
+                if cached is not None:
+                    reused_cached_plan = True
+                    output = cached.architect_output
+                    transcript: list[dict[str, Any]] = []
+                    usage = TokenUsage()
+                    plan_model_label = "deterministic-cached-plan"
+                    plan_route = plan_route.model_copy(
+                        update={
+                            "route": "local_plan",
+                            "frontier_tier": "none",
+                            "resolved_model": "",
+                            "resolved_effort": "",
+                            "reasons": [
+                                f"Reused persisted Plan from run {cached.source_run_id} "
+                                "(unchanged inputs; 0 tokens)",
+                            ],
+                        }
+                    )
+                    try:
+                        ctx.audit.save_router_decisions(
+                            state["run_id"],
+                            RunRouterDecisions(plan=plan_route),
+                        )
+                    except Exception as save_exc:  # noqa: BLE001
+                        logger.debug("Could not persist cached plan router decision: %s", save_exc)
+                    _emit_event(
+                        ctx,
+                        "router_decision",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        phase="plan",
+                        decision=plan_route.model_dump(),
+                    )
+                    _emit_event(
+                        ctx,
+                        "plan_cache_hit",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        source_run_id=cached.source_run_id,
+                        source_model=cached.source_model,
+                        fingerprint=plan_fingerprint[:12],
+                    )
+                    logger.info(
+                        "=== Plan reused from cache (0 tokens; source=%s, files=%d, fp=%s) ===",
+                        cached.source_run_id,
+                        len(output.files_to_modify),
+                        plan_fingerprint[:12],
+                    )
+
+            if not reused_cached_plan and plan_route.route == "frontier_plan":
                 try:
                     output, transcript, usage, plan_model_label = run_frontier_architect(
                         config=ctx.config,
@@ -858,7 +937,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     )
                     plan_model_label = ctx.config.role_config(RoleName.PLAN).model
 
-            if not ran_frontier_plan:
+            if not reused_cached_plan and not ran_frontier_plan:
                 output, transcript, usage = run_architect(
                     gateway=ctx.gateway,
                     config=ctx.config,
@@ -877,6 +956,27 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     on_event=_role_event_forwarder(ctx, state["run_id"]),
                     phase_skill=ctx.phase_skills.get("plan"),
                 )
+            if (
+                not reused_cached_plan
+                and ctx.config.router.cache_plans
+                and output.decision == "proceed"
+            ):
+                try:
+                    save_cached_plan(
+                        ctx.config.plan_cache_dir,
+                        target_repo=ctx.config.target_repo,
+                        issue_number=ctx.issue.number,
+                        fingerprint=plan_fingerprint,
+                        source_run_id=state["run_id"],
+                        source_model=plan_model_label,
+                        source_route="frontier_plan" if ran_frontier_plan else "local_plan",
+                        architect_output=output,
+                    )
+                except Exception as cache_exc:  # noqa: BLE001
+                    logger.debug("Could not persist plan cache artifact: %s", cache_exc)
+            plan_summary_text = output.plan_summary or output.blocked_reason
+            if reused_cached_plan:
+                plan_summary_text = f"[Cached Plan] {plan_summary_text}"
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
@@ -888,11 +988,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 transcript=transcript,
                 structured_output=output.model_dump(),
                 rework_cycles=state.get("rework_cycles", 0),
-                summary=output.plan_summary or output.blocked_reason,
+                summary=plan_summary_text,
             )
             logger.info(
                 "=== Plan done: mode=%s decision=%s files=%d (tokens=%d) ===",
-                "frontier_plan" if ran_frontier_plan else "local_plan",
+                (
+                    "cached_plan"
+                    if reused_cached_plan
+                    else ("frontier_plan" if ran_frontier_plan else "local_plan")
+                ),
                 output.decision,
                 len(output.files_to_modify),
                 usage.total_tokens,
