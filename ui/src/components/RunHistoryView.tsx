@@ -16,6 +16,7 @@ import { memo, useEffect, useState } from 'react'
 import { api } from '../api'
 import {
   formatDuration,
+  formatFrontierPurposeSummary,
   formatProvenanceBadge,
   formatRelativeTime,
   formatRoleName,
@@ -394,13 +395,13 @@ export const RunHistoryView = memo(function RunHistoryView({
                 {summary.fallback_unblocked_runs > 0 && (
                   <span className="badge badge-amber mono">
                     <Sparkles size={10} />
-                    {summary.fallback_unblocked_runs} unblocked
+                    {summary.fallback_unblocked_runs} assisted
                   </span>
                 )}
                 {(summary.adversarial_security_runs ?? 0) > 0 && (
                   <span className="badge badge-ochre mono">
                     <ShieldAlert size={10} />
-                    {summary.adversarial_security_runs} adv sec
+                    {summary.adversarial_security_runs} security audit
                   </span>
                 )}
                 {summary.frontier_merged_runs > 0 && (
@@ -410,7 +411,7 @@ export const RunHistoryView = memo(function RunHistoryView({
                 )}
                 {(summary.frontier_rescoped_runs ?? 0) > 0 && (
                   <span className="badge badge-teal mono">
-                    {summary.frontier_rescoped_runs} rescoped
+                    {summary.frontier_rescoped_runs} broken down
                   </span>
                 )}
               </span>
@@ -424,9 +425,11 @@ export const RunHistoryView = memo(function RunHistoryView({
               </span>
               <span className="provenance-metric-sub mono">
                 Local vs. Frontier
-                {summary.frontier_calls > 0
-                  ? ` (plan ${summary.frontier_calls_by_purpose.plan ?? 0}, unblock ${summary.frontier_calls_by_purpose.fallback_unblock}, adv sec ${summary.frontier_calls_by_purpose.adversarial_security ?? 0}, merge ${summary.frontier_calls_by_purpose.merge}, rescope ${summary.frontier_calls_by_purpose.rescope})`
-                  : ''}
+                {summary.frontier_calls > 0 &&
+                  (() => {
+                    const breakdown = formatFrontierPurposeSummary(summary.frontier_calls_by_purpose)
+                    return breakdown ? ` (${breakdown})` : ''
+                  })()}
               </span>
             </div>
 
@@ -722,16 +725,15 @@ export const RunHistoryView = memo(function RunHistoryView({
                       {detailProvenance.frontier_calls} calls ·{' '}
                       {formatTokens(detailProvenance.frontier_uncached_tokens)} uncached (
                       {detailProvenance.frontier_share_pct.toFixed(1)}%)
-                      {detailProvenance.frontier_calls > 0 && (
-                        <span style={{ color: 'var(--text-muted)' }}>
-                          {' '}
-                          [plan {detailProvenance.frontier_calls_by_purpose?.plan ?? 0},
-                          unblock {detailProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0},
-                          adv sec {detailProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0},
-                          merge {detailProvenance.frontier_calls_by_purpose?.merge ?? 0},
-                          rescope {detailProvenance.frontier_calls_by_purpose?.rescope ?? 0}]
-                        </span>
-                      )}
+                      {detailProvenance.frontier_calls > 0 &&
+                        (() => {
+                          const breakdown = formatFrontierPurposeSummary(
+                            detailProvenance.frontier_calls_by_purpose,
+                          )
+                          return breakdown ? (
+                            <span style={{ color: 'var(--text-muted)' }}> ({breakdown})</span>
+                          ) : null
+                        })()}
                     </span>
                     {detailProvenance.frontier_models.length > 0 && (
                       <span style={{ color: 'var(--text-muted)' }}>

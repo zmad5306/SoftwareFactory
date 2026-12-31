@@ -494,7 +494,7 @@ export function IssueDrawer({
                         checked={forceRework}
                         onChange={(e) => setForceRework(e.target.checked)}
                       />
-                      <span style={{ fontSize: 12.5 }}>Force rework (start at Plan)</span>
+                      <span style={{ fontSize: 12.5 }}>Re-plan from scratch</span>
                     </label>
                   )}
                   {detail.html_url && (
@@ -606,7 +606,7 @@ export function IssueDrawer({
                       }}
                     >
                       <Play size={14} />
-                      <span>{forceRework ? 'Run rework' : 'Run issue'}</span>
+                      <span>{forceRework ? 'Re-run from Plan' : 'Run issue'}</span>
                     </button>
                   )}
                 </div>

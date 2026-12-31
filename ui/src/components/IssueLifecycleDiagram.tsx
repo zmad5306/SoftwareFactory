@@ -96,17 +96,17 @@ function shortStageLabel(step: LifecycleStep): string {
     spec: 'Spec',
     plan: 'Plan',
     build: 'Build',
-    fallback_unblock: 'Unblock',
+    fallback_unblock: 'Assist',
     test: 'Test',
     code_review: 'Code Rev',
     security_review: 'Sec Rev',
-    adversarial_security: 'Adv Sec',
-    adversarial_security_review: 'Adv Sec',
+    adversarial_security: 'Security',
+    adversarial_security_review: 'Security',
     ux_ui_review: 'UX Rev',
     accept: 'Accept',
     publish: 'Publish',
     merge: 'Merge',
-    rescoper: 'Rescope',
+    rescoper: 'Breakdown',
   }
   return map[key] || formatRoleName(key)
 }
@@ -114,16 +114,16 @@ function shortStageLabel(step: LifecycleStep): string {
 function tierBadgeMeta(step: LifecycleStep): { label: string; kind: 'frontier-amber' | 'frontier-cobalt' | 'deterministic' | 'local' } {
   const eff = step.effective_role || step.stage
   if (step.tier === 'frontier') {
-    if (eff === 'fallback_unblock') return { label: 'Unblock', kind: 'frontier-amber' }
+    if (eff === 'fallback_unblock') return { label: 'Assist', kind: 'frontier-amber' }
     if (eff === 'adversarial_security' || eff === 'adversarial_security_review') {
-      return { label: 'Adv Sec', kind: 'frontier-amber' }
+      return { label: 'Security', kind: 'frontier-amber' }
     }
     if (eff === 'merge') return { label: 'Merge', kind: 'frontier-cobalt' }
-    if (eff === 'rescoper') return { label: 'Rescope', kind: 'frontier-cobalt' }
+    if (eff === 'rescoper') return { label: 'Breakdown', kind: 'frontier-cobalt' }
     return { label: 'Frontier', kind: 'frontier-cobalt' }
   }
   if (step.tier === 'deterministic') {
-    return { label: 'Check', kind: 'deterministic' }
+    return { label: 'Auto', kind: 'deterministic' }
   }
   return { label: 'Local', kind: 'local' }
 }
@@ -718,7 +718,7 @@ function LifecycleDiagramBody({
               />
               <span>
                 {isLegacySuperseded
-                  ? 'Rescoped & superseded by:'
+                  ? 'Split into tasks:'
                   : `Implementation tasks (${doneCount}/${children.length} done):`}
               </span>
               <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
@@ -779,10 +779,10 @@ function LifecycleDiagramBody({
                 {inspected.step.tier === 'frontier' && <Sparkles size={10} />}
                 {inspected.step.tier === 'frontier'
                   ? inspected.step.effective_role === 'adversarial_security'
-                    ? 'Frontier · Adv Sec'
+                    ? 'Frontier · Security'
                     : 'Frontier'
                   : inspected.step.tier === 'deterministic'
-                    ? 'Deterministic'
+                    ? 'Automated'
                     : 'Local'}
               </span>
               {inspected.step.triggered_loopback && inspected.step.loopback_target && (

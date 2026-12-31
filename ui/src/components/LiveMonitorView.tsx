@@ -22,6 +22,7 @@ import {
 import { memo, useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
+  formatFrontierPurposeSummary,
   formatProvenanceBadge,
   formatRoleName,
   formatStatusLabel,
@@ -891,7 +892,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                             ) : (
                               <Sparkles size={11} />
                             )}
-                            Adversarial security (Frontier)
+                            Security audit (Frontier)
                             {advDone ? ` · ${advDone.decision}` : ''}
                           </span>
                         )
@@ -926,7 +927,12 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         {liveProvenance.frontier_calls} calls (
                         {formatTokens(liveProvenance.frontier_uncached_tokens)} tok)
                         {liveProvenance.frontier_calls > 0 &&
-                          ` [plan ${liveProvenance.frontier_calls_by_purpose?.plan ?? 0}, unblock ${liveProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0}, adv sec ${liveProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0}, merge ${liveProvenance.frontier_calls_by_purpose?.merge ?? 0}, rescope ${liveProvenance.frontier_calls_by_purpose?.rescope ?? 0}]`}
+                          (() => {
+                            const breakdown = formatFrontierPurposeSummary(
+                              liveProvenance.frontier_calls_by_purpose,
+                            )
+                            return breakdown ? ` (${breakdown})` : ''
+                          })()}
                       </span>
                     </div>
                     <div className="provenance-bar">
@@ -1025,9 +1031,12 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   </div>
                 </div>
 
-                <div className="meter-box">
+                <div
+                  className="meter-box"
+                  title="Stops the run if the same failure repeats without forward progress"
+                >
                   <div className="meter-head">
-                    <span>{maxRework > 0 ? 'Rework cycles' : 'Stagnation'}</span>
+                    <span>{maxRework > 0 ? 'Rework cycles' : 'Retry guard'}</span>
                     <span className="mono">
                       {maxRework > 0
                         ? `${activeRework} / ${maxRework}`
@@ -1333,7 +1342,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         checked={forceRework}
                         onChange={(e) => setForceRework(e.target.checked)}
                       />
-                      <span>Force rework (start at Plan)</span>
+                      <span>Re-plan from scratch</span>
                     </label>
                   </div>
                 )}

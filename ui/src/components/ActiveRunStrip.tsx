@@ -108,7 +108,7 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
             }
           >
             <Sparkles size={11} />
-            Fallback unblock
+            Frontier assist
           </span>
         )}
         {activeBuildStep && buildSteps.length >= 2 && (
@@ -187,7 +187,7 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
             <span key={stage.key} className={`mini-stage ${cls}`} title={title}>
               {status === 'done' && !isBuildFallback && <Check size={11} />}
               {status === 'failed' && !isBuildFallback && <X size={11} />}
-              {isBuildFallback ? 'Unblock' : stage.short}
+              {isBuildFallback ? 'Assist' : stage.short}
             </span>
           )
         })}

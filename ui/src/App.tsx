@@ -30,7 +30,7 @@ import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
-import { formatStatusLabel } from './format'
+import { formatStatusLabel, formatTokens } from './format'
 import {
   createHistoryNavigator,
   parseRouteFromLocation,
@@ -1525,11 +1525,11 @@ export function App() {
               Limits:{' '}
               {overview.guardrails.max_rework_cycles > 0
                 ? `${overview.guardrails.max_rework_cycles} rework`
-                : `stagnation ≤ ${overview.guardrails.max_stagnant_cycles ?? 3}`}
+                : `max ${overview.guardrails.max_stagnant_cycles ?? 3} stalled retries`}
               {(overview.guardrails.max_wall_time_seconds ?? 0) > 0
                 ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
                 : ''}{' '}
-              · {(overview.guardrails.max_tokens_per_issue / 1000).toFixed(0)}k tok · $
+              · {formatTokens(overview.guardrails.max_tokens_per_issue)} tok · $
               {overview.guardrails.max_cost_usd_per_issue.toFixed(2)}
             </span>
           )}
