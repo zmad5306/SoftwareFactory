@@ -460,6 +460,7 @@ export interface ActiveRunState {
     stagnant_cycles?: number
     made_progress?: boolean
     rejecting_gate: string
+    summary?: string
     feedback: string
     timestamp: string
   }[]

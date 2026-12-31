@@ -529,3 +529,30 @@ def test_progress_guard_does_not_fire_for_test_role(tmp_path: Path) -> None:
         budget=budget,
         toolbox=toolbox,
     )
+
+
+def test_summarize_rework_feedback_extracts_actionable_diagnostics() -> None:
+    from vibefab.graph import _summarize_rework_feedback
+
+    lint_feedback = (
+        "[Build Local Verification Failed]\n"
+        "Build exhausted its turn without passing local verification checks; retrying in a fresh context before Test.\n"
+        "- Command 'lint' ('(! test -f Cargo.toml || (cargo fmt --all -- --check && cargo clippy --workspace --all-targets -- -D warnings))') failed with exit code 1\n\n"
+        "Command `lint` failed (exit 1):\n"
+        "   Compiling veil-crypto v0.1.0\n"
+        "error[E0308]: mismatched types in crates/veil-crypto/src/kem_wrap.rs:412\n"
+        "note: expected `&[u8]`, found `[u8; 32]`\n"
+    )
+    summary = _summarize_rework_feedback("build_verification", lint_feedback)
+    assert "lint failed (exit 1)" in summary
+    assert "error[E0308]: mismatched types" in summary
+    assert "(! test -f Cargo.toml" not in summary
+
+    review_feedback = (
+        "[code_review Rejected] FolderId::new still hand-rolls weaker validation instead of "
+        "delegating to veil_core::validate.\n\n## Previous Unresolved Feedback\nold noise"
+    )
+    rev_summary = _summarize_rework_feedback("review", review_feedback)
+    assert not rev_summary.startswith("[code_review")
+    assert "FolderId::new" in rev_summary
+    assert "old noise" not in rev_summary

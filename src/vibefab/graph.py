@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import re
 import subprocess
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -356,6 +357,83 @@ class PipelineContext:
     phase_skills: dict[str, ResolvedPhaseSkill] = field(default_factory=dict)
     skill_report: RepoSkillValidationReport | None = None
     bypass_plan_cache: bool = False
+
+
+_REWORK_CMD_LINE_RE = re.compile(
+    r"Command\s+[`']([^`']+)[`'](?:\s+\[[^\]]+\])?(?:\s+\([^)]*\))?\s+failed(?:\s+with)?\s*\(?exit(?:\s+code)?\s+(-?\d+)\)?",
+    re.IGNORECASE,
+)
+_REWORK_DIAGNOSTIC_LINE_RE = re.compile(
+    r"(?:^|\b)(?:error(?:\[E\d+\])?:|FAILED\b|FAIL:|Diff in |panicked at|AssertionError|"
+    r"TypeError|SyntaxError|unsafe|SAFETY_ERROR:|ERROR:|warning:)",
+    re.IGNORECASE,
+)
+_REWORK_NOISE_PREFIXES: tuple[str, ...] = (
+    "compiling ",
+    "checking ",
+    "finished ",
+    "running ",
+    "downloading ",
+    "updating ",
+    "blocking waiting for file lock",
+)
+
+
+def _truncate_word_boundary(text: str, max_chars: int = 160) -> str:
+    clean = " ".join(text.split())
+    if len(clean) <= max_chars:
+        return clean
+    clipped = clean[: max_chars - 1]
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip(" ,;:-") + "…"
+
+
+def _summarize_rework_feedback(gate: str, feedback: str) -> str:
+    """Produce a concise, actionable 1-line diagnostic headline for Live Monitor retry cards."""
+    raw = (feedback or "").strip()
+    if not raw:
+        return f"Rejected at {gate}"
+
+    # Strip trailing preserved upstream feedback so the retry card reflects *this* failure.
+    primary = raw.split("## Previous Unresolved Feedback", 1)[0].strip() or raw
+    lines = [ln.strip() for ln in primary.splitlines() if ln.strip()]
+
+    # Special case: zero-edit rework rejection or other direct single-line build failure.
+    for ln in lines:
+        if "zero file modifications" in ln.lower():
+            return _truncate_word_boundary(ln.lstrip("- ").strip(), 160)
+
+    # Extract failing check name & exit code (e.g. `lint` failed (exit 1)) + first real error line.
+    cmd_match = _REWORK_CMD_LINE_RE.search(primary)
+    if cmd_match:
+        check_name, exit_code = cmd_match.group(1), cmd_match.group(2)
+        header = f"{check_name} failed (exit {exit_code})"
+        # Find diagnostic lines inside the command output block (after `Command `...` failed ...:`).
+        diag_line = ""
+        cmd_block_idx = -1
+        for idx, ln in enumerate(lines):
+            if ln.startswith("Command `") and "failed" in ln:
+                cmd_block_idx = idx
+                break
+        output_lines = lines[cmd_block_idx + 1 :] if cmd_block_idx >= 0 else []
+        for ln in output_lines:
+            if _REWORK_DIAGNOSTIC_LINE_RE.search(ln):
+                diag_line = ln
+                break
+        if not diag_line:
+            for ln in output_lines:
+                if not ln.lower().startswith(_REWORK_NOISE_PREFIXES):
+                    diag_line = ln
+                    break
+        if diag_line:
+            return _truncate_word_boundary(f"{header} — {diag_line}", 165)
+        return header
+
+    # Review / Accept / QA narrative feedback: drop leading `[role Rejected]` wrapper.
+    cleaned = re.sub(r"^\[[^\]]+\]\s*", "", primary).strip()
+    first_para = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), cleaned)
+    return _truncate_word_boundary(first_para, 165)
 
 
 def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
@@ -2168,7 +2246,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             max_stagnant_cycles=max_stagnant,
             made_progress=made_progress,
             rejecting_gate=gate,
-            feedback=feedback[:400],
+            summary=_summarize_rework_feedback(gate, feedback),
+            feedback=feedback[:4000],
         )
 
         try:

@@ -1578,6 +1578,7 @@ class FactoryRuntimeManager:
                         "stagnant_cycles": event.get("stagnant_cycles", 0),
                         "made_progress": event.get("made_progress", True),
                         "rejecting_gate": event.get("rejecting_gate", ""),
+                        "summary": event.get("summary", ""),
                         "feedback": event.get("feedback", ""),
                         "timestamp": ts,
                     }
