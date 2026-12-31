@@ -39,7 +39,7 @@ from vibefab.rescope import (
     RescopeRunResult,
 )
 from vibefab.safety import CostBudgetTracker
-from vibefab.tools import READ_ONLY_TOOLS, WorkspaceToolbox
+from vibefab.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
 from vibefab.workspace.base import WorkspaceHandle
 from vibefab.workspace.git_worktree import GitWorktreeRunner
 
@@ -86,9 +86,9 @@ def test_rolling_tool_output_compaction_triggers_near_context_limit(tmp_path: Pa
     events: list[dict[str, Any]] = []
 
     def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-        if idx < 10:
-            # Report high prompt_tokens on turn 9 to cross 65% of num_ctx=16384 (~10,649).
-            ptok = 12_000 if idx == 9 else 2_000
+        if idx < 12:
+            # Report high prompt_tokens on turn 11 to cross 65% of num_ctx=16384 (~10,649).
+            ptok = 12_000 if idx == 11 else 2_000
             return LLMResponse(
                 tool_calls=[
                     ToolCallRequest(
@@ -107,7 +107,7 @@ def test_rolling_tool_output_compaction_triggers_near_context_limit(tmp_path: Pa
         gateway=gateway,
         role=RoleName.BUILD,
         model_config=RoleModelConfig(
-            max_tool_steps=12,
+            max_tool_steps=14,
             extra_body={"num_ctx": 16384},
         ),
         system_prompt="Inspect.",
@@ -118,16 +118,66 @@ def test_rolling_tool_output_compaction_triggers_near_context_limit(tmp_path: Pa
     )
     assert any(e.get("type") == "context_compacted" for e in events)
     tool_msgs = [m for m in transcript if m.get("role") == "tool"]
-    # Older tool outputs were compacted, while the newest 8 stayed full.
+    # Older tool outputs were compacted, while the newest 10 stayed full.
     assert "[compacted " in str(tool_msgs[0]["content"])
     assert "[compacted " not in str(tool_msgs[-1]["content"])
 
     # Direct unit test: no-op when <= keep_recent_tool_messages.
     count, saved = _compact_older_tool_messages(
         [{"role": "tool", "name": "read_file", "content": "x" * 2000}],
-        keep_recent_tool_messages=8,
+        keep_recent_tool_messages=10,
     )
     assert count == 0 and saved == 0
+
+
+def test_progress_guard_nudges_writable_loop_stuck_reading_without_edits(tmp_path: Path) -> None:
+    (tmp_path / "src.txt").write_text("alpha\nbeta\n", encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=87, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=WRITE_EXEC_TOOLS)
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx < 12:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"r{idx}",
+                        name="read_file",
+                        arguments={"path": "src.txt", "start_line": 1, "end_line": 2},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=1000, completion_tokens=20),
+            )
+        if idx == 12:
+            # Verify the 12th read tool result got the [PROGRESS GUARD] nudge, then perform an edit.
+            assert "[PROGRESS GUARD]" in str(messages[-1].get("content") or "")
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id="e1",
+                        name="edit_file",
+                        arguments={"path": "src.txt", "old_text": "alpha", "new_text": "ALPHA"},
+                    )
+                ],
+                usage=TokenUsage(prompt_tokens=1200, completion_tokens=20),
+            )
+        return json_response({"ok": True})
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    _raw, _transcript, _usage = run_bounded_tool_loop(
+        gateway=gateway,
+        role=RoleName.BUILD,
+        model_config=RoleModelConfig(max_tool_steps=20),
+        system_prompt="Edit.",
+        user_prompt="Fix src.txt.",
+        budget=budget,
+        toolbox=toolbox,
+    )
+    assert toolbox.file_mutation_count == 1
+    assert "ALPHA" in (tmp_path / "src.txt").read_text(encoding="utf-8")
 
 
 def test_plan_max_files_tripwire_routes_directly_to_rescope(

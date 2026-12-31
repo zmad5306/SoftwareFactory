@@ -865,19 +865,19 @@ def test_two_tier_verification_targeted_in_build_full_in_test_and_unsafe_ignored
 
 
 def test_earlier_context_compaction_threshold_and_stub_preservation(tmp_path: Path) -> None:
-    # Default without num_ctx is 20,000 tokens
-    assert _resolve_context_compaction_threshold(RoleModelConfig()) == 20_000
+    # Default without num_ctx is 48,000 tokens
+    assert _resolve_context_compaction_threshold(RoleModelConfig()) == 48_000
 
-    # With num_ctx=65536 -> min(22_000, int(65536 * 0.40)) = 22_000
+    # With num_ctx=65536 -> min(48_000, int(65536 * 0.65)) = 42_598
     assert (
         _resolve_context_compaction_threshold(RoleModelConfig(extra_body={"num_ctx": 65536}))
-        == 22_000
+        == 42_598
     )
 
-    # With num_ctx=32768 -> min(22_000, int(32768 * 0.40)) = 13_107
+    # With num_ctx=32768 -> min(48_000, int(32768 * 0.65)) = 21_299
     assert (
         _resolve_context_compaction_threshold(RoleModelConfig(extra_body={"num_ctx": 32768}))
-        == 13_107
+        == 21_299
     )
 
     # Per-role context_compaction_tokens override always wins
@@ -898,7 +898,8 @@ def test_earlier_context_compaction_threshold_and_stub_preservation(tmp_path: Pa
         == 14_000
     )
 
-    # Default keeps newest 4 tool messages intact and preserves first line, error line, and last line
+    # Default keeps newest 10 tool messages intact (so multi-file reads don't thrash)
+    # and preserves first line, error line, and last line in compacted older messages.
     verbose_output = (
         "exit_code=1 duration=4.2s\n"
         + ("Compiling crate_foo v0.1.0\n" * 40)
@@ -909,10 +910,10 @@ def test_earlier_context_compaction_threshold_and_stub_preservation(tmp_path: Pa
     msgs: list[dict[str, Any]] = [
         {"role": "tool", "name": "run_command", "content": verbose_output},
         {"role": "tool", "name": "read_file", "content": "r1\n" + ("line\n" * 200) + "end1\n"},
-        {"role": "tool", "name": "read_file", "content": "recent-1 " + ("x" * 700)},
-        {"role": "tool", "name": "read_file", "content": "recent-2 " + ("x" * 700)},
-        {"role": "tool", "name": "read_file", "content": "recent-3 " + ("x" * 700)},
-        {"role": "tool", "name": "read_file", "content": "recent-4 " + ("x" * 700)},
+        *[
+            {"role": "tool", "name": "read_file", "content": f"recent-{i} " + ("x" * 700)}
+            for i in range(1, 11)
+        ],
     ]
     compacted_count, chars_saved = _compact_older_tool_messages(msgs)
     assert compacted_count == 2
@@ -924,8 +925,8 @@ def test_earlier_context_compaction_threshold_and_stub_preservation(tmp_path: Pa
     assert "[compacted " in first_stub
     assert "test result: FAILED. 10 passed; 1 failed" in first_stub
 
-    # The 4 most recent tool messages remain uncompacted
-    for recent_idx in (2, 3, 4, 5):
+    # The 10 most recent tool messages remain uncompacted
+    for recent_idx in range(2, 12):
         assert "[compacted " not in str(msgs[recent_idx]["content"])
 
     # WorkspaceToolbox run_command caps noisy output while preserving tail summary
@@ -951,3 +952,72 @@ def test_earlier_context_compaction_threshold_and_stub_preservation(tmp_path: Pa
     assert "HEAD_MARKER" in cmd_out
     assert "TAIL_ERROR_SUMMARY" in cmd_out
     assert "chars omitted from middle" in cmd_out
+
+
+def test_zero_edit_rework_build_is_nudged_and_rejected(
+    tmp_path: Path, factory_config: FactoryConfig
+) -> None:
+    """A rework Build pass that makes zero file changes must NOT pass local_checks_passed."""
+    import subprocess
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@e.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "app.py").write_text("def ok():\n    return True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    runner = GitWorktreeRunner(clone_url=str(repo), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=36,
+        worktree_path=repo,
+        branch_name="vibefab/issue-36",
+        base_branch="main",
+        is_rework=True,
+    )
+    target_cfg = TargetRepoConfig(
+        stack="python",
+        commands=TargetRepoCommands(test="python3 -c 'import app; assert app.ok()'"),
+    )
+    issue = GitHubIssue(number=36, title="Rework test", body="Fix edge case.")
+    arch_out = ArchitectOutput(
+        decision="proceed",
+        summary="Fix app.py",
+        files_to_modify=["app.py"],
+        implementation_steps=["Update app.py"],
+    )
+
+    nudge_seen = False
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal nudge_seen
+        if any("[No Changes Applied]" in str(m.get("content") or "") for m in messages):
+            nudge_seen = True
+        return json_response(
+            {
+                "summary": "Read app.py without editing.",
+                "files_changed": [],
+                "local_checks_passed": True,
+                "notes": "",
+            }
+        )
+
+    out, _tx, _usage = run_developer(
+        gateway=ScriptedGateway(handler),
+        config=factory_config,
+        workspace=runner,
+        handle=handle,
+        target_config=target_cfg,
+        issue=issue,
+        po_output=None,
+        architect_output=arch_out,
+        conflict_info=None,
+        rework_feedback="Please handle empty input in app.py",
+        rework_cycle=1,
+        budget=CostBudgetTracker(factory_config.guardrails),
+    )
+    assert nudge_seen is True
+    assert out.local_checks_passed is False
+    assert any("zero file modifications" in f for f in out.failures)
