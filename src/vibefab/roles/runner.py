@@ -1294,6 +1294,136 @@ def run_qa_tester(
     return output, transcript, usage
 
 
+_LOCKFILE_BASENAMES: frozenset[str] = frozenset(
+    {
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+        "go.sum",
+    }
+)
+
+
+def _split_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
+    """Split a unified git diff into `(rel_path, section_text)` pairs."""
+    if not diff_text.strip():
+        return []
+    sections: list[tuple[str, str]] = []
+    cur_path = ""
+    cur_lines: list[str] = []
+    for line in diff_text.splitlines(keepends=True):
+        if line.startswith("diff --git "):
+            if cur_lines:
+                sections.append((cur_path, "".join(cur_lines)))
+            cur_lines = [line]
+            parts = line.strip().split()
+            if len(parts) >= 4 and parts[3].startswith("b/"):
+                cur_path = parts[3][2:]
+            elif len(parts) >= 3 and parts[2].startswith("a/"):
+                cur_path = parts[2][2:]
+            else:
+                cur_path = ""
+        else:
+            cur_lines.append(line)
+    if cur_lines:
+        sections.append((cur_path, "".join(cur_lines)))
+    return sections
+
+
+def _format_review_diff_block(
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    *,
+    planned_files: list[str] | None = None,
+    max_chars: int = 24000,
+) -> tuple[str, str]:
+    """Return `(changed_files_markdown, git_diff_markdown)` with explicit truncation metadata.
+
+    Prioritizes planned target files ahead of auxiliary/lockfiles so large greenfield PRs never
+    hide rework targets behind `.gitignore` or `Cargo.lock`, and appends an explicit notice so
+    reviewers never false-reject a PR simply because the inline diff preview was capped.
+    """
+    changed_files = workspace.get_changed_files(handle)
+    planned_set = {p.lstrip("./") for p in (planned_files or []) if p}
+    if changed_files:
+        file_lines = [
+            f"- `{path}`{' (planned target)' if path.lstrip('./') in planned_set else ''}"
+            for path in changed_files
+        ]
+        changed_files_block = (
+            f"## Changed Files ({len(changed_files)} total in worktree)\n"
+            + "\n".join(file_lines)
+        )
+    else:
+        changed_files_block = "## Changed Files\n(none)"
+
+    full_diff = workspace.get_diff(handle, against_base=True)
+    if not full_diff:
+        return changed_files_block, "## Git Diff\n```diff\n(empty diff)\n```"
+
+    if len(full_diff) <= max_chars:
+        return changed_files_block, f"## Git Diff\n```diff\n{full_diff}\n```"
+
+    # Prioritize planned target files first, then other non-lockfile source files, then lockfiles.
+    sections = _split_diff_by_file(full_diff)
+    if sections:
+        def _priority(item: tuple[str, str]) -> tuple[int, str]:
+            path = item[0].lstrip("./")
+            is_lock = Path(path).name in _LOCKFILE_BASENAMES
+            if path in planned_set:
+                return (0, path)
+            if not is_lock:
+                return (1, path)
+            return (2, path)
+
+        ordered = sorted(sections, key=_priority)
+        preview_parts: list[str] = []
+        omitted_files: list[str] = []
+        used_chars = 0
+        for path, body in ordered:
+            remaining = max_chars - used_chars
+            if remaining <= 200:
+                if path:
+                    omitted_files.append(path)
+                continue
+            if len(body) <= remaining:
+                preview_parts.append(body)
+                used_chars += len(body)
+            else:
+                preview_parts.append(body[:remaining])
+                used_chars += remaining
+                if path:
+                    omitted_files.append(f"{path} (partial)")
+        preview_text = "".join(preview_parts)
+    else:
+        preview_text = full_diff[:max_chars]
+        omitted_files = []
+
+    omitted_note = (
+        f"Files partially shown or omitted from inline preview: {', '.join(f'`{p}`' for p in omitted_files[:15])}"
+        + (f" (+{len(omitted_files) - 15} more)" if len(omitted_files) > 15 else "")
+        + ".\n"
+        if omitted_files
+        else ""
+    )
+    truncation_banner = (
+        f"\n[INLINE DIFF PREVIEW TRUNCATED: showing {len(preview_text):,} of {len(full_diff):,} "
+        f"total diff chars across {len(changed_files)} changed file(s).\n"
+        f"{omitted_note}"
+        "IMPORTANT: Every file listed under 'Changed Files' above exists in the worktree. "
+        "Use `read_file` or `search_code` to inspect any file beyond this preview. "
+        "NEVER reject a PR or claim a file is 'missing' or 'truncated' solely because this inline "
+        "preview was capped.]"
+    )
+    return (
+        changed_files_block,
+        f"## Git Diff (prioritized preview)\n```diff\n{preview_text}\n```{truncation_banner}",
+    )
+
+
 def run_specialist_reviewer(
     role: RoleName,
     gateway: LLMGateway,
@@ -1318,7 +1448,11 @@ def run_specialist_reviewer(
         allowed_tools=READ_ONLY_TOOLS,
         command_timeout_seconds=config.guardrails.command_timeout_seconds,
     )
-    diff_text = workspace.get_diff(handle, against_base=True)[:16000]
+    changed_files_block, diff_block = _format_review_diff_block(
+        workspace,
+        handle,
+        planned_files=architect_output.files_to_modify,
+    )
     unresolved = workspace.find_unresolved_conflicts(handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     protected_list = protected_paths_hit or []
@@ -1350,8 +1484,9 @@ def run_specialist_reviewer(
             if ui_summary_block
             else ""
         )
-        + f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
-        "Review the diff cold and output your CodeReviewOutput JSON."
+        + f"{changed_files_block}\n\n{diff_block}\n\n"
+        "Review the full change set cold (using `read_file`/`search_code` for any files beyond the "
+        "inline diff preview) and output your CodeReviewOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
@@ -1656,7 +1791,7 @@ def run_internal_uat(
         allowed_tools=READ_ONLY_TOOLS,
         command_timeout_seconds=config.guardrails.command_timeout_seconds,
     )
-    diff_text = workspace.get_diff(handle, against_base=True)[:16000]
+    changed_files_block, diff_block = _format_review_diff_block(workspace, handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     qa_compact: dict[str, Any] = {
         "decision": qa_output.decision,
@@ -1705,8 +1840,9 @@ def run_internal_uat(
             if ui_summary_block
             else ""
         )
-        + f"## Git Diff\n```diff\n{diff_text or '(empty diff)'}\n```\n\n"
-        "Verify every Acceptance Criterion strictly and output your InternalUATOutput JSON."
+        + f"{changed_files_block}\n\n{diff_block}\n\n"
+        "Verify every Acceptance Criterion strictly (using `read_file`/`search_code` for any files "
+        "beyond the inline diff preview) and output your InternalUATOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
         gateway=gateway,

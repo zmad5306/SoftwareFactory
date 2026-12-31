@@ -807,6 +807,7 @@ def run_bounded_tool_loop(
     last_prompt_tokens = 0
     can_edit_files = bool(
         toolbox is not None
+        and role in {RoleName.BUILD, RoleName.DEVELOPER}
         and ({"edit_file", "write_file"} & set(toolbox.allowed_tools))
         and max_steps >= 16
     )
