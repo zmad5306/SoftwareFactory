@@ -907,6 +907,7 @@ def test_refinement_existing_issue_injects_prior_failed_run_history_into_prompts
     cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path)
     cfg.refinement.provider = "recording"
     cfg.refinement.model = "rec-model"
+    cfg.refinement.grounding_mode = "frontier"
     store = RefinementStore(db_path=tmp_path / "audit.sqlite")
     engine = RefinementEngine(
         config=cfg,
@@ -2300,5 +2301,588 @@ def test_auto_fix_dor_restructure_guards_passing_story_against_deterministic_reg
     )
 
 
+def test_deterministic_grounding_zero_frontier_tokens_and_nested_migrations_and_pr_collisions(
+    tmp_path: Path,
+) -> None:
+    """Default deterministic grounding uses 0 Frontier tokens, discovers real paths, nested migrations, and PR collisions."""
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+
+    repo = _make_sample_repo(tmp_path)
+    (repo / "crates" / "veil-storage" / "migrations").mkdir(parents=True)
+    (repo / "crates" / "veil-storage" / "migrations" / "0007_blob_gc.sql").write_text(
+        "-- blob gc\n", encoding="utf-8"
+    )
+    (repo / "crates" / "veil-storage" / "src").mkdir(parents=True)
+    (repo / "crates" / "veil-storage" / "src" / "webdav.rs").write_text(
+        "pub fn put_blob() {}\n", encoding="utf-8"
+    )
+
+    frontier_calls = 0
+
+    class _FailIfCalledProvider(FrontierProvider):
+        name = "antigravity"
+        default_model = "gemini-4-neon"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, req: FrontierTurnRequest, **kwargs: Any) -> FrontierTurnResult:
+            nonlocal frontier_calls
+            frontier_calls += 1
+            raise AssertionError("Frontier provider must NOT be called during deterministic grounding!")
+
+    reg = FrontierProviderRegistry()
+    reg.register("antigravity", _FailIfCalledProvider)
+
+    gh = InMemoryGitHubControlPlane("owner/veil")
+    seeded_pr = gh.open_or_update_pr(
+        head_branch="vibefab/issue-105",
+        base_branch="main",
+        title="feat: add webdav retry header",
+        body="Touches webdav and http router",
+    )
+    gh.set_pr_files(
+        seeded_pr.number,
+        ["crates/veil-storage/src/webdav.rs", "crates/veil-server/src/http.rs"],
+    )
+
+    cfg = FactoryConfig(target_repo="owner/veil", state_dir=tmp_path / ".state")
+    assert cfg.refinement.grounding_mode == "deterministic"
+    cfg.refinement.provider = "antigravity"
+    store = RefinementStore(db_path=cfg.audit_db_path)
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo,
+        registry=reg,
+        demo_mode=False,
+    )
+
+    sess = engine.create_session(
+        title="Fix WebDAV 302 redirect handling in veil-storage",
+        raw_input="Update `crates/veil-storage/src/webdav.rs` and `crates/veil-server/src/http.rs` to reject 302 redirects.",
+        mode="bug",
+    )
+    grounded = engine.run_grounding(sess.id)
+
+    assert frontier_calls == 0
+    assert grounded.total_usage.prompt_tokens == 0
+    assert grounded.total_usage.completion_tokens == 0
+    assert grounded.grounding is not None
+    assert grounded.grounding.grounding_mode == "deterministic"
+    paths = [m.path for m in grounded.grounding.candidate_modules]
+    assert "crates/veil-storage/src/webdav.rs" in paths
+    assert "crates/veil-server/src/http.rs" in paths
+    # Both configured migration dir (0014 -> 0015) and nested auto-scanned migration dir (0007 -> 0008) detected
+    next_avails = {sc.location: sc.next_available for sc in grounded.grounding.sequence_counters}
+    assert any(v == "0015" for v in next_avails.values())
+    assert any(v == "0008" for v in next_avails.values())
+    # Open PR overlapping candidate modules is flagged with overlapping paths
+    pr_cols = [c for c in grounded.grounding.open_pr_collisions if c.pr_number == seeded_pr.number]
+    assert len(pr_cols) == 1
+    assert pr_cols[0].severity in ("direct", "soft")
+    assert "crates/veil-storage/src/webdav.rs" in pr_cols[0].overlapping_paths
+    assert any(fb.path == "deny.toml" for fb in grounded.grounding.frozen_boundaries)
+    assert any("cargo test --workspace" in cmd for cmd in grounded.grounding.verification_commands.values())
 
 
+def test_local_llm_grounding_uses_local_gateway_and_falls_back_gracefully(tmp_path: Path) -> None:
+    """grounding_mode='local' enriches deterministic grounding via 1 local LLM call (0 Frontier tokens) and falls back cleanly on error."""
+    import json
+    from types import SimpleNamespace
+
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import TokenUsage
+
+    repo = _make_sample_repo(tmp_path)
+    frontier_calls = 0
+
+    class _NoFrontier(FrontierProvider):
+        name = "antigravity"
+        default_model = "gemini-4-neon"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, req: FrontierTurnRequest, **kwargs: Any) -> FrontierTurnResult:
+            nonlocal frontier_calls
+            frontier_calls += 1
+            raise AssertionError("Frontier should not be called in local grounding mode")
+
+    reg = FrontierProviderRegistry()
+    reg.register("antigravity", _NoFrontier)
+
+    local_calls = 0
+
+    class _FakeLocalGateway:
+        def __init__(self, should_fail: bool = False) -> None:
+            self.should_fail = should_fail
+
+        def complete(self, **kwargs: Any) -> Any:
+            nonlocal local_calls
+            local_calls += 1
+            if self.should_fail:
+                raise RuntimeError("local llama.cpp server offline")
+            payload = {
+                "summary": "Local LLM verified http.rs router and migration sequence 0015.",
+                "module_notes": [
+                    {
+                        "path": "crates/veil-server/src/http.rs",
+                        "role": "Primary Axum HTTP router for server endpoints",
+                        "pattern_notes": "Follows fail-closed error extractor pattern.",
+                    }
+                ],
+            }
+            return SimpleNamespace(content=json.dumps(payload), usage=TokenUsage())
+
+    gh = InMemoryGitHubControlPlane("owner/veil")
+    cfg = FactoryConfig(target_repo="owner/veil", state_dir=tmp_path / ".state")
+    cfg.refinement.grounding_mode = "local"
+    cfg.refinement.provider = "antigravity"
+    store = RefinementStore(db_path=cfg.audit_db_path)
+
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo,
+        registry=reg,
+        local_gateway=_FakeLocalGateway(should_fail=False),  # type: ignore[arg-type]
+        demo_mode=False,
+    )
+    sess = engine.create_session(title="Harden HTTP router", raw_input="Tighten crates/veil-server/src/http.rs", mode="security")
+    grounded = engine.run_grounding(sess.id)
+    assert frontier_calls == 0
+    assert local_calls == 1
+    assert grounded.total_usage.prompt_tokens == 0
+    assert grounded.grounding is not None
+    assert grounded.grounding.grounding_mode == "local"
+    assert "Local LLM verified http.rs router" in grounded.grounding.summary
+    assert any(m.role == "Primary Axum HTTP router for server endpoints" for m in grounded.grounding.candidate_modules)
+    assert any("fail-closed" in m.pattern_notes for m in grounded.grounding.candidate_modules)
+
+    # Graceful fallback when local LLM errors out
+    engine_fallback = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo,
+        registry=reg,
+        local_gateway=_FakeLocalGateway(should_fail=True),  # type: ignore[arg-type]
+        demo_mode=False,
+    )
+    sess2 = engine_fallback.create_session(title="Harden HTTP router 2", raw_input="Fix crates/veil-server/src/http.rs", mode="bug")
+    grounded2 = engine_fallback.run_grounding(sess2.id)
+    assert frontier_calls == 0
+    assert local_calls == 2
+    assert grounded2.grounding is not None
+    assert grounded2.grounding.grounding_mode == "deterministic"
+
+
+def test_refinement_depth_auto_routing_and_frontier_tier_resolution() -> None:
+    """Verify auto depth routing rules and provider-aware fast/standard Frontier tier defaults + overrides."""
+    from vibefab.config import RefinementConfig
+    from vibefab.refinement.deterministic import resolve_effective_refinement_depth
+    from vibefab.refinement.models import CandidateModule, GroundingReport, RefinementSession
+
+    # Provider-aware tier defaults
+    rc = RefinementConfig()
+    assert rc.resolve_frontier_tier("antigravity", "fast") == ("gemini-4-hydrogen", "medium")
+    assert rc.resolve_frontier_tier("antigravity", "standard") == ("gemini-4-neon", "medium")
+    assert rc.resolve_frontier_tier("claude", "fast") == ("sonnet", "low")
+    assert rc.resolve_frontier_tier("claude", "standard") == ("sonnet", "medium")
+    assert rc.resolve_frontier_tier("codex", "fast") == ("default", "low")
+    assert rc.resolve_frontier_tier("codex", "standard") == ("default", "medium")
+
+    # Explicit overrides win
+    rc_override = RefinementConfig(
+        fast_model="custom-fast",
+        fast_effort="low",
+        standard_model="custom-std",
+        standard_effort="medium",
+    )
+    assert rc_override.resolve_frontier_tier("antigravity", "fast") == ("custom-fast", "low")
+    assert rc_override.resolve_frontier_tier("antigravity", "standard") == ("custom-std", "medium")
+
+    # Auto routing rules
+    for fast_mode in ("bug", "security", "existing_issue"):
+        s = RefinementSession(id="s1", repo_full_name="owner/veil", title="Fix", raw_input="Fix bug", mode=fast_mode, refinement_depth="auto")  # type: ignore[arg-type]
+        assert resolve_effective_refinement_depth(s) == "fast"
+
+    # Narrow single-component idea routes to fast
+    narrow_grounding = GroundingReport(
+        candidate_modules=[
+            CandidateModule(path="crates/veil-storage/src/webdav.rs"),
+            CandidateModule(path="crates/veil-storage/src/http_bounds.rs"),
+        ]
+    )
+    s_narrow = RefinementSession(
+        id="s2",
+        repo_full_name="owner/veil",
+        title="Add header bound check",
+        raw_input="Check response header length in webdav.",
+        mode="idea",
+        refinement_depth="auto",
+        grounding=narrow_grounding,
+    )
+    assert resolve_effective_refinement_depth(s_narrow) == "fast"
+
+    # Multi-subsystem idea/refactor routes to full
+    wide_grounding = GroundingReport(
+        candidate_modules=[
+            CandidateModule(path="crates/veil-crypto/src/aead.rs"),
+            CandidateModule(path="crates/veil-server/src/http.rs"),
+            CandidateModule(path="crates/veil-desktop/src/main.rs"),
+        ]
+    )
+    s_wide = RefinementSession(
+        id="s3",
+        repo_full_name="owner/veil",
+        title="Cross-cutting Epic",
+        raw_input="Overhaul crypto, server, and desktop protocols.",
+        mode="idea",
+        refinement_depth="auto",
+        grounding=wide_grounding,
+    )
+    assert resolve_effective_refinement_depth(s_wide) == "full"
+
+    # Explicit overrides ignore auto heuristics
+    s_wide.refinement_depth = "fast"
+    assert resolve_effective_refinement_depth(s_wide) == "fast"
+    s_bug_full = RefinementSession(id="s4", repo_full_name="owner/veil", title="Bug", raw_input="Bug", mode="bug", refinement_depth="full")
+    assert resolve_effective_refinement_depth(s_bug_full) == "full"
+
+
+def test_run_fast_refine_single_frontier_call_deterministic_repair_optional_cold_dor_and_auto_publish(
+    tmp_path: Path,
+) -> None:
+    """1-Shot Fast Refine uses 0 tokens for grounding/DoR, 1 Frontier call at fast/standard tier, repairs trivial omissions, and supports optional cold DoR + auto_publish."""
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import TokenUsage
+
+    repo = _make_sample_repo(tmp_path)
+    recorded_calls: list[FrontierTurnRequest] = []
+
+    class _FastRecordingProvider(FrontierProvider):
+        name = "antigravity"
+        default_model = "gemini-4-neon"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, req: FrontierTurnRequest, **kwargs: Any) -> FrontierTurnResult:
+            recorded_calls.append(req)
+            if req.stage == "fast_refine":
+                # Intentionally omit `[Story]` prefix, `story` label, `frozen_boundaries`, `verification_commands`, and `non_goals`
+                # so we prove deterministic auto-repair fixes all trivial omissions without burning Frontier fix loops!
+                return FrontierTurnResult(
+                    provider=self.name,
+                    model=req.model,
+                    effort=req.effort,
+                    usage=TokenUsage(prompt_tokens=1800, completion_tokens=400, estimated_cost_usd=0.01),
+                    payload={
+                        "epic": {
+                            "create_epic": False,
+                            "title": "[Epic] Fast Fix",
+                            "summary": "Single-story bug fix",
+                            "labels": ["epic"],
+                            "milestone": "",
+                        },
+                        "stories": [
+                            {
+                                "key": "S1",
+                                "title": "Fix HTTP router error status code",
+                                "depends_on_keys": [],
+                                "external_depends_on": [],
+                                "labels": ["bug"],
+                                "priority": "P0",
+                                "estimated_loc": 120,
+                                "problem_goal": "Return 400 instead of 500 on malformed request bodies in http.rs.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "Validate JSON body size and return HTTP 400 Bad Request on malformed payload.",
+                                "non_goals": [],
+                                "frozen_boundaries": [],
+                                "adversarial_edge_cases": [
+                                    "Oversized request body exceeding limit returns 413 without allocating full buffer.",
+                                    "Truncated UTF-8 body returns 400 with redacted error message.",
+                                    "Empty Content-Type header is rejected fail-closed with 415.",
+                                ],
+                                "acceptance_criteria": [
+                                    "Unit test `test_malformed_body_returns_400` verifies HTTP 400 response.",
+                                    "Unit test `test_oversized_body_returns_413` verifies bounded streaming rejection.",
+                                ],
+                                "verification_commands": [],
+                            }
+                        ],
+                    },
+                )
+            if req.stage == "dor_audit":
+                return FrontierTurnResult(
+                    provider=self.name,
+                    model=req.model,
+                    effort=req.effort,
+                    usage=TokenUsage(prompt_tokens=900, completion_tokens=200, estimated_cost_usd=0.005),
+                    payload={
+                        "overall_passed": True,
+                        "summary": "Cold Frontier second opinion passed.",
+                        "stories": [
+                            {
+                                "story_key": "S1",
+                                "passed": True,
+                                "gates": [
+                                    {"gate_id": i, "status": "pass", "evidence": "Verified cold."}
+                                    for i in range(1, 11)
+                                ],
+                            }
+                        ],
+                    },
+                )
+            raise AssertionError(f"Unexpected Frontier stage: {req.stage}")
+
+    reg = FrontierProviderRegistry()
+    reg.register("antigravity", _FastRecordingProvider)
+
+    gh = InMemoryGitHubControlPlane("owner/veil")
+    cfg = FactoryConfig(target_repo="owner/veil", state_dir=tmp_path / ".state")
+    cfg.refinement.provider = "antigravity"
+    cfg.refinement.model = "gemini-4-neon"
+    cfg.refinement.effort = "high"  # Heavy default — fast_refine must NOT use neon/high!
+    store = RefinementStore(db_path=cfg.audit_db_path)
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo,
+        registry=reg,
+        demo_mode=False,
+    )
+
+    # 1. Bug mode -> uses `fast` tier (gemini-4-hydrogen / medium)
+    bug_sess = engine.create_session(
+        title="Fix malformed body 500 in http.rs",
+        raw_input="Malformed body triggers 500 in crates/veil-server/src/http.rs.",
+        mode="bug",
+        refinement_depth="auto",
+    )
+    fast_res = engine.run_fast_refine(bug_sess.id)
+    assert len(recorded_calls) == 1
+    assert recorded_calls[0].stage == "fast_refine"
+    assert recorded_calls[0].model == "gemini-4-hydrogen"
+    assert recorded_calls[0].effort == "medium"
+    assert fast_res.grounding is not None and fast_res.grounding.grounding_mode == "deterministic"
+    assert fast_res.draft is not None and len(fast_res.draft.stories) == 1
+    story = fast_res.draft.stories[0]
+    # Verify deterministic auto-repair filled every trivial omission
+    assert story.title.startswith("[Story] ")
+    assert "story" in story.labels
+    assert "deny.toml" in story.frozen_boundaries
+    assert any("cargo test --workspace" in cmd for cmd in story.verification_commands)
+    assert len(story.non_goals) >= 1
+    # Deterministic DoR passed and moved straight to ready_to_publish with 0 Frontier DoR tokens
+    assert fast_res.dor_report is not None
+    assert fast_res.dor_report.auditor_model == "deterministic"
+    assert fast_res.dor_report.overall_passed is True
+    assert fast_res.stage == "ready_to_publish"
+
+    # Optional manual Cold Frontier DoR Audit still works afterward
+    cold_res = engine.run_dor_audit(bug_sess.id)
+    assert len(recorded_calls) == 2
+    assert recorded_calls[1].stage == "dor_audit"
+    assert cold_res.dor_report is not None
+    assert cold_res.dor_report.auditor_model != "deterministic"
+    assert cold_res.dor_report.overall_passed is True
+
+    # 2. Security mode + auto_publish=True -> uses `standard` tier (gemini-4-neon / medium, NOT high!) and publishes directly
+    sec_sess = engine.create_session(
+        title="Harden HTTP body limit",
+        raw_input="Enforce strict body size cap in crates/veil-server/src/http.rs.",
+        mode="security",
+        refinement_depth="fast",
+    )
+    sec_res = engine.run_fast_refine(
+        sec_sess.id,
+        auto_publish=True,
+        queue_label="status:ready",
+        priority_override="P0",
+    )
+    assert len(recorded_calls) == 3
+    assert recorded_calls[2].stage == "fast_refine"
+    assert recorded_calls[2].model == "gemini-4-neon"
+    assert recorded_calls[2].effort == "medium"
+    assert sec_res.stage == "published"
+    assert sec_res.publish_result is not None
+    assert len(sec_res.publish_result.story_issues) == 1
+    pub_num = sec_res.publish_result.story_issues[0].number
+    gh_issue = gh.get_issue(pub_num)
+    assert "status:ready" in gh_issue.labels
+    assert "priority:P0" in gh_issue.labels
+
+
+def test_fast_refine_injects_prior_failed_run_history(tmp_path: Path) -> None:
+    """1-Shot Fast Refine injects prior failed run history for existing_issue sessions."""
+    from vibefab.frontier import FrontierProvider, FrontierProviderRegistry, FrontierTurnResult
+    from vibefab.models import RunSummary, StatusLabel
+
+    repo = _make_sample_repo(tmp_path)
+    audit = AuditStore(db_path=tmp_path / "audit.sqlite", artifacts_dir=tmp_path / "runs")
+    audit.start_run(
+        run_id="run-fail-77",
+        issue_number=77,
+        issue_title="[Story] HTTP timeout guard",
+        is_rework=False,
+        branch_name="vibefab/issue-77",
+        target_repo="owner/veil",
+    )
+    audit.finish_run(
+        RunSummary(
+            run_id="run-fail-77",
+            target_repo="owner/veil",
+            issue_number=77,
+            issue_title="[Story] HTTP timeout guard",
+            is_rework=False,
+            final_status=StatusLabel.NEEDS_HUMAN,
+            reason="Token cap exceeded while modifying http.rs",
+        )
+    )
+
+    seen_prompt = ""
+
+    class _CapturePromptProvider(FrontierProvider):
+        name = "antigravity"
+        default_model = "gemini-4-neon"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, req: FrontierTurnRequest, **kwargs: Any) -> FrontierTurnResult:
+            nonlocal seen_prompt
+            seen_prompt = req.prompt
+            return FrontierTurnResult(
+                provider=self.name,
+                model=req.model,
+                effort=req.effort,
+                payload={
+                    "epic": {"create_epic": False, "title": "[Epic] Fix", "summary": "Fix"},
+                    "stories": [
+                        {
+                            "key": "S1",
+                            "title": "[Story] Bounded HTTP timeout guard",
+                            "depends_on_keys": [],
+                            "labels": ["story"],
+                            "problem_goal": "Enforce bounded read timeout in http.rs.",
+                            "target_modules": ["crates/veil-server/src/http.rs"],
+                            "contract_spec": "Apply 30s timeout.",
+                            "adversarial_edge_cases": ["Slowloris stalled socket", "Zero-byte body", "EOF mid-header"],
+                            "acceptance_criteria": ["Unit test verifies 408 timeout", "Unit test verifies normal 200"],
+                        }
+                    ],
+                },
+            )
+
+    reg = FrontierProviderRegistry()
+    reg.register("antigravity", _CapturePromptProvider)
+
+    gh = InMemoryGitHubControlPlane("owner/veil")
+    gh.create_issue(number=77, title="[Story] HTTP timeout guard", body="Add timeout guard.", labels=["story", "status:needs-human"])
+    cfg = FactoryConfig(target_repo="owner/veil", state_dir=tmp_path)
+    cfg.refinement.provider = "antigravity"
+    store = RefinementStore(db_path=tmp_path / "audit.sqlite")
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo,
+        audit_store=audit,
+        registry=reg,
+        demo_mode=False,
+    )
+    sess = engine.create_session(
+        title="Refine Issue #77",
+        raw_input="Add bounded timeout guard.",
+        mode="existing_issue",
+        source_issue_number=77,
+    )
+    engine.run_fast_refine(sess.id)
+    assert "Prior Autonomous Execution Failure History (Issue #77)" in seen_prompt
+    assert "Token cap exceeded while modifying http.rs" in seen_prompt
+
+
+def test_fast_refine_api_endpoint_and_store_migration(tmp_path: Path) -> None:
+    """Verify POST /api/refinement/sessions/{id}/fast-refine and legacy SQLite refinement_depth migration."""
+    import sqlite3
+
+    # 1. Legacy DB migration adds refinement_depth cleanly
+    legacy_db = tmp_path / "legacy.sqlite"
+    with sqlite3.connect(legacy_db) as conn:
+        conn.execute(
+            """
+            CREATE TABLE refinement_sessions (
+                id TEXT PRIMARY KEY,
+                repo_full_name TEXT NOT NULL,
+                title TEXT NOT NULL,
+                mode TEXT NOT NULL,
+                stage TEXT NOT NULL,
+                source_issue_number INTEGER,
+                provider TEXT NOT NULL,
+                model TEXT NOT NULL,
+                effort TEXT NOT NULL,
+                adr_policy TEXT NOT NULL,
+                active_stage_running TEXT,
+                last_error TEXT,
+                session_json TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
+        conn.commit()
+    migrated_store = RefinementStore(db_path=legacy_db)
+    with sqlite3.connect(legacy_db) as conn:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(refinement_sessions)").fetchall()}
+    assert "refinement_depth" in cols
+    assert migrated_store.list_sessions() == []
+
+    # 2. Fast Refine API endpoint (sync + auto_publish)
+    cfg = FactoryConfig(
+        target_repo="zmad5306/VeilAITest",
+        state_dir=tmp_path / ".factory-state",
+    )
+    gh = InMemoryGitHubControlPlane("zmad5306/VeilAITest")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=True)
+    app = create_app(runtime)
+    client = TestClient(app)
+    try:
+        ctx_resp = client.get("/api/refinement/context")
+        assert ctx_resp.status_code == 200
+        ctx = ctx_resp.json()
+        assert ctx["grounding_mode"] == "deterministic"
+        assert ctx["refinement_depth"] == "auto"
+
+        create_resp = client.post(
+            "/api/refinement/sessions",
+            json={
+                "title": "Fix race condition in upload finalize",
+                "raw_input": "Make upload finalize idempotent.",
+                "mode": "bug",
+                "refinement_depth": "fast",
+            },
+        )
+        assert create_resp.status_code == 200
+        sess_id = create_resp.json()["id"]
+        assert create_resp.json()["refinement_depth"] == "fast"
+
+        fast_resp = client.post(
+            f"/api/refinement/sessions/{sess_id}/fast-refine",
+            json={"auto_publish": True, "queue_label": "status:ready"},
+        )
+        assert fast_resp.status_code == 200, fast_resp.text
+        data = fast_resp.json()
+        assert data["stage"] == "published"
+        assert data["dor_report"]["auditor_model"] == "deterministic"
+        assert data["dor_report"]["overall_passed"] is True
+        assert data["publish_result"] is not None
+        assert len(data["publish_result"]["story_issues"]) >= 1
+    finally:
+        runtime.close()

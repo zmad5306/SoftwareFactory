@@ -6,14 +6,15 @@ import json
 import logging
 import subprocess
 import threading
+import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from vibefab.audit import AuditStore
-from vibefab.config import FactoryConfig, TargetRepoConfig
+from vibefab.config import FactoryConfig, FrontierTier, TargetRepoConfig
 from vibefab.frontier import (
     FrontierProviderRegistry,
     FrontierTurnRequest,
@@ -23,11 +24,16 @@ from vibefab.frontier import (
     compose_refinement_prompt,
     default_frontier_registry,
 )
-from vibefab.models import PullRequestInfo, StatusLabel, TokenUsage
+from vibefab.frontier.base import extract_json_object_from_text
+from vibefab.llm import LiteLLMGateway, LLMGateway
+from vibefab.models import PullRequestInfo, RoleName, StatusLabel, TokenUsage
 from vibefab.refinement.deterministic import (
+    build_deterministic_grounding,
     merge_dor_reports,
     probe_open_pr_collisions,
     probe_sequence_counters,
+    repair_draft_deterministically,
+    resolve_effective_refinement_depth,
     run_deterministic_dor_checks,
     toposort_draft_stories,
 )
@@ -51,7 +57,9 @@ from vibefab.refinement.models import (
     LessonHarvestReport,
     OpenPRCollision,
     PublishResult,
+    RefinementDepth,
     RefinementDraft,
+    RefinementGroundingMode,
     RefinementLesson,
     RefinementMode,
     RefinementPlan,
@@ -987,6 +995,7 @@ class RefinementEngine:
         repo_path_resolver: Callable[[str], Path | None] | None = None,
         audit_store: AuditStore | None = None,
         registry: FrontierProviderRegistry | None = None,
+        local_gateway: LLMGateway | None = None,
         demo_mode: bool = False,
     ) -> None:
         self.config = config
@@ -995,6 +1004,7 @@ class RefinementEngine:
         self._repo_path_resolver = repo_path_resolver
         self.audit_store = audit_store
         self.registry = registry or default_frontier_registry
+        self._local_gateway = local_gateway
         self.demo_mode = demo_mode
         self._cancel_events: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
@@ -1045,6 +1055,9 @@ class RefinementEngine:
 
         providers_info = self.registry.describe_providers(self.config.refinement.providers)
         default_provider = self._effective_provider_name()
+        fast_m, fast_e = self.config.refinement.resolve_frontier_tier(default_provider, "fast")
+        std_m, std_e = self.config.refinement.resolve_frontier_tier(default_provider, "standard")
+        deep_m, deep_e = self.config.refinement.resolve_frontier_tier(default_provider, "deep")
 
         return {
             "repo_full_name": repo,
@@ -1087,6 +1100,13 @@ class RefinementEngine:
             "default_provider": default_provider,
             "default_model": "mock-frontier" if self.demo_mode else self.config.refinement.model,
             "default_effort": self.config.refinement.effort,
+            "grounding_mode": self.config.refinement.grounding_mode,
+            "refinement_depth": self.config.refinement.refinement_depth,
+            "frontier_tiers": {
+                "fast": {"model": fast_m, "effort": fast_e},
+                "standard": {"model": std_m, "effort": std_e},
+                "deep": {"model": deep_m, "effort": deep_e},
+            },
             "adr_default_mode": self.config.refinement.adr_default_mode,
             "default_queue_label": self.config.refinement.default_queue_label,
             "providers": providers_info,
@@ -1098,6 +1118,7 @@ class RefinementEngine:
         title: str,
         raw_input: str = "",
         mode: RefinementMode = "idea",
+        refinement_depth: RefinementDepth | None = None,
         source_issue_number: int | None = None,
         adr_policy: ADRPolicyMode = "auto",
         sanitization_enabled: bool = False,
@@ -1143,7 +1164,12 @@ class RefinementEngine:
         else:
             eff_model = self.config.refinement.model.strip()
         eff_effort = (effort or self.config.refinement.effort).strip().lower()
-        eff_grill = (mode == "idea") if grill_enabled is None else bool(grill_enabled)
+        eff_depth: RefinementDepth = refinement_depth or self.config.refinement.refinement_depth
+        eff_grill = (
+            (mode == "idea" and eff_depth != "fast")
+            if grill_enabled is None
+            else bool(grill_enabled)
+        )
 
         session = RefinementSession(
             id=f"refine-{uuid.uuid4().hex[:10]}",
@@ -1152,6 +1178,7 @@ class RefinementEngine:
             base_sha=base_sha,
             title=eff_title,
             mode=mode,
+            refinement_depth=eff_depth,
             raw_input=eff_input,
             source_issue_number=source_issue_number,
             adr_policy=adr_policy,
@@ -1183,6 +1210,7 @@ class RefinementEngine:
             "title",
             "raw_input",
             "mode",
+            "refinement_depth",
             "adr_policy",
             "sanitization_enabled",
             "grill_enabled",
@@ -1666,95 +1694,276 @@ class RefinementEngine:
         return result
 
     # ------------------------------------------------------------------
-    # Stage 2: Live Repo Grounding & Collision Radar
+    # Stage 2: Live Repo Grounding & Collision Radar (Deterministic / Local / Frontier)
     # ------------------------------------------------------------------
+
+    def resolve_depth(self, session: RefinementSession) -> Literal["fast", "full"]:
+        """Resolve effective refinement depth (`fast` vs `full`) for a session."""
+        return resolve_effective_refinement_depth(
+            session,
+            default_depth=self.config.refinement.refinement_depth,
+        )
+
+    def _enrich_grounding_with_local_llm(
+        self,
+        *,
+        session: RefinementSession,
+        report: GroundingReport,
+        on_event: EventCallback | None = None,
+    ) -> GroundingReport:
+        """Enrich deterministic GroundingReport with one fast local LLM call (0 Frontier tokens)."""
+        started = time.monotonic()
+        gateway = self._local_gateway or LiteLLMGateway()
+        role_cfg = self.config.role_config(RoleName.SPEC)
+        mod_list = [m.model_dump() for m in report.candidate_modules[:12]]
+        prompt = (
+            "You are assisting VibeFab Refinement Stage 2 (Local Repo Grounding).\n"
+            "Given the deterministic grounding report below, refine the concise 1-sentence `summary` "
+            "and optionally clarify `role` / `pattern_notes` for existing candidate modules.\n"
+            "Return ONLY a JSON object with keys `summary` (string) and `module_notes` "
+            "(list of `{path, role, pattern_notes}`). Do NOT invent file paths.\n\n"
+            f"Title: {session.title}\n"
+            f"Mode: {session.mode}\n"
+            f"Raw Input:\n{(session.raw_input or '(none)')[:3000]}\n\n"
+            f"Deterministic Candidate Modules:\n{json.dumps(mod_list, indent=2)}\n"
+        )
+        try:
+            resp = gateway.complete(
+                role=RoleName.SPEC,
+                model_config=role_cfg,
+                messages=[
+                    {
+                        "role": "system",
+                        "content": "Return strictly valid JSON with keys `summary` and `module_notes`.",
+                    },
+                    {"role": "user", "content": prompt},
+                ],
+                tools=None,
+            )
+            parsed = extract_json_object_from_text(resp.content)
+            enriched = report.model_copy(deep=True)
+            enriched.grounding_mode = "local"
+            new_summary = str(parsed.get("summary") or "").strip()
+            if new_summary:
+                enriched.summary = new_summary
+            raw_notes = parsed.get("module_notes")
+            if isinstance(raw_notes, list):
+                notes_by_path: dict[str, dict[str, str]] = {}
+                for item in raw_notes:
+                    if isinstance(item, dict) and str(item.get("path") or "").strip():
+                        p = str(item["path"]).strip()
+                        notes_by_path[p] = {
+                            "role": str(item.get("role") or "").strip(),
+                            "pattern_notes": str(item.get("pattern_notes") or "").strip(),
+                        }
+                for mod in enriched.candidate_modules:
+                    upd = notes_by_path.get(mod.path)
+                    if upd:
+                        if upd["role"]:
+                            mod.role = upd["role"]
+                        if upd["pattern_notes"]:
+                            mod.pattern_notes = upd["pattern_notes"]
+
+            duration = round(time.monotonic() - started, 2)
+            local_usage = TokenUsage(
+                prompt_tokens=resp.usage.prompt_tokens,
+                cached_tokens=resp.usage.cached_tokens,
+                completion_tokens=resp.usage.completion_tokens,
+                estimated_cost_usd=0.0,
+            )
+            self.store.record_turn(
+                RefinementTurnRecord(
+                    session_id=session.id,
+                    stage="grounding_local",
+                    provider="local",
+                    model=role_cfg.model,
+                    effort="local",
+                    skill_used="deterministic+local",
+                    duration_seconds=duration,
+                    usage=local_usage,
+                    status="ok",
+                )
+            )
+            entry = {
+                "stage": "grounding",
+                "kind": "tool",
+                "label": (
+                    f"Local LLM grounding ({role_cfg.model}) enriched {len(enriched.candidate_modules)} "
+                    "candidate module(s) (0 Frontier tokens)"
+                ),
+                "status": "ok",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+            session.activities.append(entry)
+            if on_event is not None:
+                on_event({"type": "refinement_event", "session_id": session.id, **entry})
+            return enriched
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Local LLM grounding enrichment failed; keeping deterministic grounding: %s", exc)
+            fallback = report.model_copy(deep=True)
+            fallback.grounding_mode = "deterministic"
+            session.activities.append(
+                {
+                    "stage": "grounding",
+                    "kind": "check",
+                    "label": f"Local LLM grounding unavailable ({str(exc)[:120]}); kept deterministic grounding (0 Frontier tokens)",
+                    "status": "warn",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            return fallback
+
+    def _build_grounding_report(
+        self,
+        *,
+        session: RefinementSession,
+        repo_path: Path | None,
+        repo_ctx: RepoRefinementContext | None,
+        open_prs: list[tuple[PullRequestInfo, list[str]]],
+        grounding_mode: RefinementGroundingMode,
+        on_event: EventCallback | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> GroundingReport:
+        det_sequences = (
+            probe_sequence_counters(repo_path, repo_ctx.target_config.refinement.collision_hotspots)
+            if (repo_path and repo_ctx)
+            else []
+        )
+        det_collisions = (
+            probe_open_pr_collisions(open_prs, repo_ctx.target_config.refinement.collision_hotspots)
+            if repo_ctx
+            else []
+        )
+
+        if grounding_mode in ("deterministic", "local"):
+            if self.demo_mode and repo_path is None:
+                report = _demo_grounding(session, repo_ctx, open_prs)
+                report.grounding_mode = "deterministic"
+                if det_sequences:
+                    report.sequence_counters = det_sequences
+            else:
+                base_sha = _git_head_sha(repo_path) if repo_path else session.base_sha
+                report = build_deterministic_grounding(
+                    session=session,
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    open_prs=open_prs,
+                    base_sha=base_sha,
+                )
+
+            entry = {
+                "stage": "grounding",
+                "kind": "tool",
+                "label": (
+                    f"Deterministic grounding on origin/{session.base_branch} "
+                    f"({len(report.candidate_modules)} module(s), {len(report.open_pr_collisions)} PR(s), "
+                    "0 Frontier tokens)"
+                ),
+                "status": "ok",
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+            session.activities.append(entry)
+            if on_event is not None:
+                on_event({"type": "refinement_event", "session_id": session.id, **entry})
+
+            if grounding_mode == "local":
+                return self._enrich_grounding_with_local_llm(
+                    session=session,
+                    report=report,
+                    on_event=on_event,
+                )
+            return report
+
+        # Legacy Frontier grounding (`grounding_mode == "frontier"`)
+        if self._effective_provider_name(session.provider) == "mock":
+            report = _demo_grounding(session, repo_ctx, open_prs)
+            report.grounding_mode = "frontier"
+            if det_sequences:
+                report.sequence_counters = det_sequences
+            session.total_usage = _add_usage(
+                session.total_usage,
+                TokenUsage(prompt_tokens=3400, completion_tokens=820, estimated_cost_usd=0.04),
+            )
+            session.activities.append(
+                {
+                    "stage": "grounding",
+                    "kind": "tool",
+                    "label": f"vibefab-repo-scout grounded origin/{session.base_branch} ({len(report.open_pr_collisions)} PRs audited)",
+                    "status": "ok",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            return report
+
+        open_prs_summary = [
+            {"pr_number": pr.number, "title": pr.title, "head_branch": pr.head_branch, "files": files[:40]}
+            for pr, files in open_prs[:25]
+        ]
+        prior_history = self._build_prior_run_history_markdown(session)
+        task_body = (
+            f"## Initiative To Ground\n"
+            f"- **Repository:** `{session.repo_full_name}` (branch `{session.base_branch}`)\n"
+            f"- **Mode:** `{session.mode}`\n"
+            f"- **Title:** {session.title}\n\n"
+            f"### Raw Requirements\n{session.raw_input or '(none)'}\n"
+            f"{prior_history}\n"
+            f"### Pre-Fetched Active Open PRs ({len(open_prs_summary)})\n"
+            f"```json\n{json.dumps(open_prs_summary, indent=2)}\n```\n\n"
+            f"### Pre-Probed Sequence Counters\n"
+            f"```json\n{json.dumps([c.model_dump() for c in det_sequences], indent=2)}\n```\n"
+        )
+        res = self._invoke_frontier(
+            session=session,
+            stage="grounding",
+            core_skill_name="vibefab-repo-scout",
+            task_body=task_body,
+            json_schema=GroundingReport.model_json_schema(),
+            required_keys=("candidate_modules",),
+            repo_path=repo_path,
+            repo_context=repo_ctx,
+            resume_session=True,
+            on_event=on_event,
+            cancel_event=cancel_event,
+        )
+        report = GroundingReport.model_validate(res.payload)
+        report.grounding_mode = "frontier"
+        if not report.sequence_counters and det_sequences:
+            report.sequence_counters = det_sequences
+        if not report.open_pr_collisions and det_collisions:
+            report.open_pr_collisions = det_collisions
+        if repo_ctx:
+            report.discovered_agent_files = [a.path for a in repo_ctx.agent_files]
+            report.overlay_skill = repo_ctx.overlay_skill.path if repo_ctx.overlay_skill else None
+            report.factory_yml_found = repo_ctx.target_config.source.startswith(
+                (".vibefab", ".factory")
+            )
+            if not report.verification_commands:
+                report.verification_commands = dict(
+                    repo_ctx.target_config.commands.ordered_verification_steps()
+                )
+        return report
 
     def run_grounding(
         self,
         session_id: str,
         *,
+        grounding_mode: RefinementGroundingMode | None = None,
         on_event: EventCallback | None = None,
     ) -> RefinementSession:
         session, cancel_ev = self._begin_stage(session_id, "grounding")
         try:
             repo_path, repo_ctx = self._load_repo_context(session)
             open_prs = self._fetch_open_prs_with_files()
-
-            det_sequences = (
-                probe_sequence_counters(repo_path, repo_ctx.target_config.refinement.collision_hotspots)
-                if (repo_path and repo_ctx)
-                else []
+            eff_mode: RefinementGroundingMode = grounding_mode or self.config.refinement.grounding_mode
+            report = self._build_grounding_report(
+                session=session,
+                repo_path=repo_path,
+                repo_ctx=repo_ctx,
+                open_prs=open_prs,
+                grounding_mode=eff_mode,
+                on_event=on_event,
+                cancel_event=cancel_ev,
             )
-            det_collisions = (
-                probe_open_pr_collisions(open_prs, repo_ctx.target_config.refinement.collision_hotspots)
-                if repo_ctx
-                else []
-            )
-
-            if self._effective_provider_name(session.provider) == "mock":
-                report = _demo_grounding(session, repo_ctx, open_prs)
-                if det_sequences:
-                    report.sequence_counters = det_sequences
-                session.total_usage = _add_usage(
-                    session.total_usage,
-                    TokenUsage(prompt_tokens=3400, completion_tokens=820, estimated_cost_usd=0.04),
-                )
-                session.activities.append(
-                    {
-                        "stage": "grounding",
-                        "kind": "tool",
-                        "label": f"vibefab-repo-scout grounded origin/{session.base_branch} ({len(report.open_pr_collisions)} PRs audited)",
-                        "status": "ok",
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    }
-                )
-            else:
-                open_prs_summary = [
-                    {"pr_number": pr.number, "title": pr.title, "head_branch": pr.head_branch, "files": files[:40]}
-                    for pr, files in open_prs[:25]
-                ]
-                prior_history = self._build_prior_run_history_markdown(session)
-                task_body = (
-                    f"## Initiative To Ground\n"
-                    f"- **Repository:** `{session.repo_full_name}` (branch `{session.base_branch}`)\n"
-                    f"- **Mode:** `{session.mode}`\n"
-                    f"- **Title:** {session.title}\n\n"
-                    f"### Raw Requirements\n{session.raw_input or '(none)'}\n"
-                    f"{prior_history}\n"
-                    f"### Pre-Fetched Active Open PRs ({len(open_prs_summary)})\n"
-                    f"```json\n{json.dumps(open_prs_summary, indent=2)}\n```\n\n"
-                    f"### Pre-Probed Sequence Counters\n"
-                    f"```json\n{json.dumps([c.model_dump() for c in det_sequences], indent=2)}\n```\n"
-                )
-                res = self._invoke_frontier(
-                    session=session,
-                    stage="grounding",
-                    core_skill_name="vibefab-repo-scout",
-                    task_body=task_body,
-                    json_schema=GroundingReport.model_json_schema(),
-                    required_keys=("candidate_modules",),
-                    repo_path=repo_path,
-                    repo_context=repo_ctx,
-                    resume_session=True,
-                    on_event=on_event,
-                    cancel_event=cancel_ev,
-                )
-                report = GroundingReport.model_validate(res.payload)
-                if not report.sequence_counters and det_sequences:
-                    report.sequence_counters = det_sequences
-                if not report.open_pr_collisions and det_collisions:
-                    report.open_pr_collisions = det_collisions
-                if repo_ctx:
-                    report.discovered_agent_files = [a.path for a in repo_ctx.agent_files]
-                    report.overlay_skill = repo_ctx.overlay_skill.path if repo_ctx.overlay_skill else None
-                    report.factory_yml_found = repo_ctx.target_config.source.startswith(
-                        (".vibefab", ".factory")
-                    )
-                    if not report.verification_commands:
-                        report.verification_commands = dict(
-                            repo_ctx.target_config.commands.ordered_verification_steps()
-                        )
-
             session.grounding = report
             if report.base_sha:
                 session.base_sha = report.base_sha
@@ -1763,6 +1972,335 @@ class RefinementEngine:
         except Exception as exc:  # noqa: BLE001
             self._finish_stage(session, error=str(exc))
             raise
+
+    # ------------------------------------------------------------------
+    # 1-Shot Fast Refine Mode (Deterministic Grounding + 1 Frontier Call + Deterministic DoR)
+    # ------------------------------------------------------------------
+
+    def _resolve_fast_refine_model_effort(
+        self,
+        session: RefinementSession,
+        provider_name: str,
+        *,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+    ) -> tuple[str, str, FrontierTier]:
+        """Pick `fast` tier (bugs/issues) or `standard` tier (security) without burning heavy defaults."""
+        tier: FrontierTier = "standard" if session.mode == "security" else "fast"
+        tier_model, tier_effort = self.config.refinement.resolve_frontier_tier(provider_name, tier)
+
+        heavy_default_model = self.config.refinement.model.strip()
+        heavy_default_effort = self.config.refinement.effort.strip().lower()
+        provider_default_model = ""
+        try:
+            provider_default_model = self.registry.create(
+                provider_name,
+                self.config.refinement.provider_options(provider_name),
+            ).default_model
+        except Exception:  # noqa: BLE001
+            provider_default_model = heavy_default_model
+
+        if model_override and model_override.strip():
+            eff_model = model_override.strip()
+        elif (
+            session.model
+            and session.model.strip()
+            and session.model.strip() not in {heavy_default_model, provider_default_model, "mock-frontier"}
+        ):
+            eff_model = session.model.strip()
+        else:
+            eff_model = tier_model
+
+        if effort_override and effort_override.strip():
+            eff_effort = effort_override.strip().lower()
+        elif (
+            session.effort
+            and session.effort.strip().lower()
+            and session.effort.strip().lower() != heavy_default_effort
+        ):
+            eff_effort = session.effort.strip().lower()
+        else:
+            eff_effort = tier_effort
+
+        return eff_model, eff_effort, tier
+
+    @staticmethod
+    def _demo_fast_draft(
+        session: RefinementSession,
+        *,
+        priority_override: Literal["P0", "P1", "P2", "P3"] | None = None,
+    ) -> RefinementDraft:
+        g = session.grounding
+        frozen = (
+            [f.path for f in g.frozen_boundaries]
+            if (g and g.frozen_boundaries)
+            else [".github/workflows/**"]
+        )
+        verify_cmds = (
+            list(g.verification_commands.values())
+            if (g and g.verification_commands)
+            else ["ruff check .", "pytest -q"]
+        )
+        target_mods = (
+            [m.path for m in g.candidate_modules[:3]]
+            if (g and g.candidate_modules)
+            else ["src/core/service.py", "tests/test_service.py"]
+        )
+        base_title = session.title.strip() or "Targeted Fix"
+        clean_title = base_title if base_title.startswith("[Story]") else f"[Story] {base_title}"
+        eff_priority: Literal["P0", "P1", "P2", "P3"] = (
+            priority_override or ("P0" if session.mode == "security" else "P1")
+        )
+        story = DraftStory(
+            key="S1",
+            title=clean_title,
+            layer="Security" if session.mode == "security" else "Core",
+            wave=1,
+            parallel_lane="Main",
+            depends_on_keys=[],
+            priority=eff_priority,
+            labels=["story", "security" if session.mode == "security" else "bug"],
+            estimated_scope="~240 LOC · 2-3 files",
+            problem_goal=(
+                session.raw_input.strip()[:500]
+                if session.raw_input.strip()
+                else f"Remediate {base_title} with fail-closed validation and regression tests."
+            ),
+            target_modules=target_mods,
+            contract_spec=(
+                "Enforce fail-closed validation and exact typed error responses on the affected "
+                "code paths without altering unrelated API surfaces."
+            ),
+            invariants=[
+                "Fail closed on malformed, unauthorized, or boundary inputs before mutating state.",
+                "Never log or leak secrets, raw tokens, or credentials in error paths.",
+            ],
+            non_goals=["Unrelated refactoring or modifying sibling modules outside target_modules."],
+            frozen_boundaries=frozen,
+            adversarial_edge_cases=[
+                "Malformed / empty / oversized input boundary -> rejected fail-closed with typed 4xx/validation error before mutation",
+                "Unauthorized or mismatched tenant/scope caller -> rejected deterministically with 403/auth error",
+                "Concurrent or replayed invocation -> deterministic idempotent or conflict handling with zero partial writes",
+            ],
+            acceptance_criteria=[
+                f"Targeted fix implemented in {', '.join(f'`{m}`' for m in target_mods[:2])} and positive regression test passes",
+                "Dedicated negative tests verify all 3 adversarial edge cases and exact error codes",
+                f"Zero diffs to frozen boundaries; `{' && '.join(verify_cmds)}` pass with 0 warnings",
+            ],
+            verification_commands=verify_cmds,
+        )
+        return RefinementDraft(
+            epic=DraftEpic(
+                create_epic=False,
+                title=f"[Epic] {base_title}",
+                summary=session.raw_input.strip()[:400] or base_title,
+                labels=["epic"],
+            ),
+            stories=[story],
+            rationale="1-Shot Fast Refine concise single-PR story verified by deterministic 10-point DoR.",
+        )
+
+    def run_fast_refine(
+        self,
+        session_id: str,
+        *,
+        auto_publish: bool = False,
+        queue_label: str | None = None,
+        adr_mode: str | None = None,
+        priority_override: Literal["P0", "P1", "P2", "P3"] | None = None,
+        extra_labels: list[str] | None = None,
+        grounding_mode: RefinementGroundingMode | None = None,
+        model_override: str | None = None,
+        effort_override: str | None = None,
+        max_stories: int | None = None,
+        create_epic: bool | None = None,
+        on_event: EventCallback | None = None,
+    ) -> RefinementSession:
+        """Run 1-Shot Fast Refine: Deterministic Grounding -> 1 Frontier Call -> Deterministic DoR."""
+        session, cancel_ev = self._begin_stage(session_id, "fast_refine")
+        try:
+            repo_path, repo_ctx = self._load_repo_context(session)
+            open_prs = self._fetch_open_prs_with_files()
+
+            # Step 1: Deterministic (or Local) Grounding — 0 Frontier tokens!
+            eff_ground_mode: RefinementGroundingMode = (
+                grounding_mode if grounding_mode in ("deterministic", "local") else "deterministic"
+            )
+            report = self._build_grounding_report(
+                session=session,
+                repo_path=repo_path,
+                repo_ctx=repo_ctx,
+                open_prs=open_prs,
+                grounding_mode=eff_ground_mode,
+                on_event=on_event,
+                cancel_event=cancel_ev,
+            )
+            session.grounding = report
+            if report.base_sha:
+                session.base_sha = report.base_sha
+
+            touched = [m.path for m in report.candidate_modules]
+            if touched and repo_path is not None:
+                repo_path, repo_ctx = self._load_repo_context(session, touched_subdirs=touched)
+
+            provider_name = self._effective_provider_name(session.provider)
+            eff_model, eff_effort, tier = self._resolve_fast_refine_model_effort(
+                session,
+                provider_name,
+                model_override=model_override,
+                effort_override=effort_override,
+            )
+
+            # Step 2: ONE single Frontier call (tier `fast` or `standard`)
+            eff_max_stories = max_stories or self.config.refinement.max_stories_per_epic
+            if provider_name == "mock":
+                draft = self._demo_fast_draft(session, priority_override=priority_override)
+                session.total_usage = _add_usage(
+                    session.total_usage,
+                    TokenUsage(prompt_tokens=2400, completion_tokens=950, estimated_cost_usd=0.015),
+                )
+                self.store.record_turn(
+                    RefinementTurnRecord(
+                        session_id=session.id,
+                        stage="fast_refine",
+                        provider="mock",
+                        model=eff_model,
+                        effort=eff_effort,
+                        skill_used=f"fast-refine:{tier}",
+                        duration_seconds=0.1,
+                        usage=TokenUsage(prompt_tokens=2400, completion_tokens=950, estimated_cost_usd=0.015),
+                        status="ok",
+                    )
+                )
+                session.activities.append(
+                    {
+                        "stage": "fast_refine",
+                        "kind": "tool",
+                        "label": (
+                            f"1-Shot Fast Refine ({eff_model}/{eff_effort}, tier={tier}) "
+                            f"drafted {len(draft.stories)} concise story/stories"
+                        ),
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+            else:
+                grounded_ctx = self._build_grounded_context_markdown(session)
+                task_body = (
+                    "## 1-Shot Fast Refine — Author Concise, Execution-Ready Story Card(s)\n"
+                    f"- **Frontier Tier:** `{tier}` (single-shot; no follow-up audit loop)\n"
+                    f"- **Max Stories:** {eff_max_stories}\n\n"
+                    "### Fast Refine Sizing & Quality Rules (Mandatory)\n"
+                    "- Target **200–400 LOC per story** with concise **25–45 line specs** — no bloated pseudocode or essays.\n"
+                    "- Keep stories strictly scoped to verified repository paths from the GroundingReport below.\n"
+                    "- For focused bug fixes, security patches, or narrow single-component work, set `epic.create_epic: false` when 1–2 atomic stories suffice.\n"
+                    "- Satisfy ALL 10 deterministic Definition-of-Ready gates on the first pass:\n"
+                    "  1. Every story title MUST start with `[Story] ` and include the `story` label.\n"
+                    "  2. List exact, real `target_modules` (max 1 sequential migration per story).\n"
+                    "  3. Provide an explicit, unambiguous `contract_spec` (exact signatures/status/error codes).\n"
+                    "  4. Include `frozen_boundaries` and `non_goals` matching the repository rules.\n"
+                    "  5. Include **at least 3 concrete `adversarial_edge_cases`** with expected failure modes.\n"
+                    "  6. Include **at least 2 objective, machine-verifiable `acceptance_criteria`** (zero vague prose like 'works well' or 'handles gracefully').\n"
+                    "  7. Include the repository's exact `verification_commands`.\n"
+                    "  8. Sequence any direct open-PR hotspot collision in `depends_on_issues`.\n\n"
+                    f"{grounded_ctx}\n"
+                )
+                res = self._invoke_frontier(
+                    session=session,
+                    stage="fast_refine",
+                    core_skill_name="vibefab-story-slicer",
+                    task_body=task_body,
+                    json_schema=RefinementDraft.model_json_schema(),
+                    required_keys=("stories",),
+                    repo_path=repo_path,
+                    repo_context=repo_ctx,
+                    resume_session=False,
+                    model_override=eff_model,
+                    effort_override=eff_effort,
+                    on_event=on_event,
+                    cancel_event=cancel_ev,
+                )
+                draft = RefinementDraft.model_validate(res.payload)
+
+            if create_epic is not None:
+                draft.epic.create_epic = create_epic
+
+            if max_stories is not None and max_stories > 0 and len(draft.stories) > max_stories:
+                ordered_trim, _ = toposort_draft_stories(draft.stories)
+                kept = ordered_trim[:max_stories]
+                kept_keys = {st.key for st in kept}
+                for st in kept:
+                    st.depends_on_keys = [k for k in st.depends_on_keys if k in kept_keys]
+                draft.stories = kept
+
+            if priority_override is not None:
+                for st in draft.stories:
+                    st.priority = priority_override
+
+            if extra_labels:
+                for st in draft.stories:
+                    existing_lower = {lbl.strip().lower() for lbl in st.labels if lbl.strip()}
+                    for raw_lbl in extra_labels:
+                        clean_lbl = raw_lbl.strip()
+                        if clean_lbl and clean_lbl.lower() not in existing_lower:
+                            st.labels.append(clean_lbl)
+                            existing_lower.add(clean_lbl.lower())
+
+            # Step 3: Deterministic Auto-Repair + Deterministic DoR Validation ONLY (0 Frontier tokens!)
+            repaired_draft, repair_notes = repair_draft_deterministically(
+                draft,
+                grounding=session.grounding,
+                repo_context=repo_ctx,
+            )
+            if repair_notes:
+                session.activities.append(
+                    {
+                        "stage": "fast_refine",
+                        "kind": "check",
+                        "label": f"Auto-repaired {len(repair_notes)} deterministic DoR omission(s) (0 Frontier tokens)",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+
+            det_report = run_deterministic_dor_checks(
+                draft=repaired_draft,
+                grounding=session.grounding,
+                repo_path=repo_path,
+                repo_context=repo_ctx,
+                sanitization_enabled=session.sanitization_enabled,
+            )
+            session.draft = repaired_draft
+            session.dor_report = det_report
+            session.stage = "ready_to_publish" if det_report.overall_passed else "dor_audit"
+            session.activities.append(
+                {
+                    "stage": "fast_refine",
+                    "kind": "check",
+                    "label": (
+                        f"Fast Refine complete ({eff_model}/{eff_effort}) — Deterministic 10-Point DoR: PASS "
+                        "(ready to publish; optional Cold Frontier DoR Audit still available)"
+                        if det_report.overall_passed
+                        else f"Fast Refine drafted {len(repaired_draft.stories)} story/stories — "
+                        f"Deterministic DoR found {det_report.failing_gate_count} blocking failure(s)"
+                    ),
+                    "status": "ok" if det_report.overall_passed else "warn",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+            session = self._finish_stage(session)
+        except Exception as exc:  # noqa: BLE001
+            self._finish_stage(session, error=str(exc))
+            raise
+
+        if auto_publish and session.dor_report is not None and session.dor_report.overall_passed:
+            session, _pub = self.publish_session(
+                session.id,
+                queue_label=queue_label,
+                adr_mode=adr_mode or "inline_with_stories",
+                dry_run=False,
+            )
+        return session
 
     # ------------------------------------------------------------------
     # Stage 3: Clarify Ambiguities (Grill Me for New Features / Arch Refiner) & ADR Gate

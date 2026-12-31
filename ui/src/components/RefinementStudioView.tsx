@@ -36,6 +36,7 @@ import type {
   DraftStory,
   RefinementActivity,
   RefinementContextPayload,
+  RefinementDepth,
   RefinementLesson,
   RefinementMode,
   RefinementSession,
@@ -125,7 +126,13 @@ function runningStageToStepNumber(activeStageRunning: string | null | undefined)
   if (!activeStageRunning) return null
   if (activeStageRunning === 'grounding') return 2
   if (activeStageRunning === 'clarifying') return 3
-  if (activeStageRunning === 'slicing' || activeStageRunning.startsWith('refine:')) return 4
+  if (
+    activeStageRunning === 'slicing' ||
+    activeStageRunning === 'fast_refine' ||
+    activeStageRunning.startsWith('refine:')
+  ) {
+    return 4
+  }
   if (activeStageRunning === 'dor_audit' || activeStageRunning === 'auto_fix_dor') return 5
   if (activeStageRunning === 'publish' || activeStageRunning === 'publishing') return 6
   return null
@@ -159,7 +166,7 @@ function stageStepMissingData(session: RefinementSession | null, step: number): 
   if (step === 2) return !session?.grounding
   if (step === 3) return !session?.refinement
   if (step === 4) return !session?.draft
-  if (step === 5) return !hasCompletedColdDorAudit(session?.dor_report)
+  if (step === 5) return !session?.dor_report
   if (step === 6) return !session?.draft
   return false
 }
@@ -173,6 +180,7 @@ function toSessionSummary(sess: RefinementSession): RefinementSessionSummary {
     id: sess.id,
     title: sess.title,
     mode: sess.mode,
+    refinement_depth: sess.refinement_depth ?? 'auto',
     stage: sess.stage,
     active_stage_running: sess.active_stage_running,
     repo_full_name: sess.repo_full_name,
@@ -219,6 +227,8 @@ function runningStageDefaultLabel(activeStageRunning: string): string {
       return 'Running Stage 3: Identifying architectural forks & ADR gate...'
     case 'slicing':
       return 'Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...'
+    case 'fast_refine':
+      return 'Running 1-Shot Fast Refine (deterministic grounding → 1 Frontier pass → deterministic DoR)...'
     case 'dor_audit':
       return 'Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...'
     case 'auto_fix_dor':
@@ -344,6 +354,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   const [intakeTitle, setIntakeTitle] = useState<string>('')
   const [intakeBody, setIntakeBody] = useState<string>('')
   const [intakeMode, setIntakeMode] = useState<RefinementMode>('idea')
+  const [refinementDepth, setRefinementDepth] = useState<RefinementDepth>('auto')
   const [intakeIssueNum, setIntakeIssueNum] = useState<string>('')
   const [adrPolicy, setAdrPolicy] = useState<ADRPolicyMode>('auto')
   const [sanitizationEnabled, setSanitizationEnabled] = useState<boolean>(false)
@@ -515,6 +526,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       setIntakeTitle(sess.title)
       setIntakeBody(sess.raw_input)
       setIntakeMode(sess.mode)
+      setRefinementDepth(sess.refinement_depth ?? 'auto')
       setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
       setAdrPolicy(sess.adr_policy)
       setSanitizationEnabled(sess.sanitization_enabled)
@@ -997,6 +1009,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setIntakeTitle('')
     setIntakeBody('')
     setIntakeMode('idea')
+    setRefinementDepth('auto')
     setGrillEnabled(true)
     setIntakeIssueNum('')
     setDecisionSelections({})
@@ -1044,6 +1057,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           title: intakeTitle.trim() || (parsedIssue ? `Refine Issue #${parsedIssue}` : 'New Initiative'),
           raw_input: intakeBody,
           mode: intakeMode,
+          refinement_depth: refinementDepth,
           source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
@@ -1066,6 +1080,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           title: intakeTitle.trim() || sess.title,
           raw_input: intakeBody,
           mode: intakeMode,
+          refinement_depth: refinementDepth,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
           grill_enabled: grillEnabled,
@@ -1090,6 +1105,116 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const msg = err instanceof Error ? err.message : 'Repo grounding failed'
       if (targetSessionId) {
         if (activeSessionIdRef.current === targetSessionId && !sess?.grounding) {
+          setActiveStep(prevStep)
+        }
+        setSessionNotice(targetSessionId, { kind: 'error', message: msg })
+      } else if (activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken) {
+        setActiveStep(prevStep)
+        setDraftErrorMsg(msg)
+      }
+    } finally {
+      if (myDraftToken !== null) {
+        setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
+      }
+      if (targetSessionId && stageToken !== null) {
+        endPendingStage(targetSessionId, stageToken)
+      }
+    }
+  }
+
+  const handleFastRefine = async (autoPublish = false) => {
+    const prevStep = activeStep
+    const existingSess = activeSession
+    const myDraftToken = existingSess ? null : ++draftTokenRef.current
+    const startedAt = Date.now()
+    const stageLabel =
+      'Running 1-Shot Fast Refine (deterministic grounding → single Frontier pass → deterministic DoR)...'
+
+    setActiveStep(4)
+    let targetSessionId: string | null = existingSess?.id ?? null
+    let stageToken: number | null = null
+
+    if (existingSess) {
+      clearSessionNotice(existingSess.id)
+      stageToken = beginPendingStage(existingSess.id, 4, 'fast_refine', stageLabel, startedAt)
+    } else {
+      setDraftErrorMsg(null)
+      setCreatingDraft({ token: myDraftToken!, startedAt })
+    }
+
+    let sess = existingSess
+    try {
+      const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
+      if (!sess) {
+        sess = await api.createRefinementSession({
+          title: intakeTitle.trim() || (parsedIssue ? `Refine Issue #${parsedIssue}` : 'New Initiative'),
+          raw_input: intakeBody,
+          mode: intakeMode,
+          refinement_depth: refinementDepth === 'full' ? 'fast' : refinementDepth,
+          source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
+          adr_policy: adrPolicy,
+          sanitization_enabled: sanitizationEnabled,
+          grill_enabled: false,
+          provider,
+          model,
+          effort,
+        })
+        targetSessionId = sess.id
+        stageToken = beginPendingStage(sess.id, 4, 'fast_refine', stageLabel, startedAt)
+        setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
+        const stillOnThisDraft =
+          activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
+        upsertSessionInList(sess, stillOnThisDraft)
+        if (stillOnThisDraft) {
+          onSelectSession?.(sess.id, { replace: true })
+        }
+      } else {
+        sess = await api.updateRefinementSession(sess.id, {
+          title: intakeTitle.trim() || sess.title,
+          raw_input: intakeBody,
+          mode: intakeMode,
+          refinement_depth: refinementDepth === 'full' ? 'fast' : refinementDepth,
+          adr_policy: adrPolicy,
+          sanitization_enabled: sanitizationEnabled,
+          grill_enabled: false,
+          provider,
+          model,
+          effort,
+        })
+        upsertSessionInList(sess, activeSessionIdRef.current === sess.id)
+      }
+
+      const refined = await api.fastRefineSession(sess.id, {
+        async_run: false,
+        auto_publish: autoPublish,
+        queue_label: queueLabel,
+      })
+      const stillViewing = activeSessionIdRef.current === refined.id
+      upsertSessionInList(refined, stillViewing)
+      if (stillViewing) {
+        setActiveStep(
+          refined.stage === 'published'
+            ? 6
+            : refined.dor_report?.overall_passed
+              ? 6
+              : refined.dor_report
+                ? 5
+                : 4,
+        )
+      }
+      const storyCount = refined.draft?.stories.length ?? 0
+      setSessionNotice(refined.id, {
+        kind: 'info',
+        message: refined.publish_result
+          ? `1-Shot Fast Refine published ${storyCount} story card(s) to GitHub.`
+          : refined.dor_report?.overall_passed
+            ? `1-Shot Fast Refine drafted ${storyCount} story card(s) and passed deterministic DoR (0 Frontier audit tokens). Ready to publish, or run an optional Cold Frontier DoR Audit.`
+            : `1-Shot Fast Refine drafted ${storyCount} story card(s). Review deterministic DoR findings in Stage 5.`,
+      })
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : '1-Shot Fast Refine failed'
+      if (targetSessionId) {
+        if (activeSessionIdRef.current === targetSessionId && !sess?.draft) {
           setActiveStep(prevStep)
         }
         setSessionNotice(targetSessionId, { kind: 'error', message: msg })
@@ -1753,7 +1878,17 @@ export const RefinementStudioView = memo(function RefinementStudioView({
 
   const isGrillMode = activeSession ? activeSession.grill_enabled : grillEnabled
   const hasColdDorAudit = hasCompletedColdDorAudit(activeSession?.dor_report)
+  const hasDeterministicDor = Boolean(activeSession?.dor_report) && !hasColdDorAudit
   const isAutoFixingDor = activeRunningStageKey === 'auto_fix_dor'
+  const isFastRefining = activeRunningStageKey === 'fast_refine'
+  const effectiveDepthPreview: 'fast' | 'full' =
+    refinementDepth === 'fast'
+      ? 'fast'
+      : refinementDepth === 'full'
+        ? 'full'
+        : intakeMode === 'bug' || intakeMode === 'security' || intakeMode === 'existing_issue'
+          ? 'fast'
+          : 'full'
   const stagesForView = STAGES.map((st) =>
     st.id === 3 && isGrillMode
       ? { ...st, label: '3. Grill Me & ADR', skill: 'vibefab-grill-me' }
@@ -1764,33 +1899,42 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     (activeStep === 2 && !activeSession?.grounding) ||
     (activeStep === 3 && !activeSession?.refinement) ||
     (activeStep === 4 && !activeSession?.draft) ||
-    (activeStep === 5 && !hasColdDorAudit)
+    (activeStep === 5 && !activeSession?.dor_report)
   const activeStageProgressCopy =
-    activeStep === 3 && isGrillMode
+    activeStep === 4 && isFastRefining
       ? {
-          title: 'Stage 3 · Grill Me Design Interview & ADR Gate',
+          title: '1-Shot Fast Refine · Ground → Draft → Deterministic DoR',
           subtitle:
-            'Exploring the codebase and preparing the next high-leverage design-tree question via vibefab-grill-me.',
-          backLabel: '← View Stage 2 (Grounding)',
+            'Running deterministic repo grounding (0 Frontier tokens), a single focused Frontier drafting pass, and deterministic 10-Point DoR validation.',
+          backLabel: '← View Stage 1 (Intake)',
         }
-      : activeStep === 5 && isAutoFixingDor
+      : activeStep === 3 && isGrillMode
         ? {
-            title: 'Stage 5 · Auto-Fixing DoR Gates & Re-Auditing',
+            title: 'Stage 3 · Grill Me Design Interview & ADR Gate',
             subtitle:
-              'Repairing flagged DoR findings on drafted stories and re-running deterministic + cold-context 10-Point DoR auditing.',
-            backLabel: '← View Stage 4 (Stories)',
+              'Exploring the codebase and preparing the next high-leverage design-tree question via vibefab-grill-me.',
+            backLabel: '← View Stage 2 (Grounding)',
           }
-        : STAGE_PROGRESS_COPY[activeStep]
+        : activeStep === 5 && isAutoFixingDor
+          ? {
+              title: 'Stage 5 · Auto-Fixing DoR Gates & Re-Auditing',
+              subtitle:
+                'Repairing flagged DoR findings on drafted stories and re-running deterministic + cold-context 10-Point DoR auditing.',
+              backLabel: '← View Stage 4 (Stories)',
+            }
+          : STAGE_PROGRESS_COPY[activeStep]
   const showStageProgressView =
     runningStep === activeStep &&
     Boolean(activeStageProgressCopy) &&
-    (activeStep === 5 || activeStageMissingData)
+    (activeStep === 5 || activeStep === 4 && isFastRefining || activeStageMissingData)
   const activeStageMeta = stagesForView.find((s) => s.id === activeStep)
   const runningStageActivities = (() => {
     const stageKeys =
       activeStep === 5
         ? new Set(['dor_audit', 'auto_fix_dor'])
-        : new Set(activeStageMeta?.key ? [activeStageMeta.key] : [])
+        : activeStep === 4 && isFastRefining
+          ? new Set(['fast_refine', 'grounding', 'slicing', 'dor_audit'])
+          : new Set(activeStageMeta?.key ? [activeStageMeta.key] : [])
     const filteredLive = activeLiveActivities.filter(
       (act) => !act.stage || stageKeys.size === 0 || stageKeys.has(act.stage),
     )
@@ -1886,7 +2030,8 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             (Boolean(activeSession) || runningStep !== null) &&
             !isRunning &&
             (activeSession?.stage === 'published' ||
-              (st.id < highestReachedStep && !(st.id === 5 && !hasColdDorAudit)))
+              (st.id < highestReachedStep &&
+                !(st.id === 5 && !activeSession?.dor_report?.overall_passed)))
           const blockedByRunningStage = runningStep !== null && st.id > runningStep
           const canJump =
             !blockedByRunningStage &&
@@ -1920,14 +2065,14 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 <span className="refine-step-copy">
                   <span className="refine-step-title">
                     {st.label}
-                    {st.id === 5 && !isRunning && hasColdDorAudit && dorFails > 0 && (
+                    {st.id === 5 && !isRunning && activeSession?.dor_report && dorFails > 0 && (
                       <span className="refine-badge error" title={`${dorFails} failing gate(s)`}>
                         {dorFails}
                       </span>
                     )}
                     {st.id === 5 &&
                       !isRunning &&
-                      hasColdDorAudit &&
+                      activeSession?.dor_report &&
                       dorFails === 0 &&
                       dorWarns > 0 && (
                         <span className="refine-badge warn" title={`${dorWarns} warning(s)`}>
@@ -2255,9 +2400,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             </section>
           )}
 
-          {/* STAGE 5 READY-TO-AUDIT (before first cold-context audit or after draft edits) */}
+          {/* STAGE 5 READY-TO-AUDIT (before any deterministic or cold-context audit) */}
           {activeStep === 5 &&
-            !hasColdDorAudit &&
+            !activeSession?.dor_report &&
             runningStep !== 5 &&
             activeSession?.draft && (
               <section className="panel">
@@ -2275,20 +2420,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                   <div className="refine-subcard">
                     <div className="refine-collision-head">
                       <strong>Cold-Context 10-Point DoR Audit Not Run Yet</strong>
-                      {activeSession.dor_report && (dorFails > 0 || dorWarns > 0) && (
-                        <span className={`refine-sev-pill ${dorFails > 0 ? 'st-fail' : 'st-warn'}`}>
-                          {dorFails > 0
-                            ? `${dorFails} pre-check failure${dorFails === 1 ? '' : 's'}`
-                            : `${dorWarns} pre-check warning${dorWarns === 1 ? '' : 's'}`}
-                        </span>
-                      )}
                     </div>
                     <p className="refine-muted" style={{ margin: 0, fontSize: 13 }}>
-                      {activeSession.dor_report
-                        ? dorFails > 0 || dorWarns > 0
-                          ? `Fast structural pre-checks already flagged ${dorFails} failure(s) and ${dorWarns} warning(s) on the current draft. Run the cold-context auditor to evaluate all 10 gates across every story.`
-                          : 'Fast structural pre-checks found no syntax issues, but the cold-context 10-Point DoR Auditor has not evaluated the current draft yet. Run the audit to verify all 10 gates.'
-                        : 'The cold-context 10-Point DoR Auditor has not evaluated the current draft yet. Run the audit to verify all 10 gates.'}
+                      The cold-context 10-Point DoR Auditor has not evaluated the current draft yet.
+                      Run the audit to verify all 10 gates.
                     </p>
                   </div>
                   <div className="refine-footer-bar">
@@ -2431,6 +2566,22 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                   </div>
 
                   <div className="refine-field">
+                    <label htmlFor="refine-depth">Refinement Depth</label>
+                    <select
+                      id="refine-depth"
+                      className="refine-select"
+                      value={refinementDepth}
+                      onChange={(e) => setRefinementDepth(e.target.value as RefinementDepth)}
+                    >
+                      <option value="auto">
+                        Auto ({effectiveDepthPreview === 'fast' ? 'Fast 1-Shot' : 'Full 5-Stage'})
+                      </option>
+                      <option value="fast">Fast (1-Shot · Deterministic Ground + DoR)</option>
+                      <option value="full">Full (5-Stage Studio + Cold DoR)</option>
+                    </select>
+                  </div>
+
+                  <div className="refine-field">
                     <label htmlFor="refine-adr-policy">ADR-First Gate Policy</label>
                     <select
                       id="refine-adr-policy"
@@ -2470,27 +2621,49 @@ export const RefinementStudioView = memo(function RefinementStudioView({
 
                 <div className="refine-footer-bar">
                   <span className="refine-hint">
-                    Next: <code>vibefab-repo-scout</code> inspects live <code>main</code> &amp; open
-                    PRs
-                    {grillEnabled ? (
+                    {effectiveDepthPreview === 'fast' ? (
                       <>
-                        , then <code>vibefab-grill-me</code> interviews you branch-by-branch.
+                        Recommended: <strong>1-Shot Fast Refine</strong> — deterministic grounding
+                        (0 tok) → 1 Frontier call → deterministic DoR (0 tok).
                       </>
                     ) : (
-                      ' before drafting.'
+                      <>
+                        Next: <code>{context?.grounding_mode ?? 'deterministic'}</code> grounding
+                        inspects live <code>main</code> &amp; open PRs
+                        {grillEnabled ? (
+                          <>
+                            , then <code>vibefab-grill-me</code> interviews you branch-by-branch.
+                          </>
+                        ) : (
+                          ' before drafting.'
+                        )}
+                      </>
                     )}
                   </span>
-                  <button
-                    type="button"
-                    id="btn-start-grounding"
-                    className="btn btn-primary"
-                    disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
-                    onClick={() => void handleStartGrounding()}
-                  >
-                    <Sparkles size={14} />
-                    <span>Run Live Repo Grounding</span>
-                    <ArrowRight size={14} />
-                  </button>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                    <button
+                      type="button"
+                      id="btn-fast-refine"
+                      className={`btn ${effectiveDepthPreview === 'fast' ? 'btn-primary' : ''}`}
+                      disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                      onClick={() => void handleFastRefine(false)}
+                      title="Deterministic repo grounding (0 tok) → 1 concise Frontier drafting pass → deterministic DoR (0 tok)"
+                    >
+                      <Zap size={14} />
+                      <span>Fast Refine (1-Shot)</span>
+                    </button>
+                    <button
+                      type="button"
+                      id="btn-start-grounding"
+                      className={`btn ${effectiveDepthPreview === 'full' ? 'btn-primary' : ''}`}
+                      disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                      onClick={() => void handleStartGrounding()}
+                    >
+                      <Sparkles size={14} />
+                      <span>Run Live Repo Grounding</span>
+                      <ArrowRight size={14} />
+                    </button>
+                  </div>
                 </div>
               </div>
             </section>
@@ -2504,12 +2677,21 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                   <h2 className="panel-title">Stage 2 · Live Repo Grounding &amp; Collision Radar</h2>
                   <p className="refine-subtitle">{activeSession.grounding.summary}</p>
                 </div>
-                <span className="refine-pill">
-                  <span className="refine-dot ok" />
-                  <span className="mono">
-                    {activeSession.base_branch}@{activeSession.grounding.base_sha || 'HEAD'}
+                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span className="refine-pill mono">
+                    {activeSession.grounding.grounding_mode === 'frontier'
+                      ? 'Frontier Scout'
+                      : activeSession.grounding.grounding_mode === 'local'
+                        ? 'Local LLM · 0 Frontier tok'
+                        : 'Deterministic · 0 Frontier tok'}
                   </span>
-                </span>
+                  <span className="refine-pill">
+                    <span className="refine-dot ok" />
+                    <span className="mono">
+                      {activeSession.base_branch}@{activeSession.grounding.base_sha || 'HEAD'}
+                    </span>
+                  </span>
+                </div>
               </div>
               <div className="panel-body refine-stage-body">
                 <div className="refine-two-col">
@@ -3436,14 +3618,23 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           )}
 
           {/* STAGE 5: 10-POINT DEFINITION-OF-READY MATRIX */}
-          {activeStep === 5 && runningStep !== 5 && hasColdDorAudit && activeSession?.dor_report && (
+          {activeStep === 5 && runningStep !== 5 && activeSession?.dor_report && (
             <section className="panel">
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
                   <p className="refine-subtitle">
-                    Hybrid gate: deterministic validator + cold-context{' '}
-                    <code>{activeSession.dor_report.auditor_model || 'vibefab-dor-auditor'}</code>.
+                    {hasDeterministicDor ? (
+                      <>
+                        Deterministic 10-Point DoR validation (0 Frontier tokens). Ready to publish,
+                        or optionally run a Cold Frontier DoR Audit for a deep second opinion.
+                      </>
+                    ) : (
+                      <>
+                        Hybrid gate: deterministic validator + cold-context{' '}
+                        <code>{activeSession.dor_report.auditor_model || 'vibefab-dor-auditor'}</code>.
+                      </>
+                    )}
                   </p>
                 </div>
                 {dorFails > 0 ? (
@@ -3462,7 +3653,8 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     <span className="refine-pill warn mono">
                       <AlertTriangle size={13} />
                       <span>
-                        Ready ({dorWarns} Warning{dorWarns === 1 ? '' : 's'})
+                        {hasDeterministicDor ? 'Deterministic Ready' : 'Ready'} ({dorWarns} Warning
+                        {dorWarns === 1 ? '' : 's'})
                       </span>
                     </span>
                     <button
@@ -3479,7 +3671,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 ) : (
                   <span className="refine-pill ok mono">
                     <CheckCircle2 size={13} />
-                    <span>10/10 All Stories Ready</span>
+                    <span>
+                      {hasDeterministicDor
+                        ? 'Deterministic DoR Passed · 0 Frontier tok'
+                        : '10/10 All Stories Ready'}
+                    </span>
                   </span>
                 )}
               </div>
@@ -3577,15 +3773,18 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                   <button type="button" className="btn" onClick={() => setActiveStep(4)}>
                     ← Back to Story Workbench
                   </button>
-                  <div style={{ display: 'flex', gap: 8 }}>
+                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                     <button
                       type="button"
+                      id="btn-run-cold-dor-optional"
                       className="btn"
                       disabled={isBusy}
                       onClick={() => void handleRunDorAudit()}
                     >
-                      <RefreshCw size={13} />
-                      <span>Re-Audit</span>
+                      {hasDeterministicDor ? <ShieldCheck size={13} /> : <RefreshCw size={13} />}
+                      <span>
+                        {hasDeterministicDor ? 'Run Cold Frontier DoR Audit' : 'Re-Audit'}
+                      </span>
                     </button>
                     <button
                       type="button"
@@ -3634,6 +3833,30 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     <button type="button" className="btn btn-sm" onClick={() => setActiveStep(5)}>
                       Back to Stage 5
                     </button>
+                  </div>
+                )}
+
+                {hasDeterministicDor && dorFails === 0 && !activeSession.publish_result && (
+                  <div className="refine-subcard">
+                    <div className="refine-collision-head">
+                      <div>
+                        <strong>Deterministic DoR Passed (0 Frontier Audit Tokens)</strong>
+                        <div className="refine-muted">
+                          All structural, dependency, path, boundary, and sanitization checks passed.
+                          You can publish directly or optionally request a Cold Frontier DoR Audit.
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        id="btn-stage6-cold-dor-optional"
+                        className="btn btn-sm"
+                        disabled={isBusy}
+                        onClick={() => void handleRunDorAudit()}
+                      >
+                        <ShieldCheck size={13} />
+                        <span>Run Cold Frontier DoR Audit</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 

@@ -1230,7 +1230,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "ou
         mode="idea",
         provider="codex",
     )
-    grounded = engine.run_grounding(ground_session.id)
+    grounded = engine.run_grounding(ground_session.id, grounding_mode="frontier")
     assert grounded.grounding is not None
     assert grounded.grounding.verification_commands == {"lint": "ruff check .", "test": "pytest -q"}
 

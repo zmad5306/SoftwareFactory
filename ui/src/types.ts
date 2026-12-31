@@ -796,6 +796,8 @@ export type RefinementStage =
   | 'published'
 
 export type RefinementMode = 'idea' | 'bug' | 'security' | 'existing_issue' | 'refactor'
+export type RefinementDepth = 'auto' | 'fast' | 'full'
+export type RefinementGroundingMode = 'deterministic' | 'local' | 'frontier'
 export type ADRPolicyMode = 'auto' | 'adr_pr_first' | 'inline_with_stories'
 export type GateStatus = 'pass' | 'warn' | 'fail'
 
@@ -841,6 +843,13 @@ export interface RefinementContextPayload {
   default_provider: string
   default_model: string
   default_effort: string
+  grounding_mode?: RefinementGroundingMode
+  refinement_depth?: RefinementDepth
+  frontier_tiers?: {
+    fast: { model: string; effort: string }
+    standard: { model: string; effort: string }
+    deep: { model: string; effort: string }
+  }
   adr_default_mode: 'adr_pr_first' | 'inline_with_stories'
   default_queue_label: 'status:ready' | 'status:backlog'
   providers: FrontierProviderInfo[]
@@ -879,6 +888,7 @@ export interface FrozenBoundaryItem {
 export interface GroundingReport {
   base_sha: string
   detected_stack: string
+  grounding_mode?: RefinementGroundingMode | null
   discovered_agent_files: string[]
   overlay_skill: string | null
   factory_yml_found: boolean
@@ -1063,6 +1073,7 @@ export interface RefinementSession {
   base_sha: string
   title: string
   mode: RefinementMode
+  refinement_depth?: RefinementDepth
   raw_input: string
   source_issue_number: number | null
   adr_policy: ADRPolicyMode
@@ -1092,6 +1103,7 @@ export interface RefinementSessionSummary {
   id: string
   title: string
   mode: RefinementMode
+  refinement_depth?: RefinementDepth
   stage: RefinementStage
   active_stage_running: string | null
   repo_full_name: string
@@ -1477,6 +1489,7 @@ export interface SystemAuditFinding {
   reproduction_or_impact: string
   recommended_fix: string
   refinement_session_id: string | null
+  published_issue_numbers?: number[]
 }
 
 export interface ComponentScorecard {
@@ -1484,6 +1497,31 @@ export interface ComponentScorecard {
   grade: string
   strengths: string[]
   finding_ids: string[]
+}
+
+export interface AutoRemediationBatchResult {
+  component: string
+  finding_ids: string[]
+  session_id: string
+  published_issue_numbers: number[]
+  status: 'published' | 'ready_to_publish' | 'skipped' | 'error'
+  error: string
+}
+
+export interface AutoRemediationSummary {
+  enabled: boolean
+  triggered: boolean
+  severities: SystemAuditSeverity[]
+  queue_label: string
+  priority_label: string
+  max_issues_per_audit: number
+  skipped_existing_session: string[]
+  skipped_duplicate_open_issues: Record<string, number>
+  capped_finding_ids: string[]
+  batches: AutoRemediationBatchResult[]
+  sessions_created: string[]
+  published_issue_numbers: number[]
+  errors: string[]
 }
 
 export interface SystemAuditReport {
@@ -1506,6 +1544,7 @@ export interface SystemAuditReport {
   duration_seconds: number
   status: SystemAuditStatus
   error: string
+  auto_remediation?: AutoRemediationSummary | null
 }
 
 export interface SystemAuditActivity {
@@ -1535,6 +1574,11 @@ export interface SystemAuditsListPayload {
   auto_trigger_every_n_merges: number
   auto_trigger_on_epic_complete: boolean
   notify_on_critical_or_high: boolean
+  auto_remediate_enabled?: boolean
+  auto_remediate_severities?: SystemAuditSeverity[]
+  auto_remediate_max_issues_per_audit?: number
+  auto_remediate_queue_label?: string
+  auto_remediate_priority_label?: string
   providers: SystemAuditProviderInfo[]
   audits: SystemAuditReport[]
 }

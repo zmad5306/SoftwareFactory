@@ -272,6 +272,9 @@ class FactoryRuntimeManager:
             registry=system_audit_registry,
             notifications=self.notifications,
             git_token_provider=self._resolve_git_token,
+            refinement_engine=self.refinement_engine,
+            github_provider=lambda: self.github,
+            on_remediation_published=self._on_system_audit_remediation_published,
             demo_mode=self.demo_mode,
         )
         self._injected_auth = auth is not None
@@ -4180,6 +4183,7 @@ class FactoryRuntimeManager:
             title=str(payload.get("title") or ""),
             raw_input=str(payload.get("raw_input") or ""),
             mode=payload.get("mode") or "idea",
+            refinement_depth=payload.get("refinement_depth"),
             source_issue_number=payload.get("source_issue_number"),
             adr_policy=payload.get("adr_policy") or "auto",
             sanitization_enabled=bool(payload.get("sanitization_enabled", False)),
@@ -4206,11 +4210,50 @@ class FactoryRuntimeManager:
             raise KeyError(f"Refinement session '{session_id}' not found.")
         return {"deleted": True, "session_id": session_id}
 
-    def run_refinement_ground(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+    def run_refinement_ground(
+        self,
+        session_id: str,
+        *,
+        grounding_mode: str | None = None,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
         return self._run_refinement_task(
             session_id,
             "grounding",
-            lambda: self.refinement_engine.run_grounding(session_id, on_event=self._refinement_event_cb),
+            lambda: self.refinement_engine.run_grounding(
+                session_id,
+                grounding_mode=grounding_mode,  # type: ignore[arg-type]
+                on_event=self._refinement_event_cb,
+            ),
+            async_run=async_run,
+        )
+
+    def run_refinement_fast_refine(
+        self,
+        session_id: str,
+        *,
+        async_run: bool = False,
+        auto_publish: bool = False,
+        queue_label: str | None = None,
+        grounding_mode: str | None = None,
+    ) -> dict[str, Any]:
+        def _exec() -> Any:
+            updated = self.refinement_engine.run_fast_refine(
+                session_id,
+                auto_publish=auto_publish,
+                queue_label=queue_label,
+                grounding_mode=grounding_mode,  # type: ignore[arg-type]
+                on_event=self._refinement_event_cb,
+            )
+            if auto_publish and updated.stage == "published":
+                self.invalidate_board_cache()
+                self._broadcast_board_updated(source="refinement_fast_publish")
+            return updated
+
+        return self._run_refinement_task(
+            session_id,
+            "fast_refine",
+            _exec,
             async_run=async_run,
         )
 
@@ -4905,9 +4948,28 @@ class FactoryRuntimeManager:
             "auto_trigger_every_n_merges": self.config.system_audit.auto_trigger_every_n_merges,
             "auto_trigger_on_epic_complete": self.config.system_audit.auto_trigger_on_epic_complete,
             "notify_on_critical_or_high": self.config.system_audit.notify_on_critical_or_high,
+            "auto_remediate_enabled": self.config.system_audit.auto_remediate_enabled,
+            "auto_remediate_severities": list(self.config.system_audit.auto_remediate_severities),
+            "auto_remediate_max_issues_per_audit": self.config.system_audit.auto_remediate_max_issues_per_audit,
+            "auto_remediate_queue_label": self.config.system_audit.auto_remediate_queue_label,
+            "auto_remediate_priority_label": self.config.system_audit.auto_remediate_priority_label,
             "providers": providers_info,
             "audits": [a.model_dump() for a in audits],
         }
+
+    def _on_system_audit_remediation_published(
+        self,
+        report: Any,
+        issue_numbers: list[int],
+    ) -> None:
+        self.invalidate_board_cache()
+        self._broadcast_board_updated(source="system_audit_auto_remediate")
+        self._daemon_wake.set()
+        if report.auto_remediation is not None:
+            for sid in report.auto_remediation.sessions_created:
+                sess = self.refinement_store.get_session(sid)
+                if sess is not None:
+                    self._broadcast_refinement_session(sess.model_dump(mode="json"))
 
     def get_system_audit(self, audit_id: str) -> dict[str, Any]:
         report = self.audit.get_system_audit(audit_id)
@@ -4971,6 +5033,54 @@ class FactoryRuntimeManager:
     def cancel_system_audit(self, audit_id: str) -> dict[str, Any]:
         canceled = self.system_audit_engine.cancel_audit(audit_id)
         return {"audit_id": audit_id, "canceled": canceled}
+
+    def auto_remediate_system_audit(
+        self,
+        audit_id: str,
+        *,
+        async_run: bool = False,
+    ) -> dict[str, Any]:
+        report = self.audit.get_system_audit(audit_id)
+        if report is None:
+            raise KeyError(f"System audit '{audit_id}' not found.")
+        if report.status != "completed":
+            raise ValueError(
+                f"System audit '{audit_id}' must be completed before auto-remediation (status={report.status})."
+            )
+
+        if not async_run:
+            updated = self.system_audit_engine.auto_remediate_report(
+                report,
+                refinement_engine=self.refinement_engine,
+                github=self.github,
+                force=True,
+                on_event=self._system_audit_event_cb,
+            )
+            return {
+                "started": True,
+                "audit_id": updated.audit_id,
+                "audit": updated.model_dump(),
+            }
+
+        def _bg() -> None:
+            self.system_audit_engine.auto_remediate_report(
+                report,
+                refinement_engine=self.refinement_engine,
+                github=self.github,
+                force=True,
+                on_event=self._system_audit_event_cb,
+            )
+
+        threading.Thread(
+            target=_bg,
+            name=f"vibefab-sysaudit-remediate-{audit_id}",
+            daemon=True,
+        ).start()
+        return {
+            "started": True,
+            "audit_id": report.audit_id,
+            "audit": report.model_dump(),
+        }
 
     def send_system_audit_to_refinement(
         self,

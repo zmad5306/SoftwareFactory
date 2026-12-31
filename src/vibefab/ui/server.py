@@ -744,11 +744,63 @@ def create_app(
     def api_refinement_ground(
         session_id: str,
         async_run: bool = Query(default=False),
+        grounding_mode: str | None = Query(default=None),
     ) -> dict[str, Any]:
+        if grounding_mode is not None and grounding_mode not in ("deterministic", "local", "frontier"):
+            raise HTTPException(
+                status_code=400,
+                detail="grounding_mode must be one of: deterministic, local, frontier",
+            )
         try:
-            return runtime.run_refinement_ground(session_id, async_run=async_run)
+            return runtime.run_refinement_ground(
+                session_id,
+                grounding_mode=grounding_mode,
+                async_run=async_run,
+            )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/refinement/sessions/{session_id}/fast-refine")
+    async def api_refinement_fast_refine(
+        session_id: str,
+        request: Request,
+        async_run: bool = Query(default=False),
+        auto_publish: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        raw: dict[str, Any] = {}
+        body_bytes = await request.body()
+        if body_bytes.strip():
+            try:
+                parsed = json.loads(body_bytes)
+                if isinstance(parsed, dict):
+                    raw = parsed
+            except json.JSONDecodeError as exc:
+                raise HTTPException(status_code=400, detail=f"Invalid JSON payload: {exc}") from exc
+        eff_auto_publish = bool(raw.get("auto_publish", auto_publish))
+        eff_async_run = bool(raw.get("async_run", async_run))
+        raw_ground = raw.get("grounding_mode")
+        if raw_ground is not None and raw_ground not in ("deterministic", "local"):
+            raise HTTPException(
+                status_code=400,
+                detail="fast-refine grounding_mode must be 'deterministic' or 'local'",
+            )
+        try:
+            return await asyncio.to_thread(
+                runtime.run_refinement_fast_refine,
+                session_id,
+                async_run=eff_async_run,
+                auto_publish=eff_auto_publish,
+                queue_label=raw.get("queue_label"),
+                grounding_mode=raw_ground,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
@@ -1060,6 +1112,26 @@ def create_app(
                 finding_ids=req.finding_ids,
                 mode=req.mode,
                 title=req.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.post("/api/system-audits/{audit_id}/auto-remediate")
+    async def api_system_audit_auto_remediate(
+        audit_id: str,
+        async_run: bool = Query(default=False),
+    ) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(
+                runtime.auto_remediate_system_audit,
+                audit_id,
+                async_run=async_run,
             )
         except KeyError as exc:
             raise HTTPException(status_code=404, detail=str(exc)) from exc

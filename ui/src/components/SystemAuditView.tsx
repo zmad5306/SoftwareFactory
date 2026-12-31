@@ -22,6 +22,7 @@ import {
   Square,
   Terminal,
   X,
+  Zap,
 } from 'lucide-react'
 import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
@@ -124,6 +125,7 @@ export const SystemAuditView = memo(function SystemAuditView({
   const [loading, setLoading] = useState<boolean>(true)
   const [startingAudit, setStartingAudit] = useState<boolean>(false)
   const [sendingRefinement, setSendingRefinement] = useState<boolean>(false)
+  const [autoRemediating, setAutoRemediating] = useState<boolean>(false)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null)
 
   // Optional run options
@@ -404,6 +406,54 @@ export const SystemAuditView = memo(function SystemAuditView({
     }
   }
 
+  const handleAutoRemediate = async () => {
+    if (!activeAudit) return
+    setAutoRemediating(true)
+    setNotice(null)
+    try {
+      const res = await api.autoRemediateSystemAudit(activeAudit.audit_id, false)
+      setAudits((prev) =>
+        prev.map((a) => (a.audit_id === res.audit.audit_id ? res.audit : a)),
+      )
+      const summary = res.audit.auto_remediation
+      const published = summary?.published_issue_numbers ?? []
+      const skipped = Object.keys(summary?.skipped_duplicate_open_issues ?? {}).length
+      const errs = summary?.errors ?? []
+      if (errs.length > 0 && published.length === 0) {
+        setNotice({
+          kind: 'error',
+          message: `Auto-remediation finished with error(s): ${errs[0]}`,
+        })
+      } else {
+        const parts: string[] = []
+        if (published.length > 0) {
+          parts.push(
+            `published ${published.length} issue(s): ${published.map((n) => `#${n}`).join(', ')}`,
+          )
+        } else {
+          parts.push('no new issues published')
+        }
+        if (skipped > 0) {
+          parts.push(`${skipped} skipped as already tracked by open issue(s)`)
+        }
+        if (errs.length > 0) {
+          parts.push(`${errs.length} batch error(s)`)
+        }
+        setNotice({
+          kind: 'info',
+          message: `Auto-remediation complete — ${parts.join('; ')}.`,
+        })
+      }
+    } catch (err) {
+      setNotice({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Auto-remediation failed',
+      })
+    } finally {
+      setAutoRemediating(false)
+    }
+  }
+
   return (
     <div className="audit-view" id="system-audit-view">
       {/* Header Control Bar */}
@@ -447,6 +497,16 @@ export const SystemAuditView = memo(function SystemAuditView({
               )}
               {listPayload?.auto_trigger_on_epic_complete && (
                 <span className="badge badge-teal mono">Auto: on Epic complete</span>
+              )}
+              {listPayload?.auto_remediate_enabled && (
+                <span
+                  className="badge badge-emerald mono"
+                  title={`Auto-remediates ${(listPayload.auto_remediate_severities ?? ['critical', 'high']).join('/')} findings (cap ${listPayload.auto_remediate_max_issues_per_audit ?? 6} issues/audit) via 1-Shot Fast Refine`}
+                >
+                  <Zap size={11} />
+                  Auto-Remediate: {listPayload.auto_remediate_priority_label || 'priority:P0'} →{' '}
+                  {listPayload.auto_remediate_queue_label || 'status:ready'}
+                </span>
               )}
               {demoMode && <span className="badge badge-amber mono">Demo fixture</span>}
             </div>
@@ -708,20 +768,37 @@ export const SystemAuditView = memo(function SystemAuditView({
                     </div>
 
                     {criticalHighCount > 0 && (
-                      <button
-                        id="btn-send-all-critical-high"
-                        type="button"
-                        className="btn btn-primary btn-sm"
-                        disabled={sendingRefinement}
-                        onClick={() => void handleSendToRefinement('all_high_critical')}
-                      >
-                        {sendingRefinement ? (
-                          <Loader2 size={13} className="spin" />
-                        ) : (
-                          <Sparkles size={13} />
-                        )}
-                        <span>Send All Critical/High ({criticalHighCount}) to Refinement</span>
-                      </button>
+                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                        <button
+                          id="btn-auto-remediate-audit"
+                          type="button"
+                          className="btn btn-primary btn-sm"
+                          disabled={autoRemediating || sendingRefinement}
+                          onClick={() => void handleAutoRemediate()}
+                          title="Deduplicate against open GitHub issues, group by component, run 1-Shot Fast Refine, and queue P0 stories"
+                        >
+                          {autoRemediating ? (
+                            <Loader2 size={13} className="spin" />
+                          ) : (
+                            <Zap size={13} />
+                          )}
+                          <span>Auto-Remediate (Fast 1-Shot)</span>
+                        </button>
+                        <button
+                          id="btn-send-all-critical-high"
+                          type="button"
+                          className="btn btn-sm"
+                          disabled={sendingRefinement || autoRemediating}
+                          onClick={() => void handleSendToRefinement('all_high_critical')}
+                        >
+                          {sendingRefinement ? (
+                            <Loader2 size={13} className="spin" />
+                          ) : (
+                            <Sparkles size={13} />
+                          )}
+                          <span>Send All Critical/High ({criticalHighCount}) to Refinement</span>
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -752,6 +829,95 @@ export const SystemAuditView = memo(function SystemAuditView({
                     </span>
                   </div>
                 </div>
+              </div>
+            </section>
+          )}
+
+          {/* Autonomous Remediation Summary */}
+          {activeAudit.status !== 'running' && activeAudit.auto_remediation && (
+            <section className="panel" id="audit-auto-remediation-summary">
+              <div className="panel-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                  <Zap size={15} />
+                  <h3 className="panel-title">Autonomous Remediation Summary</h3>
+                  <span className="badge badge-emerald mono">
+                    {activeAudit.auto_remediation.published_issue_numbers.length} published
+                  </span>
+                  <span className="badge badge-slate mono">
+                    {activeAudit.auto_remediation.sessions_created.length} fast-refine session
+                    {activeAudit.auto_remediation.sessions_created.length === 1 ? '' : 's'}
+                  </span>
+                  {Object.keys(activeAudit.auto_remediation.skipped_duplicate_open_issues ?? {}).length > 0 && (
+                    <span className="badge badge-cobalt mono">
+                      {Object.keys(activeAudit.auto_remediation.skipped_duplicate_open_issues ?? {}).length}{' '}
+                      open-issue deduped
+                    </span>
+                  )}
+                  {activeAudit.auto_remediation.capped_finding_ids.length > 0 && (
+                    <span className="badge badge-amber mono">
+                      {activeAudit.auto_remediation.capped_finding_ids.length} capped
+                    </span>
+                  )}
+                </div>
+                <span className="badge badge-slate mono">
+                  {activeAudit.auto_remediation.priority_label} →{' '}
+                  {activeAudit.auto_remediation.queue_label}
+                </span>
+              </div>
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {activeAudit.auto_remediation.batches.length > 0 && (
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    {activeAudit.auto_remediation.batches.map((b) => (
+                      <div
+                        key={`${b.component}-${b.session_id || b.finding_ids.join(',')}`}
+                        style={{
+                          display: 'flex',
+                          alignItems: 'center',
+                          justifyContent: 'space-between',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                          fontSize: 12.5,
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="badge badge-slate mono">{b.component}</span>
+                          <span className="mono" style={{ color: 'var(--text-muted)' }}>
+                            {b.finding_ids.join(', ')}
+                          </span>
+                          {b.published_issue_numbers.map((num) => (
+                            <span key={num} className="badge badge-emerald mono">
+                              #{num}
+                            </span>
+                          ))}
+                          {b.error && (
+                            <span className="badge badge-crimson" title={b.error}>
+                              error: {b.error}
+                            </span>
+                          )}
+                        </div>
+                        {b.session_id && (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost mono"
+                            onClick={() => onOpenRefinementSession(b.session_id)}
+                          >
+                            <Sparkles size={12} />
+                            <span>{b.session_id}</span>
+                            <ArrowUpRight size={12} />
+                          </button>
+                        )}
+                      </div>
+                    ))}
+                  </div>
+                )}
+                {activeAudit.auto_remediation.errors.length > 0 && (
+                  <div className="alert-banner error" role="alert" style={{ margin: 0 }}>
+                    <span>
+                      {activeAudit.auto_remediation.errors.length} error(s):{' '}
+                      {activeAudit.auto_remediation.errors.join(' · ')}
+                    </span>
+                  </div>
+                )}
               </div>
             </section>
           )}
@@ -1019,6 +1185,15 @@ export const SystemAuditView = memo(function SystemAuditView({
 
                             <span className="audit-finding-title">{f.title}</span>
                           </button>
+
+                          {f.published_issue_numbers && f.published_issue_numbers.length > 0 && (
+                            <span
+                              className="badge badge-emerald mono"
+                              title={`Queued via autonomous remediation: ${f.published_issue_numbers.map((n) => `#${n}`).join(', ')}`}
+                            >
+                              {f.published_issue_numbers.map((n) => `#${n}`).join(' ')}
+                            </span>
+                          )}
 
                           {f.refinement_session_id && (
                             <button

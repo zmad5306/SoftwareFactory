@@ -275,6 +275,7 @@ export const api = {
     title: string
     raw_input: string
     mode?: string
+    refinement_depth?: 'auto' | 'fast' | 'full'
     source_issue_number?: number | null
     adr_policy?: string
     sanitization_enabled?: boolean
@@ -298,11 +299,45 @@ export const api = {
       `/api/refinement/sessions/${encodeURIComponent(sessionId)}`,
       { method: 'DELETE' },
     ),
-  groundRefinementSession: (sessionId: string, asyncRun = false) =>
-    requestJson<RefinementSession>(
-      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/ground${asyncRun ? '?async_run=true' : ''}`,
+  groundRefinementSession: (
+    sessionId: string,
+    asyncRun = false,
+    groundingMode?: 'deterministic' | 'local' | 'frontier',
+  ) => {
+    const qs = new URLSearchParams()
+    if (asyncRun) qs.set('async_run', 'true')
+    if (groundingMode) qs.set('grounding_mode', groundingMode)
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/ground${suffix}`,
       { method: 'POST' },
-    ),
+    )
+  },
+  fastRefineSession: (
+    sessionId: string,
+    opts?: {
+      async_run?: boolean
+      auto_publish?: boolean
+      queue_label?: string
+      grounding_mode?: 'deterministic' | 'local'
+    },
+  ) => {
+    const qs = new URLSearchParams()
+    if (opts?.async_run) qs.set('async_run', 'true')
+    if (opts?.auto_publish) qs.set('auto_publish', 'true')
+    const suffix = qs.toString() ? `?${qs.toString()}` : ''
+    return requestJson<RefinementSession>(
+      `/api/refinement/sessions/${encodeURIComponent(sessionId)}/fast-refine${suffix}`,
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          auto_publish: opts?.auto_publish ?? false,
+          queue_label: opts?.queue_label ?? null,
+          grounding_mode: opts?.grounding_mode ?? null,
+        }),
+      },
+    )
+  },
   clarifyRefinementSession: (sessionId: string, asyncRun = false) =>
     requestJson<RefinementSession>(
       `/api/refinement/sessions/${encodeURIComponent(sessionId)}/clarify${asyncRun ? '?async_run=true' : ''}`,
@@ -493,6 +528,11 @@ export const api = {
           title: params.title ?? null,
         }),
       },
+    ),
+  autoRemediateSystemAudit: (auditId: string, asyncRun = false) =>
+    requestJson<SystemAuditRunResponse>(
+      `/api/system-audits/${encodeURIComponent(auditId)}/auto-remediate${asyncRun ? '?async_run=true' : ''}`,
+      { method: 'POST' },
     ),
 }
 
