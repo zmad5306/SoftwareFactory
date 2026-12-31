@@ -228,9 +228,15 @@ router:
   frontier_plan_enabled: true
   frontier_plan_on_risk_levels:
     - "high"                            # Add "medium" to also Frontier-plan protected/migration stories
-  frontier_plan_tier: "fast"            # "fast" for medium/rework, auto-elevated to "standard" for high-risk
+  frontier_plan_tier: "fast"            # "fast" for medium/rework/large stories, auto-elevated to "standard" for high-risk
   frontier_plan_on_prior_failure: true  # Use Frontier Plan after a prior local failure on the same issue
-  # Pre-Build local fit limits (oversized stories auto-split into local-sized atomic children):
+  frontier_plan_min_estimated_loc: 500  # Auto-route larger cohesive human stories to Frontier Plan for crisp build_steps
+  # Multi-step fresh-context Build on a single branch (human-sized stories -> 2-6 local steps -> 1 PR):
+  multi_step_build_enabled: true
+  max_build_steps: 6
+  max_single_pr_loc: 2500               # Only auto-split into separate GitHub issues above epic ceilings
+  max_single_pr_subsystems: 3
+  # Pre-Build single-step local fit limits (used per-step or when Plan does not emit build_steps):
   local_max_files: 6
   local_max_subsystems: 2
   local_max_estimated_loc: 600

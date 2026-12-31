@@ -235,6 +235,7 @@ export type PlanRoute = 'local_plan' | 'frontier_plan'
 
 export type PreBuildRoute =
   | 'local_build'
+  | 'multi_step_local_build'
   | 'auto_split'
   | 'frontier_build_escape'
   | 'needs_human'
@@ -269,6 +270,7 @@ export interface PreBuildRouteDecision {
   subsystems?: string[]
   estimated_loc?: number
   split_depth?: number
+  build_steps_count?: number
 }
 
 export interface PreMergeRouteDecision {
@@ -368,6 +370,23 @@ export interface LiveActivityItem {
   timestamp: string
 }
 
+export interface BuildStepProgress {
+  step_id: string
+  title: string
+  index: number
+  total: number
+  status: 'pending' | 'active' | 'completed' | 'failed'
+}
+
+export interface ActiveBuildStepInfo {
+  step_id: string
+  step_index: number
+  total_steps: number
+  title: string
+  status: string
+  retry_cycle?: number
+}
+
 export interface ActiveRunState {
   run_id: string
   issue_number: number
@@ -402,6 +421,8 @@ export interface ActiveRunState {
   last_activity_at?: string
   dev_commands?: QaCommandProgress[]
   qa_commands?: QaCommandProgress[]
+  build_steps?: BuildStepProgress[]
+  active_build_step?: ActiveBuildStepInfo | null
   integrity_guard?: IntegrityCheckReport | null
   review_routing?: ReviewRoutingLive | null
   router_decisions?: RunRouterDecisions | null

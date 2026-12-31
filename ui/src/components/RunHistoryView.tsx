@@ -849,6 +849,18 @@ export const RunHistoryView = memo(function RunHistoryView({
                       const evUncached =
                         ev.uncached_tokens ??
                         Math.max(0, ev.prompt_tokens - ev.cached_tokens) + ev.completion_tokens
+                      const stepIdx =
+                        typeof ev.structured_output?.build_step_index === 'number'
+                          ? ev.structured_output.build_step_index
+                          : null
+                      const stepTotal =
+                        typeof ev.structured_output?.build_step_total === 'number'
+                          ? ev.structured_output.build_step_total
+                          : null
+                      const stepTitle =
+                        typeof ev.structured_output?.build_step_title === 'string'
+                          ? ev.structured_output.build_step_title
+                          : ''
                       return (
                         <div
                           key={ev.id}
@@ -876,6 +888,15 @@ export const RunHistoryView = memo(function RunHistoryView({
                                 {formatTierLabel(ev.tier)}
                               </span>
                               <strong>{formatRoleName(displayRole)}</strong>
+                              {stepIdx !== null && stepTotal !== null && (
+                                <span
+                                  className={`badge badge-${ev.decision === 'completed' ? 'teal' : 'crimson'} mono`}
+                                  title={stepTitle || `Build step ${stepIdx}/${stepTotal}`}
+                                >
+                                  {ev.decision === 'completed' ? '✓' : '✗'} Step {stepIdx}/{stepTotal}
+                                  {stepTitle ? `: ${stepTitle}` : ''}
+                                </span>
+                              )}
                               <span className={`badge badge-${statusTone(ev.decision)}`}>
                                 {ev.decision}
                               </span>

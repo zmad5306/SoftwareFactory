@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from vibefab.llm import (
 )
 from vibefab.models import (
     ArchitectOutput,
+    BuildStep,
     CodeReviewFinding,
     CodeReviewOutput,
     CommandEvidence,
@@ -377,6 +379,7 @@ def architect_output_json_schema() -> dict[str, Any]:
             "test_plan",
             "build_brief",
             "targeted_test_command",
+            "build_steps",
             "risk_surfaces",
             "conflict_resolution_strategy",
             "blocked_reason",
@@ -389,6 +392,31 @@ def architect_output_json_schema() -> dict[str, Any]:
             "test_plan": {"type": "array", "items": {"type": "string"}},
             "build_brief": {"type": "array", "items": {"type": "string"}},
             "targeted_test_command": {"type": "string"},
+            "build_steps": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": [
+                        "step_id",
+                        "title",
+                        "goal",
+                        "files_to_modify",
+                        "invariants",
+                        "targeted_test_command",
+                        "estimated_loc",
+                    ],
+                    "properties": {
+                        "step_id": {"type": "string"},
+                        "title": {"type": "string"},
+                        "goal": {"type": "string"},
+                        "files_to_modify": {"type": "array", "items": {"type": "string"}},
+                        "invariants": {"type": "array", "items": {"type": "string"}},
+                        "targeted_test_command": {"type": "string"},
+                        "estimated_loc": {"type": ["integer", "null"]},
+                    },
+                },
+            },
             "risk_surfaces": {"type": "array", "items": {"type": "string"}},
             "conflict_resolution_strategy": {"type": "string"},
             "blocked_reason": {"type": "string"},
@@ -461,9 +489,16 @@ def build_frontier_plan_prompt(
         "3. Populate `targeted_test_command` with a fast, safe crate/module-scoped test command for Build's "
         "inner loop (e.g. `cargo test -p veil-server auth_routes` or `pytest tests/test_router.py -q`), "
         "or `\"\"` if no scoped subset applies.\n"
-        "4. Tag `risk_surfaces` accurately (e.g. `security`, `crypto`, `auth`, `keystore`, `protocol`, "
+        "4. **Multi-Step Seam Decomposition (`build_steps`):**\n"
+        "   - For small stories (~<=400 LOC, 1-3 files) or targeted rework passes, leave `build_steps` empty (`[]`).\n"
+        "   - For larger cohesive human stories (~400-2,000 LOC), decompose into **2-6 sequential seam-aligned "
+        "`build_steps`** (~150-400 LOC each, <=6 files per step), ordered from foundational types/helpers -> "
+        "core logic -> wiring & conformance/integration tests. Each step executes in a **fresh local context** "
+        "on the same branch, MUST leave the workspace compiling and passing its `targeted_test_command`, and "
+        "every step file MUST appear in top-level `files_to_modify`.\n"
+        "5. Tag `risk_surfaces` accurately (e.g. `security`, `crypto`, `auth`, `keystore`, `protocol`, "
         "`session`, `concurrency`, `ui`).\n"
-        "5. Return `decision: \"blocked\"` ONLY if internal repository modules/symbols assumed by the issue "
+        "6. Return `decision: \"blocked\"` ONLY if internal repository modules/symbols assumed by the issue "
         "do not exist yet (not for missing third-party packages).\n\n"
         "Respond ONLY with a single JSON object conforming to this schema:\n"
         f"```json\n{schema_json}\n```"
@@ -601,6 +636,73 @@ def _format_existing_worktree_block(
     return "\n".join(lines) + "\n\n"
 
 
+def _get_branch_diff_stat(worktree_path: Path, base_branch: str) -> str:
+    """Return compact `git diff --stat <base>..HEAD` output (empty string if unavailable)."""
+    candidates = [f"origin/{base_branch}..HEAD", f"{base_branch}..HEAD"]
+    for rev_range in candidates:
+        try:
+            proc = subprocess.run(
+                ["git", "diff", "--stat", rev_range],
+                cwd=worktree_path,
+                capture_output=True,
+                text=True,
+                timeout=10,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                return proc.stdout.strip()[:2500]
+        except Exception:  # noqa: BLE001
+            continue
+    return ""
+
+
+def _format_multi_step_progress_block(
+    *,
+    active_step: BuildStep,
+    step_index: int,
+    total_steps: int,
+    completed_steps: list[BuildStep],
+    upcoming_steps: list[BuildStep],
+    diff_stat: str = "",
+) -> str:
+    """Render concise Multi-Step Build Progress block for fresh-context local Build execution."""
+    lines: list[str] = [
+        f"## Multi-Step Build Progress (Step {step_index + 1}/{total_steps}: {active_step.title})",
+        "You are executing ONE focused seam step in a fresh local context on the shared feature branch.",
+        "Focus ONLY on the active step below — do NOT prematurely implement upcoming steps and do NOT break earlier completed steps.",
+    ]
+    if completed_steps:
+        lines.append("\n### Completed Steps (Already Checkpointed on Branch)")
+        for step in completed_steps:
+            files_preview = ", ".join(f"`{f}`" for f in step.files_to_modify[:6])
+            suffix = f" ({files_preview})" if files_preview else ""
+            lines.append(f"- ✓ `{step.step_id}`: {step.title}{suffix}")
+        if diff_stat.strip():
+            lines.append(f"\nCompleted-step diff summary (`git diff --stat`):\n```\n{diff_stat.strip()}\n```")
+
+    lines.append(f"\n### Active Step: ▶ `{active_step.step_id}` — {active_step.title}")
+    lines.append(f"- **Goal:** {active_step.goal}")
+    if active_step.files_to_modify:
+        lines.append(
+            "- **Allowed Step Files:** "
+            + ", ".join(f"`{f}`" for f in active_step.files_to_modify)
+        )
+    if active_step.invariants:
+        lines.append("- **Step Invariants:**")
+        for inv in active_step.invariants:
+            if inv and inv.strip():
+                lines.append(f"  - {inv.strip()}")
+    if active_step.targeted_test_command.strip():
+        lines.append(f"- **Step Verification Command:** `{active_step.targeted_test_command.strip()}`")
+
+    if upcoming_steps:
+        lines.append("\n### Upcoming Steps (DO NOT Implement Yet)")
+        for step in upcoming_steps:
+            lines.append(f"- ○ `{step.step_id}`: {step.title}")
+
+    return "\n".join(lines) + "\n\n"
+
+
 def run_developer(
     gateway: LLMGateway,
     config: FactoryConfig,
@@ -620,6 +722,11 @@ def run_developer(
     dev_retry_cycle: int = 0,
     previous_developer_output: DeveloperOutput | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
+    active_build_step: BuildStep | None = None,
+    build_step_index: int = 0,
+    total_build_steps: int = 0,
+    completed_build_steps: list[BuildStep] | None = None,
+    upcoming_build_steps: list[BuildStep] | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     timeout = min(
@@ -644,18 +751,26 @@ def run_developer(
                 + ". Install the missing toolchain or add it to PATH on the VibeFab host."
             )
 
+    completed_steps_list = list(completed_build_steps or [])
+    upcoming_steps_list = list(upcoming_build_steps or [])
+    step_files = (
+        list(active_build_step.files_to_modify)
+        if (active_build_step is not None and active_build_step.files_to_modify)
+        else list(architect_output.files_to_modify)
+    )
+
     allowed_write_paths: list[str] | None = None
     allowed_write_globs: list[str] | None = None
     denied_write_globs: list[str] | None = None
-    if config.guardrails.enforce_plan_file_allowlist and architect_output.files_to_modify:
+    if config.guardrails.enforce_plan_file_allowlist and step_files:
         conflict_paths = (
             [cf.path for cf in conflict_info.conflicting_files]
             if conflict_info is not None and conflict_info.has_conflicts
             else []
         )
         allowed_write_paths, allowed_write_globs, denied_write_globs = build_plan_write_allowlist(
-            architect_output.files_to_modify,
-            test_plan=architect_output.test_plan,
+            step_files,
+            test_plan=None if active_build_step is not None else architect_output.test_plan,
             conformance_suites=target_config.conformance_suites,
             extra_allowed_paths=conflict_paths,
         )
@@ -689,14 +804,52 @@ def run_developer(
         if build_brief_lines
         else ""
     )
+
+    multi_step_block = ""
+    if active_build_step is not None:
+        eff_total = max(total_build_steps, build_step_index + 1)
+        diff_stat = (
+            _get_branch_diff_stat(handle.worktree_path, handle.base_branch)
+            if completed_steps_list
+            else ""
+        )
+        multi_step_block = _format_multi_step_progress_block(
+            active_step=active_build_step,
+            step_index=build_step_index,
+            total_steps=eff_total,
+            completed_steps=completed_steps_list,
+            upcoming_steps=upcoming_steps_list,
+            diff_stat=diff_stat,
+        )
+
+    # Recompute Symbol Compass live from the worktree. For multi-step builds, prioritize the active
+    # step's files first and include files written by earlier completed steps so Step i sees newly
+    # authored structs, traits, and functions immediately.
+    if active_build_step is not None:
+        completed_step_files: list[str] = [
+            f
+            for s in completed_steps_list
+            for f in s.files_to_modify
+            if str(f).strip()
+        ]
+        compass_files = list(dict.fromkeys([*step_files, *completed_step_files]))
+    else:
+        compass_files = list(architect_output.files_to_modify)
+
     symbol_compass = build_symbol_compass(
         handle.worktree_path,
-        architect_output.files_to_modify,
+        compass_files,
         max_chars=6000,
     )
     symbol_compass_block = f"{symbol_compass}\n\n" if symbol_compass else ""
+
+    raw_targeted_cmd = (
+        active_build_step.targeted_test_command.strip()
+        if (active_build_step is not None and active_build_step.targeted_test_command.strip())
+        else architect_output.targeted_test_command
+    )
     safe_targeted_test = resolve_targeted_test_command(
-        architect_output.targeted_test_command,
+        raw_targeted_cmd,
         handle.worktree_path,
     )
     targeted_test_line = (
@@ -704,17 +857,34 @@ def run_developer(
         if safe_targeted_test
         else ""
     )
-    closing_instruction = (
-        "Inspect the existing worktree changes, make targeted fixes to address every item in "
-        "the feedback above without rewriting already-working code from scratch, run verification "
-        "commands until all checks pass locally, and output your Developer JSON."
-        if is_continuation
-        else "Implement the changes, resolve any merge conflicts completely, write tests, run "
-        "verification commands until all checks pass locally, and output your Developer JSON."
+    if active_build_step is not None and not is_continuation:
+        closing_instruction = (
+            f"Implement ONLY active step `{active_build_step.step_id}` ({active_build_step.title}), "
+            "leave the workspace compiling cleanly without breaking earlier completed steps, run "
+            "verification commands until all checks pass locally, and output your Developer JSON."
+        )
+    elif is_continuation:
+        closing_instruction = (
+            "Inspect the existing worktree changes, make targeted fixes to address every item in "
+            "the feedback above without rewriting already-working code from scratch, run verification "
+            "commands until all checks pass locally, and output your Developer JSON."
+        )
+    else:
+        closing_instruction = (
+            "Implement the changes, resolve any merge conflicts completely, write tests, run "
+            "verification commands until all checks pass locally, and output your Developer JSON."
+        )
+    plan_exclude = {"build_brief", "build_steps"} if active_build_step is not None else {"build_brief"}
+    architect_plan_payload = architect_output.model_dump(exclude=plan_exclude)
+    step_header_line = (
+        f"Active Build Step: {build_step_index + 1}/{max(total_build_steps, build_step_index + 1)} "
+        f"(`{active_build_step.step_id}`: {active_build_step.title})\n"
+        if active_build_step is not None
+        else ""
     )
-    architect_plan_payload = architect_output.model_dump(exclude={"build_brief"})
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
+        f"{step_header_line}"
         f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
         + targeted_test_line
@@ -722,6 +892,7 @@ def run_developer(
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
         + existing_worktree_block
         + build_brief_block
+        + multi_step_block
         + symbol_compass_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")

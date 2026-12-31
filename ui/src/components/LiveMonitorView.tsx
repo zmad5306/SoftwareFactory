@@ -564,6 +564,55 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     </div>
                   )}
 
+                  {/* Multi-step Build progress pills */}
+                  {(activeRun.build_steps?.length ?? 0) >= 2 && (
+                    <div
+                      className="qa-pill-row"
+                      style={{ marginTop: 8 }}
+                      data-testid="live-build-steps-row"
+                    >
+                      <span
+                        style={{
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          fontWeight: 600,
+                        }}
+                      >
+                        Build steps
+                      </span>
+                      {(activeRun.build_steps ?? []).map((bs) => {
+                        const tone =
+                          bs.status === 'completed'
+                            ? 'emerald'
+                            : bs.status === 'active'
+                              ? 'cobalt'
+                              : bs.status === 'failed'
+                                ? 'crimson'
+                                : 'slate'
+                        const indicator =
+                          bs.status === 'completed'
+                            ? '✓'
+                            : bs.status === 'active'
+                              ? '▶'
+                              : bs.status === 'failed'
+                                ? '✗'
+                                : '○'
+                        return (
+                          <span
+                            key={`build-step-${bs.step_id}-${bs.index}`}
+                            className={`badge badge-${tone} mono`}
+                            title={`${bs.step_id}: ${bs.title} (${bs.status})`}
+                          >
+                            <span>{indicator}</span>
+                            <span>
+                              Step {bs.index}/{bs.total}: {bs.title}
+                            </span>
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
+
                   {/* Live build / post-unblock local checks */}
                   {devCommands.length > 0 &&
                     (activeRun.current_stage === 'build' ||

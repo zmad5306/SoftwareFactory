@@ -722,8 +722,15 @@ class RouterConfig(BaseModel):
     )
     frontier_plan_tier: FrontierTierName = "fast"
     frontier_plan_on_prior_failure: bool = True
+    frontier_plan_min_estimated_loc: int = Field(default=500, ge=1)
     frontier_plan_provider: str | None = None
     frontier_plan_timeout_seconds: int = Field(default=300, ge=30)
+
+    # Multi-Step Fresh-Context Local Build & Single-PR Human Story Ceilings
+    multi_step_build_enabled: bool = True
+    max_build_steps: int = Field(default=6, ge=1)
+    max_single_pr_loc: int = Field(default=2500, ge=1)
+    max_single_pr_subsystems: int = Field(default=3, ge=1)
 
     # Pre-Build Local Fit Limits
     local_max_files: int = Field(default=6, ge=1)

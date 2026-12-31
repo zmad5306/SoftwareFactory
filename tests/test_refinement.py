@@ -934,7 +934,8 @@ def test_refinement_existing_issue_injects_prior_failed_run_history_into_prompts
         assert "Prior Autonomous Execution Failure History (Issue #63)" in prompt
         assert "Token cap exceeded: 2000089 uncached tokens" in prompt
         assert "conformance_google_drive.rs" in prompt
-        assert "MANDATORY DECOMPOSITION REQUIREMENT" in prompt
+        assert "PRIOR-FAILURE REFINEMENT GUIDANCE" in prompt
+        assert "Multi-Step Local" in prompt
 
 
 def test_sync_refinement_stage_broadcasts_running_state(tmp_path: Path) -> None:
