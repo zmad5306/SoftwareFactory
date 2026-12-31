@@ -63,7 +63,7 @@ import type {
 } from './types'
 
 interface BannerState {
-  kind: 'error' | 'info' | 'urgent'
+  kind: 'error' | 'info' | 'warning' | 'urgent'
   message: string
   actionLabel?: string
   onAction?: () => void
@@ -942,8 +942,12 @@ export function App() {
             : prev,
         )
         if (summary && summary.final_status !== 'status:needs-human') {
+          const isWarnOutcome =
+            summary.final_status === 'status:changes-requested' ||
+            summary.final_status === 'status:blocked' ||
+            summary.final_status === 'status:needs-rescope'
           setBanner({
-            kind: 'info',
+            kind: isWarnOutcome ? 'warning' : 'info',
             message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
               summary.pr_number ? ` (PR #${summary.pr_number})` : ''
             }`,
