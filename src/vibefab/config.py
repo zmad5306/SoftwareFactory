@@ -382,23 +382,12 @@ class SkillsConfig(BaseModel):
 
     gate_mode: Literal["auto_onboard", "warn", "strict"] = "warn"
     onboard_provider: str = DEFAULT_UAT_PROVIDER
-    onboard_model: str = DEFAULT_UAT_MODEL
-    onboard_effort: str = DEFAULT_UAT_EFFORT
+    onboard_tier: Literal["fast", "standard", "deep"] = "standard"
+    onboard_model: str = ""
+    onboard_effort: str = ""
     onboard_timeout_seconds: int = 600
     auto_onboard_open_pr: bool = True
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_rescope_providers)
-
-    @model_validator(mode="before")
-    @classmethod
-    def _default_model_for_provider(cls, value: Any) -> Any:
-        if not isinstance(value, dict):
-            return value
-        data = dict(value)
-        provider = data.get("onboard_provider")
-        raw_model = data.get("onboard_model")
-        if provider and (raw_model is None or not str(raw_model).strip()):
-            data["onboard_model"] = default_model_for_provider(str(provider))
-        return data
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in read-only defaults."""

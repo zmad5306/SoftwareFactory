@@ -400,3 +400,245 @@ def test_onboard_repo_skills_with_mock_frontier_writes_valid_files(tmp_path: Pat
     assert res.validation_after.has_agents_md is True
     assert (tmp_path / "AGENTS.md").is_file()
     assert (tmp_path / ".agents/skills/vibefab-plan/SKILL.md").is_file()
+
+
+def test_legacy_contract_version_1_0_skills_remain_valid_without_system_audit(tmp_path: Path) -> None:
+    """Existing repos with minimal contract_version 1.0 skills stay 100% ready even without system_audit."""
+    (tmp_path / "AGENTS.md").write_text("# Existing Repo Guidelines\n", encoding="utf-8")
+    for phase in ("spec", "plan", "build", "test", "code_review", "security_review", "accept"):
+        _write_valid_skill(tmp_path, phase, body=f"# Legacy {phase}\n- Keep diffs small.")
+
+    report = validate_repo_skills(tmp_path)
+    assert report.ready is True
+    assert report.missing_required == []
+    assert report.invalid_required == []
+
+    audit_status = next(p for p in report.phases if p.phase == "system_audit")
+    assert audit_status.requirement == "optional"
+    assert audit_status.required is False
+    assert audit_status.status == "optional_missing"
+
+
+def test_optional_system_audit_skill_recognized_when_present_and_scaffoldable(tmp_path: Path) -> None:
+    (tmp_path / "AGENTS.md").write_text("# Repo Guidelines\n", encoding="utf-8")
+    for phase in ("spec", "plan", "build", "test", "code_review", "security_review", "accept"):
+        _write_valid_skill(tmp_path, phase)
+
+    assert "system_audit" in PHASE_SKILL_CONTRACTS
+    assert PHASE_SKILL_CONTRACTS["system_audit"].requirement == "optional"
+    assert PHASE_SKILL_CONTRACTS["system_audit"].read_only is True
+
+    # Absent -> optional_missing, repo still ready
+    before = validate_repo_skills(tmp_path)
+    assert before.ready is True
+    assert "system_audit" not in before.resolved_skills
+
+    # Explicitly scaffold optional system_audit overlay -> recognized as status=ok
+    scaffolded = scaffold_phase_skills(tmp_path, phases=["system_audit"], write_files=True)
+    assert ".agents/skills/vibefab-system-audit/SKILL.md" in scaffolded.written_paths
+    after = validate_repo_skills(tmp_path)
+    assert after.ready is True
+    assert "system_audit" in after.resolved_skills
+    audit_status = next(p for p in after.phases if p.phase == "system_audit")
+    assert audit_status.status == "ok"
+    assert audit_status.required is False
+
+    # Legacy overlay without contract_version is also accepted with warning
+    overlay_path = tmp_path / ".agents/skills/vibefab-system-audit/SKILL.md"
+    overlay_path.write_text(
+        "---\nname: vibefab-system-audit\ndescription: Custom audit\nvibefab_role: system_audit\n---\n\n# Audit\n- Check parity.\n",
+        encoding="utf-8",
+    )
+    legacy_report = validate_repo_skills(tmp_path)
+    assert legacy_report.ready is True
+    assert "system_audit" in legacy_report.resolved_skills
+
+
+def test_generated_offline_and_mock_frontier_skills_include_modern_harness_contracts(
+    tmp_path: Path,
+) -> None:
+    """Verify both offline scaffolding and mock-Frontier onboarding emit all modern phase guidance."""
+    all_target_phases = [
+        "spec",
+        "plan",
+        "build",
+        "test",
+        "code_review",
+        "security_review",
+        "accept",
+        "merge",
+    ]
+    for mode_name, use_frontier in (("offline", False), ("mock_frontier", True)):
+        repo = tmp_path / mode_name
+        repo.mkdir(parents=True, exist_ok=True)
+        (repo / "pyproject.toml").write_text("[project]\nname='modern-app'\n", encoding="utf-8")
+        (repo / ".vibefab.yml").write_text(
+            "stack: python\n"
+            "commands:\n"
+            "  lint: ruff check .\n"
+            "  test: pytest -q\n"
+            "adversarial_security_paths:\n"
+            "  - src/auth/**\n"
+            "conformance_suites:\n"
+            "  - tests/conformance/**\n"
+            "merge:\n"
+            "  enabled: true\n",
+            encoding="utf-8",
+        )
+
+        res = onboard_repo_skills(
+            repo,
+            phases=all_target_phases,
+            use_frontier=use_frontier,
+            provider_name="mock" if use_frontier else None,
+            write_files=True,
+        )
+        assert res.validation_after.ready is True, mode_name
+
+        # AGENTS.md emphasizes human-story wiring, zero stubs, and fast targeted tests
+        agents_md = (repo / "AGENTS.md").read_text(encoding="utf-8")
+        assert "Human-Story Wiring" in agents_md
+        assert "NotImplementedError" in agents_md
+        assert "targeted_test_command" in agents_md
+
+        # Spec: human-story granularity (no Part 1/Part 2 micro-splitting)
+        spec_md = res.generated_skills["spec"].instructions
+        assert "Human-Story Granularity" in spec_md
+        assert "Part 1" in spec_md
+
+        # Plan: write allowlist, build_brief, targeted_test_command, build_steps
+        plan_md = res.generated_skills["plan"].instructions
+        assert "files_to_modify" in plan_md
+        assert "write allowlist" in plan_md.lower()
+        assert "build_brief" in plan_md
+        assert "targeted_test_command" in plan_md
+        assert "build_steps" in plan_md
+
+        # Build: Symbol Compass, Multi-Step Build Progress, allowlist, targeted_test_command, zero stubs
+        build_md = res.generated_skills["build"].instructions
+        assert "Symbol Compass" in build_md
+        assert "Multi-Step Build Progress" in build_md
+        assert "write allowlist" in build_md.lower()
+        assert "targeted_test_command" in build_md
+        assert "NotImplementedError" in build_md
+        assert len(build_md) <= PHASE_SKILL_CONTRACTS["build"].max_chars
+
+        # Test: conformance anti-carve-out, fail-closed verification hygiene, >15s latency, sidecars
+        test_md = res.generated_skills["test"].instructions
+        assert "Conformance Anti-Carve-Out" in test_md
+        assert "tests/conformance/**" in test_md
+        assert "Fail-Closed Verification Hygiene" in test_md
+        assert ">15s" in test_md
+        assert "Sandbox Sidecars" in test_md
+
+        # Security Review: adversarial threat-model checks
+        sec_md = res.generated_skills["security_review"].instructions
+        assert "Malleability" in sec_md
+        assert "Pre-Auth DoS" in sec_md
+        assert "TOCTOU" in sec_md
+        assert "Zeroization" in sec_md
+        assert "src/auth/**" in sec_md
+
+        # Merge: trust CommandEvidence, Mock-Echo, Conformance Anti-Carve-Out, Consolidated Adversarial Security
+        merge_md = res.generated_skills["merge"].instructions
+        assert "CommandEvidence" in merge_md
+        assert "Mock-Echo" in merge_md
+        assert "Conformance Anti-Carve-Out" in merge_md
+        assert "Consolidated Adversarial Security" in merge_md
+
+
+def test_onboarding_resolves_standard_tier_by_default_and_respects_overrides(
+    tmp_path: Path,
+) -> None:
+    """SkillsConfig defaults to Frontier tier `standard` (via router.frontier_tiers.standard) when unpinned."""
+    from vibefab.config import FrontierTierSpec
+    from vibefab.frontier import FrontierProvider, FrontierTurnRequest, FrontierTurnResult
+    from vibefab.skills import resolve_onboarding_model_effort
+
+    # 1. Default FactoryConfig resolves antigravity standard tier (gemini-helium / medium), not gemini-4-neon / high
+    default_cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path / ".state-default")
+    assert default_cfg.skills.onboard_tier == "standard"
+    assert default_cfg.skills.onboard_model == ""
+    assert default_cfg.skills.onboard_effort == ""
+    prov, model, effort = resolve_onboarding_model_effort(factory_config=default_cfg)
+    assert prov == "antigravity"
+    assert model == "gemini-helium"
+    assert effort == "medium"
+
+    # 2. Respects custom router.frontier_tiers.standard for both interview and onboarding calls
+    custom_cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path / ".state-custom")
+    custom_cfg.router.frontier_tiers.standard = FrontierTierSpec(
+        model="custom-standard-model",
+        effort="medium",
+    )
+
+    recorded: list[FrontierTurnRequest] = []
+
+    class _CapturingProvider(FrontierProvider):
+        name = "antigravity"
+        default_model = "gemini-4-neon"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(
+            self,
+            request: FrontierTurnRequest,
+            *,
+            on_event: Any = None,
+            cancel_event: Any = None,
+        ) -> FrontierTurnResult:
+            recorded.append(request)
+            if request.stage == "skills_interview":
+                return FrontierTurnResult(
+                    provider="antigravity",
+                    model=request.model,
+                    effort=request.effort,
+                    payload={"done": True, "summary": "Ready", "decisions_locked": ["Use postgres"]},
+                )
+            return FrontierTurnResult(
+                provider="antigravity",
+                model=request.model,
+                effort=request.effort,
+                payload={"summary": "Onboarded", "agents_md": "# AGENTS\n", "skills": []},
+            )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "pyproject.toml").write_text("[project]\nname='tier-test'\n", encoding="utf-8")
+
+    iv_turn = run_onboarding_interview_turn(
+        repo,
+        factory_config=custom_cfg,
+        use_frontier=True,
+        frontier_provider=_CapturingProvider(),
+    )
+    assert iv_turn.done is True
+    assert iv_turn.model == "custom-standard-model"
+    assert iv_turn.effort == "medium"
+    assert "adversarial_security_paths" in recorded[0].prompt
+    assert "conformance_suites" in recorded[0].prompt
+
+    ob_res = onboard_repo_skills(
+        repo,
+        factory_config=custom_cfg,
+        phases=["plan"],
+        use_frontier=True,
+        write_files=False,
+        frontier_provider=_CapturingProvider(),
+    )
+    assert ob_res.model == "custom-standard-model"
+    assert ob_res.effort == "medium"
+    assert "build_steps" in recorded[1].prompt
+    assert "Mock-Echo" in recorded[1].prompt
+
+    # 3. Explicit onboard_model / onboard_effort pin overrides tier default
+    pinned_cfg = FactoryConfig(
+        target_repo="owner/demo",
+        state_dir=tmp_path / ".state-pinned",
+        skills=SkillsConfig(onboard_model="pinned-deep", onboard_effort="high"),
+    )
+    _, pinned_m, pinned_e = resolve_onboarding_model_effort(factory_config=pinned_cfg)
+    assert pinned_m == "pinned-deep"
+    assert pinned_e == "high"
+

@@ -529,8 +529,9 @@ system_audit:
 skills:
   gate_mode: "auto_onboard"          # auto_onboard | warn | strict
   onboard_provider: "antigravity"    # antigravity | claude | codex | command | mock
-  onboard_model: "gemini-4-neon"
-  onboard_effort: "high"
+  onboard_tier: "standard"           # Resolves via router.frontier_tiers.standard unless overridden below
+  # onboard_model: ""                # Optional explicit model override
+  # onboard_effort: ""               # Optional explicit effort override
   onboard_timeout_seconds: 600
   auto_onboard_open_pr: true         # When auto_onboard runs, also open a PR on vibefab/onboard-phase-skills
 
