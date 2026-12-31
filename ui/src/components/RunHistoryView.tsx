@@ -49,6 +49,7 @@ interface RunHistoryViewProps {
   activeRepo: string
   onRunScopeChange: (scope: 'repo' | 'all') => void
   onSelectIssue: (issueNumber: number) => void
+  onSelectRun?: (runId: string, eventId?: number | null) => void
 }
 
 type InspectorTab = 'timeline' | 'lifecycle' | 'qa' | 'reviews' | 'diff'
@@ -136,6 +137,7 @@ export function RunHistoryView({
   activeRepo,
   onRunScopeChange,
   onSelectIssue,
+  onSelectRun,
 }: RunHistoryViewProps) {
   const [selectedRunId, setSelectedRunId] = useState<string | null>(
     () => initialRunId || runs[0]?.run_id || null,
@@ -151,20 +153,35 @@ export function RunHistoryView({
   const [copiedDiff, setCopiedDiff] = useState(false)
 
   useEffect(() => {
-    if (initialRunId && runs.some((r) => r.run_id === initialRunId)) {
-      setSelectedRunId(initialRunId)
-      if (initialEventId != null) {
-        setPendingEventId(initialEventId)
-        setActiveTab('timeline')
+    if (initialRunId) {
+      if (runs.length === 0 || runs.some((r) => r.run_id === initialRunId)) {
+        setSelectedRunId(initialRunId)
+        if (initialEventId != null) {
+          setPendingEventId(initialEventId)
+          setActiveTab('timeline')
+        }
+      } else {
+        setSelectedRunId(runs[0].run_id)
       }
-    } else if (runs.length === 0) {
+      return
+    }
+    if (runs.length === 0) {
       setSelectedRunId(null)
       setDetail(null)
       setDiffText(null)
-    } else if (!selectedRunId || !runs.some((r) => r.run_id === selectedRunId)) {
-      setSelectedRunId(runs[0].run_id)
+      return
     }
-  }, [initialRunId, initialEventId, runs, selectedRunId])
+    setSelectedRunId(runs[0].run_id)
+  }, [initialRunId, initialEventId, runs])
+
+  const handleChooseRun = (runId: string, eventId: number | null = null) => {
+    setSelectedRunId(runId)
+    if (eventId !== null) {
+      setActiveTab('timeline')
+      setPendingEventId(eventId)
+    }
+    onSelectRun?.(runId, eventId)
+  }
 
   useEffect(() => {
     if (!selectedRunId) return
@@ -497,7 +514,7 @@ export function RunHistoryView({
                     key={r.run_id}
                     id={`run-row-${r.run_id}`}
                     className={`run-row ${selectedRunId === r.run_id ? 'selected' : ''}`}
-                    onClick={() => setSelectedRunId(r.run_id)}
+                    onClick={() => handleChooseRun(r.run_id)}
                   >
                     <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
                       <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
@@ -796,9 +813,7 @@ export function RunHistoryView({
                     highlightedRunId={detail.run.run_id}
                     onSelectIssue={onSelectIssue}
                     onInspectRun={(runId, eventId) => {
-                      setSelectedRunId(runId)
-                      setActiveTab('timeline')
-                      setPendingEventId(eventId ?? null)
+                      handleChooseRun(runId, eventId ?? null)
                     }}
                   />
                 )}
