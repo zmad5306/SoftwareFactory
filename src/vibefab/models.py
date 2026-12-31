@@ -293,6 +293,7 @@ class ArchitectOutput(BaseModel):
     files_to_modify: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
     build_brief: list[str] = Field(default_factory=list)
+    targeted_test_command: str = ""
     risk_surfaces: list[str] = Field(default_factory=list)
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""
@@ -322,6 +323,7 @@ class CommandEvidence(BaseModel):
     stdout: str = ""
     stderr: str = ""
     duration_seconds: float = 0.0
+    test_scope: Literal["", "targeted", "full"] = ""
     hygiene_warnings: list[str] = Field(default_factory=list)
     slow_tests: list[dict[str, Any]] = Field(default_factory=list)
 
@@ -484,10 +486,26 @@ class InternalUATOutput(BaseModel):
     feedback: str = ""
 
 
+PlanRoute = Literal["local_plan", "frontier_plan"]
 PreBuildRoute = Literal["local_build", "auto_split", "frontier_build_escape", "needs_human"]
 PreMergeRoute = Literal["local_auto_merge", "frontier_merge"]
 RiskLevel = Literal["low", "medium", "high"]
 FrontierTier = Literal["none", "fast", "standard", "deep"]
+
+
+class PlanRouteDecision(BaseModel):
+    """Deterministic 0-token Pre-Plan (Planner vs. Worker) Router decision record."""
+
+    route: PlanRoute = "local_plan"
+    risk_level: RiskLevel = "low"
+    frontier_tier: FrontierTier = "none"
+    resolved_model: str = ""
+    resolved_effort: str = ""
+    reasons: list[str] = Field(default_factory=list)
+    matched_paths: list[str] = Field(default_factory=list)
+    matched_risk_signals: list[str] = Field(default_factory=list)
+    prior_failed_local_runs: int = 0
+    is_rework: bool = False
 
 
 class PreBuildRouteDecision(BaseModel):
@@ -525,8 +543,9 @@ class PreMergeRouteDecision(BaseModel):
 
 
 class RunRouterDecisions(BaseModel):
-    """Container persisting both Pre-Build and Pre-Merge router decisions for a run."""
+    """Container persisting Plan, Pre-Build, and Pre-Merge router decisions for a run."""
 
+    plan: PlanRouteDecision | None = None
     pre_build: PreBuildRouteDecision | None = None
     pre_merge: PreMergeRouteDecision | None = None
 

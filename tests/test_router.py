@@ -696,6 +696,7 @@ def test_e2e_consolidated_adversarial_and_merge_suppresses_duplicate_frontier_ca
     )
     factory_config.router = RouterConfig(
         enabled=True,
+        frontier_plan_enabled=False,
         consolidate_adversarial_and_merge=True,
         skip_frontier_test_rerun_when_verified=True,
     )

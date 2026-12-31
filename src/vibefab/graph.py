@@ -26,6 +26,7 @@ from vibefab.models import (
     GitHubIssue,
     InternalUATOutput,
     ParsedIssueMetadata,
+    PlanRouteDecision,
     PreBuildRouteDecision,
     PreMergeRouteDecision,
     ProductOwnerOutput,
@@ -46,6 +47,7 @@ from vibefab.roles.runner import (
     run_adversarial_security_review,
     run_architect,
     run_developer,
+    run_frontier_architect,
     run_internal_uat,
     run_product_owner,
     run_qa_tester,
@@ -53,6 +55,7 @@ from vibefab.roles.runner import (
 )
 from vibefab.router import (
     compute_split_depth,
+    evaluate_plan_route,
     evaluate_pre_build_route,
     evaluate_pre_merge_route,
     should_suppress_standalone_adversarial_security,
@@ -141,6 +144,7 @@ class FactoryGraphState(TypedDict, total=False):
     external_uat_reason: str
     rescope_reason: str
     plan_scope_issues: list[str]
+    plan_route: dict[str, Any] | None
     pre_build_route: dict[str, Any] | None
     pre_merge_route: dict[str, Any] | None
     router_rescope_model: str
@@ -182,6 +186,7 @@ class PipelineContext:
     rescope_provider: RescopeProvider | None = None
     frontier_registry: FrontierProviderRegistry | None = None
     adversarial_security_provider: FrontierProvider | None = None
+    plan_provider: FrontierProvider | None = None
     skip_external_uat: bool = False
     uat_provider_name: str | None = None
     uat_model: str | None = None
@@ -310,20 +315,22 @@ def render_pr_description(
         )
         used_fallback = bool(provenance.get("used_fallback_unblock"))
         used_adv_sec = bool(provenance.get("used_adversarial_security"))
+        used_frontier_plan = bool(provenance.get("used_frontier_plan"))
         local_calls = int(provenance.get("local_calls") or 0)
         frontier_calls = int(provenance.get("frontier_calls") or 0)
         local_uncached = int(provenance.get("local_uncached_tokens") or 0)
         frontier_uncached = int(provenance.get("frontier_uncached_tokens") or 0)
 
-        if used_fallback and used_adv_sec:
+        frontier_stages: list[str] = []
+        if used_frontier_plan:
+            frontier_stages.append("Frontier Plan")
+        if used_fallback:
+            frontier_stages.append("Fallback Unblock")
+        if used_adv_sec:
+            frontier_stages.append("Frontier Adversarial Security")
+        if frontier_stages:
             impl_summary = (
-                f"Local ({local_model_str}) + Fallback Unblock + Adversarial Security ({frontier_model_str})"
-            )
-        elif used_fallback:
-            impl_summary = f"Local ({local_model_str}) + Fallback Unblock ({frontier_model_str})"
-        elif used_adv_sec:
-            impl_summary = (
-                f"Local ({local_model_str}) + Frontier Adversarial Security ({frontier_model_str})"
+                f"Local ({local_model_str}) + {' + '.join(frontier_stages)} ({frontier_model_str})"
             )
         else:
             impl_summary = f"100% Local ({local_model_str})"
@@ -585,30 +592,143 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if state.get("po_output")
             else None
         )
+        is_rework_run = bool(state.get("is_rework", False))
         try:
-            output, transcript, usage = run_architect(
-                gateway=ctx.gateway,
+            prior_failed, prior_cap = ctx.audit.get_issue_local_failure_stats(
+                ctx.issue.number,
+                target_repo=ctx.config.target_repo,
+            )
+            plan_route = evaluate_plan_route(
                 config=ctx.config,
-                workspace=ctx.workspace,
-                handle=ctx.handle,
                 target_config=ctx.target_config,
                 issue=ctx.issue,
                 metadata=ctx.metadata,
                 po_output=po_out,
-                existing_pr=ctx.existing_pr,
-                conflict_info=ctx.handle.conflict_info,
-                is_rework=state.get("is_rework", False),
-                budget=ctx.budget,
-                repo_instructions_source=ctx.repo_instructions_source,
-                repo_instructions=ctx.repo_instructions,
-                on_event=_role_event_forwarder(ctx, state["run_id"]),
-                phase_skill=ctx.phase_skills.get("plan"),
+                is_rework=is_rework_run,
+                prior_failed_local_runs=prior_failed,
+                prior_local_cap_exhausted=prior_cap,
             )
+            logger.info(
+                "=== Plan Router: route=%s tier=%s risk=%s (%s) ===",
+                plan_route.route,
+                plan_route.frontier_tier,
+                plan_route.risk_level,
+                "; ".join(plan_route.reasons[:2]),
+            )
+            try:
+                ctx.audit.save_router_decisions(
+                    state["run_id"],
+                    RunRouterDecisions(plan=plan_route),
+                )
+            except Exception as save_exc:  # noqa: BLE001
+                logger.debug("Could not persist plan router decision: %s", save_exc)
+            _emit_event(
+                ctx,
+                "router_decision",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                phase="plan",
+                decision=plan_route.model_dump(),
+            )
+
+            plan_model_label = ctx.config.role_config(RoleName.PLAN).model
+            ran_frontier_plan = False
+            if plan_route.route == "frontier_plan":
+                try:
+                    output, transcript, usage, plan_model_label = run_frontier_architect(
+                        config=ctx.config,
+                        workspace=ctx.workspace,
+                        handle=ctx.handle,
+                        target_config=ctx.target_config,
+                        issue=ctx.issue,
+                        metadata=ctx.metadata,
+                        po_output=po_out,
+                        existing_pr=ctx.existing_pr,
+                        conflict_info=ctx.handle.conflict_info,
+                        is_rework=is_rework_run,
+                        model_override=plan_route.resolved_model,
+                        effort_override=plan_route.resolved_effort,
+                        repo_instructions_source=ctx.repo_instructions_source,
+                        repo_instructions=ctx.repo_instructions,
+                        phase_skill=ctx.phase_skills.get("plan"),
+                        frontier_registry=ctx.frontier_registry,
+                        provider_override=ctx.plan_provider,
+                        on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    )
+                    ctx.budget.record(usage)
+                    ran_frontier_plan = True
+                except BudgetExceededError:
+                    raise
+                except Exception as fp_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Frontier Plan (%s/%s) failed for issue #%d (%s) — falling back gracefully to local Plan.",
+                        plan_route.resolved_model or "frontier",
+                        plan_route.resolved_effort or "default",
+                        ctx.issue.number,
+                        fp_exc,
+                    )
+                    _emit_event(
+                        ctx,
+                        "frontier_plan_fallback",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        model=plan_route.resolved_model,
+                        effort=plan_route.resolved_effort,
+                        error=str(fp_exc)[:300],
+                    )
+                    plan_route = plan_route.model_copy(
+                        update={
+                            "route": "local_plan",
+                            "frontier_tier": "none",
+                            "resolved_model": "",
+                            "resolved_effort": "",
+                            "reasons": [
+                                *plan_route.reasons,
+                                f"Frontier Plan failed ({str(fp_exc)[:160]}); fell back gracefully to local Plan",
+                            ],
+                        }
+                    )
+                    try:
+                        ctx.audit.save_router_decisions(
+                            state["run_id"],
+                            RunRouterDecisions(plan=plan_route),
+                        )
+                    except Exception as save_exc:  # noqa: BLE001
+                        logger.debug("Could not persist fallback plan router decision: %s", save_exc)
+                    _emit_event(
+                        ctx,
+                        "router_decision",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        phase="plan",
+                        decision=plan_route.model_dump(),
+                    )
+                    plan_model_label = ctx.config.role_config(RoleName.PLAN).model
+
+            if not ran_frontier_plan:
+                output, transcript, usage = run_architect(
+                    gateway=ctx.gateway,
+                    config=ctx.config,
+                    workspace=ctx.workspace,
+                    handle=ctx.handle,
+                    target_config=ctx.target_config,
+                    issue=ctx.issue,
+                    metadata=ctx.metadata,
+                    po_output=po_out,
+                    existing_pr=ctx.existing_pr,
+                    conflict_info=ctx.handle.conflict_info,
+                    is_rework=is_rework_run,
+                    budget=ctx.budget,
+                    repo_instructions_source=ctx.repo_instructions_source,
+                    repo_instructions=ctx.repo_instructions,
+                    on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    phase_skill=ctx.phase_skills.get("plan"),
+                )
             _record_role_step(
                 ctx,
                 run_id=state["run_id"],
                 role=RoleName.PLAN,
-                model=ctx.config.role_config(RoleName.PLAN).model,
+                model=plan_model_label,
                 iteration=step,
                 decision=output.decision,
                 usage=usage,
@@ -618,7 +738,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.plan_summary or output.blocked_reason,
             )
             logger.info(
-                "=== Plan done: decision=%s files=%d (tokens=%d) ===",
+                "=== Plan done: mode=%s decision=%s files=%d (tokens=%d) ===",
+                "frontier_plan" if ran_frontier_plan else "local_plan",
                 output.decision,
                 len(output.files_to_modify),
                 usage.total_tokens,
@@ -627,16 +748,13 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "step_counter": step,
                 "current_stage": "plan",
                 "architect_output": output.model_dump(),
+                "plan_route": plan_route.model_dump(),
             }
             if output.decision == "blocked":
                 updates["blocked_reason"] = output.blocked_reason or "Blocked in Plan phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
             elif ctx.config.router.enabled:
                 split_depth = compute_split_depth(ctx.issue, ctx.metadata, github=ctx.github)
-                prior_failed, prior_cap = ctx.audit.get_issue_local_failure_stats(
-                    ctx.issue.number,
-                    target_repo=ctx.config.target_repo,
-                )
                 frontier_builds_today = ctx.audit.count_frontier_build_escapes_since(
                     hours=24,
                     target_repo=ctx.config.target_repo,
@@ -647,7 +765,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     issue=ctx.issue,
                     metadata=ctx.metadata,
                     architect_output=output,
-                    is_rework=bool(state.get("is_rework", False)),
+                    is_rework=is_rework_run,
                     split_depth=split_depth,
                     prior_failed_local_runs=prior_failed,
                     prior_local_cap_exhausted=prior_cap,
@@ -657,7 +775,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 try:
                     ctx.audit.save_router_decisions(
                         state["run_id"],
-                        RunRouterDecisions(pre_build=pre_build),
+                        RunRouterDecisions(plan=plan_route, pre_build=pre_build),
                     )
                 except Exception as save_exc:  # noqa: BLE001
                     logger.debug("Could not persist pre_build router decision: %s", save_exc)
@@ -1882,6 +2000,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             cli_model=ctx.uat_model,
             cli_effort=ctx.uat_effort,
         )
+        plan_route_obj = (
+            PlanRouteDecision.model_validate(state["plan_route"])
+            if state.get("plan_route")
+            else None
+        )
         pre_build_obj = (
             PreBuildRouteDecision.model_validate(state["pre_build_route"])
             if state.get("pre_build_route")
@@ -1890,7 +2013,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         try:
             ctx.audit.save_router_decisions(
                 state["run_id"],
-                RunRouterDecisions(pre_build=pre_build_obj, pre_merge=pre_merge),
+                RunRouterDecisions(
+                    plan=plan_route_obj,
+                    pre_build=pre_build_obj,
+                    pre_merge=pre_merge,
+                ),
             )
         except Exception as save_exc:  # noqa: BLE001
             logger.debug("Could not persist pre_merge router decision: %s", save_exc)
@@ -2349,10 +2476,14 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
     )
     router_decisions: RunRouterDecisions | None = None
+    plan_route_raw = final_state.get("plan_route")
     pre_build_raw = final_state.get("pre_build_route")
     pre_merge_raw = final_state.get("pre_merge_route")
-    if pre_build_raw or pre_merge_raw:
+    if plan_route_raw or pre_build_raw or pre_merge_raw:
         router_decisions = RunRouterDecisions(
+            plan=(
+                PlanRouteDecision.model_validate(plan_route_raw) if plan_route_raw else None
+            ),
             pre_build=(
                 PreBuildRouteDecision.model_validate(pre_build_raw) if pre_build_raw else None
             ),

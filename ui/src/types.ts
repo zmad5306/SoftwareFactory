@@ -225,10 +225,13 @@ export type ExecutionTier = 'local' | 'frontier' | 'deterministic'
 
 export type ProvenanceBadge =
   | 'local_only'
+  | 'frontier_planned'
   | 'frontier_merged'
   | 'frontier_unblocked'
   | 'frontier_rescoped'
   | 'frontier_security_audited'
+
+export type PlanRoute = 'local_plan' | 'frontier_plan'
 
 export type PreBuildRoute =
   | 'local_build'
@@ -239,6 +242,19 @@ export type PreBuildRoute =
 export type PreMergeRoute = 'local_auto_merge' | 'frontier_merge'
 export type RouterRiskLevel = 'low' | 'medium' | 'high'
 export type RouterFrontierTier = 'none' | 'fast' | 'standard' | 'deep'
+
+export interface PlanRouteDecision {
+  route: PlanRoute
+  risk_level: RouterRiskLevel
+  frontier_tier: RouterFrontierTier
+  resolved_model: string
+  resolved_effort: string
+  reasons: string[]
+  matched_paths?: string[]
+  matched_risk_signals?: string[]
+  prior_failed_local_runs?: number
+  is_rework?: boolean
+}
 
 export interface PreBuildRouteDecision {
   route: PreBuildRoute
@@ -271,6 +287,7 @@ export interface PreMergeRouteDecision {
 }
 
 export interface RunRouterDecisions {
+  plan?: PlanRouteDecision | null
   pre_build: PreBuildRouteDecision | null
   pre_merge: PreMergeRouteDecision | null
 }
@@ -280,6 +297,7 @@ export interface RunProvenance {
   frontier_calls: number
   deterministic_calls?: number
   frontier_calls_by_purpose: {
+    plan?: number
     fallback_unblock: number
     adversarial_security?: number
     merge: number
@@ -293,6 +311,7 @@ export interface RunProvenance {
   frontier_cost_usd?: number
   local_share_pct: number
   frontier_share_pct: number
+  used_frontier_plan?: boolean
   used_fallback_unblock: boolean
   used_adversarial_security?: boolean
   used_frontier_merge?: boolean
@@ -305,6 +324,7 @@ export interface RunProvenance {
 export interface ProvenanceSummary {
   total_runs: number
   local_only_runs: number
+  frontier_planned_runs?: number
   fallback_unblocked_runs: number
   adversarial_security_runs?: number
   frontier_merged_runs: number
@@ -313,6 +333,7 @@ export interface ProvenanceSummary {
   frontier_calls: number
   deterministic_calls?: number
   frontier_calls_by_purpose: {
+    plan?: number
     fallback_unblock: number
     adversarial_security?: number
     merge: number

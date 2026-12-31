@@ -308,6 +308,7 @@ def test_frontier_adversarial_security_runs_checklist_reworks_and_records_proven
     assert prov["badge"] == "frontier_security_audited"
     assert prov["frontier_calls"] == 2
     assert prov["frontier_calls_by_purpose"] == {
+        "plan": 0,
         "fallback_unblock": 0,
         "adversarial_security": 2,
         "merge": 0,
@@ -459,6 +460,7 @@ def test_provenance_classification_and_aggregation_for_adversarial_security(tmp_
     assert both["used_adversarial_security"] is True
     assert both["used_frontier_merge"] is True
     assert both["frontier_calls_by_purpose"] == {
+        "plan": 0,
         "fallback_unblock": 0,
         "adversarial_security": 1,
         "merge": 1,

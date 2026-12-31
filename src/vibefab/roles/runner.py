@@ -3,11 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
 from vibefab.audit import AuditStore
+from vibefab.compass import build_symbol_compass
 from vibefab.config import (
+    DEFAULT_UAT_PROVIDER,
     FactoryConfig,
     GuardrailsConfig,
     ResolvedSandboxConfig,
@@ -56,12 +59,19 @@ from vibefab.roles.prompts import ADVERSARIAL_SECURITY_CHECKLIST
 from vibefab.safety import (
     CostBudgetTracker,
     EnvironmentToolchainError,
+    SafetyViolationError,
     check_toolchain_preflight,
     compute_failure_fingerprint,
     detect_environment_toolchain_error,
+    validate_shell_command,
 )
 from vibefab.skills import ResolvedPhaseSkill, compose_phase_system_prompt
-from vibefab.tools import READ_ONLY_TOOLS, WRITE_EXEC_TOOLS, WorkspaceToolbox
+from vibefab.tools import (
+    READ_ONLY_TOOLS,
+    WRITE_EXEC_TOOLS,
+    WorkspaceToolbox,
+    build_plan_write_allowlist,
+)
 from vibefab.ui_verification import (
     format_ui_verification_summary,
     run_ui_verification,
@@ -73,6 +83,25 @@ from vibefab.verification_hygiene import (
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
 from vibefab.workspace.git_worktree import build_command_env
 
+logger = logging.getLogger(__name__)
+
+
+def resolve_targeted_test_command(raw_command: str, worktree_root: Path) -> str:
+    """Validate a Plan-supplied `targeted_test_command` via `validate_shell_command` (fail-safe)."""
+    cleaned = (raw_command or "").strip()
+    if not cleaned:
+        return ""
+    try:
+        validate_shell_command(cleaned, worktree_root)
+    except SafetyViolationError as exc:
+        logger.warning(
+            "Ignoring unsafe Plan `targeted_test_command` %r (%s); falling back to full test command.",
+            cleaned[:160],
+            exc,
+        )
+        return ""
+    return cleaned
+
 
 def format_verification_failures(
     header: str,
@@ -83,7 +112,9 @@ def format_verification_failures(
     """Format deterministic verification failure details concisely for rework or in-loop repair."""
     fail_lines = [f"- {msg}" for msg in failures]
     cmd_details = [
-        f"Command `{ev.name}` failed (exit {ev.exit_code}):\n{ev.stdout[-800:]}\n{ev.stderr[-800:]}"
+        f"Command `{ev.name}`"
+        f"{f' [{ev.test_scope}]' if ev.test_scope else ''}"
+        f" failed (exit {ev.exit_code}):\n{ev.stdout[-800:]}\n{ev.stderr[-800:]}"
         for ev in evidence
         if not ev.passed
     ]
@@ -104,27 +135,49 @@ def _run_deterministic_checks(
     event_prefix: str,
     guardrails: GuardrailsConfig | None = None,
     on_event: ProgressCallback | None = None,
+    targeted_test_command: str = "",
 ) -> tuple[list[CommandEvidence], list[str], list[str], bool]:
     """Run configured/auto-detected verification commands, analyze hygiene, and check unresolved conflicts."""
     hygiene_cfg = resolve_verification_hygiene(guardrails, target_config)
-    deterministic_steps: list[tuple[str, str]] = []
+    safe_targeted = (
+        resolve_targeted_test_command(targeted_test_command, handle.worktree_path)
+        if targeted_test_command
+        else ""
+    )
+    deterministic_steps: list[tuple[str, str, str]] = []
     if target_config.commands.install.strip():
-        deterministic_steps.append(("install", target_config.commands.install.strip()))
-    deterministic_steps.extend(target_config.commands.ordered_verification_steps())
+        deterministic_steps.append(("install", target_config.commands.install.strip(), ""))
+
+    has_test_step = False
+    for step_name, cmd in target_config.commands.ordered_verification_steps():
+        if step_name == "test":
+            has_test_step = True
+            if safe_targeted:
+                deterministic_steps.append(("test", safe_targeted, "targeted"))
+            else:
+                deterministic_steps.append(("test", cmd, "full"))
+        else:
+            deterministic_steps.append((step_name, cmd, ""))
+
+    if safe_targeted and not has_test_step:
+        deterministic_steps.append(("test", safe_targeted, "targeted"))
 
     evidence: list[CommandEvidence] = []
     total_cmds = len(deterministic_steps)
-    for idx, (step_name, cmd) in enumerate(deterministic_steps, start=1):
+    for idx, (step_name, cmd, scope) in enumerate(deterministic_steps, start=1):
         _emit_progress(
             on_event,
             f"{event_prefix}_started",
             role=role.value,
             name=step_name,
             command=cmd,
+            test_scope=scope,
             index=idx,
             total=total_cmds,
         )
         ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        if scope in {"targeted", "full"}:
+            ev.test_scope = scope  # type: ignore[assignment]
         apply_verification_hygiene(ev, hygiene_cfg)
         evidence.append(ev)
         _emit_progress(
@@ -133,6 +186,7 @@ def _run_deterministic_checks(
             role=role.value,
             name=ev.name,
             command=ev.command,
+            test_scope=ev.test_scope,
             index=idx,
             total=total_cmds,
             exit_code=ev.exit_code,
@@ -153,7 +207,8 @@ def _run_deterministic_checks(
     unresolved = workspace.find_unresolved_conflicts(handle)
     failed_cmds = [ev for ev in evidence if not ev.passed]
     failures = [
-        f"Command `{ev.name}` (`{ev.command}`) exited with code {ev.exit_code}"
+        f"Command `{ev.name}`{f' [{ev.test_scope}]' if ev.test_scope else ''} "
+        f"(`{ev.command}`) exited with code {ev.exit_code}"
         for ev in failed_cmds
     ]
     if hygiene_cfg.strict_verification_hygiene:
@@ -310,6 +365,210 @@ def run_architect(
     )
 
 
+def architect_output_json_schema() -> dict[str, Any]:
+    """Strict JSON Schema for Frontier Plan (`ArchitectOutput`) handoffs."""
+    return {
+        "type": "object",
+        "additionalProperties": False,
+        "required": [
+            "decision",
+            "plan_summary",
+            "files_to_modify",
+            "test_plan",
+            "build_brief",
+            "targeted_test_command",
+            "risk_surfaces",
+            "conflict_resolution_strategy",
+            "blocked_reason",
+            "missing_prerequisites",
+        ],
+        "properties": {
+            "decision": {"type": "string", "enum": ["proceed", "blocked"]},
+            "plan_summary": {"type": "string"},
+            "files_to_modify": {"type": "array", "items": {"type": "string"}},
+            "test_plan": {"type": "array", "items": {"type": "string"}},
+            "build_brief": {"type": "array", "items": {"type": "string"}},
+            "targeted_test_command": {"type": "string"},
+            "risk_surfaces": {"type": "array", "items": {"type": "string"}},
+            "conflict_resolution_strategy": {"type": "string"},
+            "blocked_reason": {"type": "string"},
+            "missing_prerequisites": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+
+
+def build_frontier_plan_prompt(
+    *,
+    repo_name: str,
+    target_config: TargetRepoConfig,
+    handle: WorkspaceHandle,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    po_output: ProductOwnerOutput | None,
+    existing_pr: PullRequestInfo | None,
+    conflict_info: MergeConflictInfo | None,
+    is_rework: bool,
+    current_diff: str = "",
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
+    phase_skill: ResolvedPhaseSkill | None = None,
+) -> str:
+    """Build a read-only Frontier Plan prompt emitting exact `ArchitectOutput` JSON for local Build."""
+    ac_list = (
+        po_output.acceptance_criteria
+        if (po_output is not None and po_output.acceptance_criteria)
+        else metadata.acceptance_criteria
+    )
+    sections: list[str] = [
+        f"# Frontier Plan Phase — `{repo_name}` Issue #{issue.number}: {issue.title}",
+        "You are the **Planner** in a Planner-vs-Worker architecture. Operate strictly **read-only** "
+        "in the worktree (do NOT modify files, run `git commit`, or run `git push`). Inspect the exact "
+        "codebase types, traits, modules, and tests so the downstream **local Build worker** can "
+        "implement the change cleanly on the first pass without signature hunting or scope drift.",
+        f"Mode: {'REWORK (status:changes-requested)' if is_rework else 'NEW IMPLEMENTATION'}\n"
+        f"Detected Stack: {target_config.stack} (source: {target_config.source})\n"
+        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
+        f"Protected Paths: {json.dumps(target_config.protected_paths)}\n"
+        f"Conformance Suites (DO NOT carve out): {json.dumps(target_config.conformance_suites)}",
+    ]
+    if repo_instructions.strip():
+        sections.append(
+            _format_repo_instructions(repo_instructions_source or "AGENTS.md", repo_instructions).strip()
+        )
+    if phase_skill is not None and phase_skill.instructions.strip():
+        sections.append(
+            f"## Repository Plan Skill (`{phase_skill.name}`)\n{phase_skill.instructions.strip()}"
+        )
+    sections.append(
+        "## Acceptance Criteria\n"
+        + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
+        + f"\n\n## Issue Body\n{issue.body or '(empty)'}"
+    )
+    sections.append(
+        f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
+        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}"
+    )
+    if current_diff.strip():
+        sections.append(f"## Current Branch Diff (truncated)\n```diff\n{current_diff[:8000]}\n```")
+
+    schema_json = json.dumps(architect_output_json_schema(), indent=2)
+    sections.append(
+        "## Planning Directives & Required Structured Output\n"
+        "1. Keep `files_to_modify` exact and minimal — Build will enforce it as a hard write allowlist "
+        "(alongside same-crate `tests/` files, excluding shared conformance suites unless explicitly listed).\n"
+        "2. Populate `build_brief` with 3-6 crisp, concrete directives for local Build (exact file/symbol "
+        "names, helper functions to reuse, invariants, and gotchas).\n"
+        "3. Populate `targeted_test_command` with a fast, safe crate/module-scoped test command for Build's "
+        "inner loop (e.g. `cargo test -p veil-server auth_routes` or `pytest tests/test_router.py -q`), "
+        "or `\"\"` if no scoped subset applies.\n"
+        "4. Tag `risk_surfaces` accurately (e.g. `security`, `crypto`, `auth`, `keystore`, `protocol`, "
+        "`session`, `concurrency`, `ui`).\n"
+        "5. Return `decision: \"blocked\"` ONLY if internal repository modules/symbols assumed by the issue "
+        "do not exist yet (not for missing third-party packages).\n\n"
+        "Respond ONLY with a single JSON object conforming to this schema:\n"
+        f"```json\n{schema_json}\n```"
+    )
+    return "\n\n---\n\n".join(sections)
+
+
+def run_frontier_architect(
+    *,
+    config: FactoryConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    po_output: ProductOwnerOutput | None,
+    existing_pr: PullRequestInfo | None,
+    conflict_info: MergeConflictInfo | None,
+    is_rework: bool,
+    model_override: str = "",
+    effort_override: str = "",
+    provider_name_override: str | None = None,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
+    phase_skill: ResolvedPhaseSkill | None = None,
+    frontier_registry: FrontierProviderRegistry | None = None,
+    provider_override: FrontierProvider | None = None,
+    on_event: ProgressCallback | None = None,
+) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage, str]:
+    """Execute a single read-only Frontier Plan turn returning `(ArchitectOutput, transcript, usage, model_label)`."""
+    current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    prompt = build_frontier_plan_prompt(
+        repo_name=config.target_repo,
+        target_config=target_config,
+        handle=handle,
+        issue=issue,
+        metadata=metadata,
+        po_output=po_output,
+        existing_pr=existing_pr,
+        conflict_info=conflict_info,
+        is_rework=is_rework,
+        current_diff=current_diff,
+        repo_instructions_source=repo_instructions_source,
+        repo_instructions=repo_instructions,
+        phase_skill=phase_skill,
+    )
+
+    provider_name = (
+        provider_name_override
+        or config.router.frontier_plan_provider
+        or config.refinement.provider
+        or config.external_uat.provider
+        or DEFAULT_UAT_PROVIDER
+    )
+    registry = frontier_registry or default_frontier_registry
+    if provider_override is not None:
+        provider = provider_override
+    else:
+        provider_opts = config.refinement.provider_options(provider_name)
+        provider = registry.create(provider_name, options=provider_opts)
+
+    resolved_model = provider.normalize_model(model_override or config.refinement.model)
+    resolved_effort = provider.normalize_effort(effort_override or "medium")
+    _emit_progress(
+        on_event,
+        "frontier_plan_started",
+        role=RoleName.PLAN.value,
+        provider=provider.name,
+        model=resolved_model,
+        effort=resolved_effort,
+    )
+
+    request = FrontierTurnRequest(
+        prompt=prompt,
+        worktree_path=handle.worktree_path,
+        model=resolved_model,
+        effort=resolved_effort,
+        json_schema=architect_output_json_schema(),
+        required_keys=("decision", "plan_summary", "files_to_modify"),
+        timeout_seconds=config.router.frontier_plan_timeout_seconds,
+        read_only=True,
+        skill_name=phase_skill.name if phase_skill is not None else "",
+        skill_path=(phase_skill.path or "") if phase_skill is not None else "",
+        repo_name=config.target_repo,
+        stage=RoleName.PLAN.value,
+    )
+    result = provider.run_turn(request, on_event=on_event)
+    output = ArchitectOutput.model_validate(result.payload)
+    model_label = f"{result.provider}/{result.model} ({result.effort})"
+    transcript: list[dict[str, Any]] = [
+        {"role": "user", "content": prompt[:12_000]},
+        {
+            "role": "assistant",
+            "content": (
+                result.raw_text[:16_000]
+                if result.raw_text
+                else json.dumps(result.payload, indent=2)
+            ),
+        },
+    ]
+    if result.raw_stderr.strip():
+        transcript.append({"role": "stderr", "content": result.raw_stderr[:4_000]})
+    return output, transcript, result.usage, model_label
+
+
 def _format_existing_worktree_block(
     workspace: WorkspaceRunner,
     handle: WorkspaceHandle,
@@ -385,11 +644,30 @@ def run_developer(
                 + ". Install the missing toolchain or add it to PATH on the VibeFab host."
             )
 
+    allowed_write_paths: list[str] | None = None
+    allowed_write_globs: list[str] | None = None
+    denied_write_globs: list[str] | None = None
+    if config.guardrails.enforce_plan_file_allowlist and architect_output.files_to_modify:
+        conflict_paths = (
+            [cf.path for cf in conflict_info.conflicting_files]
+            if conflict_info is not None and conflict_info.has_conflicts
+            else []
+        )
+        allowed_write_paths, allowed_write_globs, denied_write_globs = build_plan_write_allowlist(
+            architect_output.files_to_modify,
+            test_plan=architect_output.test_plan,
+            conformance_suites=target_config.conformance_suites,
+            extra_allowed_paths=conflict_paths,
+        )
+
     toolbox = WorkspaceToolbox(
         workspace=workspace,
         handle=handle,
         allowed_tools=WRITE_EXEC_TOOLS,
         command_timeout_seconds=timeout,
+        allowed_write_paths=allowed_write_paths,
+        allowed_write_globs=allowed_write_globs,
+        denied_write_globs=denied_write_globs,
     )
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     is_continuation = (
@@ -411,6 +689,21 @@ def run_developer(
         if build_brief_lines
         else ""
     )
+    symbol_compass = build_symbol_compass(
+        handle.worktree_path,
+        architect_output.files_to_modify,
+        max_chars=6000,
+    )
+    symbol_compass_block = f"{symbol_compass}\n\n" if symbol_compass else ""
+    safe_targeted_test = resolve_targeted_test_command(
+        architect_output.targeted_test_command,
+        handle.worktree_path,
+    )
+    targeted_test_line = (
+        f"Targeted Fast Test Command (inner Build loop): `{safe_targeted_test}`\n"
+        if safe_targeted_test
+        else ""
+    )
     closing_instruction = (
         "Inspect the existing worktree changes, make targeted fixes to address every item in "
         "the feedback above without rewriting already-working code from scratch, run verification "
@@ -423,10 +716,13 @@ def run_developer(
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
-        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n\n"
+        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
+        + targeted_test_line
+        + "\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
         + existing_worktree_block
         + build_brief_block
+        + symbol_compass_block
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
@@ -474,6 +770,7 @@ def run_developer(
             event_prefix="dev_command",
             guardrails=config.guardrails,
             on_event=on_event,
+            targeted_test_command=safe_targeted_test,
         )
         latest_evidence = evidence
         latest_failures = failures

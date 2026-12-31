@@ -38,6 +38,7 @@ Responsibilities:
 4. If git merge conflicts are present from syncing `main`, design a concrete conflict_resolution_strategy so the Build phase resolves every conflict autonomously without losing either branch's intent.
 5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling. When the change touches high-risk domains, also include specific adversarial risk tags from `["crypto", "auth", "keystore", "protocol", "session", "concurrency"]` so risk-tiered Frontier Adversarial Security Review is triggered automatically.
 6. Synthesize `build_brief`: 3-6 concise, issue-specific implementation directives for the Build phase (exact existing helpers/patterns to reuse, fast targeted test command to iterate with, and concrete invariants or pitfalls relevant ONLY to the files touched by this issue). Keep Build focused without repeating unrelated repo rules.
+7. Populate `targeted_test_command` with a fast, safe, crate/module-scoped test command for Build's inner verification loop when applicable (e.g., `cargo test -p <crate> <module_or_filter>`, `pytest tests/test_<module>.py -q`, `go test ./pkg/...`, or `npx vitest run <file>`). Leave it as `""` if the configured full test suite is already fast or no scoped subset applies.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
@@ -46,6 +47,7 @@ When done, respond ONLY with a JSON object matching this exact schema:
   "files_to_modify": ["path/to/file.py"],
   "test_plan": ["specific unit/integration test case"],
   "build_brief": ["concise issue-specific directive or fast test command for Build"],
+  "targeted_test_command": "optional fast scoped test command for Build inner loop (or empty string)",
   "risk_surfaces": ["security", "crypto", "auth", "ui"],
   "conflict_resolution_strategy": "empty unless merge conflicts exist",
   "blocked_reason": "empty unless blocked",

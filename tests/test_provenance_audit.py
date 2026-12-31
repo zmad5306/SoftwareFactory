@@ -370,6 +370,7 @@ def test_audit_store_per_run_and_aggregate_provenance(tmp_path: Path) -> None:
     assert p2["local_calls"] == 1
     assert p2["frontier_calls"] == 2
     assert p2["frontier_calls_by_purpose"] == {
+        "plan": 0,
         "fallback_unblock": 1,
         "adversarial_security": 0,
         "merge": 1,
@@ -395,6 +396,7 @@ def test_audit_store_per_run_and_aggregate_provenance(tmp_path: Path) -> None:
     assert agg["local_calls"] == 4
     assert agg["frontier_calls"] == 3
     assert agg["frontier_calls_by_purpose"] == {
+        "plan": 0,
         "fallback_unblock": 1,
         "adversarial_security": 0,
         "merge": 2,

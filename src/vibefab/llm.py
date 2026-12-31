@@ -15,7 +15,7 @@ from typing import Any, Protocol
 
 from pydantic import BaseModel
 
-from vibefab.config import RoleModelConfig
+from vibefab.config import GuardrailsConfig, RoleModelConfig
 from vibefab.models import RoleName, TokenUsage
 from vibefab.safety import CostBudgetTracker
 from vibefab.tools import WorkspaceToolbox
@@ -451,15 +451,19 @@ CompletionGate = Callable[[], str | None]
 
 
 _COMPACTED_MARKER = "[compacted "
+_COMPACT_ERROR_LINE_RE = re.compile(
+    r"(?:^|\b)(?:error(?:\[E\d+\])?:|FAILED\b|SAFETY_ERROR:|ERROR:|panicked at|AssertionError|TypeError|SyntaxError|exit_code=[1-9])",
+    re.IGNORECASE,
+)
 
 
 def _compact_older_tool_messages(
     messages: list[dict[str, Any]],
     *,
-    keep_recent_tool_messages: int = 8,
+    keep_recent_tool_messages: int = 4,
     min_chars_to_compact: int = 600,
 ) -> tuple[int, int]:
-    """Replace bulky older tool outputs with 1-line stubs to keep prompt size inside context limits.
+    """Replace bulky older tool outputs with concise stubs preserving first, error, and last lines.
 
     Returns `(compacted_count, chars_saved)`. Leaves the most recent `keep_recent_tool_messages`
     tool outputs intact so active debugging context is preserved.
@@ -476,26 +480,58 @@ def _compact_older_tool_messages(
         content = str(msg.get("content") or "")
         if len(content) < min_chars_to_compact or _COMPACTED_MARKER in content:
             continue
-        first_line = content.splitlines()[0][:140] if content else ""
+        non_empty_lines = [ln.rstrip() for ln in content.splitlines() if ln.strip()]
+        first_line = non_empty_lines[0][:140] if non_empty_lines else ""
+        last_line = non_empty_lines[-1][:140] if len(non_empty_lines) > 1 else ""
+        error_lines: list[str] = []
+        for ln in non_empty_lines[1:-1]:
+            if _COMPACT_ERROR_LINE_RE.search(ln):
+                cleaned = ln.strip()[:140]
+                if cleaned not in error_lines and cleaned != first_line and cleaned != last_line:
+                    error_lines.append(cleaned)
+                    if len(error_lines) >= 2:
+                        break
         tool_name = str(msg.get("name") or "tool")
-        stub = (
-            f"{first_line}\n"
+        stub_parts: list[str] = []
+        if first_line:
+            stub_parts.append(first_line)
+        for err_ln in error_lines:
+            stub_parts.append(f"  {err_ln}")
+        stub_parts.append(
             f"... [compacted {len(content)} chars from earlier `{tool_name}` output to preserve "
             "context window; re-read or re-run if needed]"
         )
+        if last_line and last_line != first_line:
+            stub_parts.append(last_line)
+        stub = "\n".join(stub_parts)
         chars_saved += max(0, len(content) - len(stub))
         messages[idx] = {**msg, "content": stub}
         compacted += 1
     return compacted, chars_saved
 
 
-def _resolve_context_compaction_threshold(model_config: RoleModelConfig) -> int:
-    """Return prompt-token threshold at which older tool results should be compacted."""
+def _resolve_context_compaction_threshold(
+    model_config: RoleModelConfig,
+    guardrails: GuardrailsConfig | None = None,
+) -> int:
+    """Return prompt-token threshold at which older tool results should be compacted.
+
+    Defaults to 20,000 tokens (or `min(22_000, int(num_ctx * 0.40))` when `num_ctx` is configured),
+    honoring explicit per-role `context_compaction_tokens` and `guardrails.default_context_compaction_tokens`.
+    """
+    if model_config.context_compaction_tokens is not None:
+        return max(1000, int(model_config.context_compaction_tokens))
+
+    default_tokens = (
+        int(guardrails.default_context_compaction_tokens)
+        if guardrails is not None
+        else 20_000
+    )
     raw_ctx = (model_config.extra_body or {}).get("num_ctx")
-    if isinstance(raw_ctx, int) and raw_ctx >= 8192:
-        return int(raw_ctx * 0.65)
-    # Default conservatively for 64k local Ollama models (65,536 * 0.65 ~= 42,500).
-    return 42_000
+    if isinstance(raw_ctx, int) and raw_ctx >= 4096:
+        ceiling = 22_000 if default_tokens == 20_000 else default_tokens
+        return max(1000, min(ceiling, int(raw_ctx * 0.40)))
+    return max(1000, default_tokens)
 
 
 _TRANSIENT_RETRY_DELAYS: tuple[float, ...] = (1.5, 3.0, 6.0)
@@ -768,7 +804,10 @@ def run_bounded_tool_loop(
     consecutive_empty_turns = 0
     max_empty_turn_retries = 3
     last_prompt_tokens = 0
-    compact_token_threshold = _resolve_context_compaction_threshold(model_config)
+    compact_token_threshold = _resolve_context_compaction_threshold(
+        model_config,
+        guardrails=budget.guardrails,
+    )
     compact_char_threshold = compact_token_threshold * 4
     for step in range(max_steps):
         budget.check()
