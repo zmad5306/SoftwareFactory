@@ -1269,6 +1269,12 @@ body {
   border: 1px solid var(--tone-emerald-bd);
 }
 
+.alert-banner.warning {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border: 1px solid var(--tone-amber-bd);
+}
+
 /* KPI Strip */
 .kpi-strip {
   display: grid;
