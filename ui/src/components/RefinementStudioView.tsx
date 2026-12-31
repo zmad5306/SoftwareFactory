@@ -50,6 +50,7 @@ interface RefinementStudioViewProps {
   onClearInitialIssue?: () => void
   initialSessionId?: string | null
   onClearInitialSession?: () => void
+  onSelectSession?: (sessionId: string | null, opts?: { replace?: boolean }) => void
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
   liveSessionsById?: Record<string, RefinementSessionSummary>
@@ -313,6 +314,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   onClearInitialIssue,
   initialSessionId,
   onClearInitialSession,
+  onSelectSession,
   onNavigateBoard,
   onRunIssue,
   liveSessionsById,
@@ -748,15 +750,49 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }, [activeRepo, selectSessionById])
 
-  // Select a specific session when handed off from System Audit View
+  const prevRouteSessionIdRef = useRef<string | null>(initialSessionId ?? null)
+  const sessionsRef = useRef<RefinementSessionSummary[]>(sessions)
   useEffect(() => {
-    if (!initialSessionId) return
+    sessionsRef.current = sessions
+  }, [sessions])
+
+  // Select a specific session when handed off from System Audit View or browser Back/Forward
+  useEffect(() => {
+    const prevRouteSessionId = prevRouteSessionIdRef.current
+    const nextRouteSessionId = initialSessionId ?? null
+    prevRouteSessionIdRef.current = nextRouteSessionId
+
+    if (!nextRouteSessionId) {
+      if (
+        prevRouteSessionId !== null &&
+        activeSessionIdRef.current !== null &&
+        sessionsRef.current.length > 0
+      ) {
+        const fallback = sessionsRef.current[0]
+        if (fallback && fallback.id !== activeSessionIdRef.current) {
+          const fallbackStep =
+            runningStageToStepNumber(fallback.active_stage_running) ??
+            stageToStepNumber(fallback.stage)
+          void selectSessionById(fallback.id, {
+            summary: fallback,
+            targetStep: fallbackStep,
+          })
+        }
+      }
+      return
+    }
+
+    if (activeSessionIdRef.current === nextRouteSessionId) {
+      onClearInitialSessionRef.current?.()
+      return
+    }
+
     let canceled = false
-    const match = sessions.find((s) => s.id === initialSessionId)
+    const match = sessionsRef.current.find((s) => s.id === nextRouteSessionId)
     const targetStep = match
       ? (runningStageToStepNumber(match.active_stage_running) ?? stageToStepNumber(match.stage))
       : undefined
-    void selectSessionById(initialSessionId, {
+    void selectSessionById(nextRouteSessionId, {
       summary: match,
       targetStep,
       forceFetch: !match,
@@ -772,7 +808,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     return () => {
       canceled = true
     }
-  }, [initialSessionId, sessions, selectSessionById])
+  }, [initialSessionId, selectSessionById])
 
   // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
   useEffect(() => {
@@ -953,7 +989,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     [syncFromSession],
   )
 
-  const handleNewDraft = () => {
+  const resetDraft = (replaceUrl = false) => {
     draftTokenRef.current += 1
     activeSessionIdRef.current = null
     setActiveSession(null)
@@ -974,6 +1010,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setCustomRefinePrompt('')
     setNewEdgeCaseText('')
     setDraftErrorMsg(null)
+    onSelectSession?.(null, replaceUrl ? { replace: true } : undefined)
+  }
+
+  const handleNewDraft = () => {
+    resetDraft(false)
   }
 
   const handleStartGrounding = async () => {
@@ -1017,6 +1058,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         const stillOnThisDraft =
           activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
         upsertSessionInList(sess, stillOnThisDraft)
+        if (stillOnThisDraft) {
+          onSelectSession?.(sess.id, { replace: true })
+        }
       } else {
         sess = await api.updateRefinementSession(sess.id, {
           title: intakeTitle.trim() || sess.title,
@@ -1477,8 +1521,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             runningStageToStepNumber(nextRunningStage) ??
             stageToStepNumber(next[0].stage)
           void selectSessionById(next[0].id, { summary: next[0], targetStep: nextStep })
+          onSelectSession?.(next[0].id, { replace: true })
         } else {
-          handleNewDraft()
+          resetDraft(true)
         }
       }
     } catch (err) {
@@ -2069,12 +2114,14 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     className={`refine-session-card ${isSel ? 'active' : ''}`}
                     onClick={() => {
                       void selectSessionById(sess.id, { summary: sess, targetStep })
+                      onSelectSession?.(sess.id)
                     }}
                     role="button"
                     tabIndex={0}
                     onKeyDown={(e) => {
                       if (e.key === 'Enter' || e.key === ' ') {
                         void selectSessionById(sess.id, { summary: sess, targetStep })
+                        onSelectSession?.(sess.id)
                       }
                     }}
                   >

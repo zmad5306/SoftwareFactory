@@ -23,7 +23,7 @@ import {
   Terminal,
   X,
 } from 'lucide-react'
-import { memo, useCallback, useEffect, useMemo, useState } from 'react'
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { api } from '../api'
 import { formatRelativeTime } from '../format'
 import type {
@@ -41,6 +41,8 @@ interface SystemAuditViewProps {
   demoMode: boolean
   liveAuditsById: Record<string, SystemAuditReport>
   liveActivitiesById: Record<string, SystemAuditActivity[]>
+  selectedAuditId?: string | null
+  onSelectAudit?: (auditId: string | null) => void
   onOpenRefinementSession: (sessionId: string) => void
   reconnectEpoch?: number
 }
@@ -108,12 +110,14 @@ export const SystemAuditView = memo(function SystemAuditView({
   demoMode,
   liveAuditsById,
   liveActivitiesById,
+  selectedAuditId: routeAuditId = null,
+  onSelectAudit,
   onOpenRefinementSession,
   reconnectEpoch = 0,
 }: SystemAuditViewProps) {
   const [listPayload, setListPayload] = useState<SystemAuditsListPayload | null>(null)
   const [audits, setAudits] = useState<SystemAuditReport[]>([])
-  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(null)
+  const [selectedAuditId, setSelectedAuditId] = useState<string | null>(() => routeAuditId)
   const [fetchedActivities, setFetchedActivities] = useState<Record<string, SystemAuditActivity[]>>(
     {},
   )
@@ -137,6 +141,11 @@ export const SystemAuditView = memo(function SystemAuditView({
   const [expandedIds, setExpandedIds] = useState<Set<string>>(() => new Set())
   const [selectedFindingIds, setSelectedFindingIds] = useState<Set<string>>(() => new Set())
 
+  const routeAuditIdRef = useRef<string | null>(routeAuditId)
+  useEffect(() => {
+    routeAuditIdRef.current = routeAuditId
+  }, [routeAuditId])
+
   const loadAudits = useCallback(async (preserveSelection = true) => {
     try {
       const data = await api.listSystemAudits(50, 'repo')
@@ -146,6 +155,10 @@ export const SystemAuditView = memo(function SystemAuditView({
       setRunModel((prev) => prev || data.default_model)
       setRunEffort((prev) => prev || data.default_effort || 'high')
       setSelectedAuditId((prev) => {
+        const requested = routeAuditIdRef.current
+        if (requested && data.audits.some((a) => a.audit_id === requested)) {
+          return requested
+        }
         if (preserveSelection && prev && data.audits.some((a) => a.audit_id === prev)) {
           return prev
         }
@@ -196,10 +209,14 @@ export const SystemAuditView = memo(function SystemAuditView({
     return Array.from(byId.values()).sort((a, b) => b.created_at.localeCompare(a.created_at))
   }, [audits, liveAuditsById, activeRepo])
 
+  const effectiveAuditId = onSelectAudit
+    ? routeAuditId ?? listPayload?.running_audit_id ?? mergedAudits[0]?.audit_id ?? null
+    : selectedAuditId
+
   const activeAudit = useMemo(() => {
-    if (!selectedAuditId) return mergedAudits[0] ?? null
-    return mergedAudits.find((a) => a.audit_id === selectedAuditId) ?? mergedAudits[0] ?? null
-  }, [mergedAudits, selectedAuditId])
+    if (!effectiveAuditId) return mergedAudits[0] ?? null
+    return mergedAudits.find((a) => a.audit_id === effectiveAuditId) ?? mergedAudits[0] ?? null
+  }, [mergedAudits, effectiveAuditId])
 
   const runningAudit = useMemo(
     () => mergedAudits.find((a) => a.status === 'running') ?? null,
@@ -337,6 +354,7 @@ export const SystemAuditView = memo(function SystemAuditView({
         return [res.audit, ...filtered]
       })
       setSelectedAuditId(res.audit.audit_id)
+      onSelectAudit?.(res.audit.audit_id)
       setNotice({
         kind: 'info',
         message: `Started holistic system audit ${res.audit.audit_id} on ${activeRepo}. Streaming live file inspection...`,
@@ -441,7 +459,11 @@ export const SystemAuditView = memo(function SystemAuditView({
                 aria-label="Select audit report"
                 className="input audit-history-select mono"
                 value={activeAudit?.audit_id ?? ''}
-                onChange={(e) => setSelectedAuditId(e.target.value)}
+                onChange={(e) => {
+                  const nextId = e.target.value || null
+                  setSelectedAuditId(nextId)
+                  onSelectAudit?.(nextId)
+                }}
               >
                 {mergedAudits.map((a) => (
                   <option key={a.audit_id} value={a.audit_id}>
