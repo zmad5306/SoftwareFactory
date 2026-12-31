@@ -17,7 +17,7 @@ from langgraph.graph import END, START, StateGraph
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
-from vibefab.github_client import STATUS_COMMENT_MARKER, GitHubControlPlane
+from vibefab.github_client import STATUS_COMMENT_MARKER, STATUS_COMMENT_MARKERS, GitHubControlPlane
 from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
 from vibefab.llm import LLMGateway
 from vibefab.models import (
@@ -434,6 +434,83 @@ def _summarize_rework_feedback(gate: str, feedback: str) -> str:
     cleaned = re.sub(r"^\[[^\]]+\]\s*", "", primary).strip()
     first_para = next((ln.strip() for ln in cleaned.splitlines() if ln.strip()), cleaned)
     return _truncate_word_boundary(first_para, 165)
+
+
+def _extract_rework_context(
+    issue: GitHubIssue,
+    existing_pr: PullRequestInfo | None,
+) -> tuple[str, str]:
+    """Return `(plain_english_summary, full_detail)` from the latest PR/issue review comment.
+
+    Ignores VibeFab's own automated status progress comments so the Live Monitor shows the actual
+    Merge Gate / human reviewer reason explaining why this rework is running and what needs to change.
+    """
+    candidates: list[str] = []
+    if existing_pr is not None:
+        for comment in reversed(existing_pr.comments):
+            body = (comment.body or "").strip()
+            if body and not any(m in body for m in STATUS_COMMENT_MARKERS):
+                candidates.append(body)
+                break
+    if not candidates:
+        for comment in reversed(issue.comments):
+            body = (comment.body or "").strip()
+            if body and not any(m in body for m in STATUS_COMMENT_MARKERS):
+                candidates.append(body)
+                break
+    if not candidates:
+        return "", ""
+
+    raw = candidates[0]
+    cleaned_detail = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL).strip()
+    if not cleaned_detail:
+        return "", ""
+
+    # Prefer the structured Merge Gate `#### Summary` paragraph if present.
+    summary_match = re.search(
+        r"####\s+Summary\s*\n+([^\n#][^\n]*(?:\n(?![#\-\*])[^\n]+)*)",
+        cleaned_detail,
+        re.IGNORECASE,
+    )
+    if summary_match:
+        summary_text = _truncate_word_boundary(summary_match.group(1), 240)
+    else:
+        non_heading = [
+            ln.strip()
+            for ln in cleaned_detail.splitlines()
+            if ln.strip() and not ln.strip().startswith("#")
+        ]
+        summary_text = _truncate_word_boundary(
+            non_heading[0] if non_heading else cleaned_detail, 240
+        )
+
+    return summary_text, cleaned_detail[:3500]
+
+
+def _format_plain_fallback_reason(
+    pre_build: PreBuildRouteDecision,
+    *,
+    is_rework: bool,
+    prior_failed_local_runs: int = 0,
+) -> str:
+    """Produce a plain-English explanation of why Frontier assist stepped in before local Build."""
+    files_note = (
+        f"{pre_build.planned_files} file(s)" if pre_build.planned_files > 0 else "this task"
+    )
+    if prior_failed_local_runs >= 1:
+        return (
+            f"Local AI struggled on this task in {prior_failed_local_runs} earlier attempt(s), so Frontier "
+            f"assist is stepping in to finish the remaining {files_note} cleanly."
+        )
+    if is_rework:
+        return (
+            f"Routing this high-risk rework ({files_note}) directly to Frontier assist to "
+            "close out the requested changes cleanly."
+        )
+    return (
+        f"This task ({files_note}, {pre_build.risk_level} risk) exceeded local build limits "
+        "and couldn't be split further, so Frontier assist is stepping in directly."
+    )
 
 
 def _emit_event(ctx: PipelineContext, event_type: str, **payload: Any) -> None:
@@ -1156,7 +1233,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     updates["router_rescope_effort"] = pre_build.resolved_effort
                 elif pre_build.route == "frontier_build_escape":
                     updates["trigger_fallback_unblock"] = True
-                    updates["fallback_reason"] = "; ".join(pre_build.reasons)
+                    updates["fallback_reason"] = _format_plain_fallback_reason(
+                        pre_build,
+                        is_rework=bool(state.get("is_rework", False)),
+                        prior_failed_local_runs=prior_failed,
+                    )
                     updates["router_escape_model"] = pre_build.resolved_model
                     updates["router_escape_effort"] = pre_build.resolved_effort
                 elif pre_build.route == "needs_human":
@@ -3220,6 +3301,11 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         sandbox_services=sandbox_services,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
+    rework_reason_summary, rework_reason_detail = (
+        _extract_rework_context(ctx.issue, ctx.existing_pr)
+        if ctx.handle.is_rework
+        else ("", "")
+    )
     _emit_event(
         ctx,
         "run_started",
@@ -3228,6 +3314,9 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         issue_number=ctx.issue.number,
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
+        existing_pr_number=(ctx.existing_pr.number if ctx.existing_pr is not None else None),
+        rework_reason_summary=rework_reason_summary,
+        rework_reason_detail=rework_reason_detail,
         branch_name=ctx.handle.branch_name,
         sandbox_backend=sandbox_backend,
         sandbox_services=sandbox_services,

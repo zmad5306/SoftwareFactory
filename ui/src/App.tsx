@@ -946,11 +946,21 @@ export function App() {
             summary.final_status === 'status:changes-requested' ||
             summary.final_status === 'status:blocked' ||
             summary.final_status === 'status:needs-rescope'
+          const rawReason = (summary.reason || '').replace(/\s+/g, ' ').trim()
+          const shortReason =
+            rawReason.length > 220 ? `${rawReason.slice(0, 219).replace(/\s+\S*$/, '')}…` : rawReason
+          const headline = `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
+            summary.pr_number ? ` (PR #${summary.pr_number})` : ''
+          }`
           setBanner({
             kind: isWarnOutcome ? 'warning' : 'info',
-            message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
-              summary.pr_number ? ` (PR #${summary.pr_number})` : ''
-            }`,
+            message: isWarnOutcome && shortReason ? `${headline} — ${shortReason}` : headline,
+            actionLabel: isWarnOutcome ? 'View run' : undefined,
+            onAction: isWarnOutcome
+              ? () => {
+                  navigateToView('history', { runId: summary.run_id, eventId: null })
+                }
+              : undefined,
           })
         }
         sseHandlersRef.current.scheduleDebouncedBoardRefresh()

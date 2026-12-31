@@ -142,6 +142,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [autoScroll, setAutoScroll] = useState(true)
   const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
   const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
+  const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
 
@@ -376,13 +377,13 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   {isFallbackActive && (
                     <span className="badge badge-amber" id="live-fallback-badge">
                       <Sparkles size={11} />
-                      Fallback unblock
+                      Frontier assist
                     </span>
                   )}
                   {isAdversarialSecActive && (
                     <span className="badge badge-ochre" id="live-adversarial-sec-badge">
                       <ShieldAlert size={11} />
-                      Frontier adv sec
+                      Security audit
                     </span>
                   )}
                   <RouterBadge
@@ -528,12 +529,45 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 })}
               </div>
 
-              {/* Dedicated Fallback Unblock Banner when active */}
+              {/* Plain-English "Why this rework is running" context card */}
+              {activeRun && activeRun.is_rework && activeRun.rework_reason_summary && (
+                <div className="rework-event-card" style={{ marginBottom: 12 }} id="rework-context-card">
+                  <button
+                    type="button"
+                    className="rework-event-toggle"
+                    disabled={!activeRun.rework_reason_detail}
+                    onClick={() => setReworkContextExpanded((v) => !v)}
+                    aria-expanded={reworkContextExpanded}
+                  >
+                    <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                    <strong className="rework-event-tag">
+                      Why this rework is running
+                      {activeRun.existing_pr_number ? ` (PR #${activeRun.existing_pr_number})` : ''}
+                    </strong>
+                    <span className="rework-event-summary">{activeRun.rework_reason_summary}</span>
+                    {activeRun.rework_reason_detail && (
+                      <span className="rework-event-chevron">
+                        <span>{reworkContextExpanded ? 'Hide' : 'What’s requested'}</span>
+                        {reworkContextExpanded ? (
+                          <ChevronDown size={13} />
+                        ) : (
+                          <ChevronRight size={13} />
+                        )}
+                      </span>
+                    )}
+                  </button>
+                  {reworkContextExpanded && activeRun.rework_reason_detail && (
+                    <pre className="rework-event-details mono">{activeRun.rework_reason_detail}</pre>
+                  )}
+                </div>
+              )}
+
+              {/* Dedicated Frontier Assist Banner when active */}
               {activeRun && isFallbackActive && (
                 <div className="fallback-banner" id="fallback-unblock-banner" role="status">
                   <div className="fallback-banner-head">
                     <Sparkles size={15} />
-                    <strong>Fallback unblock active — Frontier model stepping in</strong>
+                    <strong>Frontier assist active — stepping in to complete this task</strong>
                     {activeRun.active_model && (
                       <span className="badge badge-amber mono">{activeRun.active_model}</span>
                     )}

@@ -759,3 +759,46 @@ def test_rework_review_receives_previous_findings_and_convergence_rule(
     assert "Previous Review Findings (Rework Verification — Cycle 1)" in seen_review_prompts[1]
     assert "UNIQUE_PRIOR_FINDING_MARKER_42" in seen_review_prompts[1]
     assert "REWORK CONVERGENCE RULE" in seen_review_prompts[1]
+
+
+def test_extract_rework_context_pulls_plain_english_merge_gate_summary() -> None:
+    from vibefab.github_client import STATUS_COMMENT_MARKER
+    from vibefab.graph import _extract_rework_context
+    from vibefab.models import GitHubIssue, IssueComment, PullRequestInfo
+
+    issue = GitHubIssue(
+        number=36,
+        title="Crypto story",
+        body="Body",
+        comments=[
+            IssueComment(
+                id=1,
+                author="vibefab[bot]",
+                body=f"{STATUS_COMMENT_MARKER}\nStatus updated.",
+            )
+        ],
+    )
+    pr = PullRequestInfo(
+        number=42,
+        title="[Factory #36]",
+        head_branch="vibefab/issue-36",
+        comments=[
+            IssueComment(
+                id=2,
+                author="vibefab[bot]",
+                body=(
+                    "<!-- vibefab-uat -->\n"
+                    "### Merge Gate — CHANGES REQUESTED\n\n"
+                    "#### Summary\n"
+                    "Two major defects remain: folder.name accepts path separators and audit-unsafe.sh has a comment regex bypass.\n\n"
+                    "#### Findings\n"
+                    "- [major] workspace_manifest.rs:346 reject_path_separators was false\n"
+                ),
+            )
+        ],
+    )
+    summary, detail = _extract_rework_context(issue, pr)
+    assert "Two major defects remain" in summary
+    assert "folder.name accepts path separators" in summary
+    assert "<!-- vibefab-uat -->" not in detail
+    assert "workspace_manifest.rs:346" in detail

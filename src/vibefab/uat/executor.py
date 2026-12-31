@@ -912,8 +912,8 @@ def execute_external_uat(
         decision="request_changes",
         merged=False,
         reason=(
-            f"External UAT requested changes (round {next_round}/{settings.max_uat_rounds}, "
-            f"{model_label}): {verdict.summary}"
+            f"Merge gate requested changes (round {next_round}/{settings.max_uat_rounds}): "
+            f"{verdict.summary}"
         ),
         settings=settings,
         result=result,
