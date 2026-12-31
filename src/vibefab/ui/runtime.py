@@ -1984,9 +1984,9 @@ class FactoryRuntimeManager:
                 },
                 "skills": {
                     "gate_mode": self.config.skills.gate_mode,
-                    "onboard_provider": self.config.skills.onboard_provider,
-                    "onboard_model": self.config.skills.onboard_model,
-                    "onboard_effort": self.config.skills.onboard_effort,
+                    "onboard_provider": self._resolved_onboarding_defaults()[0],
+                    "onboard_model": self._resolved_onboarding_defaults()[1],
+                    "onboard_effort": self._resolved_onboarding_defaults()[2],
                     "auto_onboard_open_pr": self.config.skills.auto_onboard_open_pr,
                 },
                 "system_audit": {
@@ -4676,6 +4676,11 @@ class FactoryRuntimeManager:
         )
         return report.model_dump(mode="json", exclude={"resolved_skills"})
 
+    def _resolved_onboarding_defaults(self) -> tuple[str, str, str]:
+        from vibefab.skills import resolve_onboarding_model_effort
+
+        return resolve_onboarding_model_effort(factory_config=self.config)
+
     def get_skills_status(self) -> dict[str, Any]:
         from vibefab.frontier import default_frontier_registry
         from vibefab.skills import (
@@ -4693,12 +4698,13 @@ class FactoryRuntimeManager:
             demo_mode = self.demo_mode
             cfg_snapshot = self.config
 
+        eff_provider, eff_model, eff_effort = self._resolved_onboarding_defaults()
         meta = {
             "repo_full_name": repo_full_name,
             "gate_mode": skills_cfg.gate_mode,
-            "onboard_provider": skills_cfg.onboard_provider,
-            "onboard_model": skills_cfg.onboard_model,
-            "onboard_effort": skills_cfg.onboard_effort,
+            "onboard_provider": eff_provider,
+            "onboard_model": eff_model,
+            "onboard_effort": eff_effort,
             "auto_onboard_open_pr": skills_cfg.auto_onboard_open_pr,
             "available_providers": default_frontier_registry.list_providers(),
             "demo_mode": demo_mode,

@@ -15,10 +15,11 @@ from pydantic import BaseModel, Field
 
 from vibefab.config import (
     FactoryConfig,
+    FrontierTierName,
     TargetRepoConfig,
     canonical_provider_name,
-    default_model_for_provider,
     load_repo_agent_instructions,
+    resolve_frontier_tier,
 )
 from vibefab.frontier import (
     FrontierProvider,
@@ -66,6 +67,13 @@ _UI_EXTENSIONS: frozenset[str] = frozenset({".tsx", ".jsx", ".vue", ".svelte", "
 _UI_DIR_NAMES: frozenset[str] = frozenset(
     {"ui", "frontend", "web", "components", "pages", "views", "desktop"}
 )
+_SYSTEM_AUDIT_CONVENTION_PATHS: tuple[str, ...] = (
+    ".agents/skills/vibefab-system-audit/SKILL.md",
+    ".vibefab/skills/system-audit/SKILL.md",
+    ".agents/skills/factory-system-audit/SKILL.md",
+    ".agents/skills/system-audit/SKILL.md",
+    ".factory/skills/system-audit/SKILL.md",
+)
 _PHASE_ALIASES: dict[str, str] = {
     "spec": "spec",
     "product_owner": "spec",
@@ -92,6 +100,10 @@ _PHASE_ALIASES: dict[str, str] = {
     "merge_gate": "merge",
     "uat": "merge",
     "external_uat": "merge",
+    "system_audit": "system_audit",
+    "system-audit": "system_audit",
+    "holistic_audit": "system_audit",
+    "system_auditor": "system_audit",
 }
 
 
@@ -109,7 +121,7 @@ class PhaseSkillContract:
     """VibeFab Phase Skill Interface specification for a single pipeline phase."""
 
     phase: str
-    role: RoleName
+    role: RoleName | None
     canonical_skill_name: str
     slug: str
     requirement: Literal["core", "conditional", "optional"]
@@ -142,8 +154,8 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=True,
         max_chars=4000,
         summary=(
-            "Defines repo-specific requirements validation, scope-splitting boundaries, "
-            "and Acceptance Criteria normalization rules."
+            "Defines Human-Story granularity rules (accept cohesive end-to-end features ~300-1,800 LOC; "
+            "rescope only multi-feature epics or parity-breaking/unwired work) and Acceptance Criteria standards."
         ),
         expected_sections=("Scope Boundaries", "Acceptance Criteria Standards", "Blockers"),
         convention_paths=_default_conventions("spec"),
@@ -157,13 +169,15 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=True,
         max_chars=5000,
         summary=(
-            "Defines codebase architecture rules, frozen boundaries, risk-surface triggers, "
-            "and how Plan compiles a tight, issue-specific `build_brief` for Build."
+            "Defines architecture rules, frozen boundaries, risk triggers, strict `files_to_modify` "
+            "(enforced as Build's write allowlist), issue-specific `build_brief`, fast `targeted_test_command`, "
+            "and seam-aligned `build_steps` (~150-400 LOC each on one branch for stories >400 LOC)."
         ),
         expected_sections=(
             "Architecture & Boundaries",
             "Risk Surface Tagging",
             "Compiling the Build Brief",
+            "Multi-Step Decomposition & Targeted Tests",
         ),
         convention_paths=_default_conventions("plan"),
     ),
@@ -176,9 +190,9 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=False,
         max_chars=2500,
         summary=(
-            "Compact micro-skill for fixed Build mechanics only: fast targeted inner-loop commands, "
-            "mandatory pre-handoff verification steps, and test harness idioms. Leaves open-ended "
-            "implementation reasoning to the model + Plan's `build_brief`."
+            "Compact micro-skill for local Build harness mechanics: follow Symbol Compass & Plan's "
+            "`build_brief`, honor Multi-Step Build Progress scope and `files_to_modify` write allowlist, "
+            "iterate with `targeted_test_command`, and ship zero production stubs."
         ),
         expected_sections=(
             "Fast Iteration Loop",
@@ -196,8 +210,8 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=False,
         max_chars=4000,
         summary=(
-            "Defines repo-specific verification expectations, required negative/edge-case test "
-            "coverage, and conditional/UI verification checks."
+            "Defines verification commands, negative/edge-case coverage, conformance anti-carve-out rules, "
+            "fail-closed verification hygiene, per-test latency (>15s) awareness, and sandbox sidecar usage."
         ),
         expected_sections=("Verification Commands", "Coverage & Edge-Case Bar"),
         convention_paths=_default_conventions("test"),
@@ -211,8 +225,8 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=True,
         max_chars=4000,
         summary=(
-            "Defines repo-specific engineering quality, maintainability, lint/style, and "
-            "diff-minimality review criteria."
+            "Defines repo-specific engineering quality, maintainability, lint/style, end-to-end wiring, "
+            "and diff-minimality review criteria."
         ),
         expected_sections=("Code Quality Checklist", "Automatic Rejection Criteria"),
         convention_paths=_default_conventions("code-review"),
@@ -226,8 +240,8 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=True,
         max_chars=4500,
         summary=(
-            "Defines repo-specific security, secret hygiene, trust-boundary, and protected-path "
-            "audit checklists."
+            "Defines adversarial threat-model checks (input binding/malleability, pre-auth DoS ceilings, "
+            "concurrency/TOCTOU races, secret zeroization/lifetimes) and protected-path audit checklists."
         ),
         expected_sections=("Security Invariants", "Protected Path Checks"),
         convention_paths=_default_conventions("security-review"),
@@ -271,11 +285,31 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         read_only=True,
         max_chars=12000,
         summary=(
-            "Defines final Merge gate security & acceptance review executed by the frontier "
-            "CLI agent before merging to the default branch."
+            "Defines final Merge gate review: trust verified `CommandEvidence` on PR HEAD SHA, "
+            "audit Mock-Echo protocol fidelity, enforce Conformance Anti-Carve-Out & end-to-end wiring, "
+            "and execute consolidated Adversarial Security checks on high-risk paths."
         ),
         expected_sections=("Verification Gates", "Final Audit Checklist", "Verdict Rules"),
         convention_paths=MERGE_CONVENTION_PATHS,
+    ),
+    "system_audit": PhaseSkillContract(
+        phase="system_audit",
+        role=None,
+        canonical_skill_name="vibefab-system-audit",
+        slug="system-audit",
+        requirement="optional",
+        read_only=True,
+        max_chars=8000,
+        summary=(
+            "Optional repo-specific holistic whole-repo audit overlay inspected across architecture, "
+            "backend parity, end-to-end wiring, security, protocol fidelity, and test hygiene."
+        ),
+        expected_sections=(
+            "Architectural & Wiring Lenses",
+            "Parity & Protocol Checks",
+            "Security & Verification Hygiene",
+        ),
+        convention_paths=_SYSTEM_AUDIT_CONVENTION_PATHS,
     ),
 }
 
@@ -584,9 +618,9 @@ def _validate_skill_file(
 
     declared_phase = _extract_declared_phase(fm)
     if declared_phase is None:
-        if contract.phase == "merge":
+        if contract.phase in {"merge", "system_audit"}:
             warnings.append(
-                "Missing `vibefab_phase: merge` in frontmatter (accepted for legacy merge skill)."
+                f"Missing `vibefab_phase: {contract.phase}` in frontmatter (accepted for legacy {contract.phase} skill)."
             )
         else:
             errors.append(
@@ -600,10 +634,10 @@ def _validate_skill_file(
     raw_version = fm.get("contract_version")
     version_str = str(raw_version).strip() if raw_version is not None else ""
     if not version_str:
-        if contract.phase == "merge":
+        if contract.phase in {"merge", "system_audit"}:
             version_str = SKILL_CONTRACT_VERSION
             warnings.append(
-                f"Missing `contract_version: \"{SKILL_CONTRACT_VERSION}\"` (defaulted for legacy merge skill)."
+                f"Missing `contract_version: \"{SKILL_CONTRACT_VERSION}\"` (defaulted for legacy {contract.phase} skill)."
             )
         else:
             errors.append(
@@ -694,7 +728,11 @@ def validate_repo_skills(
             reason = "Core pipeline phase"
         elif contract.requirement == "optional":
             required = False
-            reason = "Optional lean ergonomics (Build uses core envelope + AGENTS.md + Plan build_brief)"
+            reason = (
+                "Optional holistic whole-repo audit overlay (system_audit)"
+                if phase_key == "system_audit"
+                else "Optional phase overlay"
+            )
         elif phase_key == "security_review":
             required = has_security and not explicitly_disabled
             reason = (
@@ -781,6 +819,16 @@ def validate_repo_skills(
                     found_source = (
                         "repo_config" if discovered_merge.source == "repo_config" else "convention"
                     )
+
+        if found_path is None and phase_key == "system_audit":
+            audit_spec = cfg.system_audit.configured_skill or (
+                factory_config.system_audit.skill if factory_config is not None else None
+            )
+            if audit_spec:
+                audit_candidate = _resolve_explicit_phase_path(resolved_repo_path, audit_spec)
+                if audit_candidate is not None and audit_candidate.is_file():
+                    found_path = audit_candidate
+                    found_source = "repo_config"
 
         if found_path is None:
             for rel_candidate in contract.convention_paths:
@@ -986,11 +1034,31 @@ def _build_scaffold_body(
         if target_config.protected_paths
         else "- `.github/workflows/**` and authentication/security/migration modules."
     )
+    adversarial_md = (
+        "\n".join(f"- `{p}`" for p in target_config.adversarial_security_paths[:8])
+        if target_config.adversarial_security_paths
+        else protected_md
+    )
+    conformance_md = (
+        ", ".join(f"`{p}`" for p in target_config.conformance_suites[:6])
+        if target_config.conformance_suites
+        else "shared backend conformance test suites"
+    )
+    sidecars = (
+        list(target_config.sandbox.services.keys())
+        if target_config.sandbox is not None and target_config.sandbox.services
+        else []
+    )
+    sidecars_note = (
+        f"- **Sandbox Sidecars:** Exercise configured sidecar services ({', '.join(f'`{s}`' for s in sidecars)}; e.g. `DATABASE_URL`) rather than skipping integration tests.\n"
+        if sidecars
+        else "- **Sandbox Sidecars:** When `sandbox.services` (e.g. `postgres`, `minio`) or `DATABASE_URL` are configured, run real sidecar integration tests instead of skipping them.\n"
+    )
     invariants = target_config.refinement.standing_invariants
     invariants_md = (
         "\n".join(f"- {inv}" for inv in invariants[:8])
         if invariants
-        else "- Keep diffs minimal, issue-scoped, and fail-closed."
+        else "- Keep diffs minimal, issue-scoped, end-to-end wired, and fail-closed."
     )
     agent_note = (
         f"Respect all repository rules documented in `{instructions_source}`."
@@ -1003,7 +1071,11 @@ def _build_scaffold_body(
             f"# {stack.title()} Repository — Spec Phase Skill\n\n"
             f"{agent_note}\n\n"
             "## Scope Boundaries\n"
-            "- Reject oversized issues that bundle unrelated subsystems or mix high-risk boundaries.\n"
+            "- **Human-Story Granularity:** Accept cohesive, human-recognizable end-to-end features (~300-1,800 LOC) "
+            "that leave the default branch fully wired and green. Do NOT demand splitting a single feature into "
+            'synthetic `"Part 1"` / `"Part 2"` micro-tickets — VibeFab decomposes larger stories internally via multi-step `Build`.\n'
+            "- Rescope ONLY when an issue bundles multiple unrelated features/epics (>2,500 LOC or >3 unrelated subsystems) "
+            "or leaves `main` half-wired / parity-broken across sibling backends.\n"
             "- Flag `blocked` if required internal modules, schemas, or contracts do not exist yet.\n\n"
             "## Acceptance Criteria Standards\n"
             "- Normalize every Acceptance Criterion into an objective, testable statement.\n"
@@ -1014,37 +1086,49 @@ def _build_scaffold_body(
             f"# {stack.title()} Repository — Plan Phase Skill\n\n"
             f"{agent_note}\n\n"
             "## Architecture & Boundaries\n"
-            f"{invariants_md}\n\n"
+            f"{invariants_md}\n"
+            "- **Strict `files_to_modify` Write Allowlist:** Enumerate the exact files `Build` needs to create or edit; "
+            "`Build` enforces `files_to_modify` as a strict write allowlist.\n\n"
             "## Risk Surface Tagging\n"
-            "- Tag `security` whenever touching protected paths:\n"
-            f"{protected_md}\n"
+            "- Tag `security` whenever touching protected or adversarial paths:\n"
+            f"{adversarial_md}\n"
             "- Tag `ui` whenever modifying frontend/desktop views, styles, or user-facing copy.\n\n"
             "## Compiling the Build Brief\n"
             "- Always populate `build_brief` with 3-6 concise, issue-specific directives for Build:\n"
             "  - Exact existing helpers/patterns to reuse in this subsystem.\n"
-            "  - Fast targeted verification command to iterate with before running full checks.\n"
-            "  - Concrete pitfalls or invariants relevant only to the files being modified.\n"
+            "  - Concrete pitfalls, lock/error invariants, or wiring points for the files being modified.\n\n"
+            "## Multi-Step Decomposition & Targeted Tests\n"
+            "- Always set `targeted_test_command` to a fast, safe module/crate-scoped test command for Build's inner loop.\n"
+            "- For small stories (~<=400 LOC), leave `build_steps` empty so Build completes in one pass.\n"
+            "- For larger cohesive human stories (>400 LOC), decompose into 2-6 ordered, seam-aligned `build_steps` "
+            "(~150-400 LOC each on one branch: types/helpers -> core logic -> wiring & conformance tests), each compiling and passing its `targeted_test_command`.\n"
         )
     if contract.phase == "build":
         return (
             f"# {stack.title()} Repository — Build Micro-Skill\n\n"
-            "Keep implementation reasoning driven by the issue, Plan's `build_brief`, and `AGENTS.md`. "
-            "Follow these fixed build mechanics:\n\n"
+            "Follow `## Symbol Compass` and `## Issue-Specific Build Brief` before grepping files.\n\n"
             "## Fast Iteration Loop\n"
-            "- Prefer targeted single-package or single-test runs while iterating to keep feedback fast.\n\n"
+            "- Iterate with Plan's fast `targeted_test_command` before running full workspace verification.\n"
+            "- When executing `## Multi-Step Build Progress`, implement ONLY the active step's scope and preserve prior checkpointed steps.\n\n"
             "## Pre-Handoff Verification\n"
             "Before finishing Build, confirm every mandatory check exits 0:\n"
             f"{cmds_md}\n\n"
             "## Implementation Guardrails\n"
+            "- Strictly respect the `files_to_modify` write allowlist; never edit unrelated files or weaken shared conformance suites.\n"
+            "- Zero production stubs (`todo!()`, `unimplemented!()`, `NotImplementedError`, placeholder `Unsupported` returns).\n"
             f"{invariants_md}\n"
         )
     if contract.phase == "test":
         return (
             f"# {stack.title()} Repository — Test Phase Skill\n\n"
             "## Verification Commands\n"
-            f"{cmds_md}\n\n"
+            f"{cmds_md}\n"
+            f"{sidecars_note}\n"
             "## Coverage & Edge-Case Bar\n"
             "- Verify tests cover both happy paths and negative/error paths for each Acceptance Criterion.\n"
+            f"- **Conformance Anti-Carve-Out:** Reject skipped, deleted, or split backend assertions in {conformance_md}.\n"
+            "- **Fail-Closed Verification Hygiene:** Flag verification scripts or tests that exit `0` when required tools (e.g. `valgrind`, linters, sidecars) are missing.\n"
+            "- **Per-Test Latency Awareness:** Flag slow unit tests (>15s single test) as potential DoS, algorithmic complexity, or timeout smells.\n"
             "- Fail if tests are tautological, skip assertions, or leave regressions untested.\n"
         )
     if contract.phase == "code_review":
@@ -1052,20 +1136,23 @@ def _build_scaffold_body(
             f"# {stack.title()} Repository — Code Review Skill\n\n"
             "## Code Quality Checklist\n"
             f"{invariants_md}\n"
-            "- Confirm changes stay tightly scoped to the issue and avoid drive-by refactors.\n"
+            "- Confirm changes stay tightly scoped to the issue, are wired end-to-end, and avoid drive-by refactors.\n"
             "- Verify error handling is explicit and tests meaningfully validate behavior.\n\n"
             "## Automatic Rejection Criteria\n"
-            "- Unjustified lint suppressions, dead code, missing error handling, or unmet criteria.\n"
+            "- Unjustified lint suppressions, production stubs (`todo!()`, `NotImplementedError`), unwired orphan modules, dead code, or unmet criteria.\n"
         )
     if contract.phase == "security_review":
         return (
             f"# {stack.title()} Repository — Security Review Skill\n\n"
             "## Security Invariants\n"
             f"{invariants_md}\n"
-            "- Check for injection, path traversal, auth/permission bypasses, and secret leakage in logs/errors.\n\n"
+            "- **Input Binding & Malleability:** Verify attacker-controlled inputs/headers/metadata are authenticated and domain-separated (AAD, HKDF info/salt, canonical envelopes) before trusting or parsing.\n"
+            "- **Pre-Auth DoS Ceilings:** Enforce strict size, rate, allocation, and CPU bounds on all unauthenticated or untrusted inputs.\n"
+            "- **Concurrency & TOCTOU Races:** Audit state transitions across `.await` points, locks, caches, and rate-limiters for spray-eviction, lock-order deadlocks, and check-then-act races.\n"
+            "- **Secret Zeroization & Lifetimes:** Ensure keys, tokens, and credentials are zeroized on drop, redacted in `Debug`/logs, and never held live across `.await` or error paths.\n\n"
             "## Protected Path Checks\n"
-            "Apply strict scrutiny whenever modifying:\n"
-            f"{protected_md}\n"
+            "Apply strict adversarial scrutiny whenever modifying:\n"
+            f"{adversarial_md}\n"
         )
     if contract.phase == "ux_ui_review":
         return (
@@ -1086,14 +1173,35 @@ def _build_scaffold_body(
             "## Evidence Standards\n"
             "- Reject if any required verification step was skipped or any criterion lacks concrete evidence.\n"
         )
+    if contract.phase == "system_audit":
+        return (
+            f"# {stack.title()} Repository — Holistic System Audit Overlay\n\n"
+            f"{agent_note}\n\n"
+            "## Architectural & Wiring Lenses\n"
+            "- Detect unwired orphan modules, `InMemory`-only production islands, or dead integration seams across `main`.\n"
+            f"{invariants_md}\n\n"
+            "## Parity & Protocol Checks\n"
+            f"- Verify full cross-backend parity across {conformance_md} with zero stubbed implementations.\n"
+            "- Audit external protocol drivers and mock servers for Mock-Echo divergence against real vendor/RFC wire specs.\n\n"
+            "## Security & Verification Hygiene\n"
+            f"- Audit high-risk paths ({adversarial_md}) for malleability, pre-auth DoS, TOCTOU races, and secret lifetime leaks.\n"
+            "- Flag verification scripts that silently skip missing tools or unit tests exceeding 15s.\n"
+        )
     # merge
     return (
         f"# {stack.title()} Repository — Merge Gate Skill\n\n"
         "## Verification Gates\n"
-        "Run and confirm all repository verification checks pass:\n"
+        "- **Trust Verified Deterministic `CommandEvidence`:** Do NOT waste tokens re-running the full test suite when "
+        "`Test` already passed all required commands on the exact PR HEAD SHA unless a concrete verification gap or stale SHA is suspected:\n"
         f"{cmds_md}\n\n"
         "## Final Audit Checklist\n"
         f"{invariants_md}\n"
+        "- **Mock-Echo Protocol Audit:** Whenever a PR adds or modifies both an external protocol client and a mock server, "
+        "audit the mock's routes, HTTP status codes, headers, redirect behavior, and error semantics against real vendor/RFC wire specs.\n"
+        f"- **Conformance Anti-Carve-Out & End-to-End Wiring:** Reject PRs that carve tests out of {conformance_md}, "
+        "leave sibling backends stubbed, or introduce unwired orphan modules.\n"
+        "- **Consolidated Adversarial Security:** When the Router flags high-risk paths, execute the full adversarial security "
+        "checklist (input binding/malleability, pre-auth DoS ceilings, concurrency/TOCTOU races, secret zeroization/lifetimes).\n"
         "- Verify every Acceptance Criterion is satisfied with automated test coverage.\n\n"
         "## Verdict Rules\n"
         "- Return `approve` only when all gates pass and no critical/major findings remain.\n"
@@ -1145,7 +1253,7 @@ def _build_scaffold_agents_md(
     invariants_md = (
         "\n".join(f"- {inv}" for inv in invariants)
         if invariants
-        else "- Keep changes minimal, issue-scoped, well-tested, and fail-closed."
+        else "- Keep changes issue-scoped, wired end-to-end, well-tested, and fail-closed."
     )
     decisions_section = (
         "\n## Repository Conventions (from Onboarding Interview)\n"
@@ -1158,8 +1266,10 @@ def _build_scaffold_agents_md(
     return (
         f"# {repo_name} — Agent Guidelines\n\n"
         f"- **Stack:** `{stack}`\n"
-        "- **Scope:** Keep pull requests focused on a single issue; avoid drive-by refactors.\n"
-        "- **Safety:** Never commit secrets, weaken lint/security gates, or push directly to the default branch.\n"
+        "- **Human-Story Wiring:** Deliver complete, wired end-to-end capabilities per PR; avoid drive-by refactors and never leave orphan modules.\n"
+        "- **Zero Production Stubs:** Never ship `todo!()`, `unimplemented!()`, `NotImplementedError`, or placeholder `Unsupported` stubs across sibling backends.\n"
+        "- **Fast Targeted Tests:** Iterate with module/package-scoped `targeted_test_command` runs during Build, then pass all mandatory verification commands before hand-off.\n"
+        "- **Safety:** Never commit secrets, weaken lint/conformance/security gates, or push directly to the default branch.\n"
         f"{decisions_section}\n"
         "## Standing Invariants\n"
         f"{invariants_md}\n\n"
@@ -1485,54 +1595,68 @@ def _offline_interview_bank(
 
     questions.append(
         {
-            "topic": "Scope & PR Size (Spec / Plan)",
-            "question": "How strictly should Spec and Plan reject oversized issues for automatic rescoping?",
-            "why_it_matters": "Keeps local Build loops fast and ensures every PR is small and reviewable.",
-            "recommended_option_id": "balanced",
+            "topic": "Conformance Suites & Sandbox Sidecars",
+            "question": (
+                "Does this repo have shared backend conformance suites (`conformance_suites`) or "
+                "need sandbox sidecars (`postgres`, `minio`, `webdav`) for real integration tests?"
+            ),
+            "why_it_matters": (
+                "Populates vibefab-test and vibefab-merge anti-carve-out rules and sidecar verification expectations."
+            ),
+            "recommended_option_id": "unit_only",
             "options": [
                 {
-                    "id": "balanced",
-                    "label": "Balanced (<= 6-8 files, single concern)",
-                    "description": "Reject issues bundling multiple subsystems or distinct risk surfaces.",
+                    "id": "unit_only",
+                    "label": "In-process tests only (no sidecars)",
+                    "description": "Fast local tests with strict anti-carve-out on shared test suites.",
                     "recommended": True,
                 },
                 {
-                    "id": "strict_atomic",
-                    "label": "Strict atomic (<= 4-5 files)",
-                    "description": "Best for high-risk codebases or smaller local coding models.",
+                    "id": "postgres_sidecar",
+                    "label": "PostgreSQL sidecar + shared backend conformance",
+                    "description": "Run real DATABASE_URL integration & shared backend parity tests with zero stubs.",
                 },
                 {
-                    "id": "relaxed",
-                    "label": "Relaxed (allow cross-layer feature PRs)",
-                    "description": "Only rescope multi-epic or ambiguous issues.",
+                    "id": "storage_sidecars",
+                    "label": "Object/WebDAV sidecars (MinIO / WebDAV) + protocol parity",
+                    "description": "Exercise real wire protocols and enforce Mock-Echo audits on any test mocks.",
                 },
             ],
         }
     )
 
     if report.has_security_surfaces:
-        protected_preview = ", ".join(target_config.protected_paths[:3]) or "auth/CI/migrations"
+        adv_preview = (
+            ", ".join(target_config.adversarial_security_paths[:3])
+            or ", ".join(target_config.protected_paths[:3])
+            or "auth/crypto/protocols"
+        )
         questions.append(
             {
-                "topic": "Security Review Bar",
-                "question": f"What should trigger an automatic rejection during Security Review (protected: {protected_preview})?",
-                "why_it_matters": "Directly populates the Security Review skill checklist so local reviewers catch real risks.",
+                "topic": "High-Risk Security & Protocol Paths",
+                "question": (
+                    f"Which paths require adversarial threat-model scrutiny (`adversarial_security_paths`; "
+                    f"current: {adv_preview}) and what must trigger rejection?"
+                ),
+                "why_it_matters": (
+                    "Populates vibefab-security-review and consolidated Merge adversarial checks (malleability, DoS, TOCTOU, secret lifetimes)."
+                ),
                 "recommended_option_id": "fail_closed_sec",
                 "options": [
                     {
                         "id": "fail_closed_sec",
-                        "label": "Fail-closed + zero secret/unsafe regressions",
-                        "description": "Reject unvalidated inputs, leaked secrets in logs, permissive defaults, or unreviewed CI changes.",
+                        "label": "Fail-closed + pre-auth DoS & secret hygiene",
+                        "description": "Reject unvalidated inputs, secret leaks in logs, TOCTOU races, and permissive defaults.",
                         "recommended": True,
                     },
                     {
                         "id": "crypto_strict",
-                        "label": "Strict cryptographic & memory hygiene",
-                        "description": "Enforce constant-time ops, zeroization, strict signature verification, and bounded HTTP/IO.",
+                        "label": "Strict crypto, AAD/envelope binding & zeroization",
+                        "description": "Enforce AAD/HKDF binding, zeroization on drop, bounded HTTP/IO, and strict signature verification.",
                     },
                     {
                         "id": "standard_web",
-                        "label": "Standard web/API security (OWASP)",
+                        "label": "Standard web/API security (OWASP + SSRF/authz)",
                         "description": "Focus on authz/authn checks, injection defenses, SSRF, and CSRF/CORS.",
                     },
                 ],
@@ -1565,6 +1689,47 @@ def _offline_interview_bank(
     return questions[:5]
 
 
+def resolve_onboarding_model_effort(
+    *,
+    factory_config: FactoryConfig | None,
+    provider_name: str | None = None,
+    model: str | None = None,
+    effort: str | None = None,
+) -> tuple[str, str, str]:
+    """Resolve `(provider, model, effort)` for repo onboarding using Frontier tier `standard` by default.
+
+    Respects `router.frontier_tiers.<skills.onboard_tier>` (default `standard`) whenever an explicit
+    `onboard_model` / `onboard_effort` override is not pinned.
+    """
+    skills_cfg = factory_config.skills if factory_config is not None else None
+    eff_provider = canonical_provider_name(
+        provider_name or (skills_cfg.onboard_provider if skills_cfg else "antigravity")
+    )
+    tier_name: FrontierTierName = (
+        skills_cfg.onboard_tier if skills_cfg is not None else "standard"
+    )
+    tiers = factory_config.router.frontier_tiers if factory_config is not None else None
+
+    cfg_model = (
+        skills_cfg.onboard_model.strip()
+        if (skills_cfg is not None and not provider_name and skills_cfg.onboard_model.strip())
+        else None
+    )
+    cfg_effort = (
+        skills_cfg.onboard_effort.strip()
+        if (skills_cfg is not None and not provider_name and skills_cfg.onboard_effort.strip())
+        else None
+    )
+    eff_model, eff_effort = resolve_frontier_tier(
+        tier_name,
+        eff_provider,
+        tiers=tiers,
+        model_override=(model or "").strip() or cfg_model,
+        effort_override=(effort or "").strip() or cfg_effort,
+    )
+    return eff_provider, eff_model, eff_effort
+
+
 def _build_frontier_interview_prompt(
     *,
     repo_path: Path,
@@ -1586,6 +1751,11 @@ def _build_frontier_interview_prompt(
     history_block = "\n\n".join(history_lines) if history_lines else "(no questions asked yet)"
 
     missing_str = ", ".join(report.missing_required + report.invalid_required) or "(none)"
+    sidecars = (
+        list(target_config.sandbox.services.keys())
+        if target_config.sandbox is not None and target_config.sandbox.services
+        else []
+    )
     return (
         "# VibeFab Repo Onboarding — Grill Me Interview\n\n"
         "You are conducting a focused, high-signal **Grill Me** onboarding interview to gather the "
@@ -1604,11 +1774,14 @@ def _build_frontier_interview_prompt(
         "brand-new greenfield repo where language/stack/layout does not exist yet!).\n"
         "2. **One Branch at a Time:** Ask ONE crisp, high-leverage question per turn with 2-4 concrete "
         "options (marking your recommended option with `recommended: true`).\n"
-        f"3. **Budget:** This is turn **{turn_num} of {max_turns}**. As soon as you have enough clarity "
+        f"3. **Budget:** This is turn **{turn_num} of {max_turns}**. Stay concise (no bloat turns). As soon as you have enough clarity "
         "to author sharp `AGENTS.md` (if missing) and tailored phase skills—or when turn_num > max_turns—"
         "return `done: true` with `decisions_locked` summarizing all resolved choices.\n"
         "4. **Greenfield Priority:** If `is_greenfield` is true (`detected_stack == generic` and no "
-        "`AGENTS.md`), start by resolving target language/framework, repo layout, and verification commands.\n\n"
+        "`AGENTS.md`), start by resolving target language/framework, repo layout, and verification commands.\n"
+        "5. **Modern Surfaces (Concisely):** If not already clear from `.vibefab.yml` or the repo, briefly confirm "
+        "high-risk security/protocol paths (`adversarial_security_paths`), shared backend conformance suites (`conformance_suites`), "
+        "and any sandbox sidecars (`postgres`, `minio`, `webdav`) needed for real integration tests.\n\n"
         "## Repository Snapshot\n"
         f"- **Repo Root:** `{repo_path}`\n"
         f"- **Detected Stack:** `{target_config.stack}` (source: `{target_config.source}`)\n"
@@ -1616,6 +1789,9 @@ def _build_frontier_interview_prompt(
         f"- **Has AGENTS.md:** `{report.has_agents_md}` ({report.agents_md_path or 'none'})\n"
         f"- **UI Surfaces Detected:** `{report.has_ui_surfaces}`\n"
         f"- **Security/Protected Paths:** `{json.dumps(target_config.protected_paths)}`\n"
+        f"- **Adversarial Security Paths:** `{json.dumps(target_config.adversarial_security_paths)}`\n"
+        f"- **Conformance Suites:** `{json.dumps(target_config.conformance_suites)}`\n"
+        f"- **Sandbox Services:** `{json.dumps(sidecars)}`\n"
         f"- **Verification Commands:** `{json.dumps(target_config.commands.model_dump())}`\n\n"
         + (
             f"## Existing `{instructions_source}`\n{instructions_text[:3000]}\n\n"
@@ -1629,7 +1805,7 @@ def _build_frontier_interview_prompt(
         "{\n"
         '  "done": false,\n'
         '  "summary": "What we know so far and what this question resolves",\n'
-        '  "topic": "Short topic label (e.g. Stack & Language, Security Review Bar)",\n'
+        '  "topic": "Short topic label (e.g. Stack & Language, High-Risk Security & Protocol Paths)",\n'
         '  "question": "Single focused question to ask the user (empty if done=true)",\n'
         '  "why_it_matters": "1-sentence impact on AGENTS.md or phase skills",\n'
         '  "recommended_option_id": "opt_1",\n'
@@ -1722,23 +1898,17 @@ def run_onboarding_interview_turn(
         return _run_offline()
 
     skills_cfg = factory_config.skills if factory_config is not None else None
-    eff_provider = canonical_provider_name(
-        provider_name or (skills_cfg.onboard_provider if skills_cfg else "antigravity")
+    eff_provider, eff_model, eff_effort = resolve_onboarding_model_effort(
+        factory_config=factory_config,
+        provider_name=provider_name,
+        model=model,
+        effort=effort,
     )
     if eff_provider == "mock" and frontier_provider is None:
         turn = _run_offline()
         turn.provider = "mock"
         return turn
 
-    eff_model = (
-        (model or "").strip()
-        or (
-            skills_cfg.onboard_model
-            if (skills_cfg and not provider_name)
-            else default_model_for_provider(eff_provider)
-        )
-    )
-    eff_effort = (effort or "").strip() or (skills_cfg.onboard_effort if skills_cfg else "high")
     eff_timeout = skills_cfg.onboard_timeout_seconds if skills_cfg else 600
 
     registry = frontier_registry or default_frontier_registry
@@ -1890,6 +2060,13 @@ def _build_frontier_onboarding_prompt(
 
     cmds_json = json.dumps(target_config.commands.model_dump(), indent=2)
     protected_json = json.dumps(target_config.protected_paths, indent=2)
+    adversarial_json = json.dumps(target_config.adversarial_security_paths, indent=2)
+    conformance_json = json.dumps(target_config.conformance_suites, indent=2)
+    sidecars = (
+        list(target_config.sandbox.services.keys())
+        if target_config.sandbox is not None and target_config.sandbox.services
+        else []
+    )
     invariants_block = (
         "\n".join(f"- {inv}" for inv in target_config.refinement.standing_invariants)
         if target_config.refinement.standing_invariants
@@ -1897,9 +2074,11 @@ def _build_frontier_onboarding_prompt(
     )
     interview_block = _format_interview_decisions(interview_exchanges)
     agents_instruction = (
-        "6. **Author `AGENTS.md`:** Also populate the top-level `agents_md` field with a crisp, "
+        "6. **Author Crisp `AGENTS.md`:** Also populate the top-level `agents_md` field with a crisp, "
         "well-structured `AGENTS.md` for this repository capturing its stack/language, repo map, "
-        "universal invariants, protected boundaries, and verification commands.\n"
+        "human-story end-to-end wiring expectations, zero production stubs (`todo!()`, `unimplemented!()`, "
+        "`NotImplementedError`), fast targeted test commands, universal invariants, protected boundaries, "
+        "and mandatory verification commands.\n"
         if include_agents_md
         else "6. **Keep Existing `AGENTS.md`:** Leave `agents_md` as an empty string.\n"
     )
@@ -1916,13 +2095,24 @@ def _build_frontier_onboarding_prompt(
         "commands or file paths that do not exist (for greenfield repos, follow the user's interview answers).\n"
         "2. **Do NOT edit files directly** — return all generated skills inside the structured JSON "
         "response so VibeFab can validate and write them deterministically.\n"
-        "3. **Composition Contract:** VibeFab wraps every phase skill inside its own immutable core "
+        "3. **Composition Contract & Modern Harness Guidance:** VibeFab wraps every phase skill inside its own immutable core "
         "protocol envelope (tool permissions, safety rails, JSON output schema). Therefore:\n"
         "   - Do NOT repeat VibeFab's JSON output schema in your skill markdown.\n"
         "   - Focus 100% on **this repository's** concrete checklists, invariants, paths, "
         "verification commands, and domain pitfalls.\n"
-        "   - For `plan`, explicitly instruct how to compile a tight, issue-specific `build_brief` "
-        "(3-6 concrete directives + fast targeted test command) for Build.\n"
+        "   - For `spec`, enforce Human-Story granularity (~300-1,800 LOC cohesive features; no synthetic `Part 1`/`Part 2` micro-splitting).\n"
+        "   - For `plan`, explicitly cover: strict `files_to_modify` (enforced as Build's write allowlist), "
+        "tight issue-specific `build_brief` (3-6 directives), fast `targeted_test_command`, and seam-aligned "
+        "`build_steps` (2-6 steps of ~150-400 LOC on one branch for stories >400 LOC; empty for small stories).\n"
+        "   - For `build`, cover Symbol Compass + `build_brief` first, active-step scope under Multi-Step Build Progress, "
+        "strict `files_to_modify` write allowlist, fast `targeted_test_command` iteration, and zero production stubs.\n"
+        "   - For `test`, cover Conformance Anti-Carve-Out, fail-closed verification hygiene (flag scripts exiting 0 when tools are missing), "
+        "per-test latency (>15s) awareness, and sandbox sidecars (`sandbox.services` / `DATABASE_URL`).\n"
+        "   - For `security_review`, include adversarial threat-model checks: input binding/malleability (AAD/HKDF/envelopes), "
+        "pre-auth CPU/memory DoS ceilings, concurrency/spray-eviction/TOCTOU races across `.await`/locks, and secret zeroization/lifetimes.\n"
+        "   - For `merge`, include: trusting verified deterministic `CommandEvidence` on PR HEAD SHA (skip redundant full reruns), "
+        "Mock-Echo protocol audits against real vendor/RFC wire specs, Conformance Anti-Carve-Out & end-to-end wiring, "
+        "and consolidated Adversarial Security checks on high-risk paths.\n"
         "4. **Strict Budget:** Keep each skill body well under its `max_chars` limit so local "
         "models retain plenty of context window and KV-cache headroom.\n"
         "5. **Required Frontmatter:** Every skill's `markdown` MUST start with YAML frontmatter "
@@ -1937,6 +2127,9 @@ def _build_frontier_onboarding_prompt(
         f"- **Security/Protected Paths Detected:** `{report.has_security_surfaces}`\n"
         f"- **Configured Verification Commands:**\n```json\n{cmds_json}\n```\n"
         f"- **Protected Paths:**\n```json\n{protected_json}\n```\n"
+        f"- **Adversarial Security Paths:**\n```json\n{adversarial_json}\n```\n"
+        f"- **Conformance Suites:**\n```json\n{conformance_json}\n```\n"
+        f"- **Sandbox Services:** `{json.dumps(sidecars)}`\n"
         f"- **Standing Invariants:**\n{invariants_block}\n\n"
         f"## Existing Valid Phase Skills\n{existing_block}\n\n"
         + (
@@ -2070,18 +2263,12 @@ def onboard_repo_skills(
         )
 
     skills_cfg = factory_config.skills if factory_config is not None else None
-    eff_provider = canonical_provider_name(
-        provider_name or (skills_cfg.onboard_provider if skills_cfg else "antigravity")
+    eff_provider, eff_model, eff_effort = resolve_onboarding_model_effort(
+        factory_config=factory_config,
+        provider_name=provider_name,
+        model=model,
+        effort=effort,
     )
-    eff_model = (
-        (model or "").strip()
-        or (
-            skills_cfg.onboard_model
-            if (skills_cfg and not provider_name)
-            else default_model_for_provider(eff_provider)
-        )
-    )
-    eff_effort = (effort or "").strip() or (skills_cfg.onboard_effort if skills_cfg else "high")
     eff_timeout = (
         timeout_seconds
         if timeout_seconds is not None
