@@ -122,6 +122,7 @@ export interface BoardPayload {
     max_tokens_per_second?: number
   }
   fetched_at?: string
+  stale?: boolean
 }
 
 export interface IssueComment {
@@ -1020,6 +1021,28 @@ export interface RefinementSession {
   total_usage: TokenUsage
   created_at: string
   updated_at: string
+}
+
+export interface RefinementSessionSummary {
+  id: string
+  title: string
+  mode: RefinementMode
+  stage: RefinementStage
+  active_stage_running: string | null
+  repo_full_name: string
+  source_issue_number: number | null
+  provider: string
+  model: string
+  effort: string
+  grill_enabled: boolean
+  adr_policy: ADRPolicyMode
+  last_error: string | null
+  created_at: string
+  updated_at: string
+  story_count: number
+  dor_passed: boolean | null
+  published_issue_count: number
+  total_usage: TokenUsage
 }
 
 export interface RefinementLesson {

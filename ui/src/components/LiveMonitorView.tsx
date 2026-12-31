@@ -18,7 +18,7 @@ import {
   Wrench,
   XCircle,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
   formatProvenanceBadge,
@@ -79,7 +79,7 @@ function formatSecs(secs: number): string {
   return `${mins}m ${rem}s`
 }
 
-export function LiveMonitorView({
+export const LiveMonitorView = memo(function LiveMonitorView({
   overview,
   board,
   runtime,
@@ -1287,4 +1287,4 @@ export function LiveMonitorView({
       </div>
     </section>
   )
-}
+})

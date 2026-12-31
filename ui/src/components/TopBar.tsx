@@ -18,14 +18,16 @@ import {
   Square,
   Sun,
 } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
-import type { OverviewPayload, RuntimeState, SkillsStatusPayload } from '../types'
+import type { OverviewPayload, SkillsStatusPayload } from '../types'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface TopBarProps {
   overview: OverviewPayload | null
-  runtime: RuntimeState | null
+  workerBusy: boolean
+  daemonRunning: boolean
+  activeRunIssueNumber: number | null
   skillsStatus: SkillsStatusPayload | null
   connected: boolean
   selectedProfile: string
@@ -47,9 +49,11 @@ interface TopBarProps {
   onToggleTheme: () => void
 }
 
-export function TopBar({
+export const TopBar = memo(function TopBar({
   overview,
-  runtime,
+  workerBusy,
+  daemonRunning,
+  activeRunIssueNumber,
   skillsStatus,
   connected,
   selectedProfile,
@@ -77,8 +81,7 @@ export function TopBar({
   const workspaceWrapRef = useRef<HTMLDivElement | null>(null)
   const workspaceBtnRef = useRef<HTMLButtonElement | null>(null)
 
-  const isRunning = runtime?.worker_state === 'running'
-  const daemonRunning = runtime?.daemon.running ?? false
+  const isRunning = workerBusy
   const inAndroidApp = isAndroidApp()
   const ghAuth = overview?.github_auth
   const isAppAuth = ghAuth?.mode === 'app' || ghAuth?.mode === 'demo'
@@ -206,7 +209,7 @@ export function TopBar({
   const statusLabel = !connected
     ? 'Offline'
     : isRunning
-      ? `Running #${runtime?.active_run?.issue_number ?? ''}`
+      ? `Running #${activeRunIssueNumber ?? ''}`
       : daemonRunning
         ? 'Polling'
         : 'Idle'
@@ -216,7 +219,7 @@ export function TopBar({
       ? 'Disconnected — click to reconnect now'
       : 'Disconnected — reconnecting to live updates...'
     : isRunning
-      ? `Issue #${runtime?.active_run?.issue_number ?? ''} is running — click to open Live monitor`
+      ? `Issue #${activeRunIssueNumber ?? ''} is running — click to open Live monitor`
       : daemonRunning
         ? 'Polling daemon active — connected to live updates'
         : 'Idle — connected to live updates'
@@ -678,4 +681,4 @@ export function TopBar({
       </div>
     </header>
   )
-}
+})

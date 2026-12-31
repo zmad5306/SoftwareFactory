@@ -1,5 +1,5 @@
 import { ArrowRight, Check, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
   formatTokens,
@@ -22,7 +22,10 @@ function secondsSince(iso?: string, nowMs = Date.now()): number {
   return Math.max(0, Math.floor((nowMs - ts) / 1000))
 }
 
-export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps) {
+export const ActiveRunStrip = memo(function ActiveRunStrip({
+  activeRun,
+  onOpenMonitor,
+}: ActiveRunStripProps) {
   const [nowMs, setNowMs] = useState(() => Date.now())
 
   useEffect(() => {
@@ -152,4 +155,4 @@ export function ActiveRunStrip({ activeRun, onOpenMonitor }: ActiveRunStripProps
       </div>
     </div>
   )
-}
+})

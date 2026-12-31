@@ -7,7 +7,7 @@ import {
   Sparkles,
   X,
 } from 'lucide-react'
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   isAndroidApp,
   notifyAndroidBridgeReady,
@@ -40,14 +40,14 @@ import {
   type AppRoute,
   type NavigateOptions,
 } from './navigation'
+import { createSseEventBatcher, type SseBatchFlush } from './sseBatcher'
 import type {
   BoardPayload,
   DaemonState,
   GitHubAuthStatus,
   RefinementActivity,
-  RefinementSession,
+  RefinementSessionSummary,
   IssueThroughput,
-  LogEntry,
   NotificationItem,
   NotificationSettings,
   OverviewPayload,
@@ -107,6 +107,8 @@ function readInitialGitHubCallback(): {
 }
 
 const DEFAULT_PAGE_TITLE = 'VibeFab'
+const BOARD_UPDATED_DEBOUNCE_MS = 1000
+const SSE_BATCH_FLUSH_MS = 150
 
 export function App() {
   const [initialCallback] = useState(readInitialGitHubCallback)
@@ -149,7 +151,7 @@ export function App() {
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [refineIssueNumber, setRefineIssueNumber] = useState<number | null>(null)
   const [liveRefineSessionsById, setLiveRefineSessionsById] = useState<
-    Record<string, RefinementSession>
+    Record<string, RefinementSessionSummary>
   >({})
   const [liveRefineActivitiesById, setLiveRefineActivitiesById] = useState<
     Record<string, RefinementActivity[]>
@@ -162,8 +164,18 @@ export function App() {
   const prevRefineStageByIdRef = useRef<Record<string, string | null>>({})
   const sseSubRef = useRef<EventSubscription | null>(null)
   const resyncInFlightRef = useRef<boolean>(false)
+  const boardFetchInFlightRef = useRef<boolean>(false)
+  const boardPendingRefreshRef = useRef<{
+    force: boolean
+    scope?: 'repo' | 'all'
+    silent: boolean
+  } | null>(null)
+  const boardDebounceTimerRef = useRef<number | null>(null)
   const overviewRef = useRef<OverviewPayload | null>(null)
   const boardRef = useRef<BoardPayload | null>(null)
+  const connectedRef = useRef<boolean>(false)
+  const selectedProfileRef = useRef<string>('local')
+  const daemonRunningRef = useRef<boolean>(false)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
@@ -236,6 +248,19 @@ export function App() {
   useEffect(() => {
     boardRef.current = board
   }, [board])
+
+  useEffect(() => {
+    connectedRef.current = connected
+  }, [connected])
+
+  useEffect(() => {
+    selectedProfileRef.current = selectedProfile
+  }, [selectedProfile])
+
+  const daemonRunning = runtime?.daemon.running ?? false
+  useEffect(() => {
+    daemonRunningRef.current = daemonRunning
+  }, [daemonRunning])
 
   useEffect(() => {
     document.title =
@@ -344,10 +369,22 @@ export function App() {
       scopeOverride?: 'repo' | 'all',
       opts?: { silent?: boolean },
     ): Promise<boolean> => {
+      if (boardFetchInFlightRef.current) {
+        const prev = boardPendingRefreshRef.current
+        boardPendingRefreshRef.current = {
+          force: Boolean(prev?.force || forceRefresh),
+          scope: scopeOverride ?? prev?.scope,
+          silent: prev ? prev.silent && Boolean(opts?.silent) : Boolean(opts?.silent),
+        }
+        return true
+      }
+
+      boardFetchInFlightRef.current = true
       const scope = scopeOverride ?? runScope
       if (!opts?.silent) {
         setRefreshing(true)
       }
+      let ok = false
       try {
         const [boardRes, runsRes] = await Promise.all([
           api.getBoard(forceRefresh),
@@ -357,7 +394,7 @@ export function App() {
         setRuns(runsRes.runs)
         setProvenanceSummary(runsRes.provenance_summary ?? null)
         setThroughputSummary(runsRes.throughput_summary ?? null)
-        return true
+        ok = true
       } catch (err) {
         if (!opts?.silent) {
           setBanner({
@@ -365,15 +402,45 @@ export function App() {
             message: err instanceof Error ? err.message : 'Failed to refresh board',
           })
         }
-        return false
+        ok = false
       } finally {
+        boardFetchInFlightRef.current = false
         if (!opts?.silent) {
           setRefreshing(false)
         }
+        const pending = boardPendingRefreshRef.current
+        if (pending) {
+          boardPendingRefreshRef.current = null
+          void loadBoardAndRuns(pending.force, pending.scope, { silent: pending.silent })
+        }
       }
+      return ok
     },
     [runScope],
   )
+
+  const clearDebouncedBoardRefresh = useCallback(() => {
+    if (boardDebounceTimerRef.current !== null) {
+      window.clearTimeout(boardDebounceTimerRef.current)
+      boardDebounceTimerRef.current = null
+    }
+  }, [])
+
+  const scheduleDebouncedBoardRefresh = useCallback(() => {
+    if (boardDebounceTimerRef.current !== null) {
+      return
+    }
+    boardDebounceTimerRef.current = window.setTimeout(() => {
+      boardDebounceTimerRef.current = null
+      void loadBoardAndRuns(false, undefined, { silent: true })
+    }, BOARD_UPDATED_DEBOUNCE_MS)
+  }, [loadBoardAndRuns])
+
+  useEffect(() => {
+    return () => {
+      clearDebouncedBoardRefresh()
+    }
+  }, [clearDebouncedBoardRefresh])
 
   const loadSkillsStatus = useCallback(async (promptIfMissing = false) => {
     try {
@@ -538,6 +605,7 @@ export function App() {
   }, [loadBoardAndRuns])
 
   const sseHandlersRef = useRef({
+    clearDebouncedBoardRefresh,
     handleOpenIssueFromNotification,
     loadBoardAndRuns,
     loadNotifications,
@@ -545,9 +613,11 @@ export function App() {
     openModal,
     reloadOverviewAndRepos,
     resyncWorkspaceState,
+    scheduleDebouncedBoardRefresh,
   })
   useEffect(() => {
     sseHandlersRef.current = {
+      clearDebouncedBoardRefresh,
       handleOpenIssueFromNotification,
       loadBoardAndRuns,
       loadNotifications,
@@ -555,8 +625,10 @@ export function App() {
       openModal,
       reloadOverviewAndRepos,
       resyncWorkspaceState,
+      scheduleDebouncedBoardRefresh,
     }
   }, [
+    clearDebouncedBoardRefresh,
     handleOpenIssueFromNotification,
     loadBoardAndRuns,
     loadNotifications,
@@ -564,240 +636,268 @@ export function App() {
     openModal,
     reloadOverviewAndRepos,
     resyncWorkspaceState,
+    scheduleDebouncedBoardRefresh,
   ])
 
-  // Real-time SSE subscription (sleep/wake resilient with automatic state resync)
+  // Real-time SSE subscription (batched high-frequency stream + sleep/wake resilient resync)
   useEffect(() => {
-    const subscription = subscribeEvents(
-      (ev: StreamEvent) => {
-        const type = ev.type
-
-        if (type === 'snapshot' && ev.runtime) {
-          const rt = ev.runtime as RuntimeState
-          setRuntime(rt)
-          if (typeof rt.unread_notifications === 'number') {
-            setUnreadNotifications(rt.unread_notifications)
-          }
-          if (ev.system_stats && typeof ev.system_stats === 'object') {
-            setSystemStats(ev.system_stats as SystemStatsSnapshot)
-          }
-          return
-        }
-
-        if (type === 'system_stats' && ev.stats && typeof ev.stats === 'object') {
-          setSystemStats(ev.stats as SystemStatsSnapshot)
-          return
-        }
-
-        if (type === 'refinement_session_updated' && ev.session) {
-          const sess = ev.session as RefinementSession
-          const prevStage = prevRefineStageByIdRef.current[sess.id] ?? null
-          const nextStage = sess.active_stage_running ?? null
-          prevRefineStageByIdRef.current[sess.id] = nextStage
-
-          setLiveRefineSessionsById((prev) => ({ ...prev, [sess.id]: sess }))
-          if (nextStage && nextStage !== prevStage) {
-            const startedAt = Date.now()
-            setLiveRefineStartedAtById((prev) => ({ ...prev, [sess.id]: startedAt }))
-            setLiveRefineActivitiesById((prev) => ({ ...prev, [sess.id]: [] }))
-          } else if (!nextStage && prevStage) {
-            setLiveRefineStartedAtById((prev) => {
-              if (!(sess.id in prev)) return prev
-              const next = { ...prev }
-              delete next[sess.id]
-              return next
-            })
-            setLiveRefineActivitiesById((prev) => {
-              if (!(sess.id in prev)) return prev
-              const next = { ...prev }
-              delete next[sess.id]
-              return next
-            })
-          }
-          return
-        }
-
-        if (type === 'refinement_event') {
-          const sid = typeof ev.session_id === 'string' ? ev.session_id : ''
-          if (sid) {
-            const activity: RefinementActivity = {
-              stage: typeof ev.stage === 'string' ? ev.stage : '',
-              kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
-              label: typeof ev.label === 'string' ? ev.label : 'activity',
-              status: typeof ev.status === 'string' ? ev.status : 'running',
-              timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
+    const flushBatch = (batch: SseBatchFlush) => {
+      if (batch.logs.length > 0 || batch.hasActiveRunUpdate) {
+        setRuntime((prev) => {
+          if (!prev) return prev
+          const nextLogs =
+            batch.logs.length > 0
+              ? [...prev.recent_logs, ...batch.logs].slice(-200)
+              : prev.recent_logs
+          if (batch.hasActiveRunUpdate) {
+            return {
+              ...prev,
+              worker_state: 'running',
+              last_error: null,
+              active_run: batch.latestActiveRun,
+              recent_logs: nextLogs,
             }
-            setLiveRefineActivitiesById((prev) => {
-              const existing = prev[sid] ?? []
-              return { ...prev, [sid]: [...existing.slice(-24), activity] }
-            })
-            setLiveRefineStartedAtById((prev) => (sid in prev ? prev : { ...prev, [sid]: Date.now() }))
           }
-          return
-        }
-
-        if (
-          (type === 'system_audit_started' ||
-            type === 'system_audit_completed' ||
-            type === 'system_audit_failed' ||
-            type === 'system_audit_updated') &&
-          ev.audit
-        ) {
-          const auditReport = ev.audit as SystemAuditReport
-          setLiveAuditsById((prev) => ({ ...prev, [auditReport.audit_id]: auditReport }))
-          if (type === 'system_audit_started') {
-            setLiveAuditActivitiesById((prev) => ({ ...prev, [auditReport.audit_id]: [] }))
+          return {
+            ...prev,
+            recent_logs: nextLogs,
           }
-          return
-        }
+        })
+      }
 
-        if (type === 'system_audit_event') {
-          const aid = typeof ev.audit_id === 'string' ? ev.audit_id : ''
-          if (aid) {
-            const activity: SystemAuditActivity = {
-              kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
-              label: typeof ev.label === 'string' ? ev.label : 'Inspecting repository...',
-              detail: typeof ev.detail === 'string' ? ev.detail : undefined,
-              status: typeof ev.status === 'string' ? ev.status : 'running',
-              timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
+      if (batch.latestSystemStats) {
+        setSystemStats(batch.latestSystemStats)
+      }
+
+      const refineEntries = Object.entries(batch.refinementEventsById)
+      if (refineEntries.length > 0) {
+        setLiveRefineActivitiesById((prev) => {
+          const next = { ...prev }
+          for (const [sid, additions] of refineEntries) {
+            const existing = prev[sid] ?? []
+            next[sid] = [...existing, ...additions].slice(-25)
+          }
+          return next
+        })
+        setLiveRefineStartedAtById((prev) => {
+          let changed = false
+          let next = prev
+          const now = Date.now()
+          for (const [sid] of refineEntries) {
+            if (!(sid in next)) {
+              if (!changed) {
+                next = { ...prev }
+                changed = true
+              }
+              next[sid] = now
             }
-            setLiveAuditActivitiesById((prev) => {
-              const existing = prev[aid] ?? []
-              return { ...prev, [aid]: [...existing.slice(-149), activity] }
-            })
           }
-          return
-        }
+          return next
+        })
+      }
 
-        if (type === 'profile_switched') {
-          const updatedOverview = ev.overview as OverviewPayload | undefined
-          if (updatedOverview) {
-            setOverview(updatedOverview)
-            setSelectedProfile(updatedOverview.active_profile)
-            if (updatedOverview.runtime?.daemon) {
-              setRuntime((prev) =>
-                prev ? { ...prev, daemon: updatedOverview.runtime.daemon } : prev,
-              )
-            }
-          } else if (typeof ev.active_profile === 'string') {
-            setSelectedProfile(ev.active_profile)
+      const auditEntries = Object.entries(batch.auditEventsById)
+      if (auditEntries.length > 0) {
+        setLiveAuditActivitiesById((prev) => {
+          const next = { ...prev }
+          for (const [aid, additions] of auditEntries) {
+            const existing = prev[aid] ?? []
+            next[aid] = [...existing, ...additions].slice(-150)
           }
-          return
-        }
+          return next
+        })
+      }
+    }
 
-        if (type === 'github_auth_updated' && ev.github_auth) {
-          const auth = ev.github_auth as GitHubAuthStatus
-          setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev))
-          return
-        }
+    const handleImmediateEvent = (ev: StreamEvent) => {
+      const type = ev.type
 
-        if (type === 'repos_updated' && ev.repos) {
-          const updated = ev.repos as ReposPayload
+      if (type === 'snapshot' && ev.runtime) {
+        const rt = ev.runtime as RuntimeState
+        setRuntime(rt)
+        if (typeof rt.unread_notifications === 'number') {
+          setUnreadNotifications(rt.unread_notifications)
+        }
+        if (ev.system_stats && typeof ev.system_stats === 'object') {
+          setSystemStats(ev.system_stats as SystemStatsSnapshot)
+        }
+        return
+      }
+
+      if (type === 'refinement_session_updated' && ev.session) {
+        const sess = ev.session as RefinementSessionSummary
+        const prevStage = prevRefineStageByIdRef.current[sess.id] ?? null
+        const nextStage = sess.active_stage_running ?? null
+        prevRefineStageByIdRef.current[sess.id] = nextStage
+
+        setLiveRefineSessionsById((prev) => ({ ...prev, [sess.id]: sess }))
+        if (nextStage && nextStage !== prevStage) {
+          const startedAt = Date.now()
+          setLiveRefineStartedAtById((prev) => ({ ...prev, [sess.id]: startedAt }))
+          setLiveRefineActivitiesById((prev) => ({ ...prev, [sess.id]: [] }))
+        } else if (!nextStage && prevStage) {
+          setLiveRefineStartedAtById((prev) => {
+            if (!(sess.id in prev)) return prev
+            const next = { ...prev }
+            delete next[sess.id]
+            return next
+          })
+          setLiveRefineActivitiesById((prev) => {
+            if (!(sess.id in prev)) return prev
+            const next = { ...prev }
+            delete next[sess.id]
+            return next
+          })
+        }
+        return
+      }
+
+      if (
+        (type === 'system_audit_started' ||
+          type === 'system_audit_completed' ||
+          type === 'system_audit_failed' ||
+          type === 'system_audit_updated') &&
+        ev.audit
+      ) {
+        const auditReport = ev.audit as SystemAuditReport
+        setLiveAuditsById((prev) => ({ ...prev, [auditReport.audit_id]: auditReport }))
+        if (type === 'system_audit_started') {
+          setLiveAuditActivitiesById((prev) => ({ ...prev, [auditReport.audit_id]: [] }))
+        }
+        return
+      }
+
+      if (type === 'profile_switched') {
+        const updatedOverview = ev.overview as OverviewPayload | undefined
+        if (updatedOverview) {
+          setOverview(updatedOverview)
+          setSelectedProfile(updatedOverview.active_profile)
+          if (updatedOverview.runtime?.daemon) {
+            setRuntime((prev) =>
+              prev ? { ...prev, daemon: updatedOverview.runtime.daemon } : prev,
+            )
+          }
+        } else if (typeof ev.active_profile === 'string') {
+          setSelectedProfile(ev.active_profile)
+        }
+        return
+      }
+
+      if (type === 'github_auth_updated' && ev.github_auth) {
+        const auth = ev.github_auth as GitHubAuthStatus
+        setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev))
+        return
+      }
+
+      if (type === 'repos_updated' && ev.repos) {
+        const updated = ev.repos as ReposPayload
+        setReposData(updated)
+        setOverview((prev) => (prev ? { ...prev, repos_dir: updated.repos_dir } : prev))
+        return
+      }
+
+      if (type === 'repo_switched') {
+        const updated = ev.repos as ReposPayload | undefined
+        if (updated) {
           setReposData(updated)
           setOverview((prev) =>
-            prev ? { ...prev, repos_dir: updated.repos_dir } : prev,
-          )
-          return
-        }
-
-        if (type === 'repo_switched') {
-          const updated = ev.repos as ReposPayload | undefined
-          if (updated) {
-            setReposData(updated)
-            setOverview((prev) =>
-              prev
-                ? {
-                    ...prev,
-                    target_repo: updated.active_repo,
-                    default_branch: updated.default_branch,
-                    repos_dir: updated.repos_dir,
-                  }
-                : prev,
-            )
-          } else {
-            void sseHandlersRef.current.reloadOverviewAndRepos()
-          }
-          prevRefineStageByIdRef.current = {}
-          setLiveRefineSessionsById({})
-          setLiveRefineActivitiesById({})
-          setLiveRefineStartedAtById({})
-          setLiveAuditsById({})
-          setLiveAuditActivitiesById({})
-          sseHandlersRef.current.navigateRoute(
-            { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
-            { replace: true, ephemeralModal: navigator.isEphemeralModal() },
-          )
-          if (typeof ev.target_repo === 'string') {
-            setBanner({
-              kind: 'info',
-              message: `Switched repository to ${ev.target_repo}`,
-            })
-          }
-          void sseHandlersRef.current.loadBoardAndRuns(true)
-          return
-        }
-
-        if (type === 'board_updated') {
-          void sseHandlersRef.current.loadBoardAndRuns(false)
-          return
-        }
-
-        if (type === 'worker_state') {
-          setRuntime((prev) =>
-            prev
-              ? { ...prev, worker_state: ev.worker_state as 'idle' | 'running' }
-              : prev,
-          )
-          return
-        }
-
-        if (type === 'daemon_state' && ev.daemon) {
-          setRuntime((prev) =>
-            prev ? { ...prev, daemon: ev.daemon as DaemonState } : prev,
-          )
-          return
-        }
-
-        if (type === 'log') {
-          const entry = ev as unknown as LogEntry
-          setRuntime((prev) =>
             prev
               ? {
                   ...prev,
-                  recent_logs: [...prev.recent_logs.slice(-199), entry],
+                  target_repo: updated.active_repo,
+                  default_branch: updated.default_branch,
+                  repos_dir: updated.repos_dir,
                 }
               : prev,
           )
-          return
+        } else {
+          void sseHandlersRef.current.reloadOverviewAndRepos()
         }
-
-        if (ev.active_run && typeof ev.active_run === 'object') {
-          setRuntime((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  worker_state: 'running',
-                  last_error: null,
-                  active_run: ev.active_run as RuntimeState['active_run'],
-                }
-              : prev,
-          )
-          return
-        }
-
-        if (type === 'notification' && ev.notification && typeof ev.notification === 'object') {
-          const notif = ev.notification as NotificationItem
-          setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)].slice(0, 60))
-          if (typeof ev.unread_count === 'number') {
-            setUnreadNotifications(ev.unread_count)
-          } else {
-            setUnreadNotifications((c) => c + 1)
-          }
+        prevRefineStageByIdRef.current = {}
+        setLiveRefineSessionsById({})
+        setLiveRefineActivitiesById({})
+        setLiveRefineStartedAtById({})
+        setLiveAuditsById({})
+        setLiveAuditActivitiesById({})
+        sseHandlersRef.current.navigateRoute(
+          { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
+          { replace: true, ephemeralModal: navigator.isEphemeralModal() },
+        )
+        if (typeof ev.target_repo === 'string') {
           setBanner({
-            kind: notif.severity === 'urgent' ? 'urgent' : 'info',
-            message: `${notif.title} — ${notif.message}`,
-            actionLabel: notif.issue_number !== null ? `View #${notif.issue_number}` : 'Open alerts',
-            onAction: () => {
+            kind: 'info',
+            message: `Switched repository to ${ev.target_repo}`,
+          })
+        }
+        sseHandlersRef.current.clearDebouncedBoardRefresh()
+        void sseHandlersRef.current.loadBoardAndRuns(true)
+        return
+      }
+
+      if (type === 'board_updated') {
+        sseHandlersRef.current.scheduleDebouncedBoardRefresh()
+        return
+      }
+
+      if (type === 'worker_state') {
+        setRuntime((prev) =>
+          prev ? { ...prev, worker_state: ev.worker_state as 'idle' | 'running' } : prev,
+        )
+        return
+      }
+
+      if (type === 'daemon_state' && ev.daemon) {
+        setRuntime((prev) => (prev ? { ...prev, daemon: ev.daemon as DaemonState } : prev))
+        return
+      }
+
+      if (type === 'notification' && ev.notification && typeof ev.notification === 'object') {
+        const notif = ev.notification as NotificationItem
+        setNotifications((prev) => [notif, ...prev.filter((n) => n.id !== notif.id)].slice(0, 60))
+        if (typeof ev.unread_count === 'number') {
+          setUnreadNotifications(ev.unread_count)
+        } else {
+          setUnreadNotifications((c) => c + 1)
+        }
+        setBanner({
+          kind: notif.severity === 'urgent' ? 'urgent' : 'info',
+          message: `${notif.title} — ${notif.message}`,
+          actionLabel: notif.issue_number !== null ? `View #${notif.issue_number}` : 'Open alerts',
+          onAction: () => {
+            if (notif.issue_number !== null) {
+              void sseHandlersRef.current.handleOpenIssueFromNotification(
+                notif.issue_number,
+                notif.target_repo,
+                notif.id,
+              )
+            } else {
+              sseHandlersRef.current.openModal('notifications')
+            }
+          },
+        })
+
+        if (isAndroidApp()) {
+          notifyAndroidHumanNeeded({
+            id: notif.id,
+            title: notif.title,
+            message: notif.message,
+            issueNumber: notif.issue_number,
+            targetRepo: notif.target_repo,
+            kind: notif.kind,
+          })
+        } else if (
+          browserNotifEnabledRef.current &&
+          typeof window !== 'undefined' &&
+          'Notification' in window &&
+          Notification.permission === 'granted'
+        ) {
+          try {
+            const browserNotif = new Notification(notif.title, {
+              body: notif.message,
+              tag: `sf-alert-${notif.id}`,
+            })
+            browserNotif.onclick = () => {
+              window.focus()
               if (notif.issue_number !== null) {
                 void sseHandlersRef.current.handleOpenIssueFromNotification(
                   notif.issue_number,
@@ -807,93 +907,68 @@ export function App() {
               } else {
                 sseHandlersRef.current.openModal('notifications')
               }
-            },
-          })
-
-          if (isAndroidApp()) {
-            notifyAndroidHumanNeeded({
-              id: notif.id,
-              title: notif.title,
-              message: notif.message,
-              issueNumber: notif.issue_number,
-              targetRepo: notif.target_repo,
-              kind: notif.kind,
-            })
-          } else if (
-            browserNotifEnabledRef.current &&
-            typeof window !== 'undefined' &&
-            'Notification' in window &&
-            Notification.permission === 'granted'
-          ) {
-            try {
-              const browserNotif = new Notification(notif.title, {
-                body: notif.message,
-                tag: `sf-alert-${notif.id}`,
-              })
-              browserNotif.onclick = () => {
-                window.focus()
-                if (notif.issue_number !== null) {
-                  void sseHandlersRef.current.handleOpenIssueFromNotification(
-                    notif.issue_number,
-                    notif.target_repo,
-                    notif.id,
-                  )
-                } else {
-                  sseHandlersRef.current.openModal('notifications')
-                }
-                browserNotif.close()
-              }
-            } catch {
-              // Ignore browser notification errors in restricted contexts
+              browserNotif.close()
             }
+          } catch {
+            // Ignore browser notification errors in restricted contexts
           }
-          return
         }
+        return
+      }
 
-        if (type === 'notifications_updated') {
-          if (typeof ev.unread_count === 'number') {
-            setUnreadNotifications(ev.unread_count)
-          }
-          void sseHandlersRef.current.loadNotifications()
-          return
+      if (type === 'notifications_updated') {
+        if (typeof ev.unread_count === 'number') {
+          setUnreadNotifications(ev.unread_count)
         }
+        void sseHandlersRef.current.loadNotifications()
+        return
+      }
 
-        if (type === 'notification_settings_updated' && ev.notifications) {
-          const updatedSettings = ev.notifications as NotificationSettings
-          setOverview((prev) => (prev ? { ...prev, notifications: updatedSettings } : prev))
-          return
-        }
+      if (type === 'notification_settings_updated' && ev.notifications) {
+        const updatedSettings = ev.notifications as NotificationSettings
+        setOverview((prev) => (prev ? { ...prev, notifications: updatedSettings } : prev))
+        return
+      }
 
-        if (type === 'run_finished') {
-          const summary = ev.summary as RunSummary | undefined
-          setRuntime((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  active_run: null,
-                  last_run: summary || prev.last_run,
-                }
-              : prev,
-          )
-          if (summary && summary.final_status !== 'status:needs-human') {
-            setBanner({
-              kind: 'info',
-              message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
-                summary.pr_number ? ` (PR #${summary.pr_number})` : ''
-              }`,
-            })
-          }
-          void sseHandlersRef.current.loadBoardAndRuns(false)
-          return
+      if (type === 'run_finished') {
+        const summary = ev.summary as RunSummary | undefined
+        setRuntime((prev) =>
+          prev
+            ? {
+                ...prev,
+                active_run: null,
+                last_run: summary || prev.last_run,
+              }
+            : prev,
+        )
+        if (summary && summary.final_status !== 'status:needs-human') {
+          setBanner({
+            kind: 'info',
+            message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
+              summary.pr_number ? ` (PR #${summary.pr_number})` : ''
+            }`,
+          })
         }
+        sseHandlersRef.current.scheduleDebouncedBoardRefresh()
+        return
+      }
 
-        if (type === 'run_error') {
-          const errMsg = String(ev.error || 'Run failed')
-          setBanner({ kind: 'error', message: errMsg })
-          setRuntime((prev) =>
-            prev ? { ...prev, active_run: null, last_error: errMsg } : prev,
-          )
-        }
+      if (type === 'run_error') {
+        const errMsg = String(ev.error || 'Run failed')
+        setBanner({ kind: 'error', message: errMsg })
+        setRuntime((prev) => (prev ? { ...prev, active_run: null, last_error: errMsg } : prev))
+      }
+    }
+
+    const batcher = createSseEventBatcher({
+      flushIntervalMs: SSE_BATCH_FLUSH_MS,
+      onFlushBatch: flushBatch,
+      onImmediateEvent: handleImmediateEvent,
+    })
+
+    const subscription = subscribeEvents(
+      (ev: StreamEvent) => {
+        batcher.push(ev)
       },
       (nextConnected: boolean) => {
         setConnected(nextConnected)
@@ -907,16 +982,17 @@ export function App() {
     )
     sseSubRef.current = subscription
     return () => {
+      batcher.dispose()
       sseSubRef.current = null
       subscription.unsubscribe()
     }
   }, [navigator])
 
-  const handleRunNext = async () => {
+  const handleRunNext = useCallback(async () => {
     setBusyAction(true)
     setBanner(null)
     try {
-      await api.runNext(selectedProfile)
+      await api.runNext(selectedProfileRef.current)
       navigateToView('monitor')
     } catch (err) {
       setBanner({
@@ -926,14 +1002,14 @@ export function App() {
     } finally {
       setBusyAction(false)
     }
-  }
+  }, [navigateToView])
 
   const handleRunIssue = useCallback(
     async (issueNumber: number, forceRework: boolean) => {
       setBusyAction(true)
       setBanner(null)
       try {
-        await api.runIssue(issueNumber, forceRework, selectedProfile)
+        await api.runIssue(issueNumber, forceRework, selectedProfileRef.current)
         navigateToView('monitor')
       } catch (err) {
         setBanner({
@@ -944,7 +1020,7 @@ export function App() {
         setBusyAction(false)
       }
     },
-    [navigateToView, selectedProfile],
+    [navigateToView],
   )
 
   const handleMarkIssueReady = useCallback(
@@ -973,6 +1049,34 @@ export function App() {
   const handleClearRefineIssue = useCallback(() => {
     setRefineIssueNumber(null)
   }, [])
+
+  const handleSelectRefineSession = useCallback(
+    (sessionId: string | null, opts?: NavigateOptions) => {
+      navigateRoute({ view: 'refine', sessionId }, opts)
+    },
+    [navigateRoute],
+  )
+
+  const handleSelectAudit = useCallback(
+    (auditId: string | null) => {
+      navigateRoute({ view: 'audit', auditId })
+    },
+    [navigateRoute],
+  )
+
+  const handleSelectRun = useCallback(
+    (runId: string | null, eventId?: number | null) => {
+      navigateRoute({ view: 'history', runId, eventId: eventId ?? null })
+    },
+    [navigateRoute],
+  )
+
+  const handleOpenRefinementSession = useCallback(
+    (sessionId: string) => {
+      navigateToView('refine', { sessionId })
+    },
+    [navigateToView],
+  )
 
   const handleNavigateBoardFromRefine = useCallback(() => {
     void loadBoardAndRuns(true)
@@ -1008,30 +1112,33 @@ export function App() {
     })
   }, [])
 
-  const handleRunUat = async (issueNumber: number) => {
-    setBusyAction(true)
-    setBanner(null)
-    try {
-      await api.runUat(issueNumber)
-      navigateToView('monitor')
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        message: err instanceof Error ? err.message : `Failed to start merge gate for #${issueNumber}`,
-      })
-    } finally {
-      setBusyAction(false)
-    }
-  }
+  const handleRunUat = useCallback(
+    async (issueNumber: number) => {
+      setBusyAction(true)
+      setBanner(null)
+      try {
+        await api.runUat(issueNumber)
+        navigateToView('monitor')
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message: err instanceof Error ? err.message : `Failed to start merge gate for #${issueNumber}`,
+        })
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [navigateToView],
+  )
 
-  const handleToggleDaemon = async () => {
+  const handleToggleDaemon = useCallback(async () => {
     setBusyAction(true)
     setBanner(null)
     try {
-      if (runtime?.daemon.running) {
+      if (daemonRunningRef.current) {
         await api.stopDaemon()
       } else {
-        await api.startDaemon(overview?.poll_interval_seconds, selectedProfile)
+        await api.startDaemon(overviewRef.current?.poll_interval_seconds, selectedProfileRef.current)
       }
     } catch (err) {
       setBanner({
@@ -1041,13 +1148,13 @@ export function App() {
     } finally {
       setBusyAction(false)
     }
-  }
+  }, [])
 
-  const handleStartDaemon = async (intervalSeconds: number) => {
+  const handleStartDaemon = useCallback(async (intervalSeconds: number) => {
     setBusyAction(true)
     setBanner(null)
     try {
-      await api.startDaemon(intervalSeconds, selectedProfile)
+      await api.startDaemon(intervalSeconds, selectedProfileRef.current)
     } catch (err) {
       setBanner({
         kind: 'error',
@@ -1056,40 +1163,43 @@ export function App() {
     } finally {
       setBusyAction(false)
     }
-  }
+  }, [])
 
-  const handleStopDaemon = async () => {
+  const handleStopDaemon = useCallback(async () => {
     setBusyAction(true)
     try {
       await api.stopDaemon()
     } finally {
       setBusyAction(false)
     }
-  }
+  }, [])
 
-  const handleDemoMergePr = async (issueNumber: number) => {
-    setBusyAction(true)
-    setBanner(null)
-    try {
-      const res = await api.demoMergePr(issueNumber)
-      const unblockedText =
-        res.affected_dependents.length > 0
-          ? ` — unblocked ${res.affected_dependents.map((n) => `#${n}`).join(', ')}`
-          : ''
-      setBanner({
-        kind: 'info',
-        message: `Simulated merge for #${issueNumber}${unblockedText}`,
-      })
-      await loadBoardAndRuns(true)
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to simulate merge',
-      })
-    } finally {
-      setBusyAction(false)
-    }
-  }
+  const handleDemoMergePr = useCallback(
+    async (issueNumber: number) => {
+      setBusyAction(true)
+      setBanner(null)
+      try {
+        const res = await api.demoMergePr(issueNumber)
+        const unblockedText =
+          res.affected_dependents.length > 0
+            ? ` — unblocked ${res.affected_dependents.map((n) => `#${n}`).join(', ')}`
+            : ''
+        setBanner({
+          kind: 'info',
+          message: `Simulated merge for #${issueNumber}${unblockedText}`,
+        })
+        await loadBoardAndRuns(true)
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Failed to simulate merge',
+        })
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [loadBoardAndRuns],
+  )
 
   const handleInspectRun = useCallback(
     (runId: string, eventId?: number | null) => {
@@ -1098,39 +1208,43 @@ export function App() {
     [navigateToView],
   )
 
-  const handleReposChanged = (updated: ReposPayload, switched: boolean) => {
-    setReposData(updated)
-    setOverview((prev) =>
-      prev
-        ? {
-            ...prev,
-            target_repo: updated.active_repo,
-            default_branch: updated.default_branch,
-            repos_dir: updated.repos_dir,
-          }
-        : prev,
-    )
-    if (switched) {
-      prevRefineStageByIdRef.current = {}
-      setLiveRefineSessionsById({})
-      setLiveRefineActivitiesById({})
-      setLiveRefineStartedAtById({})
-      navigateRoute(
-        { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
-        { replace: true, ephemeralModal: navigator.isEphemeralModal() },
+  const handleReposChanged = useCallback(
+    (updated: ReposPayload, switched: boolean) => {
+      setReposData(updated)
+      setOverview((prev) =>
+        prev
+          ? {
+              ...prev,
+              target_repo: updated.active_repo,
+              default_branch: updated.default_branch,
+              repos_dir: updated.repos_dir,
+            }
+          : prev,
       )
-      setBanner({
-        kind: 'info',
-        message: `Switched repository to ${updated.active_repo}`,
-      })
-      void loadBoardAndRuns(true)
-      void loadSkillsStatus(true)
-    }
-  }
+      if (switched) {
+        prevRefineStageByIdRef.current = {}
+        setLiveRefineSessionsById({})
+        setLiveRefineActivitiesById({})
+        setLiveRefineStartedAtById({})
+        navigateRoute(
+          { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
+          { replace: true, ephemeralModal: navigator.isEphemeralModal() },
+        )
+        setBanner({
+          kind: 'info',
+          message: `Switched repository to ${updated.active_repo}`,
+        })
+        clearDebouncedBoardRefresh()
+        void loadBoardAndRuns(true)
+        void loadSkillsStatus(true)
+      }
+    },
+    [clearDebouncedBoardRefresh, loadBoardAndRuns, loadSkillsStatus, navigateRoute, navigator],
+  )
 
-  const handleProfileChange = async (profile: string) => {
-    if (profile === selectedProfile) return
-    const previous = selectedProfile
+  const handleProfileChange = useCallback(async (profile: string) => {
+    if (profile === selectedProfileRef.current) return
+    const previous = selectedProfileRef.current
     setSelectedProfile(profile)
     setBusyAction(true)
     setBanner(null)
@@ -1139,9 +1253,7 @@ export function App() {
       setOverview(updated)
       setSelectedProfile(updated.active_profile)
       if (updated.runtime?.daemon) {
-        setRuntime((prev) =>
-          prev ? { ...prev, daemon: updated.runtime.daemon } : prev,
-        )
+        setRuntime((prev) => (prev ? { ...prev, daemon: updated.runtime.daemon } : prev))
       }
       const primaryModel = updated.roles?.build?.model ?? updated.roles?.developer?.model
       setBanner({
@@ -1159,7 +1271,69 @@ export function App() {
     } finally {
       setBusyAction(false)
     }
-  }
+  }, [])
+
+  const handleOpenRepoModal = useCallback(() => {
+    void api.listRepos().then(setReposData).catch(() => {})
+    openModal('repos')
+  }, [openModal])
+
+  const handleOpenGitHubModal = useCallback(() => {
+    void api
+      .getGitHubAuth(false)
+      .then((auth) => setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev)))
+      .catch(() => {})
+    openModal('github')
+  }, [openModal])
+
+  const handleOpenSkillsModal = useCallback(() => {
+    void loadSkillsStatus(false)
+    openModal('skills')
+  }, [loadSkillsStatus, openModal])
+
+  const handleOpenAudit = useCallback(() => navigateToView('audit'), [navigateToView])
+  const handleOpenMonitor = useCallback(() => navigateToView('monitor'), [navigateToView])
+  const handleOpenServerTelemetry = useCallback(() => {
+    navigateToView('monitor')
+    window.requestAnimationFrame(() => {
+      document
+        .getElementById('server-telemetry-panel')
+        ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
+    })
+  }, [navigateToView])
+
+  const handleReconnect = useCallback(() => {
+    sseSubRef.current?.reconnectNow('manual')
+  }, [])
+
+  const handleOpenNotifications = useCallback(() => {
+    void loadNotifications()
+    void api
+      .getNotificationSettings()
+      .then((ns) => setOverview((prev) => (prev ? { ...prev, notifications: ns } : prev)))
+      .catch(() => {})
+    openModal('notifications')
+  }, [loadNotifications, openModal])
+
+  const handleManualRefresh = useCallback(() => {
+    if (!connectedRef.current) {
+      sseSubRef.current?.reconnectNow('manual-refresh')
+    }
+    if (!overviewRef.current) {
+      void reloadOverviewAndRepos()
+    }
+    clearDebouncedBoardRefresh()
+    void loadBoardAndRuns(true)
+    void loadNotifications()
+  }, [clearDebouncedBoardRefresh, loadBoardAndRuns, loadNotifications, reloadOverviewAndRepos])
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((t) => (t === 'light' ? 'dark' : 'light'))
+  }, [])
+
+  const handleRefreshSystemStats = useCallback(() => {
+    void refreshSystemStats(true)
+  }, [refreshSystemStats])
 
   const handleToggleBrowserNotifications = async (enable: boolean) => {
     if (!enable) {
@@ -1197,62 +1371,53 @@ export function App() {
     setNotifications((prev) => prev.map((n) => ({ ...n, acknowledged: true })))
   }
 
+  const workerBusy = runtime?.worker_state === 'running'
+  const activeRunIssueNumber = runtime?.active_run?.issue_number ?? null
+
+  const runningRefineCount = useMemo(() => {
+    const targetRepo = overview?.target_repo
+    let count = 0
+    for (const s of Object.values(liveRefineSessionsById)) {
+      if (s.active_stage_running && (!targetRepo || s.repo_full_name === targetRepo)) {
+        count += 1
+      }
+    }
+    return count
+  }, [liveRefineSessionsById, overview?.target_repo])
+
+  const hasRunningAudit = useMemo(() => {
+    const targetRepo = overview?.target_repo
+    return Object.values(liveAuditsById).some(
+      (a) => a.status === 'running' && (!targetRepo || a.target_repo === targetRepo),
+    )
+  }, [liveAuditsById, overview?.target_repo])
+
   return (
     <div className="app-shell">
       <TopBar
         overview={overview}
-        runtime={runtime}
+        workerBusy={workerBusy}
+        daemonRunning={daemonRunning}
+        activeRunIssueNumber={activeRunIssueNumber}
         skillsStatus={skillsStatus}
         connected={connected}
         selectedProfile={selectedProfile}
         onProfileChange={handleProfileChange}
-        onOpenRepoModal={() => {
-          void api.listRepos().then(setReposData).catch(() => {})
-          openModal('repos')
-        }}
-        onOpenGitHubModal={() => {
-          void api
-            .getGitHubAuth(false)
-            .then((auth) =>
-              setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev)),
-            )
-            .catch(() => {})
-          openModal('github')
-        }}
-        onOpenSkillsModal={() => {
-          void loadSkillsStatus(false)
-          openModal('skills')
-        }}
-        onOpenAudit={() => navigateToView('audit')}
-        onOpenMonitor={() => navigateToView('monitor')}
-        onReconnect={() => {
-          sseSubRef.current?.reconnectNow('manual')
-        }}
-        onOpenNotifications={() => {
-          void loadNotifications()
-          void api
-            .getNotificationSettings()
-            .then((ns) => setOverview((prev) => (prev ? { ...prev, notifications: ns } : prev)))
-            .catch(() => {})
-          openModal('notifications')
-        }}
+        onOpenRepoModal={handleOpenRepoModal}
+        onOpenGitHubModal={handleOpenGitHubModal}
+        onOpenSkillsModal={handleOpenSkillsModal}
+        onOpenAudit={handleOpenAudit}
+        onOpenMonitor={handleOpenMonitor}
+        onReconnect={handleReconnect}
+        onOpenNotifications={handleOpenNotifications}
         unreadNotifications={unreadNotifications}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
-        onRefresh={() => {
-          if (!connected) {
-            sseSubRef.current?.reconnectNow('manual-refresh')
-          }
-          if (!overview) {
-            void reloadOverviewAndRepos()
-          }
-          void loadBoardAndRuns(true)
-          void loadNotifications()
-        }}
+        onRefresh={handleManualRefresh}
         refreshing={refreshing}
         busyAction={busyAction}
         theme={theme}
-        onToggleTheme={() => setTheme((t) => (t === 'light' ? 'dark' : 'light'))}
+        onToggleTheme={handleToggleTheme}
       />
 
       {/* Primary View Navigation */}
@@ -1266,20 +1431,12 @@ export function App() {
           >
             <Sparkles size={15} />
             <span>Refine</span>
-            {(() => {
-              const runningCount = Object.values(liveRefineSessionsById).filter(
-                (s) =>
-                  Boolean(s.active_stage_running) &&
-                  (!overview?.target_repo || s.repo_full_name === overview.target_repo),
-              ).length
-              if (runningCount <= 0) return null
-              return (
-                <>
-                  <span className="conn-dot running" />
-                  {runningCount > 1 && <span className="tab-count">{runningCount}</span>}
-                </>
-              )
-            })()}
+            {runningRefineCount > 0 && (
+              <>
+                <span className="conn-dot running" />
+                {runningRefineCount > 1 && <span className="tab-count">{runningRefineCount}</span>}
+              </>
+            )}
           </button>
 
           <button
@@ -1290,11 +1447,7 @@ export function App() {
           >
             <ShieldCheck size={15} />
             <span>Audit</span>
-            {Object.values(liveAuditsById).some(
-              (a) =>
-                a.status === 'running' &&
-                (!overview?.target_repo || a.target_repo === overview.target_repo),
-            ) && <span className="conn-dot running" />}
+            {hasRunningAudit && <span className="conn-dot running" />}
           </button>
 
           <button
@@ -1347,17 +1500,7 @@ export function App() {
         </div>
 
         <div className="subnav-meta">
-          <CompactServerStatsStrip
-            stats={systemStats}
-            onOpenMonitor={() => {
-              navigateToView('monitor')
-              window.requestAnimationFrame(() => {
-                document
-                  .getElementById('server-telemetry-panel')
-                  ?.scrollIntoView({ behavior: 'smooth', block: 'nearest' })
-              })
-            }}
-          />
+          <CompactServerStatsStrip stats={systemStats} onOpenMonitor={handleOpenServerTelemetry} />
           {overview && (
             <span className="mono subnav-limits-text">
               Limits:{' '}
@@ -1376,10 +1519,7 @@ export function App() {
 
       {/* Active Run Banner across non-monitor views */}
       {runtime?.active_run && view !== 'monitor' && (
-        <ActiveRunStrip
-          activeRun={runtime.active_run}
-          onOpenMonitor={() => navigateToView('monitor')}
-        />
+        <ActiveRunStrip activeRun={runtime.active_run} onOpenMonitor={handleOpenMonitor} />
       )}
 
       <main className="main-content">
@@ -1427,9 +1567,7 @@ export function App() {
                 initialIssueNumber={refineIssueNumber}
                 onClearInitialIssue={handleClearRefineIssue}
                 initialSessionId={refineSessionId}
-                onSelectSession={(sessionId, opts) =>
-                  navigateRoute({ view: 'refine', sessionId }, opts)
-                }
+                onSelectSession={handleSelectRefineSession}
                 onNavigateBoard={handleNavigateBoardFromRefine}
                 onRunIssue={handleRunIssueFromRefine}
                 liveSessionsById={liveRefineSessionsById}
@@ -1447,10 +1585,8 @@ export function App() {
                 liveAuditsById={liveAuditsById}
                 liveActivitiesById={liveAuditActivitiesById}
                 selectedAuditId={selectedAuditId}
-                onSelectAudit={(auditId) => navigateRoute({ view: 'audit', auditId })}
-                onOpenRefinementSession={(sessionId) => {
-                  navigateToView('refine', { sessionId })
-                }}
+                onSelectAudit={handleSelectAudit}
+                onOpenRefinementSession={handleOpenRefinementSession}
                 reconnectEpoch={reconnectEpoch}
               />
             )}
@@ -1459,7 +1595,7 @@ export function App() {
               <BoardView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={runtime.worker_state === 'running'}
+                workerBusy={workerBusy}
                 onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
@@ -1470,7 +1606,7 @@ export function App() {
               <DependencyGraphView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={runtime.worker_state === 'running'}
+                workerBusy={workerBusy}
                 onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
@@ -1486,7 +1622,7 @@ export function App() {
                 systemStats={systemStats}
                 connected={connected}
                 refreshingSystemStats={refreshingSystemStats}
-                onRefreshSystemStats={() => void refreshSystemStats(true)}
+                onRefreshSystemStats={handleRefreshSystemStats}
                 selectedProfile={selectedProfile}
                 onRunNext={handleRunNext}
                 onRunIssue={handleRunIssue}
@@ -1508,9 +1644,7 @@ export function App() {
                 activeRepo={overview.target_repo}
                 onRunScopeChange={setRunScope}
                 onSelectIssue={selectIssue}
-                onSelectRun={(runId, eventId) =>
-                  navigateRoute({ view: 'history', runId, eventId: eventId ?? null })
-                }
+                onSelectRun={handleSelectRun}
               />
             )}
           </>

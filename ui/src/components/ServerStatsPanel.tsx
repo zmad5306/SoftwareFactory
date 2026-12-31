@@ -9,6 +9,7 @@ import {
   Thermometer,
   Zap,
 } from 'lucide-react'
+import { memo } from 'react'
 import { formatTimeShort } from '../format'
 import type { GpuStats, SystemStatsSnapshot } from '../types'
 
@@ -531,7 +532,7 @@ interface CompactServerStatsStripProps {
   onOpenMonitor: () => void
 }
 
-export function CompactServerStatsStrip({
+export const CompactServerStatsStrip = memo(function CompactServerStatsStrip({
   stats,
   onOpenMonitor,
 }: CompactServerStatsStripProps) {
@@ -630,4 +631,4 @@ export function CompactServerStatsStrip({
       )}
     </button>
   )
-}
+})

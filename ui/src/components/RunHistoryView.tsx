@@ -12,7 +12,7 @@ import {
   Workflow,
   XCircle,
 } from 'lucide-react'
-import { useEffect, useState } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { api } from '../api'
 import {
   formatDuration,
@@ -127,7 +127,7 @@ function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   }
 }
 
-export function RunHistoryView({
+export const RunHistoryView = memo(function RunHistoryView({
   runs,
   provenanceSummary,
   throughputSummary,
@@ -1369,4 +1369,4 @@ export function RunHistoryView({
       </div>
     </section>
   )
-}
+})

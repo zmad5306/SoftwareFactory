@@ -7,7 +7,7 @@ import {
   Play,
   Search,
 } from 'lucide-react'
-import { useMemo, useState } from 'react'
+import { memo, useMemo, useState } from 'react'
 import { formatTokens, formatTps, formatUsd, isIssueBacklog, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 
@@ -20,7 +20,7 @@ interface BoardViewProps {
   onDemoMergePr: (issueNumber: number) => void
 }
 
-export function BoardView({
+export const BoardView = memo(function BoardView({
   board,
   demoMode,
   workerBusy,
@@ -550,4 +550,4 @@ export function BoardView({
       </div>
     </section>
   )
-}
+})
