@@ -285,3 +285,49 @@ def test_prune_orphaned_worktrees_preserves_wip_checkpoint_branches_by_default(
     assert "factory/issue-10-wip-checkpoint" in res_all.deleted_branches
     assert not runner._branch_exists("refs/heads/factory/issue-10-wip-checkpoint")
 
+
+def test_commit_all_and_diff_skip_ephemeral_build_artifacts_without_gitignore(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    origin, _ = disposable_repo
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=tmp_path / "workspaces",
+        repo_slug="sandbox/rust-greenfield",
+    )
+    handle = runner.prepare_issue_workspace(
+        issue_number=36,
+        branch_name="vibefab/issue-36-rust-bootstrap",
+        base_branch="main",
+    )
+
+    # Simulate a greenfield Rust workspace without `.gitignore` producing Cargo `target/` + caches.
+    (handle.worktree_path / "Cargo.toml").write_text('[workspace]\nmembers = []\n', encoding="utf-8")
+    (handle.worktree_path / "src").mkdir(exist_ok=True)
+    (handle.worktree_path / "src" / "lib.rs").write_text("pub fn ok() -> bool { true }\n", encoding="utf-8")
+    (handle.worktree_path / "target" / "debug").mkdir(parents=True)
+    (handle.worktree_path / "target" / ".rustc_info.json").write_text("{}", encoding="utf-8")
+    (handle.worktree_path / "target" / "debug" / "libdemo.rlib").write_bytes(b"\x00\x01binary")
+    (handle.worktree_path / "ui" / "node_modules" / "pkg").mkdir(parents=True)
+    (handle.worktree_path / "ui" / "node_modules" / "pkg" / "index.js").write_text("module.exports={}", encoding="utf-8")
+
+    # Diff and changed-files omit ephemeral artifacts before commit.
+    changed_before = runner.get_changed_files(handle)
+    assert "Cargo.toml" in changed_before
+    assert "src/lib.rs" in changed_before
+    assert not any(p.startswith("target/") or "node_modules/" in p for p in changed_before)
+    diff_before = runner.get_diff(handle, against_base=True)
+    assert "target/.rustc_info.json" not in diff_before
+    assert "node_modules/" not in diff_before
+
+    # commit_all commits real source files and refuses to stage newly-added target/ or node_modules/.
+    assert runner.commit_all(handle, "feat: bootstrap rust workspace (#36)")
+    tracked = runner._run_git(
+        ["ls-files"], cwd=handle.worktree_path, check=True
+    ).stdout.splitlines()
+    assert "Cargo.toml" in tracked
+    assert "src/lib.rs" in tracked
+    assert not any(p.startswith("target/") or "node_modules/" in p for p in tracked)
+    runner.cleanup_workspace(handle)
+

@@ -889,6 +889,17 @@ def run_developer(
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
         + targeted_test_line
         + "\n"
+        + (
+            "## Container Sandbox Environment (Host-Owned Git)\n"
+            "Your commands execute inside an isolated Docker/Podman container where **git is host-owned**. "
+            "`/workspace/.git` points to a host path that is intentionally not mounted inside the container, "
+            "so running `git` via `run_command` will fail with 'not a git repository' — this is expected "
+            "and does NOT mean the workspace is broken. Do NOT run `git` commands inside `run_command`; "
+            "simply edit files with your file tools and run build/lint/test commands. VibeFab handles all "
+            "git diffing, staging, commits, and pushes automatically on the host.\n\n"
+            if getattr(workspace, "is_containerized", False)
+            else ""
+        )
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
         + existing_worktree_block
         + build_brief_block
