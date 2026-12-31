@@ -30,7 +30,7 @@ import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
-import { formatStatusLabel } from './format'
+import { formatStatusLabel, formatTokens } from './format'
 import {
   createHistoryNavigator,
   parseRouteFromLocation,
@@ -946,11 +946,21 @@ export function App() {
             summary.final_status === 'status:changes-requested' ||
             summary.final_status === 'status:blocked' ||
             summary.final_status === 'status:needs-rescope'
+          const rawReason = (summary.reason || '').replace(/\s+/g, ' ').trim()
+          const shortReason =
+            rawReason.length > 220 ? `${rawReason.slice(0, 219).replace(/\s+\S*$/, '')}…` : rawReason
+          const headline = `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
+            summary.pr_number ? ` (PR #${summary.pr_number})` : ''
+          }`
           setBanner({
             kind: isWarnOutcome ? 'warning' : 'info',
-            message: `Finished #${summary.issue_number}: ${formatStatusLabel(summary.final_status)}${
-              summary.pr_number ? ` (PR #${summary.pr_number})` : ''
-            }`,
+            message: isWarnOutcome && shortReason ? `${headline} — ${shortReason}` : headline,
+            actionLabel: isWarnOutcome ? 'View run' : undefined,
+            onAction: isWarnOutcome
+              ? () => {
+                  navigateToView('history', { runId: summary.run_id, eventId: null })
+                }
+              : undefined,
           })
         }
         sseHandlersRef.current.scheduleDebouncedBoardRefresh()
@@ -1525,11 +1535,11 @@ export function App() {
               Limits:{' '}
               {overview.guardrails.max_rework_cycles > 0
                 ? `${overview.guardrails.max_rework_cycles} rework`
-                : `stagnation ≤ ${overview.guardrails.max_stagnant_cycles ?? 3}`}
+                : `max ${overview.guardrails.max_stagnant_cycles ?? 3} stalled retries`}
               {(overview.guardrails.max_wall_time_seconds ?? 0) > 0
                 ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
                 : ''}{' '}
-              · {(overview.guardrails.max_tokens_per_issue / 1000).toFixed(0)}k tok · $
+              · {formatTokens(overview.guardrails.max_tokens_per_issue)} tok · $
               {overview.guardrails.max_cost_usd_per_issue.toFixed(2)}
             </span>
           )}

@@ -418,6 +418,9 @@ export interface ActiveRunState {
   issue_title: string
   branch_name: string
   is_rework: boolean
+  existing_pr_number?: number | null
+  rework_reason_summary?: string
+  rework_reason_detail?: string
   profile: string
   sandbox_backend?: 'worktree' | 'docker' | 'podman' | string
   sandbox_services?: string[]

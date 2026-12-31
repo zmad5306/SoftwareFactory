@@ -547,6 +547,9 @@ class FactoryRuntimeManager:
             "issue_title": event.get("issue_title", ""),
             "branch_name": event.get("branch_name", ""),
             "is_rework": bool(event.get("is_rework", False)),
+            "existing_pr_number": event.get("existing_pr_number"),
+            "rework_reason_summary": str(event.get("rework_reason_summary") or ""),
+            "rework_reason_detail": str(event.get("rework_reason_detail") or ""),
             "profile": event.get("profile") or self.config.active_profile,
             "sandbox_backend": str(event.get("sandbox_backend") or ""),
             "sandbox_services": list(event.get("sandbox_services") or []),
@@ -712,6 +715,16 @@ class FactoryRuntimeManager:
                     if "sandbox_services" in event:
                         self._active_run["sandbox_services"] = list(
                             event.get("sandbox_services") or []
+                        )
+                    if event.get("existing_pr_number") is not None:
+                        self._active_run["existing_pr_number"] = event.get("existing_pr_number")
+                    if event.get("rework_reason_summary"):
+                        self._active_run["rework_reason_summary"] = str(
+                            event.get("rework_reason_summary") or ""
+                        )
+                    if event.get("rework_reason_detail"):
+                        self._active_run["rework_reason_detail"] = str(
+                            event.get("rework_reason_detail") or ""
                         )
                     self._active_run["current_stage"] = "init"
                     self._active_run["current_phase"] = "starting"
@@ -1449,7 +1462,7 @@ class FactoryRuntimeManager:
                 self._active_run["active_model"] = model_label
                 self._active_run["fallback_reason"] = reason
                 self._active_run["current_action"] = (
-                    f"Fallback unblock running via {model_label}..."
+                    f"Frontier assist running via {model_label}..."
                 )
                 self._active_run["dev_commands"] = []
                 self._active_run["action_started_at"] = ts

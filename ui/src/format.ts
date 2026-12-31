@@ -221,22 +221,22 @@ export function formatRoleName(role: string): string {
     spec: 'Spec',
     plan: 'Plan',
     build: 'Build',
-    fallback_unblock: 'Fallback unblock',
-    build_verification: 'Build local checks',
+    fallback_unblock: 'Frontier assist',
+    build_verification: 'Local checks',
     test: 'Test',
     code_review: 'Code review',
     security_review: 'Security review',
-    adversarial_security: 'Adversarial security',
-    adversarial_security_review: 'Adversarial security',
+    adversarial_security: 'Security audit',
+    adversarial_security_review: 'Security audit',
     ux_ui_review: 'UX/UI review',
     review: 'Review',
     accept: 'Accept',
     publish: 'Publish',
     merge: 'Merge',
-    rescoper: 'Rescope',
-    rescope: 'Rescope',
-    refinement: 'Refinement',
-    rework_router: 'Rework router',
+    rescoper: 'Task breakdown',
+    rescope: 'Task breakdown',
+    refinement: 'Intake',
+    rework_router: 'Retry routing',
     ready_for_merge: 'Ready to merge',
     blocked: 'Blocked',
     needs_human: 'Needs human',
@@ -244,7 +244,7 @@ export function formatRoleName(role: string): string {
     product_owner: 'Spec',
     architect: 'Plan',
     developer: 'Build',
-    developer_verification: 'Build local checks',
+    developer_verification: 'Local checks',
     qa_tester: 'Test',
     qa_gate: 'Test',
     code_reviewer: 'Code review',
@@ -259,6 +259,21 @@ export function formatRoleName(role: string): string {
   return map[role] || role.replace(/_/g, ' ')
 }
 
+export function formatFrontierPurposeSummary(
+  byPurpose?: Record<string, number> | null,
+): string {
+  if (!byPurpose) return ''
+  const entries: [string, number][] = [
+    ['plan', byPurpose.plan ?? 0],
+    ['assist', byPurpose.fallback_unblock ?? 0],
+    ['security', byPurpose.adversarial_security ?? 0],
+    ['merge', byPurpose.merge ?? 0],
+    ['breakdown', byPurpose.rescope ?? 0],
+  ]
+  const nonZero = entries.filter(([, count]) => count > 0).map(([k, count]) => `${k} ${count}`)
+  return nonZero.join(' · ')
+}
+
 export function formatProvenanceBadge(badge?: string | null): {
   label: string
   tone: string
@@ -267,21 +282,21 @@ export function formatProvenanceBadge(badge?: string | null): {
   switch (badge) {
     case 'frontier_unblocked':
       return {
-        label: 'Frontier unblocked',
+        label: 'Frontier assist',
         tone: 'amber',
         description: 'A frontier model stepped in to unblock a stalled local build',
       }
     case 'frontier_security_audited':
       return {
-        label: 'Frontier sec audit',
+        label: 'Security audited',
         tone: 'cobalt',
-        description: 'High-risk diff received a read-only frontier adversarial security review',
+        description: 'High-risk diff received a read-only frontier security review',
       }
     case 'frontier_merged':
       return {
         label: 'Frontier merged',
         tone: 'cobalt',
-        description: 'Built locally and reviewed at the merge gate by a frontier model',
+        description: 'Built locally and verified at the merge gate by a frontier model',
       }
     case 'frontier_planned':
       return {
@@ -307,7 +322,7 @@ export function formatProvenanceBadge(badge?: string | null): {
 
 export function formatTierLabel(tier?: string | null): string {
   if (tier === 'frontier') return 'Frontier'
-  if (tier === 'deterministic') return 'Check'
+  if (tier === 'deterministic') return 'Auto'
   return 'Local'
 }
 
@@ -341,7 +356,7 @@ export function formatStatusLabel(status: string | null): string {
     'ready-for-uat': 'Ready to merge',
     'changes-requested': 'Changes requested',
     blocked: 'Blocked',
-    'needs-rescope': 'Needs rescope',
+    'needs-rescope': 'Needs breakdown',
     tracking: 'Tracking',
     'needs-human': 'Needs human',
     done: 'Done',

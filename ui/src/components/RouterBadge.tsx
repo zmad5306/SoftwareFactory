@@ -14,6 +14,26 @@ interface BadgePresentation {
   tooltip: string
 }
 
+function formatRouteName(route: string): string {
+  const map: Record<string, string> = {
+    frontier_merge: 'Frontier merge',
+    local_auto_merge: 'Local auto-merge',
+    frontier_plan: 'Frontier plan',
+    local_plan: 'Local plan',
+    local_build: 'Local build',
+    multi_step_local_build: 'Multi-step local build',
+    frontier_build_escape: 'Frontier build',
+    auto_split: 'Auto-split',
+    needs_human: 'Needs human review',
+  }
+  return map[route] || route.replace(/_/g, ' ')
+}
+
+function formatRiskLabel(risk: string): string {
+  if (!risk) return ''
+  return `${risk.charAt(0).toUpperCase()}${risk.slice(1)} risk`
+}
+
 function buildTooltip(
   plan: PlanRouteDecision | null,
   preBuild: PreBuildRouteDecision | null,
@@ -25,7 +45,7 @@ function buildTooltip(
       ? ` · ${preMerge.resolved_model}${preMerge.resolved_effort ? ` (${preMerge.resolved_effort})` : ''}`
       : ''
     parts.push(
-      `Pre-Merge: ${preMerge.route} [risk=${preMerge.risk_level}, score=${preMerge.complexity_score}/100${modelStr}]`,
+      `Merge: ${formatRouteName(preMerge.route)} (${formatRiskLabel(preMerge.risk_level)}, score ${preMerge.complexity_score}/100${modelStr})`,
     )
     for (const r of preMerge.reasons.slice(0, 4)) {
       parts.push(`• ${r}`)
@@ -36,7 +56,7 @@ function buildTooltip(
       ? ` · ${preBuild.resolved_model}${preBuild.resolved_effort ? ` (${preBuild.resolved_effort})` : ''}`
       : ''
     parts.push(
-      `Pre-Build: ${preBuild.route} [risk=${preBuild.risk_level}, score=${preBuild.complexity_score}/100${modelStr}]`,
+      `Build: ${formatRouteName(preBuild.route)} (${formatRiskLabel(preBuild.risk_level)}, score ${preBuild.complexity_score}/100${modelStr})`,
     )
     for (const r of preBuild.reasons.slice(0, 3)) {
       parts.push(`• ${r}`)
@@ -46,7 +66,7 @@ function buildTooltip(
     const modelStr = plan.resolved_model
       ? ` · ${plan.resolved_model}${plan.resolved_effort ? ` (${plan.resolved_effort})` : ''}`
       : ''
-    parts.push(`Plan: ${plan.route} [risk=${plan.risk_level}${modelStr}]`)
+    parts.push(`Plan: ${formatRouteName(plan.route)} (${formatRiskLabel(plan.risk_level)}${modelStr})`)
     for (const r of plan.reasons.slice(0, 3)) {
       parts.push(`• ${r}`)
     }
@@ -235,13 +255,13 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
           {preMerge && (
             <div className="router-reasons-section">
               <div className="router-reasons-head mono">
-                <strong>Pre-Merge</strong>
+                <strong>Merge</strong>
                 <span>
-                  {preMerge.route} · risk={preMerge.risk_level} · score={preMerge.complexity_score}
-                  /100
+                  {formatRouteName(preMerge.route)} · {formatRiskLabel(preMerge.risk_level)} · score{' '}
+                  {preMerge.complexity_score}/100
                   {preMerge.resolved_model
                     ? ` · ${preMerge.resolved_model} (${preMerge.resolved_effort})`
-                    : ' · 0 Frontier'}
+                    : ' · local'}
                 </span>
               </div>
               {preMerge.reasons.length > 0 && (
@@ -257,10 +277,10 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
           {preBuild && (
             <div className="router-reasons-section">
               <div className="router-reasons-head mono">
-                <strong>Pre-Build</strong>
+                <strong>Build</strong>
                 <span>
-                  {preBuild.route} · risk={preBuild.risk_level} · score={preBuild.complexity_score}
-                  /100
+                  {formatRouteName(preBuild.route)} · {formatRiskLabel(preBuild.risk_level)} · score{' '}
+                  {preBuild.complexity_score}/100
                   {preBuild.build_steps_count ? ` · ${preBuild.build_steps_count} steps` : ''}
                   {preBuild.resolved_model
                     ? ` · ${preBuild.resolved_model} (${preBuild.resolved_effort})`
@@ -282,7 +302,7 @@ export function RouterBadge({ decisions, expandable = true, id }: RouterBadgePro
               <div className="router-reasons-head mono">
                 <strong>Plan</strong>
                 <span>
-                  {plan.route} · risk={plan.risk_level}
+                  {formatRouteName(plan.route)} · {formatRiskLabel(plan.risk_level)}
                   {plan.resolved_model
                     ? ` · ${plan.resolved_model} (${plan.resolved_effort})`
                     : ' · local'}

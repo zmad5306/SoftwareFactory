@@ -188,11 +188,11 @@ function runningStageDefaultLabel(activeStageRunning: string): string {
     case 'slicing':
       return 'Drafting concise human Stories & dependency DAG...'
     case 'fast_refine':
-      return 'Running Quick Draft (deterministic grounding → 1 Frontier call → checks)...'
+      return 'Drafting stories (repo scan → AI draft → checks)...'
     case 'dor_audit':
-      return 'Running legacy Cold DoR Audit...'
+      return 'Running readiness audit...'
     case 'auto_fix_dor':
-      return 'Running legacy DoR Auto-Fix...'
+      return 'Applying readiness fixes...'
     case 'publish':
     case 'publishing':
       return 'Publishing Stories to GitHub...'
@@ -209,15 +209,15 @@ const STAGE_PROGRESS_COPY: Record<
   { title: string; subtitle: string; backLabel: string }
 > = {
   1: {
-    title: 'Guided Spec · Preparing Grill Me Q&A',
+    title: 'Guided Spec · Clarifying Questions',
     subtitle:
-      'Running deterministic repo grounding (0 Frontier tokens) and preparing the next high-leverage product or architecture decision.',
+      'Scanning the repository (0 Frontier tokens) and preparing the next high-leverage product or architecture decision.',
     backLabel: '← Back to Describe',
   },
   2: {
-    title: 'Drafting Human Stories & Dependency DAG',
+    title: 'Drafting Stories & Dependencies',
     subtitle:
-      'Grounding against the live repository and drafting concise, end-to-end Stories with deterministic structural checks.',
+      'Grounding against the live repository and drafting concise, end-to-end stories with automated structural checks.',
     backLabel: '← Back to Describe',
   },
   3: {
@@ -2017,7 +2017,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                   onClick={() => void handleRunDorAudit()}
                 >
                   <ShieldCheck size={12} />
-                  <span>Run Legacy Cold DoR Audit</span>
+                  <span>Run Readiness Audit</span>
                 </button>
               )}
             </div>
@@ -3832,7 +3832,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
 
                         {les.adversarial_test_template && (
                           <details className="lesson-test-details">
-                            <summary>Adversarial test template</summary>
+                            <summary>Security / edge-case test template</summary>
                             <pre className="mono">{les.adversarial_test_template}</pre>
                           </details>
                         )}
