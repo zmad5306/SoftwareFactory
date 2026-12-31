@@ -1,7 +1,7 @@
 ---
 name: vibefab-story-slicer
-description: Stage 4 Grooming skill that slices grounded, decision-locked initiatives into atomic, independently shippable Epics & Stories with acyclic dependency DAGs, frozen boundaries, adversarial edge cases, and canonical cards.
-vibefab_role: grooming_slicer
+description: Stage 4 Refinement skill that slices grounded, decision-locked initiatives into atomic, independently shippable Epics & Stories with acyclic dependency DAGs, frozen boundaries, adversarial edge cases, and canonical cards.
+vibefab_role: refinement_slicer
 ---
 
 # VibeFab — Atomic Story Slicer & Canonical Card Author (`vibefab-story-slicer`)
@@ -13,13 +13,13 @@ Decompose the grounded, decision-locked specification into a clean **Epic → St
 1. **One Story = One Green, Mergeable PR:**
    - Every Story MUST leave `main` compiling, formatted, lint-clean, and passing 100% of CI tests. Never split a Story so PR #1 breaks the build until PR #2 lands.
 2. **Bottom-Up Dependency Ordering:**
-   - Follow the target repository's `grooming.layer_order` when defined; otherwise sequence foundational contracts before consumers:
+   - Follow the target repository's `refinement.layer_order` when defined; otherwise sequence foundational contracts before consumers:
      1. Core types / crypto / wire formats
      2. Storage / DB migrations / server API / OpenAPI
      3. Shared client / CLI engine & integration tests
      4. Frontend / desktop IPC & UI + E2E tests
      5. Platform-specific OS hardening / CI gates
-   - *Vertical-Slice Exception:* Self-contained UX fixes or tiny full-stack features (1 small endpoint + 1 modal) may be groomed as a single atomic vertical-slice Story.
+   - *Vertical-Slice Exception:* Self-contained UX fixes or tiny full-stack features (1 small endpoint + 1 modal) may be refined as a single atomic vertical-slice Story.
 3. **Strict Scope Ceiling & Prior-Failure Decomposition Rule:**
    - Target **~150–400 LOC** across **2–5 focused files**.
    - Split any Story that introduces **more than 1 database migration**, modifies **more than 2–3 major subsystems**, or mixes unrelated concerns (e.g., refactoring + new feature, custom zero-dependency parser + HTTP/API client + full mock server + 20-test matrix, or multiple independent cloud/storage drivers).
@@ -46,4 +46,4 @@ Decompose the grounded, decision-locked specification into a clean **Epic → St
 ## Strict Rules
 
 - **Read-Only:** Never run `gh issue create`, `gh issue edit`, or modify repository files.
-- Return ONLY valid JSON matching the `GroomingDraft` (or single-story refinement) schema provided in the prompt.
+- Return ONLY valid JSON matching the `RefinementDraft` (or single-story refinement) schema provided in the prompt.

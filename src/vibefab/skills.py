@@ -986,7 +986,7 @@ def _build_scaffold_body(
         if target_config.protected_paths
         else "- `.github/workflows/**` and authentication/security/migration modules."
     )
-    invariants = target_config.grooming.standing_invariants
+    invariants = target_config.refinement.standing_invariants
     invariants_md = (
         "\n".join(f"- {inv}" for inv in invariants[:8])
         if invariants
@@ -1135,7 +1135,7 @@ def _build_scaffold_agents_md(
         if target_config.protected_paths
         else "- `.github/workflows/**`, authentication/security, and database migrations."
     )
-    invariants = list(target_config.grooming.standing_invariants[:8])
+    invariants = list(target_config.refinement.standing_invariants[:8])
     decisions_lines: list[str] = []
     for ex in exchanges or []:
         if ex.answer.strip():
@@ -1891,8 +1891,8 @@ def _build_frontier_onboarding_prompt(
     cmds_json = json.dumps(target_config.commands.model_dump(), indent=2)
     protected_json = json.dumps(target_config.protected_paths, indent=2)
     invariants_block = (
-        "\n".join(f"- {inv}" for inv in target_config.grooming.standing_invariants)
-        if target_config.grooming.standing_invariants
+        "\n".join(f"- {inv}" for inv in target_config.refinement.standing_invariants)
+        if target_config.refinement.standing_invariants
         else "(none explicitly listed in .vibefab.yml/.factory.yml)"
     )
     interview_block = _format_interview_decisions(interview_exchanges)

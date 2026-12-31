@@ -282,19 +282,19 @@ fallback:
       skip_git_repo_check: false
       extra_args: []
 
-# Frontier-model Grooming Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
+# Frontier-model Refinement Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
 # Built-in providers: `antigravity` (`agy`), `claude` (`claude`), and `codex` (`codex`) all support
 # session resume, structured JSON schemas, and live stream telemetry; extensible via `command` or `mock`.
-# Automatically composes target repo `AGENTS.md` / `CLAUDE.md`, `.vibefab.yml` (`grooming:`), and
-# optional `.agents/skills/vibefab-grooming/SKILL.md` overlays.
-grooming:
+# Automatically composes target repo `AGENTS.md` / `CLAUDE.md`, `.vibefab.yml` (`refinement:`), and
+# optional `.agents/skills/vibefab-refinement/SKILL.md` overlays.
+refinement:
   enabled: true
   provider: "antigravity"           # antigravity | claude | codex | command | mock
   model: "gemini-4-neon"
   effort: "high"
   # auditor_model: "gemini-4-neon"  # Optional separate model for cold-context 10-point DoR audit
   # auditor_effort: "high"
-  # skill: "vibefab-grooming"       # Optional repo overlay override
+  # skill: "vibefab-refinement"       # Optional repo overlay override
   timeout_seconds: 600
   default_queue_label: "status:ready"       # status:ready | status:backlog
   adr_default_mode: "adr_pr_first"          # adr_pr_first | inline_with_stories

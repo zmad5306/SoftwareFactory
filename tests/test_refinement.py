@@ -1,4 +1,4 @@
-"""Comprehensive tests for Frontier providers, 3-layer ContextComposer, Grooming Studio engine, DoR, and API."""
+"""Comprehensive tests for Frontier providers, 3-layer ContextComposer, Refinement Studio engine, DoR, and API."""
 
 from __future__ import annotations
 
@@ -17,20 +17,20 @@ from vibefab.frontier import (
     AntigravityFrontierProvider,
     CustomCommandFrontierProvider,
     FrontierTurnRequest,
-    build_repo_grooming_context,
-    compose_grooming_prompt,
+    build_repo_refinement_context,
+    compose_refinement_prompt,
     default_frontier_registry,
     discover_agent_files,
-    discover_grooming_overlay_skill,
+    discover_refinement_overlay_skill,
     load_bundled_core_skill,
 )
 from vibefab.github_client import InMemoryGitHubControlPlane
-from vibefab.grooming import (
+from vibefab.refinement import (
     DraftEpic,
     DraftStory,
-    GroomingDraft,
-    GroomingEngine,
-    GroomingStore,
+    RefinementDraft,
+    RefinementEngine,
+    RefinementStore,
     probe_open_pr_collisions,
     probe_sequence_counters,
     run_deterministic_dor_checks,
@@ -45,7 +45,7 @@ def _make_sample_repo(tmp_path: Path) -> Path:
     repo = tmp_path / "sample-repo"
     (repo / "crates" / "veil-server" / "migrations").mkdir(parents=True)
     (repo / "crates" / "veil-server" / "src").mkdir(parents=True)
-    (repo / ".agents" / "skills" / "factory-grooming" / "references").mkdir(parents=True)
+    (repo / ".agents" / "skills" / "factory-refinement" / "references").mkdir(parents=True)
     (repo / ".agents" / "rules").mkdir(parents=True)
 
     (repo / "AGENTS.md").write_text("# Root Agents\nUse strict fail-closed error handling.\n", encoding="utf-8")
@@ -65,8 +65,8 @@ commands:
   test: "cargo test --workspace"
 protected_paths:
   - "scripts/audit-unsafe.sh"
-grooming:
-  skill: "factory-grooming"
+refinement:
+  skill: "factory-refinement"
   adr_dir: "docs/adr"
   layer_order:
     - "crates/veil-crypto/**"
@@ -88,18 +88,18 @@ grooming:
 """,
         encoding="utf-8",
     )
-    (repo / ".agents" / "skills" / "factory-grooming" / "SKILL.md").write_text(
+    (repo / ".agents" / "skills" / "factory-refinement" / "SKILL.md").write_text(
         """\
 ---
-name: factory-grooming
+name: factory-refinement
 description: Repo overlay policy for Veil-style Rust workspace.
-factory_role: grooming
+factory_role: refinement
 ---
 Always verify EMBEDDED_MIGRATIONS contiguous numbering and ZeroizeOnDrop.
 """,
         encoding="utf-8",
     )
-    (repo / ".agents" / "skills" / "factory-grooming" / "references" / "learned-invariants.md").write_text(
+    (repo / ".agents" / "skills" / "factory-refinement" / "references" / "learned-invariants.md").write_text(
         "- Always assert HTTP status on server create calls.\n", encoding="utf-8"
     )
     return repo
@@ -139,7 +139,7 @@ def test_frontier_providers_and_command_building(tmp_path: Path) -> None:
 
 def test_three_layer_context_composer_and_bundled_skills(tmp_path: Path) -> None:
     for skill_name in (
-        "factory-groom",
+        "factory-refine",
         "factory-repo-scout",
         "factory-arch-refiner",
         "factory-story-slicer",
@@ -157,23 +157,23 @@ def test_three_layer_context_composer_and_bundled_skills(tmp_path: Path) -> None
     assert ".agents/rules/security.md" in paths
     assert "crates/veil-server/AGENTS.md" in paths
 
-    overlay = discover_grooming_overlay_skill(repo)
+    overlay = discover_refinement_overlay_skill(repo)
     assert overlay is not None
-    assert overlay.name == "factory-grooming"
+    assert overlay.name == "factory-refinement"
     assert "Always assert HTTP status" in overlay.learned_invariants
 
-    ctx = build_repo_grooming_context(
+    ctx = build_repo_refinement_context(
         repo,
         touched_subdirs=["crates/veil-server/src/http.rs"],
         extra_invariants=["Custom promoted invariant"],
     )
-    prompt, label = compose_grooming_prompt(
+    prompt, label = compose_refinement_prompt(
         core_skill_name="factory-story-slicer",
         repo_context=ctx,
         task_body="## Task\nSlice epoch rotation.",
         json_schema={"type": "object"},
     )
-    assert label == "factory-story-slicer+factory-grooming"
+    assert label == "factory-story-slicer+factory-refinement"
     assert "Zero network I/O inside DB transactions." in prompt
     assert "EMBEDDED_MIGRATIONS" in prompt
     assert "Custom promoted invariant" in prompt
@@ -182,9 +182,9 @@ def test_three_layer_context_composer_and_bundled_skills(tmp_path: Path) -> None
 
 def test_deterministic_probes_dag_sanitization_and_dor(tmp_path: Path) -> None:
     repo = _make_sample_repo(tmp_path)
-    ctx = build_repo_grooming_context(repo)
+    ctx = build_repo_refinement_context(repo)
 
-    seqs = probe_sequence_counters(repo, ctx.target_config.grooming.collision_hotspots)
+    seqs = probe_sequence_counters(repo, ctx.target_config.refinement.collision_hotspots)
     assert len(seqs) == 1
     assert seqs[0].current_max == "0014"
     assert seqs[0].next_available == "0015"
@@ -214,7 +214,7 @@ def test_deterministic_probes_dag_sanitization_and_dor(tmp_path: Path) -> None:
     assert err is not None and "cycle" in err.lower()
 
     # Deterministic DoR catches vague AC, <3 adversarial cases, and sanitization leak
-    bad_draft = GroomingDraft(
+    bad_draft = RefinementDraft(
         epic=DraftEpic(title="[Epic] Test", summary="Refers to secret-internal-repo"),
         stories=[
             DraftStory(
@@ -249,7 +249,7 @@ def test_deterministic_probes_dag_sanitization_and_dor(tmp_path: Path) -> None:
     assert gate_map[10] == "fail"  # sanitization finding
 
 
-def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
+def test_end_to_end_refinement_api_publish_and_lessons(tmp_path: Path) -> None:
     cfg = FactoryConfig(
         target_repo="zmad5306/VeilAITest",
         state_dir=tmp_path / ".factory-state",
@@ -261,13 +261,13 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     client = TestClient(app)
 
     # 1. Context probe
-    ctx_resp = client.get("/api/grooming/context")
+    ctx_resp = client.get("/api/refinement/context")
     assert ctx_resp.status_code == 200
     assert ctx_resp.json()["repo_full_name"] == "zmad5306/VeilAITest"
 
     # 2. Create session & run Stages 2 -> 3 (Grill Me) -> 4 -> 5
     sess = client.post(
-        "/api/grooming/sessions",
+        "/api/refinement/sessions",
         json={
             "title": "WKEK Epoch Rotation",
             "raw_input": "Add workspace key epoch rotation with 409 WKEK_EPOCH_STALE recovery.",
@@ -277,11 +277,11 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     sid = sess["id"]
     assert sess["grill_enabled"] is True
 
-    g_resp = client.post(f"/api/grooming/sessions/{sid}/ground")
+    g_resp = client.post(f"/api/refinement/sessions/{sid}/ground")
     assert g_resp.status_code == 200
     assert g_resp.json()["grounding"]["detected_stack"] == "rust"
 
-    c_resp = client.post(f"/api/grooming/sessions/{sid}/clarify")
+    c_resp = client.post(f"/api/refinement/sessions/{sid}/clarify")
     assert c_resp.status_code == 200
     grill = c_resp.json()["refinement"]["grill"]
     assert grill["active"] is True
@@ -294,7 +294,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     while not cur_data["refinement"]["grill"]["completed"]:
         q = cur_data["refinement"]["grill"]["current_question"]
         ans_resp = client.post(
-            f"/api/grooming/sessions/{sid}/grill/answer",
+            f"/api/refinement/sessions/{sid}/grill/answer",
             json={
                 "selected_option_id": q["options"][0]["id"],
                 "custom_answer": "Confirmed for v1" if turns == 0 else "",
@@ -311,7 +311,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     assert len(cards) == turns
 
     d_resp = client.post(
-        f"/api/grooming/sessions/{sid}/decisions",
+        f"/api/refinement/sessions/{sid}/decisions",
         json={
             "selections": {cards[0]["id"]: cards[0]["options"][0]["id"]},
             "adr_mode_selected": "adr_pr_first",
@@ -319,30 +319,30 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     )
     assert d_resp.status_code == 200
 
-    s_resp = client.post(f"/api/grooming/sessions/{sid}/slice")
+    s_resp = client.post(f"/api/refinement/sessions/{sid}/slice")
     assert s_resp.status_code == 200
     assert len(s_resp.json()["draft"]["stories"]) == 3
 
     # Stage 5 DoR initially fails on S3 (demo has deliberate vague AC + 2 edge cases)
-    dor_resp = client.post(f"/api/grooming/sessions/{sid}/dor-audit")
+    dor_resp = client.post(f"/api/refinement/sessions/{sid}/dor-audit")
     assert dor_resp.status_code == 200
     assert dor_resp.json()["dor_report"]["overall_passed"] is False
 
     # Publishing as status:ready must be blocked while DoR fails
     blocked_pub = client.post(
-        f"/api/grooming/sessions/{sid}/publish",
+        f"/api/refinement/sessions/{sid}/publish",
         json={"queue_label": "status:ready", "dry_run": False},
     )
     assert blocked_pub.status_code == 400
 
     # Auto-Fix repairs failing gates & re-audits to 10/10 PASS
-    fix_resp = client.post(f"/api/grooming/sessions/{sid}/auto-fix")
+    fix_resp = client.post(f"/api/refinement/sessions/{sid}/auto-fix")
     assert fix_resp.status_code == 200
     assert fix_resp.json()["dor_report"]["overall_passed"] is True
 
     # Dry-run preview
     dry_resp = client.post(
-        f"/api/grooming/sessions/{sid}/publish",
+        f"/api/refinement/sessions/{sid}/publish",
         json={"queue_label": "status:ready", "dry_run": True},
     )
     assert dry_resp.status_code == 200
@@ -351,7 +351,7 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
 
     # Live atomic publish creates Epic + 3 topologically wired Stories + Sub-issues + ADR PR
     pub_resp = client.post(
-        f"/api/grooming/sessions/{sid}/publish",
+        f"/api/refinement/sessions/{sid}/publish",
         json={"queue_label": "status:ready", "adr_mode": "adr_pr_first", "dry_run": False},
     )
     assert pub_resp.status_code == 200
@@ -369,30 +369,30 @@ def test_end_to_end_grooming_api_publish_and_lessons(tmp_path: Path) -> None:
     assert f"Parent Epic: #{pub_data['epic_issue']['number']}" in s2_issue.body
 
     # Lessons Harvester & Promotion
-    les_resp = client.get("/api/grooming/lessons")
+    les_resp = client.get("/api/refinement/lessons")
     assert les_resp.status_code == 200
     lessons = les_resp.json()["lessons"]
     assert len(lessons) >= 1
     prom_resp = client.post(
-        f"/api/grooming/lessons/{lessons[0]['id']}/promote",
+        f"/api/refinement/lessons/{lessons[0]['id']}/promote",
         json={"open_pr": True},
     )
     assert prom_resp.status_code == 200
     assert prom_resp.json()["lesson"]["status"] == "promoted"
 
     # Overlay Scaffold
-    scaf_resp = client.post("/api/grooming/scaffold-overlay", json={"open_pr": False})
+    scaf_resp = client.post("/api/refinement/scaffold-overlay", json={"open_pr": False})
     assert scaf_resp.status_code == 200
-    assert "vibefab_role: grooming" in scaf_resp.json()["content"]
+    assert "vibefab_role: refinement" in scaf_resp.json()["content"]
 
     runtime.close()
 
 
-def test_grooming_store_persistence_roundtrip(tmp_path: Path) -> None:
-    store = GroomingStore(tmp_path / "groom.sqlite")
+def test_refinement_store_persistence_roundtrip(tmp_path: Path) -> None:
+    store = RefinementStore(tmp_path / "refine.sqlite")
     cfg = FactoryConfig(target_repo="owner/repo", state_dir=tmp_path)
     gh = InMemoryGitHubControlPlane("owner/repo")
-    engine = GroomingEngine(config=cfg, store=store, github_provider=lambda: gh, demo_mode=True)
+    engine = RefinementEngine(config=cfg, store=store, github_provider=lambda: gh, demo_mode=True)
     sess = engine.create_session(title="Persist Me", raw_input="Details")
     loaded = store.get_session(sess.id)
     assert loaded is not None
@@ -589,9 +589,9 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(
     # Push commit 2 to origin while managed_clone stays behind on commit 1
     (seed / "AGENTS.md").write_text("# Agent Rules\nAlways test.\n", encoding="utf-8")
     (seed / ".vibefab.yml").write_text("stack: rust\n", encoding="utf-8")
-    ov = seed / ".agents" / "skills" / "demo-groom" / "SKILL.md"
+    ov = seed / ".agents" / "skills" / "demo-refine" / "SKILL.md"
     ov.parent.mkdir(parents=True)
-    ov.write_text("---\nname: demo-groom\nvibefab_role: grooming\n---\n# Rules\n", encoding="utf-8")
+    ov.write_text("---\nname: demo-refine\nvibefab_role: refinement\n---\n# Rules\n", encoding="utf-8")
     subprocess.run(["git", "-C", str(seed), "add", "."], check=True)
     subprocess.run(["git", "-C", str(seed), "commit", "-m", "add agents and overlay"], check=True, capture_output=True)
     subprocess.run(["git", "-C", str(seed), "push", "origin", "main"], check=True, capture_output=True)
@@ -607,13 +607,13 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(
         assert (resolved / "AGENTS.md").is_file()
         assert (resolved / ".vibefab.yml").is_file()
 
-        ctx_payload = runtime.get_grooming_context()
+        ctx_payload = runtime.get_refinement_context()
         assert ctx_payload["local_repo_found"] is True
         assert ctx_payload["detected_stack"] == "rust"
         assert ctx_payload["factory_yml_found"] is True
         assert "AGENTS.md" in ctx_payload["agent_files"]
         assert ctx_payload["overlay_skill"] is not None
-        assert ctx_payload["overlay_skill"]["name"] == "demo-groom"
+        assert ctx_payload["overlay_skill"]["name"] == "demo-refine"
     finally:
         runtime.close()
 
@@ -621,8 +621,8 @@ def test_runtime_resolve_local_repo_syncs_managed_workspace_to_origin_main(
 def test_publish_existing_issue_single_story_updates_in_place_and_clears_blocked(
     tmp_path: Path,
 ) -> None:
-    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
-    from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
+    from vibefab.refinement.models import DraftEpic, DraftStory, RefinementDraft, RefinementSession
+    from vibefab.refinement.publisher import build_publish_plan, publish_refinement_session
 
     gh = InMemoryGitHubControlPlane("owner/demo")
     src = gh.create_issue(
@@ -632,13 +632,13 @@ def test_publish_existing_issue_single_story_updates_in_place_and_clears_blocked
     )
     assert src.number == 1
 
-    session = GroomingSession(
-        id="groom-inplace",
+    session = RefinementSession(
+        id="refine-inplace",
         repo_full_name="owner/demo",
         mode="existing_issue",
         source_issue_number=src.number,
-        title="Groom Issue #1",
-        draft=GroomingDraft(
+        title="Refine Issue #1",
+        draft=RefinementDraft(
             epic=DraftEpic(create_epic=False, title="", summary=""),
             stories=[
                 DraftStory(
@@ -658,7 +658,7 @@ def test_publish_existing_issue_single_story_updates_in_place_and_clears_blocked
     assert any(m.kind == "update_story" for m in plan.mutations)
     assert not any(m.kind == "create_story" for m in plan.mutations)
 
-    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    result = publish_refinement_session(session, gh, queue_label="status:ready")
     assert result.updated_source_issue == src.number
     assert result.superseded_source_issue is None
     assert len(result.story_issues) == 1
@@ -679,8 +679,8 @@ def test_publish_existing_issue_single_story_updates_in_place_and_clears_blocked
 def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
     tmp_path: Path,
 ) -> None:
-    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
-    from vibefab.grooming.publisher import build_publish_plan, publish_grooming_session
+    from vibefab.refinement.models import DraftEpic, DraftStory, RefinementDraft, RefinementSession
+    from vibefab.refinement.publisher import build_publish_plan, publish_refinement_session
 
     gh = InMemoryGitHubControlPlane("owner/demo")
     src = gh.create_issue(
@@ -689,13 +689,13 @@ def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
         labels=["story", "area:storage", "status:blocked", "priority:P1"],
     )
 
-    session = GroomingSession(
-        id="groom-split",
+    session = RefinementSession(
+        id="refine-split",
         repo_full_name="owner/demo",
         mode="existing_issue",
         source_issue_number=src.number,
         title="Split Issue #1",
-        draft=GroomingDraft(
+        draft=RefinementDraft(
             epic=DraftEpic(create_epic=False, title="", summary=""),
             stories=[
                 DraftStory(
@@ -726,7 +726,7 @@ def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
     assert sum(1 for m in plan.mutations if m.kind == "create_story") == 2
     assert any(m.kind == "supersede_source_issue" for m in plan.mutations)
 
-    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    result = publish_refinement_session(session, gh, queue_label="status:ready")
     assert result.updated_source_issue is None
     assert result.superseded_source_issue == src.number
     assert [r.number for r in result.story_issues] == [2, 3]
@@ -745,9 +745,9 @@ def test_publish_existing_issue_multi_story_split_closes_and_supersedes_source(
 
 
 def test_publish_existing_issue_split_rewires_downstream_dependents(tmp_path: Path) -> None:
-    from vibefab.grooming.models import DraftEpic, DraftStory, GroomingDraft, GroomingSession
-    from vibefab.grooming.publisher import publish_grooming_session
     from vibefab.issue_parser import parse_issue_metadata
+    from vibefab.refinement.models import DraftEpic, DraftStory, RefinementDraft, RefinementSession
+    from vibefab.refinement.publisher import publish_refinement_session
 
     gh = InMemoryGitHubControlPlane("owner/demo")
     src = gh.create_issue(
@@ -763,13 +763,13 @@ def test_publish_existing_issue_split_rewires_downstream_dependents(tmp_path: Pa
         labels=["story", "status:ready", "priority:P1"],
     )
 
-    session = GroomingSession(
-        id="groom-rewire",
+    session = RefinementSession(
+        id="refine-rewire",
         repo_full_name="owner/demo",
         mode="existing_issue",
         source_issue_number=src.number,
         title="Split Issue #63",
-        draft=GroomingDraft(
+        draft=RefinementDraft(
             epic=DraftEpic(create_epic=False, title="", summary=""),
             stories=[
                 DraftStory(
@@ -795,7 +795,7 @@ def test_publish_existing_issue_split_rewires_downstream_dependents(tmp_path: Pa
         ),
     )
 
-    result = publish_grooming_session(session, gh, queue_label="status:ready")
+    result = publish_refinement_session(session, gh, queue_label="status:ready")
     assert result.superseded_source_issue == 63
     assert result.rewired_dependents == [65]
     terminal_num = result.story_issues[-1].number
@@ -808,7 +808,7 @@ def test_publish_existing_issue_split_rewires_downstream_dependents(tmp_path: Pa
     assert f"#{terminal_num}" in old.comments[-1].body
 
 
-def test_grooming_existing_issue_injects_prior_failed_run_history_into_prompts(
+def test_refinement_existing_issue_injects_prior_failed_run_history_into_prompts(
     tmp_path: Path,
 ) -> None:
     from vibefab.audit import AuditStore
@@ -905,10 +905,10 @@ def test_grooming_existing_issue_injects_prior_failed_run_history_into_prompts(
         labels=["story", "status:needs-human"],
     )
     cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path)
-    cfg.grooming.provider = "recording"
-    cfg.grooming.model = "rec-model"
-    store = GroomingStore(db_path=tmp_path / "audit.sqlite")
-    engine = GroomingEngine(
+    cfg.refinement.provider = "recording"
+    cfg.refinement.model = "rec-model"
+    store = RefinementStore(db_path=tmp_path / "audit.sqlite")
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=lambda: gh,
@@ -917,7 +917,7 @@ def test_grooming_existing_issue_injects_prior_failed_run_history_into_prompts(
         demo_mode=False,
     )
     sess = engine.create_session(
-        title="Groom Issue #63",
+        title="Refine Issue #63",
         raw_input="Build Drive driver",
         mode="existing_issue",
         source_issue_number=63,
@@ -936,7 +936,7 @@ def test_grooming_existing_issue_injects_prior_failed_run_history_into_prompts(
         assert "MANDATORY DECOMPOSITION REQUIREMENT" in prompt
 
 
-def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
+def test_sync_refinement_stage_broadcasts_running_state(tmp_path: Path) -> None:
     cfg = FactoryConfig(
         target_repo="zmad5306/VeilAITest",
         state_dir=tmp_path / ".factory-state",
@@ -954,12 +954,12 @@ def test_sync_grooming_stage_broadcasts_running_state(tmp_path: Path) -> None:
 
     runtime.broadcast = _capture  # type: ignore[method-assign]
     try:
-        sess = runtime.create_grooming_session(
+        sess = runtime.create_refinement_session(
             {"title": "Broadcast Test", "raw_input": "Details", "mode": "idea"}
         )
         events.clear()
-        runtime.run_grooming_ground(sess["id"], async_run=False)
-        session_events = [e for e in events if e.get("type") == "grooming_session_updated"]
+        runtime.run_refinement_ground(sess["id"], async_run=False)
+        session_events = [e for e in events if e.get("type") == "refinement_session_updated"]
         assert len(session_events) >= 2
         assert session_events[0]["active_stage_running"] == "grounding"
         assert session_events[-1]["active_stage_running"] is None
@@ -991,8 +991,8 @@ def test_grill_me_skill_loading_discovery_and_prompt_composition(tmp_path: Path)
     assert found.name == "grill-me"
     assert found.source == "repo_grill_me"
 
-    ctx = build_repo_grooming_context(repo)
-    prompt, label = compose_grooming_prompt(
+    ctx = build_repo_refinement_context(repo)
+    prompt, label = compose_refinement_prompt(
         core_skill_name="vibefab-grill-me",
         repo_context=ctx,
         task_body="## Task\nGrill new feature.",
@@ -1008,9 +1008,9 @@ def test_grill_me_mode_defaults_wrap_up_and_non_idea_arch_refiner(tmp_path: Path
         target_repo="owner/demo",
         state_dir=tmp_path / ".factory-state",
     )
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     gh = InMemoryGitHubControlPlane("owner/demo")
-    engine = GroomingEngine(
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=lambda: gh,
@@ -1168,10 +1168,10 @@ def test_grill_me_live_provider_invokes_grill_skill_and_feeds_slice(tmp_path: Pa
         target_repo="owner/demo",
         state_dir=tmp_path / ".factory-state",
     )
-    cfg.grooming.provider = "stub"
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    cfg.refinement.provider = "stub"
+    store = RefinementStore(db_path=cfg.audit_db_path)
     gh = InMemoryGitHubControlPlane("owner/demo")
-    engine = GroomingEngine(
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=lambda: gh,
@@ -1208,14 +1208,14 @@ def test_grill_me_live_provider_invokes_grill_skill_and_feeds_slice(tmp_path: Pa
     assert "Retain audit logs 90 days with admin-only export." in slice_req.prompt
 
 
-def test_grooming_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path) -> None:
+def test_refinement_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path) -> None:
     import sqlite3
 
     db_path = tmp_path / "legacy.db"
     with sqlite3.connect(str(db_path)) as conn:
         conn.execute(
             """
-            CREATE TABLE grooming_sessions (
+            CREATE TABLE refinement_sessions (
                 id TEXT PRIMARY KEY,
                 repo_full_name TEXT NOT NULL,
                 base_branch TEXT NOT NULL DEFAULT 'main',
@@ -1249,12 +1249,12 @@ def test_grooming_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path)
         )
         conn.execute(
             """
-            INSERT INTO grooming_sessions (id, repo_full_name, title, created_at, updated_at)
+            INSERT INTO refinement_sessions (id, repo_full_name, title, created_at, updated_at)
             VALUES ('legacy-1', 'owner/demo', 'Legacy Session', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')
             """
         )
 
-    store = GroomingStore(db_path=db_path)
+    store = RefinementStore(db_path=db_path)
     loaded = store.get_session("legacy-1")
     assert loaded is not None
     assert loaded.grill_enabled is False
@@ -1265,7 +1265,7 @@ def test_grooming_store_migrates_legacy_db_missing_grill_enabled(tmp_path: Path)
     assert reloaded.grill_enabled is True
 
 
-def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: Path) -> None:
+def test_concurrent_refinement_sessions_isolate_stage_status_and_events(tmp_path: Path) -> None:
     import threading
 
     import pytest
@@ -1296,7 +1296,7 @@ def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: 
 
     sess_a_entered = threading.Event()
     release_sess_a = threading.Event()
-    orig_load_ctx = runtime.grooming_engine._load_repo_context
+    orig_load_ctx = runtime.refinement_engine._load_repo_context
 
     def _gated_load_ctx(session, *, touched_subdirs=None):  # type: ignore[no-untyped-def]
         if session.source_issue_number == 101:
@@ -1304,21 +1304,21 @@ def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: 
             assert release_sess_a.wait(timeout=5.0)
         return orig_load_ctx(session, touched_subdirs=touched_subdirs)
 
-    runtime.grooming_engine._load_repo_context = _gated_load_ctx  # type: ignore[method-assign]
+    runtime.refinement_engine._load_repo_context = _gated_load_ctx  # type: ignore[method-assign]
 
     try:
-        sess_a = runtime.create_grooming_session(
+        sess_a = runtime.create_refinement_session(
             {
-                "title": "Groom Issue #101",
-                "raw_input": "Re-groom issue 101",
+                "title": "Refine Issue #101",
+                "raw_input": "Re-refine issue 101",
                 "mode": "existing_issue",
                 "source_issue_number": 101,
             }
         )
-        sess_b = runtime.create_grooming_session(
+        sess_b = runtime.create_refinement_session(
             {
-                "title": "Groom Issue #102",
-                "raw_input": "Re-groom issue 102",
+                "title": "Refine Issue #102",
+                "raw_input": "Re-refine issue 102",
                 "mode": "existing_issue",
                 "source_issue_number": 102,
             }
@@ -1331,7 +1331,7 @@ def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: 
 
         def _run_a() -> None:
             try:
-                result_a.update(runtime.run_grooming_ground(sess_a["id"], async_run=False))
+                result_a.update(runtime.run_refinement_ground(sess_a["id"], async_run=False))
             except BaseException as exc:  # noqa: BLE001
                 err_a.append(exc)
 
@@ -1341,16 +1341,16 @@ def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: 
 
         # Same-session concurrent stage must fail fast without overwriting running stage
         with pytest.raises(RuntimeError, match="already running"):
-            runtime.run_grooming_clarify(sess_a["id"], async_run=False)
+            runtime.run_refinement_clarify(sess_a["id"], async_run=False)
 
         # Different session must run independently while Session A is still in-flight
-        res_b = runtime.run_grooming_ground(sess_b["id"], async_run=False)
+        res_b = runtime.run_refinement_ground(sess_b["id"], async_run=False)
         assert res_b["id"] == sess_b["id"]
         assert res_b["stage"] == "grounding"
         assert res_b["active_stage_running"] is None
 
         # Session A must STILL be marked running grounding in persistence
-        mid_a = runtime.get_grooming_session(sess_a["id"])
+        mid_a = runtime.get_refinement_session(sess_a["id"])
         assert mid_a["active_stage_running"] == "grounding"
 
         release_sess_a.set()
@@ -1364,12 +1364,12 @@ def test_concurrent_grooming_sessions_isolate_stage_status_and_events(tmp_path: 
             a_updates = [
                 e
                 for e in events
-                if e.get("type") == "grooming_session_updated" and e.get("session_id") == sess_a["id"]
+                if e.get("type") == "refinement_session_updated" and e.get("session_id") == sess_a["id"]
             ]
             b_updates = [
                 e
                 for e in events
-                if e.get("type") == "grooming_session_updated" and e.get("session_id") == sess_b["id"]
+                if e.get("type") == "refinement_session_updated" and e.get("session_id") == sess_b["id"]
             ]
         # Session A never received a bogus "clarifying" running preview
         assert [e["active_stage_running"] for e in a_updates] == ["grounding", None]
@@ -1402,24 +1402,24 @@ def test_publish_session_broadcasts_publishing_stage_and_clears_on_complete(tmp_
 
     runtime.broadcast = _capture  # type: ignore[method-assign]
     try:
-        sess = runtime.create_grooming_session(
+        sess = runtime.create_refinement_session(
             {"title": "Publish Stage Test", "raw_input": "Details", "mode": "bug", "grill_enabled": False}
         )
         sid = sess["id"]
-        runtime.run_grooming_ground(sid, async_run=False)
-        runtime.run_grooming_clarify(sid, async_run=False)
-        runtime.run_grooming_slice(sid, async_run=False)
-        runtime.run_grooming_dor_audit(sid, async_run=False)
+        runtime.run_refinement_ground(sid, async_run=False)
+        runtime.run_refinement_clarify(sid, async_run=False)
+        runtime.run_refinement_slice(sid, async_run=False)
+        runtime.run_refinement_dor_audit(sid, async_run=False)
         events.clear()
 
-        published = runtime.publish_grooming_session(sid, queue_label="status:backlog", dry_run=False)
+        published = runtime.publish_refinement_session(sid, queue_label="status:backlog", dry_run=False)
         assert published["session"]["stage"] == "published"
         assert published["session"]["active_stage_running"] is None
 
         pub_updates = [
             e
             for e in events
-            if e.get("type") == "grooming_session_updated" and e.get("session_id") == sid
+            if e.get("type") == "refinement_session_updated" and e.get("session_id") == sid
         ]
         assert [e["active_stage_running"] for e in pub_updates] == ["publishing", None]
     finally:

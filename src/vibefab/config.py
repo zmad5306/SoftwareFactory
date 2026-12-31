@@ -313,7 +313,7 @@ class SkillsConfig(BaseModel):
 
 
 
-def _default_grooming_providers() -> dict[str, dict[str, Any]]:
+def _default_refinement_providers() -> dict[str, dict[str, Any]]:
     return {
         "antigravity": {
             "binary": "agy",
@@ -351,8 +351,8 @@ def _default_grooming_providers() -> dict[str, dict[str, Any]]:
     }
 
 
-class GroomingConfig(BaseModel):
-    """Configuration for the frontier-model Grooming Studio workflow."""
+class RefinementConfig(BaseModel):
+    """Configuration for the frontier-model Refinement Studio workflow."""
 
     enabled: bool = True
     provider: str = DEFAULT_UAT_PROVIDER
@@ -366,7 +366,7 @@ class GroomingConfig(BaseModel):
     adr_default_mode: Literal["adr_pr_first", "inline_with_stories"] = "adr_pr_first"
     link_github_sub_issues: bool = True
     max_stories_per_epic: int = 12
-    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_grooming_providers)
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_refinement_providers)
 
     @model_validator(mode="before")
     @classmethod
@@ -377,7 +377,7 @@ class GroomingConfig(BaseModel):
 
     def provider_options(self, provider_name: str) -> dict[str, Any]:
         """Return provider-specific config merged with built-in defaults if applicable."""
-        return _merge_provider_options(_default_grooming_providers(), self.providers, provider_name)
+        return _merge_provider_options(_default_refinement_providers(), self.providers, provider_name)
 
 
 
@@ -995,7 +995,7 @@ class FactoryConfig(BaseModel):
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
-    grooming: GroomingConfig = Field(default_factory=GroomingConfig)
+    refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
@@ -1045,8 +1045,8 @@ class FactoryConfig(BaseModel):
         return self.state_dir / "workspaces"
 
     @property
-    def grooming_worktrees_dir(self) -> Path:
-        return self.state_dir / "grooming-worktrees"
+    def refinement_worktrees_dir(self) -> Path:
+        return self.state_dir / "refinement-worktrees"
 
     @property
     def ui_settings_path(self) -> Path:
@@ -1125,7 +1125,7 @@ class TargetRepoUATConfig(BaseModel):
 
 
 class CollisionHotspotConfig(BaseModel):
-    """High-contention file/pattern tracked in the Grooming Studio Collision Radar."""
+    """High-contention file/pattern tracked in the Refinement Studio Collision Radar."""
 
     path: str
     kind: Literal[
@@ -1140,7 +1140,7 @@ class CollisionHotspotConfig(BaseModel):
 
 
 class ADRTriggersConfig(BaseModel):
-    """Conditions that trigger the Design-Only ADR Gate in Grooming Studio."""
+    """Conditions that trigger the Design-Only ADR Gate in Refinement Studio."""
 
     min_subsystems: int = 3
     keywords: list[str] = Field(
@@ -1155,7 +1155,7 @@ class ADRTriggersConfig(BaseModel):
 
 
 class LabelTaxonomyConfig(BaseModel):
-    """Repository-specific GitHub label taxonomy applied when publishing groomed Epics & Stories."""
+    """Repository-specific GitHub label taxonomy applied when publishing refined Epics & Stories."""
 
     types: list[str] = Field(default_factory=lambda: ["epic", "story"])
     areas: list[str] = Field(default_factory=list)
@@ -1170,8 +1170,8 @@ class SanitizationConfig(BaseModel):
     forbidden_patterns: list[str] = Field(default_factory=list)
 
 
-class TargetRepoGroomingConfig(BaseModel):
-    """Optional `.factory.yml` `grooming:` policy block for repository-specific grooming rules."""
+class TargetRepoRefinementConfig(BaseModel):
+    """Optional `.factory.yml` `refinement:` policy block for repository-specific refinement rules."""
 
     skill: str | None = None
     skill_path: str | None = None
@@ -1204,7 +1204,7 @@ class TargetRepoConfig(BaseModel):
     timeouts: TargetRepoTimeouts = Field(default_factory=TargetRepoTimeouts)
     protected_paths: list[str] = Field(default_factory=_default_protected_paths)
     uat: TargetRepoUATConfig = Field(default_factory=TargetRepoUATConfig)
-    grooming: TargetRepoGroomingConfig = Field(default_factory=TargetRepoGroomingConfig)
+    refinement: TargetRepoRefinementConfig = Field(default_factory=TargetRepoRefinementConfig)
     skills: TargetRepoSkillsConfig = Field(default_factory=TargetRepoSkillsConfig)
     sandbox: TargetRepoSandboxConfig | None = None
     source: str = "auto-detected"

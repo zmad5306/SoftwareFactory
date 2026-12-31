@@ -677,10 +677,10 @@ export type StreamEvent = {
 }
 
 // ------------------------------------------------------------------
-// Grooming Studio Types
+// Refinement Studio Types
 // ------------------------------------------------------------------
 
-export type GroomingStage =
+export type RefinementStage =
   | 'intake'
   | 'grounding'
   | 'clarifying'
@@ -689,7 +689,7 @@ export type GroomingStage =
   | 'ready_to_publish'
   | 'published'
 
-export type GroomingMode = 'idea' | 'bug' | 'security' | 'existing_issue' | 'refactor'
+export type RefinementMode = 'idea' | 'bug' | 'security' | 'existing_issue' | 'refactor'
 export type ADRPolicyMode = 'auto' | 'adr_pr_first' | 'inline_with_stories'
 export type GateStatus = 'pass' | 'warn' | 'fail'
 
@@ -708,7 +708,7 @@ export interface FrontierProviderInfo {
   }
 }
 
-export interface GroomingContextPayload {
+export interface RefinementContextPayload {
   repo_full_name: string
   default_branch: string
   base_sha: string
@@ -879,7 +879,7 @@ export interface DraftEpic {
   adr_reference: string
 }
 
-export interface GroomingDraft {
+export interface RefinementDraft {
   epic: DraftEpic
   stories: DraftStory[]
   rationale: string
@@ -942,7 +942,7 @@ export interface PublishResult {
   labels_created: string[]
 }
 
-export interface GroomingActivity {
+export interface RefinementActivity {
   stage: string
   kind: string
   label: string
@@ -950,19 +950,19 @@ export interface GroomingActivity {
   timestamp: string
 }
 
-export interface GroomingSession {
+export interface RefinementSession {
   id: string
   repo_full_name: string
   base_branch: string
   base_sha: string
   title: string
-  mode: GroomingMode
+  mode: RefinementMode
   raw_input: string
   source_issue_number: number | null
   adr_policy: ADRPolicyMode
   sanitization_enabled: boolean
   grill_enabled: boolean
-  stage: GroomingStage
+  stage: RefinementStage
   active_stage_running: string | null
   last_error: string | null
   provider: string
@@ -973,16 +973,16 @@ export interface GroomingSession {
   grounding: GroundingReport | null
   refinement: RefinementPlan | null
   adr_mode_selected: 'adr_pr_first' | 'inline_with_stories'
-  draft: GroomingDraft | null
+  draft: RefinementDraft | null
   dor_report: DoRAuditReport | null
   publish_result: PublishResult | null
-  activities: GroomingActivity[]
+  activities: RefinementActivity[]
   total_usage: TokenUsage
   created_at: string
   updated_at: string
 }
 
-export interface GroomingLesson {
+export interface RefinementLesson {
   id: string
   repo_full_name: string
   title: string
@@ -1237,7 +1237,7 @@ export interface LifecycleRun {
   steps: LifecycleStep[]
 }
 
-export interface LifecycleGroomingIssueRef {
+export interface LifecycleRefinementIssueRef {
   key: string
   number: number
   title: string
@@ -1245,7 +1245,7 @@ export interface LifecycleGroomingIssueRef {
   is_epic: boolean
 }
 
-export interface LifecycleGroomingEvent {
+export interface LifecycleRefinementEvent {
   session_id: string
   mode: string
   title: string
@@ -1256,7 +1256,7 @@ export interface LifecycleGroomingEvent {
   model: string
   summary: string
   source_issue_number: number | null
-  created_issues: LifecycleGroomingIssueRef[]
+  created_issues: LifecycleRefinementIssueRef[]
   updated_issue_number: number | null
   superseded_source_issue: number | null
   timestamp: string
@@ -1277,12 +1277,12 @@ export interface LifecycleRescopeLineage {
 }
 
 export interface LifecycleTransition {
-  from_type: 'grooming' | 'run'
+  from_type: 'refinement' | 'run'
   from_id: string
   to_type: 'run'
   to_id: string
   kind:
-    | 'groomed'
+    | 'refined'
     | 'merge_changes_requested'
     | 'rework'
     | 'merge_gate'
@@ -1311,7 +1311,7 @@ export interface IssueLifecyclePayload {
   usage: LifecycleUsage
   throughput: IssueThroughput | null
   provenance: RunProvenance
-  grooming_events: LifecycleGroomingEvent[]
+  refinement_events: LifecycleRefinementEvent[]
   rescope_lineage: LifecycleRescopeLineage | null
   runs: LifecycleRun[]
   transitions: LifecycleTransition[]

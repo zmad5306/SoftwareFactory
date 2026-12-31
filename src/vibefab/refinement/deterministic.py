@@ -7,21 +7,21 @@ import re
 from pathlib import Path
 
 from vibefab.config import CollisionHotspotConfig, SanitizationConfig
-from vibefab.frontier.context import RepoGroomingContext
-from vibefab.grooming.models import (
+from vibefab.frontier.context import RepoRefinementContext
+from vibefab.models import PullRequestInfo
+from vibefab.refinement.models import (
     DoRAuditReport,
     DoRGateResult,
     DraftStory,
     GateStatus,
-    GroomingDraft,
     GroundingReport,
     OpenPRCollision,
+    RefinementDraft,
     SanitizationFinding,
     SanitizationResult,
     SequenceCounter,
     StoryDoRReport,
 )
-from vibefab.models import PullRequestInfo
 
 _VAGUE_AC_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bworks?\s+well\b", re.IGNORECASE),
@@ -227,7 +227,7 @@ def toposort_draft_stories(stories: list[DraftStory]) -> tuple[list[DraftStory],
 
 
 def run_sanitization_scan(
-    draft: GroomingDraft,
+    draft: RefinementDraft,
     sanitization_cfg: SanitizationConfig,
     *,
     force_enabled: bool = False,
@@ -284,16 +284,16 @@ def run_sanitization_scan(
 
 def run_deterministic_dor_checks(
     *,
-    draft: GroomingDraft,
+    draft: RefinementDraft,
     grounding: GroundingReport | None,
     repo_path: Path | None,
-    repo_context: RepoGroomingContext | None,
+    repo_context: RepoRefinementContext | None,
     sanitization_enabled: bool = False,
 ) -> DoRAuditReport:
     """Run fast, zero-token deterministic checks across all 10 Definition-of-Ready gates."""
     _, dag_error = toposort_draft_stories(draft.stories)
     sanitization_cfg = (
-        repo_context.target_config.grooming.sanitization
+        repo_context.target_config.refinement.sanitization
         if repo_context is not None
         else SanitizationConfig()
     )

@@ -18,7 +18,7 @@ Because natural language is inherently ambiguous and LLMs are probabilistic, Vib
 | Compilation Concept | VibeFab Equivalent | Role |
 |---|---|---|
 | **Source Code** | Raw feature requests, bug reports, and architecture ideas | Captures human intent in plain English. |
-| **Syntax & Type System** | Grooming Studio (10-point DoR), structured Acceptance Criteria, `depends_on` DAGs, and `AGENTS.md` invariants | Eliminates ambiguity and enforces repository constraints before implementation begins. |
+| **Syntax & Type System** | Refinement Studio (10-point DoR), structured Acceptance Criteria, `depends_on` DAGs, and `AGENTS.md` invariants | Eliminates ambiguity and enforces repository constraints before implementation begins. |
 | **Compiler Errors** | Deterministic `.vibefab.yml` build, lint, test, and audit gates + scope/budget guardrails | Forces probabilistic local/frontier workers to converge on a valid, green artifact. |
 | **Verification & Sign-off** | Fresh-context **Review** (Code / Security / UX), **Accept**, and independent **Merge** gates | Verifies that the compiled diff actually fulfills the stated English intent. |
 
@@ -27,7 +27,7 @@ Because natural language is inherently ambiguous and LLMs are probabilistic, Vib
 VibeFab separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 
 1. **Frontier Agent Layer (Human / Antigravity `agy`, Claude Code `claude`, OpenAI Codex `codex`, or Custom CLI):**
-   - **Grooming Studio (`grooming:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
+   - **Refinement Studio (`refinement:`):** Turns raw requirements into repo-grounded, 10-point DoR-verified GitHub Epics & atomic Stories with explicit priorities, dependencies, and Acceptance Criteria.
    - **Automated Rescoper (`rescope:`):** Decomposes oversized issues rejected by **Spec** Scope Check or the **Plan** `plan_max_files` tripwire into atomic DAG-chained child stories *before* Build runs.
    - **Fallback Unblock (`fallback:`):** When local **Build** stalls or exceeds `trigger_after_build_retries`, performs a single targeted unblock pass inside the live worktree (preserving local WIP), verified deterministically before handing back to the local pipeline.
    - **Merge Gate (`merge:`):** Performs independent final acceptance review on published Pull Requests—either approving and merging the PR to promote the issue to **Done**, or posting actionable findings and applying `status:changes-requested` to trigger autonomous local rework.
@@ -338,13 +338,13 @@ VibeFab defines a versioned **Phase Skill Interface (`contract_version: "1.0"`)*
 ### Shipped
 1. **8-Phase LangGraph Pipeline & Hybrid Local + Frontier Architecture (`ARCHITECTURE.md`, `vibefab.example.yml`):**
    - `Spec → Plan → Build → Test → Review → Accept → Publish → Merge` with SQLite checkpoints, local audit logging, and private GitHub App authentication.
-   - Four extensible frontier CLI touchpoints (`antigravity` / `agy`, `claude`, `codex`, custom `command`, `mock`): **Grooming Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
+   - Four extensible frontier CLI touchpoints (`antigravity` / `agy`, `claude`, `codex`, custom `command`, `mock`): **Refinement Studio**, **Automated Rescoper** (Spec Scope Check + Plan `plan_max_files` tripwire), **Fallback Unblock** (`fallback:`), and **Automated Merge Gate** (`merge:`).
 2. **Testing Sandbox (`DockerWorkspaceRunner`) & Headless UI Verification:**
    - Ephemeral hardened Docker/Podman containers behind `WorkspaceRunner` with host-owned git/credentials, server-level security ceilings, named build cache volumes, `Xvfb` desktop support, Playwright web probes, screenshot artifact persistence, and `vibefab sandbox check` / `smoke` CLI tools.
 3. **Harness Resilience & Local-Model Ergonomics:**
    - Rolling tool-output compaction, empty/truncated thinking-turn recovery, low-effort JSON repair, read-only dependency cache inspection, POSIX `killpg` timeout cleanup, toolchain preflight, and WIP branch preservation on escalation.
 4. **Web Dashboard (`vibefab ui`), Android App (`android/`) & Human-Needed Notifications:**
-   - Live SSE Monitor, Kanban Board, Dependency DAG, Run History (including sandbox badges & UI verification screenshots), Grooming Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
+   - Live SSE Monitor, Kanban Board, Dependency DAG, Run History (including sandbox badges & UI verification screenshots), Refinement Studio UI, and mobile/desktop alerts (Web UI, Android, `ntfy`, Pushover, Slack/Discord webhooks).
 
 ### Future (v2+)
 - Optional microVM isolation backends (QEMU/Firecracker) behind `WorkspaceRunner`.

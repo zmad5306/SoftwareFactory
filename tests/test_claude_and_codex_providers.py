@@ -18,7 +18,7 @@ from vibefab.config import (
     ExternalUATConfig,
     FactoryConfig,
     FallbackConfig,
-    GroomingConfig,
+    RefinementConfig,
     RescopeConfig,
     TargetRepoConfig,
 )
@@ -31,17 +31,17 @@ from vibefab.frontier import (
     normalize_codex_output_schema,
 )
 from vibefab.github_client import InMemoryGitHubControlPlane
-from vibefab.grooming import GroomingEngine, GroomingStore
-from vibefab.grooming.models import (
-    DoRAuditReport,
-    GrillTurnResponse,
-    GroomingDraft,
-    GroundingReport,
-    LessonHarvestReport,
-    RefinementPlan,
-)
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import GitHubIssue, PullRequestInfo
+from vibefab.refinement import RefinementEngine, RefinementStore
+from vibefab.refinement.models import (
+    DoRAuditReport,
+    GrillTurnResponse,
+    GroundingReport,
+    LessonHarvestReport,
+    RefinementDraft,
+    RefinementPlan,
+)
 from vibefab.rescope import (
     ClaudeRescopeProvider,
     CodexRescopeProvider,
@@ -90,15 +90,15 @@ def test_config_provider_aware_defaults_and_options() -> None:
     assert rescope_codex.model == "default"
     assert rescope_codex.provider_options("codex")["sandbox"] == "read-only"
 
-    groom_claude = GroomingConfig(provider="claude")
-    assert groom_claude.model == "opus"
-    assert groom_claude.provider_options("claude")["stream_json"] is True
-    assert groom_claude.provider_options("claude")["resume_sessions"] is True
+    refine_claude = RefinementConfig(provider="claude")
+    assert refine_claude.model == "opus"
+    assert refine_claude.provider_options("claude")["stream_json"] is True
+    assert refine_claude.provider_options("claude")["resume_sessions"] is True
 
-    groom_codex = GroomingConfig(provider="codex")
-    assert groom_codex.model == "default"
-    assert groom_codex.provider_options("codex")["sandbox"] == "read-only"
-    assert groom_codex.provider_options("codex")["stream_json"] is True
+    refine_codex = RefinementConfig(provider="codex")
+    assert refine_codex.model == "default"
+    assert refine_codex.provider_options("codex")["sandbox"] == "read-only"
+    assert refine_codex.provider_options("codex")["stream_json"] is True
 
     fb_claude = FallbackConfig(provider="claude")
     assert fb_claude.model == "opus"
@@ -137,8 +137,8 @@ def test_cli_provider_override_resolves_provider_default_model(tmp_path: Path) -
     rescope_codex = resolve_rescope_settings(cfg, tmp_path, cli_provider="codex")
     assert rescope_codex.model == "default"
 
-    store = GroomingStore(db_path=tmp_path / "groom.sqlite")
-    engine = GroomingEngine(
+    store = RefinementStore(db_path=tmp_path / "refine.sqlite")
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=lambda: InMemoryGitHubControlPlane("owner/repo"),
@@ -774,7 +774,7 @@ def test_cli_list_providers_includes_claude_and_codex() -> None:
     for cmd_args in (
         ["merge", "--list-providers"],
         ["rescope", "--list-providers"],
-        ["groom", "--list-providers"],
+        ["refine", "--list-providers"],
     ):
         result = runner.invoke(cli_app, cmd_args, env={**os.environ, "COLUMNS": "200"})
         assert result.exit_code == 0, f"{cmd_args} failed: {result.output}"
@@ -1002,7 +1002,7 @@ def test_normalize_codex_output_schema_covers_all_closed_vibefab_schemas() -> No
     from vibefab.uat.models import uat_verdict_json_schema
 
     for name, raw in (
-        ("GroomingDraft", GroomingDraft.model_json_schema()),
+        ("RefinementDraft", RefinementDraft.model_json_schema()),
         ("DoRAuditReport", DoRAuditReport.model_json_schema()),
         ("GrillTurnResponse", GrillTurnResponse.model_json_schema()),
         ("RefinementPlan", RefinementPlan.model_json_schema()),
@@ -1018,7 +1018,7 @@ def test_normalize_codex_output_schema_covers_all_closed_vibefab_schemas() -> No
         _assert_openai_strict_schema(normalized, name)
 
 
-def test_codex_grooming_fresh_slice_dor_audit_and_grounding_regression(tmp_path: Path) -> None:
+def test_codex_refinement_fresh_slice_dor_audit_and_grounding_regression(tmp_path: Path) -> None:
     """Reproduce Issue #71 end-to-end: fresh slice, cold DoR audit, and open-dict grounding on Codex."""
     repo = tmp_path / "sample-repo"
     (repo / "src").mkdir(parents=True)
@@ -1091,7 +1091,7 @@ if has_schema:
 with LOG_PATH.open("a", encoding="utf-8") as fh:
     fh.write(json.dumps({{"has_schema": has_schema, "schema_title": schema_title, "args": args}}) + "\\n")
 
-if schema_title == "GroomingDraft":
+if schema_title == "RefinementDraft":
     payload = {{
         "epic": {{
             "create_epic": False,
@@ -1184,22 +1184,22 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "ou
 
     gh = InMemoryGitHubControlPlane("owner/sample-repo")
     src_issue = gh.create_issue(
-        title="Codex grooming fails on fresh slice",
+        title="Codex refinement fails on fresh slice",
         body="Normalize schema for strict mode.",
     )
     cfg = FactoryConfig(
         target_repo="owner/sample-repo",
         repos_dir=tmp_path,
         state_dir=tmp_path / "state",
-        grooming=GroomingConfig(
+        refinement=RefinementConfig(
             provider="codex",
             model="default",
             effort="high",
             providers={"codex": {"binary": str(fake_codex), "sandbox": "read-only"}},
         ),
     )
-    store = GroomingStore(tmp_path / "grooming.sqlite3")
-    engine = GroomingEngine(config=cfg, store=store, github_provider=lambda: gh)
+    store = RefinementStore(tmp_path / "refinement.sqlite3")
+    engine = RefinementEngine(config=cfg, store=store, github_provider=lambda: gh)
 
     # 1. Fresh existing-issue session -> story slicing WITHOUT prior Codex conversation.
     slice_session = engine.create_session(
@@ -1240,7 +1240,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "ou
         if line.strip()
     ]
     assert len(records) == 3
-    assert records[0]["has_schema"] is True and records[0]["schema_title"] == "GroomingDraft"
+    assert records[0]["has_schema"] is True and records[0]["schema_title"] == "RefinementDraft"
     assert records[1]["has_schema"] is True and records[1]["schema_title"] == "DoRAuditReport"
     assert records[2]["has_schema"] is False
 
@@ -1248,7 +1248,7 @@ print(json.dumps({{"type": "turn.completed", "usage": {{"input_tokens": 120, "ou
 def test_codex_uat_and_rescope_normalize_schema_while_claude_remains_unmodified(tmp_path: Path) -> None:
     """Codex UAT & Rescope emit strict schemas; Claude still receives the original schema untouched."""
     # Verify Claude frontier provider keeps original schema (e.g. without injecting additionalProperties).
-    original_schema = GroomingDraft.model_json_schema()
+    original_schema = RefinementDraft.model_json_schema()
     assert "additionalProperties" not in original_schema
     claude_cmd, _, _ = ClaudeFrontierProvider({"binary": "claude"}).build_command(
         FrontierTurnRequest(

@@ -34,23 +34,23 @@ import { formatRelativeTime } from '../format'
 import type {
   ADRPolicyMode,
   DraftStory,
-  GroomingActivity,
-  GroomingContextPayload,
-  GroomingLesson,
-  GroomingMode,
-  GroomingSession,
+  RefinementActivity,
+  RefinementContextPayload,
+  RefinementLesson,
+  RefinementMode,
+  RefinementSession,
   PublishResult,
 } from '../types'
 
-interface GroomingStudioViewProps {
+interface RefinementStudioViewProps {
   activeRepo: string
   demoMode: boolean
   initialIssueNumber?: number | null
   onClearInitialIssue?: () => void
   onNavigateBoard: () => void
   onRunIssue?: (issueNumber: number, forceRework?: boolean) => void
-  liveSessionsById?: Record<string, GroomingSession>
-  liveActivitiesById?: Record<string, GroomingActivity[]>
+  liveSessionsById?: Record<string, RefinementSession>
+  liveActivitiesById?: Record<string, RefinementActivity[]>
   liveStageStartedAtById?: Record<string, number>
   onSessionDeleted?: (sessionId: string) => void
   reconnectEpoch?: number
@@ -70,7 +70,7 @@ interface SessionNotice {
 }
 
 const STAGES: { id: number; key: string; label: string; skill: string }[] = [
-  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'vibefab-groom' },
+  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'vibefab-refine' },
   { id: 2, key: 'grounding', label: '2. Repo Grounding', skill: 'vibefab-repo-scout' },
   { id: 3, key: 'clarifying', label: '3. Clarify & ADR', skill: 'vibefab-arch-refiner' },
   { id: 4, key: 'slicing', label: '4. Slice & Draft', skill: 'vibefab-story-slicer' },
@@ -91,15 +91,15 @@ const DOR_GATES: { id: number; short: string; title: string }[] = [
   { id: 10, short: 'Meta/Sanitize', title: '10. Labels, Milestone, Epic & sanitization?' },
 ]
 
-const INTAKE_MODES: { value: GroomingMode; label: string }[] = [
+const INTAKE_MODES: { value: RefinementMode; label: string }[] = [
   { value: 'idea', label: 'New Feature / Epic' },
   { value: 'bug', label: 'Bug Report' },
   { value: 'security', label: 'Security Finding' },
-  { value: 'existing_issue', label: 'Groom Existing Issue' },
+  { value: 'existing_issue', label: 'Refine Existing Issue' },
   { value: 'refactor', label: 'Architecture Refactor' },
 ]
 
-function stageToStepNumber(stage: GroomingSession['stage']): number {
+function stageToStepNumber(stage: RefinementSession['stage']): number {
   switch (stage) {
     case 'intake':
       return 1
@@ -127,7 +127,7 @@ function runningStageToStepNumber(activeStageRunning: string | null | undefined)
   return null
 }
 
-function hasCompletedColdDorAudit(report: GroomingSession['dor_report'] | undefined): boolean {
+function hasCompletedColdDorAudit(report: RefinementSession['dor_report'] | undefined): boolean {
   if (!report) return false
   const auditorModel = (report.auditor_model || '').trim().toLowerCase()
   if (auditorModel === 'deterministic') return false
@@ -137,7 +137,7 @@ function hasCompletedColdDorAudit(report: GroomingSession['dor_report'] | undefi
   )
 }
 
-function parseRunningStageStartMs(session: GroomingSession | null): number | null {
+function parseRunningStageStartMs(session: RefinementSession | null): number | null {
   if (!session?.active_stage_running) return null
   const targetStage = session.active_stage_running
   for (let i = session.activities.length - 1; i >= 0; i -= 1) {
@@ -151,7 +151,7 @@ function parseRunningStageStartMs(session: GroomingSession | null): number | nul
   return Number.isFinite(fallback) ? fallback : null
 }
 
-function stageStepMissingData(session: GroomingSession | null, step: number): boolean {
+function stageStepMissingData(session: RefinementSession | null, step: number): boolean {
   if (step === 2) return !session?.grounding
   if (step === 3) return !session?.refinement
   if (step === 4) return !session?.draft
@@ -161,10 +161,10 @@ function stageStepMissingData(session: GroomingSession | null, step: number): bo
 }
 
 function mergeSessionUpdates(
-  prev: GroomingSession[],
-  changed: GroomingSession[],
-): GroomingSession[] {
-  const byId = new Map<string, GroomingSession>()
+  prev: RefinementSession[],
+  changed: RefinementSession[],
+): RefinementSession[] {
+  const byId = new Map<string, RefinementSession>()
   for (const updated of changed) {
     byId.set(updated.id, updated)
   }
@@ -275,7 +275,7 @@ function renderStoryPreviewMarkdown(story: DraftStory, epicTitle: string): strin
     .join('\n')
 }
 
-export function GroomingStudioView({
+export function RefinementStudioView({
   activeRepo,
   demoMode,
   initialIssueNumber,
@@ -287,10 +287,10 @@ export function GroomingStudioView({
   liveStageStartedAtById,
   onSessionDeleted,
   reconnectEpoch = 0,
-}: GroomingStudioViewProps) {
-  const [context, setContext] = useState<GroomingContextPayload | null>(null)
-  const [sessions, setSessions] = useState<GroomingSession[]>([])
-  const [activeSession, setActiveSession] = useState<GroomingSession | null>(null)
+}: RefinementStudioViewProps) {
+  const [context, setContext] = useState<RefinementContextPayload | null>(null)
+  const [sessions, setSessions] = useState<RefinementSession[]>([])
+  const [activeSession, setActiveSession] = useState<RefinementSession | null>(null)
   const [activeStep, setActiveStep] = useState<number>(1)
   const [loading, setLoading] = useState<boolean>(true)
   const [pendingStagesBySession, setPendingStagesBySession] = useState<
@@ -308,7 +308,7 @@ export function GroomingStudioView({
   // Intake composer state (used for brand-new session or editing Stage 1)
   const [intakeTitle, setIntakeTitle] = useState<string>('')
   const [intakeBody, setIntakeBody] = useState<string>('')
-  const [intakeMode, setIntakeMode] = useState<GroomingMode>('idea')
+  const [intakeMode, setIntakeMode] = useState<RefinementMode>('idea')
   const [intakeIssueNum, setIntakeIssueNum] = useState<string>('')
   const [adrPolicy, setAdrPolicy] = useState<ADRPolicyMode>('auto')
   const [sanitizationEnabled, setSanitizationEnabled] = useState<boolean>(false)
@@ -349,7 +349,7 @@ export function GroomingStudioView({
 
   // Lessons modal & Overlay scaffold preview
   const [lessonsOpen, setLessonsOpen] = useState<boolean>(false)
-  const [lessons, setLessons] = useState<GroomingLesson[]>([])
+  const [lessons, setLessons] = useState<RefinementLesson[]>([])
   const [lessonFilter, setLessonFilter] = useState<'all' | 'pending' | 'promoted' | 'dismissed'>('all')
   const [harvestingLessons, setHarvestingLessons] = useState<boolean>(false)
   const [lessonActionId, setLessonActionId] = useState<string | null>(null)
@@ -405,12 +405,12 @@ export function GroomingStudioView({
   const stageTokenRef = useRef<number>(0)
   const draftTokenRef = useRef<number>(0)
 
-  const liveSessionsByIdRef = useRef<Record<string, GroomingSession> | undefined>(liveSessionsById)
+  const liveSessionsByIdRef = useRef<Record<string, RefinementSession> | undefined>(liveSessionsById)
   useEffect(() => {
     liveSessionsByIdRef.current = liveSessionsById
   }, [liveSessionsById])
 
-  const appliedLiveSessionsRef = useRef<Map<string, GroomingSession>>(new Map())
+  const appliedLiveSessionsRef = useRef<Map<string, RefinementSession>>(new Map())
 
   const beginPendingStage = useCallback(
     (
@@ -453,7 +453,7 @@ export function GroomingStudioView({
   }, [])
 
   const syncFromSession = useCallback(
-    (sess: GroomingSession, opts?: { preserveFormEdits?: boolean }) => {
+    (sess: RefinementSession, opts?: { preserveFormEdits?: boolean }) => {
       const isSameSession = activeSessionIdRef.current === sess.id
       activeSessionIdRef.current = sess.id
       setActiveSession(sess)
@@ -551,15 +551,15 @@ export function GroomingStudioView({
       appliedLiveSessionsRef.current = new Map()
       try {
         const [ctx, sessRes, lesRes] = await Promise.all([
-          api.getGroomingContext(),
-          api.listGroomingSessions(50),
-          api.listGroomingLessons(),
+          api.getRefinementContext(),
+          api.listRefinementSessions(50),
+          api.listRefinementLessons(),
         ])
         if (canceled) return
 
         // Merge any fresher SSE snapshots cached in App while tab was unmounted
         const cachedLive = liveSessionsByIdRef.current ?? {}
-        const mergedById = new Map<string, GroomingSession>()
+        const mergedById = new Map<string, RefinementSession>()
         for (const sess of sessRes.sessions) {
           mergedById.set(sess.id, sess)
         }
@@ -611,7 +611,7 @@ export function GroomingStudioView({
         if (!canceled) {
           setGlobalNotice({
             kind: 'error',
-            message: err instanceof Error ? err.message : 'Failed to load Grooming Studio context',
+            message: err instanceof Error ? err.message : 'Failed to load Refinement Studio context',
           })
         }
       } finally {
@@ -636,7 +636,7 @@ export function GroomingStudioView({
     setIntakeMode('existing_issue')
     setGrillEnabled(false)
     setIntakeIssueNum(String(initialIssueNumber))
-    setIntakeTitle(`Groom Issue #${initialIssueNumber}`)
+    setIntakeTitle(`Refine Issue #${initialIssueNumber}`)
     setIntakeBody('')
     setDecisionSelections({})
     setCustomAnswers({})
@@ -656,7 +656,7 @@ export function GroomingStudioView({
   // Apply live SSE session updates for EVERY changed session without cross-session hijacking
   useEffect(() => {
     if (!liveSessionsById) return
-    const changed: GroomingSession[] = []
+    const changed: RefinementSession[] = []
     for (const sess of Object.values(liveSessionsById)) {
       if (appliedLiveSessionsRef.current.get(sess.id) === sess) continue
       appliedLiveSessionsRef.current.set(sess.id, sess)
@@ -683,8 +683,8 @@ export function GroomingStudioView({
     }
   }, [liveSessionsById, syncFromSession])
 
-  // Quietly reconcile grooming sessions & lessons after SSE reconnects (e.g. laptop wake)
-  const activeSessionRef = useRef<GroomingSession | null>(activeSession)
+  // Quietly reconcile refinement sessions & lessons after SSE reconnects (e.g. laptop wake)
+  const activeSessionRef = useRef<RefinementSession | null>(activeSession)
   useEffect(() => {
     activeSessionRef.current = activeSession
   }, [activeSession])
@@ -692,7 +692,7 @@ export function GroomingStudioView({
   useEffect(() => {
     if (reconnectEpoch <= 0) return
     let canceled = false
-    void Promise.all([api.listGroomingSessions(50), api.listGroomingLessons()])
+    void Promise.all([api.listRefinementSessions(50), api.listRefinementLessons()])
       .then(([sessRes, lesRes]) => {
         if (canceled) return
         setSessions(sessRes.sessions)
@@ -719,7 +719,7 @@ export function GroomingStudioView({
     }
   }, [reconnectEpoch, syncFromSession])
 
-  // Tick elapsed seconds once per second while any grooming session is running
+  // Tick elapsed seconds once per second while any refinement session is running
   const hasAnyRunningSession = useMemo(
     () =>
       Boolean(creatingDraft) ||
@@ -743,7 +743,7 @@ export function GroomingStudioView({
     const targetId = activeSession.id
     let canceled = false
     void api
-      .publishGroomingSession(targetId, {
+      .publishRefinementSession(targetId, {
         queue_label: queueLabel,
         adr_mode: adrMode,
         dry_run: true,
@@ -764,7 +764,7 @@ export function GroomingStudioView({
   }, [activeStep, activeSession?.id, activeSession?.draft, activeSession?.publish_result, queueLabel, adrMode])
 
   const upsertSessionInList = useCallback(
-    (updated: GroomingSession, syncIfActive: boolean) => {
+    (updated: RefinementSession, syncIfActive: boolean) => {
       setSessions((prev) => {
         const exists = prev.some((s) => s.id === updated.id)
         if (!exists) return [updated, ...prev]
@@ -823,8 +823,8 @@ export function GroomingStudioView({
     try {
       const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
       if (!sess) {
-        sess = await api.createGroomingSession({
-          title: intakeTitle.trim() || (parsedIssue ? `Groom Issue #${parsedIssue}` : 'New Initiative'),
+        sess = await api.createRefinementSession({
+          title: intakeTitle.trim() || (parsedIssue ? `Refine Issue #${parsedIssue}` : 'New Initiative'),
           raw_input: intakeBody,
           mode: intakeMode,
           source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
@@ -842,7 +842,7 @@ export function GroomingStudioView({
           activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
         upsertSessionInList(sess, stillOnThisDraft)
       } else {
-        sess = await api.updateGroomingSession(sess.id, {
+        sess = await api.updateRefinementSession(sess.id, {
           title: intakeTitle.trim() || sess.title,
           raw_input: intakeBody,
           mode: intakeMode,
@@ -856,7 +856,7 @@ export function GroomingStudioView({
         upsertSessionInList(sess, activeSessionIdRef.current === sess.id)
       }
 
-      const grounded = await api.groundGroomingSession(sess.id, false)
+      const grounded = await api.groundRefinementSession(sess.id, false)
       const stillViewing = activeSessionIdRef.current === grounded.id
       upsertSessionInList(grounded, stillViewing)
       if (stillViewing) {
@@ -894,7 +894,7 @@ export function GroomingStudioView({
       c.pr_number === prNumber ? { ...c, pinned_dependency: !c.pinned_dependency } : c,
     )
     try {
-      const updated = await api.updateGroomingSession(targetSessionId, {
+      const updated = await api.updateRefinementSession(targetSessionId, {
         grounding: { ...activeSession.grounding, open_pr_collisions: updatedCollisions },
       })
       upsertSessionInList(updated, activeSessionIdRef.current === targetSessionId)
@@ -922,7 +922,7 @@ export function GroomingStudioView({
     )
     setActiveStep(3)
     try {
-      const updated = await api.clarifyGroomingSession(targetSessionId, false)
+      const updated = await api.clarifyRefinementSession(targetSessionId, false)
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(updated, stillViewing)
       if (stillViewing) {
@@ -956,7 +956,7 @@ export function GroomingStudioView({
         : 'Recording decision & walking next branch of the design tree (vibefab-grill-me)...',
     )
     try {
-      const updated = await api.answerGroomingGrill(
+      const updated = await api.answerRefinementGrill(
         targetSessionId,
         {
           selected_option_id: selectedOpt || null,
@@ -1000,7 +1000,7 @@ export function GroomingStudioView({
       'Probing follow-up angle with vibefab-grill-me...',
     )
     try {
-      const updated = await api.answerGroomingGrill(
+      const updated = await api.answerRefinementGrill(
         targetSessionId,
         {
           custom_answer: followUp,
@@ -1042,13 +1042,13 @@ export function GroomingStudioView({
     )
     setActiveStep(4)
     try {
-      await api.submitGroomingDecisions(targetSessionId, {
+      await api.submitRefinementDecisions(targetSessionId, {
         selections: selectionsSnapshot,
         custom_answers: customAnswersSnapshot,
         adr_mode_selected: adrModeSnapshot,
         adr_markdown: adrMarkdownSnapshot,
       })
-      const sliced = await api.sliceGroomingSession(targetSessionId, false)
+      const sliced = await api.sliceRefinementSession(targetSessionId, false)
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(sliced, stillViewing)
       if (stillViewing) {
@@ -1083,7 +1083,7 @@ export function GroomingStudioView({
       `Refining ${targetStoryKey} (${action})...`,
     )
     try {
-      const updated = await api.refineGroomingStory(
+      const updated = await api.refineSessionStory(
         targetSessionId,
         targetStoryKey,
         action,
@@ -1118,7 +1118,7 @@ export function GroomingStudioView({
         : st,
     )
     try {
-      const updated = await api.updateGroomingSession(targetSessionId, {
+      const updated = await api.updateRefinementSession(targetSessionId, {
         draft: { ...activeSession.draft, stories: updatedStories },
       })
       const stillViewing = activeSessionIdRef.current === targetSessionId
@@ -1148,7 +1148,7 @@ export function GroomingStudioView({
     )
     setActiveStep(5)
     try {
-      const updated = await api.dorAuditGroomingSession(targetSessionId, false)
+      const updated = await api.dorAuditRefinementSession(targetSessionId, false)
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(updated, stillViewing)
       if (stillViewing) {
@@ -1199,7 +1199,7 @@ export function GroomingStudioView({
     )
     setActiveStep(5)
     try {
-      const updated = await api.autoFixGroomingSession(targetSessionId, false)
+      const updated = await api.autoFixRefinementSession(targetSessionId, false)
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(updated, stillViewing)
       const remainingFails = updated.dor_report?.failing_gate_count ?? 0
@@ -1248,7 +1248,7 @@ export function GroomingStudioView({
     )
     setActiveStep(6)
     try {
-      const res = await api.publishGroomingSession(targetSessionId, {
+      const res = await api.publishRefinementSession(targetSessionId, {
         queue_label: selectedQueueLabel,
         adr_mode: selectedAdrMode,
         dry_run: false,
@@ -1277,7 +1277,7 @@ export function GroomingStudioView({
 
   const handleDeleteSession = async (sessionId: string) => {
     try {
-      await api.deleteGroomingSession(sessionId)
+      await api.deleteRefinementSession(sessionId)
       onSessionDeleted?.(sessionId)
       appliedLiveSessionsRef.current.delete(sessionId)
       setPendingStagesBySession((prev) => {
@@ -1319,7 +1319,7 @@ export function GroomingStudioView({
     setLessonNotice(null)
     setGlobalBusyLabel('Scanning recent runs with factory-lesson-harvester...')
     try {
-      const res = await api.harvestGroomingLessons()
+      const res = await api.harvestRefinementLessons()
       setLessons(res.lessons)
       const msg = `Scanned recent runs — ${res.lessons.length} total ${
         res.lessons.length === 1 ? 'lesson' : 'lessons'
@@ -1341,7 +1341,7 @@ export function GroomingStudioView({
     setLessonError(null)
     setLessonNotice(null)
     try {
-      const res = await api.promoteGroomingLesson(lessonId, true)
+      const res = await api.promoteRefinementLesson(lessonId, true)
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
       const msg = `Promoted "${res.lesson.title}" into repository invariants.`
       setLessonNotice(msg)
@@ -1360,7 +1360,7 @@ export function GroomingStudioView({
     setLessonError(null)
     setLessonNotice(null)
     try {
-      const res = await api.dismissGroomingLesson(lessonId)
+      const res = await api.dismissRefinementLesson(lessonId)
       setLessons((prev) => prev.map((l) => (l.id === lessonId ? res.lesson : l)))
       setLessonNotice(`Dismissed "${res.lesson.title}".`)
     } catch (err) {
@@ -1377,7 +1377,7 @@ export function GroomingStudioView({
       openPr ? 'Opening Repo Overlay PR...' : 'Scaffolding starter repo overlay...',
     )
     try {
-      const res = await api.scaffoldGroomingOverlay(openPr)
+      const res = await api.scaffoldRefinementOverlay(openPr)
       setScaffoldPreview({ path: res.path, content: res.content, pr_url: res.pr_url })
       if (res.pr_url) {
         setGlobalNotice({ kind: 'info', message: `Opened Repo Overlay PR: ${res.pr_url}` })
@@ -1524,7 +1524,7 @@ export function GroomingStudioView({
       <div className="panel">
         <div className="panel-body" style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8 }}>
           <Loader2 size={15} className="spin" />
-          <span>Loading Grooming Studio context for {activeRepo}...</span>
+          <span>Loading Refinement Studio context for {activeRepo}...</span>
         </div>
       </div>
     )
@@ -1590,25 +1590,25 @@ export function GroomingStudioView({
   })()
 
   return (
-    <div className="groom-root">
+    <div className="refine-root">
       {/* Top Auto-Discovered Context Ribbon */}
-      <div className="groom-context-ribbon">
-        <div className="groom-context-pills">
-          <span className="groom-context-label">Repo Context:</span>
-          <span className="groom-pill">
-            <span className={`groom-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
+      <div className="refine-context-ribbon">
+        <div className="refine-context-pills">
+          <span className="refine-context-label">Repo Context:</span>
+          <span className="refine-pill">
+            <span className={`refine-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
             <span className="mono">
               {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
             </span>
           </span>
-          <span className="groom-pill">
-            <span className={`groom-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
+          <span className="refine-pill">
+            <span className={`refine-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
             <span className="mono">
               .vibefab.yml ({context?.detected_stack ?? 'generic'})
             </span>
           </span>
-          <span className="groom-pill">
-            <span className={`groom-dot ${context?.overlay_skill ? 'ok' : 'warn'}`} />
+          <span className="refine-pill">
+            <span className={`refine-dot ${context?.overlay_skill ? 'ok' : 'warn'}`} />
             <span className="mono">
               {context?.overlay_skill
                 ? `Overlay: ${context.overlay_skill.name}`
@@ -1628,34 +1628,34 @@ export function GroomingStudioView({
           )}
         </div>
 
-        <div className="groom-context-actions">
-          <span className="mono groom-meta-text">
+        <div className="refine-context-actions">
+          <span className="mono refine-meta-text">
             {context?.default_branch}@{context?.base_sha || 'HEAD'} · {context?.open_pr_count ?? 0}{' '}
             open PRs
           </span>
           {activeSession && (
-            <span className="mono groom-meta-text">
+            <span className="mono refine-meta-text">
               {(activeSession.total_usage.prompt_tokens + activeSession.total_usage.completion_tokens).toLocaleString()}{' '}
               tok · ${activeSession.total_usage.estimated_cost_usd.toFixed(2)}
             </span>
           )}
           <button
             type="button"
-            id="btn-groom-lessons"
+            id="btn-refine-lessons"
             className="btn btn-sm"
             onClick={() => setLessonsOpen(true)}
           >
             <BookOpen size={13} />
             <span>Lessons</span>
             {pendingLessonsCount > 0 && (
-              <span className="groom-badge warn">{pendingLessonsCount}</span>
+              <span className="refine-badge warn">{pendingLessonsCount}</span>
             )}
           </button>
         </div>
       </div>
 
       {/* 6-Stage Pipeline Stepper */}
-      <nav className="groom-stepper" aria-label="Grooming stages">
+      <nav className="refine-stepper" aria-label="Refinement stages">
         {stagesForView.map((st, idx) => {
           const isCurrent = activeStep === st.id
           const isRunning = runningStep === st.id
@@ -1678,16 +1678,16 @@ export function GroomingStudioView({
               (st.id === 6 && Boolean(activeSession?.draft)))
 
           return (
-            <div key={st.id} className="groom-step-item">
+            <div key={st.id} className="refine-step-item">
               <button
                 type="button"
-                id={`groom-step-${st.id}`}
+                id={`refine-step-${st.id}`}
                 disabled={!canJump}
                 aria-current={isCurrent ? 'step' : undefined}
-                className={`groom-step-btn ${isCurrent ? 'active' : ''} ${isRunning ? 'running' : ''} ${isDone ? 'done' : ''}`}
+                className={`refine-step-btn ${isCurrent ? 'active' : ''} ${isRunning ? 'running' : ''} ${isDone ? 'done' : ''}`}
                 onClick={() => setActiveStep(st.id)}
               >
-                <span className="groom-step-num">
+                <span className="refine-step-num">
                   {isRunning ? (
                     <Loader2 size={12} className="spin" />
                   ) : isDone && !isCurrent ? (
@@ -1696,11 +1696,11 @@ export function GroomingStudioView({
                     st.id
                   )}
                 </span>
-                <span className="groom-step-copy">
-                  <span className="groom-step-title">
+                <span className="refine-step-copy">
+                  <span className="refine-step-title">
                     {st.label}
                     {st.id === 5 && !isRunning && hasColdDorAudit && dorFails > 0 && (
-                      <span className="groom-badge error" title={`${dorFails} failing gate(s)`}>
+                      <span className="refine-badge error" title={`${dorFails} failing gate(s)`}>
                         {dorFails}
                       </span>
                     )}
@@ -1709,17 +1709,17 @@ export function GroomingStudioView({
                       hasColdDorAudit &&
                       dorFails === 0 &&
                       dorWarns > 0 && (
-                        <span className="groom-badge warn" title={`${dorWarns} warning(s)`}>
+                        <span className="refine-badge warn" title={`${dorWarns} warning(s)`}>
                           {dorWarns}
                         </span>
                       )}
                   </span>
-                  <span className="groom-step-skill mono">{st.skill}</span>
+                  <span className="refine-step-skill mono">{st.skill}</span>
                 </span>
               </button>
               {idx < STAGES.length - 1 && (
                 <div
-                  className={`groom-step-line ${st.id < highestReachedStep && !(runningStep !== null && st.id >= runningStep) ? 'done' : ''}`}
+                  className={`refine-step-line ${st.id < highestReachedStep && !(runningStep !== null && st.id >= runningStep) ? 'done' : ''}`}
                 />
               )}
             </div>
@@ -1754,7 +1754,7 @@ export function GroomingStudioView({
               <button
                 type="button"
                 className="btn btn-sm btn-ghost"
-                onClick={() => void api.cancelGroomingSession(activeSession.id)}
+                onClick={() => void api.cancelRefinementSession(activeSession.id)}
               >
                 Cancel
               </button>
@@ -1848,21 +1848,21 @@ export function GroomingStudioView({
       )}
 
       {/* Main Split Grid: Session Rail + Stage Workspace */}
-      <div className="groom-grid">
+      <div className="refine-grid">
         {/* Left Session Rail */}
-        <aside className="groom-rail panel">
+        <aside className="refine-rail panel">
           <div className="panel-header" style={{ padding: '12px 14px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
               <span className="panel-title">Sessions ({sessions.length})</span>
               {runningSessionCount > 0 && (
-                <span className="groom-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                <span className="refine-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
                   {runningSessionCount} running
                 </span>
               )}
             </div>
             <button
               type="button"
-              id="btn-new-groom-session"
+              id="btn-new-refine-session"
               className="btn btn-sm btn-primary"
               onClick={handleNewDraft}
             >
@@ -1870,9 +1870,9 @@ export function GroomingStudioView({
               <span>New</span>
             </button>
           </div>
-          <div className="groom-rail-list">
+          <div className="refine-rail-list">
             {sessions.length === 0 ? (
-              <div className="groom-empty-rail">
+              <div className="refine-empty-rail">
                 No saved sessions for this repo yet. Start an idea on the right!
               </div>
             ) : (
@@ -1890,7 +1890,7 @@ export function GroomingStudioView({
                 return (
                   <div
                     key={sess.id}
-                    className={`groom-session-card ${isSel ? 'active' : ''}`}
+                    className={`refine-session-card ${isSel ? 'active' : ''}`}
                     onClick={() => {
                       syncFromSession(sess)
                       setActiveStep(targetStep)
@@ -1904,11 +1904,11 @@ export function GroomingStudioView({
                       }
                     }}
                   >
-                    <div className="groom-session-top">
-                      <span className="groom-session-title">{sess.title}</span>
+                    <div className="refine-session-top">
+                      <span className="refine-session-title">{sess.title}</span>
                       <button
                         type="button"
-                        className="groom-icon-btn"
+                        className="refine-icon-btn"
                         title={sessRunningStage ? 'Cancel running stage before deleting' : 'Delete session'}
                         disabled={Boolean(sessRunningStage)}
                         onClick={(e) => {
@@ -1919,14 +1919,14 @@ export function GroomingStudioView({
                         <Trash2 size={12} />
                       </button>
                     </div>
-                    <div className="groom-session-meta mono">
+                    <div className="refine-session-meta mono">
                       {sessRunningStage ? (
-                        <span className="groom-session-running">
+                        <span className="refine-session-running">
                           <Loader2 size={10} className="spin" />
                           <span>{sessRunningStage}…</span>
                         </span>
                       ) : sessHasError ? (
-                        <span className="groom-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Stage failed'}>
+                        <span className="refine-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Stage failed'}>
                           <AlertTriangle size={10} />
                           <span>{sess.stage} · error</span>
                         </span>
@@ -1944,23 +1944,23 @@ export function GroomingStudioView({
           </div>
 
           {/* 3-Layer Skill Composition Inspector */}
-          <div className="groom-skill-stack">
-            <div className="groom-stack-heading">Active 3-Layer Skill Stack</div>
-            <div className="groom-stack-layer">
-              <span className="groom-stack-k">Layer 1 · Core Skill</span>
-              <span className="mono groom-stack-v">
+          <div className="refine-skill-stack">
+            <div className="refine-stack-heading">Active 3-Layer Skill Stack</div>
+            <div className="refine-stack-layer">
+              <span className="refine-stack-k">Layer 1 · Core Skill</span>
+              <span className="mono refine-stack-v">
                 {activeStageMeta?.skill}
               </span>
             </div>
-            <div className="groom-stack-layer">
-              <span className="groom-stack-k">Layer 2 · Repo Agents &amp; Contract</span>
-              <span className="mono groom-stack-v">
+            <div className="refine-stack-layer">
+              <span className="refine-stack-k">Layer 2 · Repo Agents &amp; Contract</span>
+              <span className="mono refine-stack-v">
                 {context?.agent_files[0] ?? 'Auto-detected'} + .vibefab.yml
               </span>
             </div>
-            <div className="groom-stack-layer">
-              <span className="groom-stack-k">Layer 3 · Repo Overlay</span>
-              <span className="mono groom-stack-v">
+            <div className="refine-stack-layer">
+              <span className="refine-stack-k">Layer 3 · Repo Overlay</span>
+              <span className="mono refine-stack-v">
                 {context?.overlay_skill?.path ?? 'Not configured'}
               </span>
             </div>
@@ -1968,29 +1968,29 @@ export function GroomingStudioView({
         </aside>
 
         {/* Right Active Stage Workspace */}
-        <div className="groom-workspace">
+        <div className="refine-workspace">
           {/* IN-PROGRESS STAGE VIEW (when advancing into a stage that is still running, or while Stage 5 is auditing) */}
           {showStageProgressView && activeStageProgressCopy && (
             <section className="panel">
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">{activeStageProgressCopy.title}</h2>
-                  <p className="groom-subtitle">{activeStageProgressCopy.subtitle}</p>
+                  <p className="refine-subtitle">{activeStageProgressCopy.subtitle}</p>
                 </div>
-                <span className="groom-pill running mono">
+                <span className="refine-pill running mono">
                   <Loader2 size={12} className="spin" />
                   <span>{activeStep === 5 ? 'Auditing...' : 'Running'}</span>
                 </span>
               </div>
-              <div className="panel-body groom-stage-body">
-                <div className="groom-running-card">
-                  <div className="groom-running-head">
+              <div className="panel-body refine-stage-body">
+                <div className="refine-running-card">
+                  <div className="refine-running-head">
                     <Loader2 size={18} className="spin" />
                     <div>
                       <div style={{ fontWeight: 600, fontSize: 13.5 }}>
                         {effectiveBusyLabel ?? `Running Stage ${activeStep}...`}
                       </div>
-                      <div className="groom-muted mono" style={{ fontSize: 12, marginTop: 2 }}>
+                      <div className="refine-muted mono" style={{ fontSize: 12, marginTop: 2 }}>
                         {activeStep === 5 && isAutoFixingDor
                           ? 'vibefab-story-slicer → vibefab-dor-auditor'
                           : activeStageMeta?.skill}{' '}
@@ -2001,10 +2001,10 @@ export function GroomingStudioView({
                   </div>
 
                   {runningStageActivities.length > 0 && (
-                    <div className="groom-running-log mono">
+                    <div className="refine-running-log mono">
                       {runningStageActivities.map((act, i) => (
-                        <div key={`${act.timestamp}-${i}`} className="groom-running-log-row">
-                          <span className="groom-muted">{act.kind}</span>
+                        <div key={`${act.timestamp}-${i}`} className="refine-running-log-row">
+                          <span className="refine-muted">{act.kind}</span>
                           <span>{act.label}</span>
                         </div>
                       ))}
@@ -2012,7 +2012,7 @@ export function GroomingStudioView({
                   )}
                 </div>
 
-                <div className="groom-footer-bar">
+                <div className="refine-footer-bar">
                   <button
                     type="button"
                     className="btn"
@@ -2024,7 +2024,7 @@ export function GroomingStudioView({
                     <button
                       type="button"
                       className="btn"
-                      onClick={() => void api.cancelGroomingSession(activeSession.id)}
+                      onClick={() => void api.cancelRefinementSession(activeSession.id)}
                     >
                       Cancel Stage
                     </button>
@@ -2043,26 +2043,26 @@ export function GroomingStudioView({
                 <div className="panel-header">
                   <div>
                     <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
-                    <p className="groom-subtitle">
+                    <p className="refine-subtitle">
                       Run deterministic checks and cold-context 10-Point DoR auditing across{' '}
                       {activeSession.draft.stories.length} drafted story card(s).
                     </p>
                   </div>
-                  <span className="groom-pill mono">Pending Audit</span>
+                  <span className="refine-pill mono">Pending Audit</span>
                 </div>
-                <div className="panel-body groom-stage-body">
-                  <div className="groom-subcard">
-                    <div className="groom-collision-head">
+                <div className="panel-body refine-stage-body">
+                  <div className="refine-subcard">
+                    <div className="refine-collision-head">
                       <strong>Cold-Context 10-Point DoR Audit Not Run Yet</strong>
                       {activeSession.dor_report && (dorFails > 0 || dorWarns > 0) && (
-                        <span className={`groom-sev-pill ${dorFails > 0 ? 'st-fail' : 'st-warn'}`}>
+                        <span className={`refine-sev-pill ${dorFails > 0 ? 'st-fail' : 'st-warn'}`}>
                           {dorFails > 0
                             ? `${dorFails} pre-check failure${dorFails === 1 ? '' : 's'}`
                             : `${dorWarns} pre-check warning${dorWarns === 1 ? '' : 's'}`}
                         </span>
                       )}
                     </div>
-                    <p className="groom-muted" style={{ margin: 0, fontSize: 13 }}>
+                    <p className="refine-muted" style={{ margin: 0, fontSize: 13 }}>
                       {activeSession.dor_report
                         ? dorFails > 0 || dorWarns > 0
                           ? `Fast structural pre-checks already flagged ${dorFails} failure(s) and ${dorWarns} warning(s) on the current draft. Run the cold-context auditor to evaluate all 10 gates across every story.`
@@ -2070,7 +2070,7 @@ export function GroomingStudioView({
                         : 'The cold-context 10-Point DoR Auditor has not evaluated the current draft yet. Run the audit to verify all 10 gates.'}
                     </p>
                   </div>
-                  <div className="groom-footer-bar">
+                  <div className="refine-footer-bar">
                     <button type="button" className="btn" onClick={() => setActiveStep(4)}>
                       ← Back to Story Workbench
                     </button>
@@ -2096,15 +2096,15 @@ export function GroomingStudioView({
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 1 · Idea Intake &amp; Frontier Settings</h2>
-                  <p className="groom-subtitle">
+                  <p className="refine-subtitle">
                     Capture raw requirements, bug reports, security findings, or an existing GitHub
                     issue to ground against live <code>origin/{context?.default_branch ?? 'main'}</code>.
                   </p>
                 </div>
                 {demoMode && <span className="demo-tag">Mock Frontier Active</span>}
               </div>
-              <div className="panel-body groom-form">
-                <div className="groom-mode-row">
+              <div className="panel-body refine-form">
+                <div className="refine-mode-row">
                   {INTAKE_MODES.map((m) => (
                     <button
                       key={m.value}
@@ -2121,12 +2121,12 @@ export function GroomingStudioView({
                 </div>
 
                 {intakeMode === 'existing_issue' && (
-                  <div className="groom-field">
-                    <label htmlFor="groom-issue-num">GitHub Issue Number</label>
+                  <div className="refine-field">
+                    <label htmlFor="refine-issue-num">GitHub Issue Number</label>
                     <input
-                      id="groom-issue-num"
+                      id="refine-issue-num"
                       type="number"
-                      className="groom-input mono"
+                      className="refine-input mono"
                       placeholder="e.g. 42"
                       value={intakeIssueNum}
                       onChange={(e) => setIntakeIssueNum(e.target.value)}
@@ -2134,36 +2134,36 @@ export function GroomingStudioView({
                   </div>
                 )}
 
-                <div className="groom-field">
-                  <label htmlFor="groom-title">Initiative Title</label>
+                <div className="refine-field">
+                  <label htmlFor="refine-title">Initiative Title</label>
                   <input
-                    id="groom-title"
+                    id="refine-title"
                     type="text"
-                    className="groom-input"
+                    className="refine-input"
                     placeholder="e.g. WKEK Epoch Rotation & Stale-Epoch Upload Recovery"
                     value={intakeTitle}
                     onChange={(e) => setIntakeTitle(e.target.value)}
                   />
                 </div>
 
-                <div className="groom-field">
-                  <label htmlFor="groom-body">Raw Requirements, Context, or Security Advisory</label>
+                <div className="refine-field">
+                  <label htmlFor="refine-body">Raw Requirements, Context, or Security Advisory</label>
                   <textarea
-                    id="groom-body"
+                    id="refine-body"
                     rows={5}
-                    className="groom-textarea"
+                    className="refine-textarea"
                     placeholder="Describe the goal, constraints, failure modes, or paste a bug report / architecture idea..."
                     value={intakeBody}
                     onChange={(e) => setIntakeBody(e.target.value)}
                   />
                 </div>
 
-                <div className="groom-options-grid">
-                  <div className="groom-field">
-                    <label htmlFor="groom-provider">Frontier Provider</label>
+                <div className="refine-options-grid">
+                  <div className="refine-field">
+                    <label htmlFor="refine-provider">Frontier Provider</label>
                     <select
-                      id="groom-provider"
-                      className="groom-select mono"
+                      id="refine-provider"
+                      className="refine-select mono"
                       value={provider}
                       onChange={(e) => {
                         setProvider(e.target.value)
@@ -2182,20 +2182,20 @@ export function GroomingStudioView({
                     </select>
                   </div>
 
-                  <div className="groom-field">
-                    <label htmlFor="groom-model">Model &amp; Effort</label>
+                  <div className="refine-field">
+                    <label htmlFor="refine-model">Model &amp; Effort</label>
                     <div style={{ display: 'flex', gap: 6 }}>
                       <input
-                        id="groom-model"
+                        id="refine-model"
                         type="text"
-                        className="groom-input mono"
+                        className="refine-input mono"
                         placeholder="default"
                         value={model}
                         onChange={(e) => setModel(e.target.value)}
                       />
                       <select
                         aria-label="Reasoning effort"
-                        className="groom-select mono"
+                        className="refine-select mono"
                         style={{ width: 96 }}
                         value={effort}
                         onChange={(e) => setEffort(e.target.value)}
@@ -2209,11 +2209,11 @@ export function GroomingStudioView({
                     </div>
                   </div>
 
-                  <div className="groom-field">
-                    <label htmlFor="groom-adr-policy">ADR-First Gate Policy</label>
+                  <div className="refine-field">
+                    <label htmlFor="refine-adr-policy">ADR-First Gate Policy</label>
                     <select
-                      id="groom-adr-policy"
-                      className="groom-select"
+                      id="refine-adr-policy"
+                      className="refine-select"
                       value={adrPolicy}
                       onChange={(e) => setAdrPolicy(e.target.value as ADRPolicyMode)}
                     >
@@ -2224,9 +2224,9 @@ export function GroomingStudioView({
                   </div>
                 </div>
 
-                <label className="groom-checkbox-row">
+                <label className="refine-checkbox-row">
                   <input
-                    id="groom-grill-toggle"
+                    id="refine-grill-toggle"
                     type="checkbox"
                     checked={grillEnabled}
                     onChange={(e) => setGrillEnabled(e.target.checked)}
@@ -2238,7 +2238,7 @@ export function GroomingStudioView({
                   </span>
                 </label>
 
-                <label className="groom-checkbox-row">
+                <label className="refine-checkbox-row">
                   <input
                     type="checkbox"
                     checked={sanitizationEnabled}
@@ -2247,8 +2247,8 @@ export function GroomingStudioView({
                   <span>Enable Clean-Room Sanitization Regex Scan (zero external repo / stale PR leaks)</span>
                 </label>
 
-                <div className="groom-footer-bar">
-                  <span className="groom-hint">
+                <div className="refine-footer-bar">
+                  <span className="refine-hint">
                     Next: <code>vibefab-repo-scout</code> inspects live <code>main</code> &amp; open
                     PRs
                     {grillEnabled ? (
@@ -2281,35 +2281,35 @@ export function GroomingStudioView({
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 2 · Live Repo Grounding &amp; Collision Radar</h2>
-                  <p className="groom-subtitle">{activeSession.grounding.summary}</p>
+                  <p className="refine-subtitle">{activeSession.grounding.summary}</p>
                 </div>
-                <span className="groom-pill">
-                  <span className="groom-dot ok" />
+                <span className="refine-pill">
+                  <span className="refine-dot ok" />
                   <span className="mono">
                     {activeSession.base_branch}@{activeSession.grounding.base_sha || 'HEAD'}
                   </span>
                 </span>
               </div>
-              <div className="panel-body groom-stage-body">
-                <div className="groom-two-col">
+              <div className="panel-body refine-stage-body">
+                <div className="refine-two-col">
                   {/* Candidate Modules & Sequence Counters */}
-                  <div className="groom-subcard">
-                    <div className="groom-subcard-title">
+                  <div className="refine-subcard">
+                    <div className="refine-subcard-title">
                       <FileCode2 size={14} />
                       <span>Grounded Modules &amp; Sequence Counters</span>
                     </div>
-                    <div className="groom-list">
+                    <div className="refine-list">
                       {activeSession.grounding.candidate_modules.map((m) => (
-                        <div key={m.path} className="groom-list-row">
-                          <div className="mono groom-path">{m.path}</div>
-                          <div className="groom-muted">{m.role || m.pattern_notes}</div>
+                        <div key={m.path} className="refine-list-row">
+                          <div className="mono refine-path">{m.path}</div>
+                          <div className="refine-muted">{m.role || m.pattern_notes}</div>
                         </div>
                       ))}
                     </div>
                     {activeSession.grounding.sequence_counters.length > 0 && (
-                      <div className="groom-seq-box">
+                      <div className="refine-seq-box">
                         {activeSession.grounding.sequence_counters.map((sc) => (
-                          <div key={sc.name} className="groom-seq-row mono">
+                          <div key={sc.name} className="refine-seq-row mono">
                             <span>{sc.location || sc.name}</span>
                             <span>
                               max {sc.current_max} → next <strong>{sc.next_available}</strong>
@@ -2321,30 +2321,30 @@ export function GroomingStudioView({
                   </div>
 
                   {/* Open PR Collision Radar */}
-                  <div className="groom-subcard">
-                    <div className="groom-subcard-title">
+                  <div className="refine-subcard">
+                    <div className="refine-subcard-title">
                       <GitPullRequest size={14} />
                       <span>Open PR Collision Radar</span>
                     </div>
                     {activeSession.grounding.open_pr_collisions.length === 0 ? (
-                      <div className="groom-muted">No open PR collisions detected.</div>
+                      <div className="refine-muted">No open PR collisions detected.</div>
                     ) : (
-                      <div className="groom-list">
+                      <div className="refine-list">
                         {activeSession.grounding.open_pr_collisions.map((c) => (
-                          <div key={c.pr_number} className={`groom-collision-card sev-${c.severity}`}>
-                            <div className="groom-collision-head">
+                          <div key={c.pr_number} className={`refine-collision-card sev-${c.severity}`}>
+                            <div className="refine-collision-head">
                               <span className="mono" style={{ fontWeight: 600 }}>
                                 PR #{c.pr_number}
                                 {c.issue_number ? ` (#${c.issue_number})` : ''}
                               </span>
-                              <span className={`groom-sev-pill sev-${c.severity}`}>
+                              <span className={`refine-sev-pill sev-${c.severity}`}>
                                 {c.severity}
                               </span>
                             </div>
-                            <div className="mono groom-collision-paths">
+                            <div className="mono refine-collision-paths">
                               {c.overlapping_paths.join(' · ')}
                             </div>
-                            <div className="groom-muted">{c.recommendation}</div>
+                            <div className="refine-muted">{c.recommendation}</div>
                             {c.severity !== 'clear' && c.issue_number && (
                               <button
                                 type="button"
@@ -2364,16 +2364,16 @@ export function GroomingStudioView({
                   </div>
                 </div>
 
-                <div className="groom-two-col">
+                <div className="refine-two-col">
                   {/* Frozen Boundaries */}
-                  <div className="groom-subcard">
-                    <div className="groom-subcard-title">
+                  <div className="refine-subcard">
+                    <div className="refine-subcard-title">
                       <Lock size={14} />
                       <span>Cataloged Frozen Boundaries</span>
                     </div>
-                    <div className="groom-chip-wrap">
+                    <div className="refine-chip-wrap">
                       {activeSession.grounding.frozen_boundaries.map((fb) => (
-                        <span key={fb.path} className="groom-frozen-chip mono" title={fb.reason}>
+                        <span key={fb.path} className="refine-frozen-chip mono" title={fb.reason}>
                           <ShieldAlert size={11} />
                           {fb.path}
                         </span>
@@ -2382,34 +2382,34 @@ export function GroomingStudioView({
                   </div>
 
                   {/* ADR Trigger & Verification Suite */}
-                  <div className="groom-subcard">
-                    <div className="groom-subcard-title">
+                  <div className="refine-subcard">
+                    <div className="refine-subcard-title">
                       <Cpu size={14} />
                       <span>ADR Gate &amp; Verification Suite</span>
                     </div>
-                    <div className="groom-adr-callout">
+                    <div className="refine-adr-callout">
                       <strong>
                         ADR Gate:{' '}
                         {activeSession.grounding.adr_assessment.recommended
                           ? 'Design ADR Recommended'
                           : 'Inline Technical Decisions Sufficient'}
                       </strong>
-                      <div className="groom-muted">
+                      <div className="refine-muted">
                         {activeSession.grounding.adr_assessment.reasons.join(' · ') ||
                           'Scoped to single subsystem.'}
                       </div>
                     </div>
-                    <div className="groom-cmd-box mono">
+                    <div className="refine-cmd-box mono">
                       {Object.entries(activeSession.grounding.verification_commands).map(([k, v]) => (
                         <div key={k}>
-                          <span className="groom-muted">{k}:</span> {v}
+                          <span className="refine-muted">{k}:</span> {v}
                         </div>
                       ))}
                     </div>
                   </div>
                 </div>
 
-                <div className="groom-footer-bar">
+                <div className="refine-footer-bar">
                   <button type="button" className="btn" onClick={() => setActiveStep(1)}>
                     ← Back to Intake
                   </button>
@@ -2443,35 +2443,35 @@ export function GroomingStudioView({
                       <h2 className="panel-title">
                         Stage 3 · Grill Me Design Interview &amp; ADR Gate
                       </h2>
-                      <p className="groom-subtitle">
+                      <p className="refine-subtitle">
                         Walking down each branch of the feature design tree one decision at a time
                         until shared understanding is reached.
                       </p>
                     </div>
-                    <span className="groom-pill mono">
+                    <span className="refine-pill mono">
                       {activeSession.refinement.grill.completed
                         ? `Aligned ✓ (${activeSession.refinement.grill.exchanges.length} settled)`
                         : `Question #${activeSession.refinement.grill.turn_count} · ${activeSession.refinement.grill.skill_used}`}
                     </span>
                   </div>
-                  <div className="panel-body groom-stage-body">
+                  <div className="panel-body refine-stage-body">
                     {/* Design Tree Branch Progress */}
-                    <div className="groom-grill-branches">
+                    <div className="refine-grill-branches">
                       {activeSession.refinement.grill.resolved_branches.map((branch) => (
-                        <span key={`res-${branch}`} className="groom-branch-chip resolved">
+                        <span key={`res-${branch}`} className="refine-branch-chip resolved">
                           <Check size={11} />
                           <span>{branch}</span>
                         </span>
                       ))}
                       {!activeSession.refinement.grill.completed &&
                         activeSession.refinement.grill.current_branch && (
-                          <span className="groom-branch-chip active">
+                          <span className="refine-branch-chip active">
                             <MessageSquare size={11} />
                             <span>{activeSession.refinement.grill.current_branch}</span>
                           </span>
                         )}
                       {activeSession.refinement.grill.remaining_branches.map((branch) => (
-                        <span key={`rem-${branch}`} className="groom-branch-chip open">
+                        <span key={`rem-${branch}`} className="refine-branch-chip open">
                           <span>{branch}</span>
                         </span>
                       ))}
@@ -2479,25 +2479,25 @@ export function GroomingStudioView({
 
                     {/* Locked Q&A Transcript */}
                     {activeSession.refinement.grill.exchanges.length > 0 && (
-                      <div className="groom-subcard">
-                        <div className="groom-subcard-title">
+                      <div className="refine-subcard">
+                        <div className="refine-subcard-title">
                           <CheckCircle2 size={14} />
                           <span>
                             Locked Design Decisions ({activeSession.refinement.grill.exchanges.length})
                           </span>
                         </div>
-                        <div className="groom-grill-transcript">
+                        <div className="refine-grill-transcript">
                           {activeSession.refinement.grill.exchanges.map((ex) => (
-                            <div key={`${ex.turn}-${ex.question.id}`} className="groom-grill-ex">
-                              <div className="groom-grill-ex-head">
-                                <span className="mono groom-muted">Q{ex.turn}</span>
-                                <span className="groom-pill mono">{ex.branch}</span>
+                            <div key={`${ex.turn}-${ex.question.id}`} className="refine-grill-ex">
+                              <div className="refine-grill-ex-head">
+                                <span className="mono refine-muted">Q{ex.turn}</span>
+                                <span className="refine-pill mono">{ex.branch}</span>
                                 <strong style={{ fontSize: 12.5 }}>{ex.question.title}</strong>
                               </div>
-                              <div className="groom-muted" style={{ fontSize: 12 }}>
+                              <div className="refine-muted" style={{ fontSize: 12 }}>
                                 {ex.question.question}
                               </div>
-                              <div className="groom-grill-ex-answer">
+                              <div className="refine-grill-ex-answer">
                                 <Check size={12} />
                                 <span>{ex.answer_summary}</span>
                               </div>
@@ -2510,33 +2510,33 @@ export function GroomingStudioView({
                     {/* Active Grill Me Question */}
                     {!activeSession.refinement.grill.completed &&
                       activeSession.refinement.grill.current_question && (
-                        <div className="groom-decision-card groom-grill-active-card">
-                          <div className="groom-decision-head">
+                        <div className="refine-decision-card refine-grill-active-card">
+                          <div className="refine-decision-head">
                             <strong>
                               Question {activeSession.refinement.grill.turn_count} ·{' '}
                               {activeSession.refinement.grill.current_question.title}
                             </strong>
-                            <span className="groom-pill mono">
+                            <span className="refine-pill mono">
                               {activeSession.refinement.grill.current_branch ||
                                 activeSession.refinement.grill.current_question.category}
                             </span>
                           </div>
                           {activeSession.refinement.grill.current_codebase_context && (
-                            <div className="groom-grill-codebase">
+                            <div className="refine-grill-codebase">
                               <strong>Verified in codebase:</strong>{' '}
                               {activeSession.refinement.grill.current_codebase_context}
                             </div>
                           )}
-                          <p className="groom-decision-q">
+                          <p className="refine-decision-q">
                             {activeSession.refinement.grill.current_question.question}
                           </p>
                           {activeSession.refinement.grill.current_question.why_it_matters && (
-                            <p className="groom-muted" style={{ margin: 0 }}>
+                            <p className="refine-muted" style={{ margin: 0 }}>
                               <strong>Why it matters:</strong>{' '}
                               {activeSession.refinement.grill.current_question.why_it_matters}
                             </p>
                           )}
-                          <div className="groom-options-two">
+                          <div className="refine-options-two">
                             {activeSession.refinement.grill.current_question.options.map((opt) => {
                               const chosen = grillSelectedOption === opt.id
                               return (
@@ -2544,12 +2544,12 @@ export function GroomingStudioView({
                                   key={opt.id}
                                   type="button"
                                   disabled={isBusy}
-                                  className={`groom-option-btn ${chosen ? 'selected' : ''}`}
+                                  className={`refine-option-btn ${chosen ? 'selected' : ''}`}
                                   onClick={() =>
                                     setGrillSelectedOption((prev) => (prev === opt.id ? '' : opt.id))
                                   }
                                 >
-                                  <div className="groom-option-top">
+                                  <div className="refine-option-top">
                                     <span>
                                       {opt.recommended ? '★ (Recommended) ' : ''}
                                       {opt.label}
@@ -2557,25 +2557,25 @@ export function GroomingStudioView({
                                     {chosen && <Check size={14} />}
                                   </div>
                                   {opt.pros.length > 0 && (
-                                    <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
+                                    <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
                                   )}
                                   {opt.cons.length > 0 && (
-                                    <div className="groom-cons">− {opt.cons.join(' · ')}</div>
+                                    <div className="refine-cons">− {opt.cons.join(' · ')}</div>
                                   )}
                                 </button>
                               )
                             })}
                           </div>
                           <textarea
-                            id="groom-grill-custom-answer"
+                            id="refine-grill-custom-answer"
                             rows={2}
-                            className="groom-textarea"
+                            className="refine-textarea"
                             disabled={isBusy}
                             placeholder="Optional: add nuance, challenge an assumption, or write your own answer instead..."
                             value={grillCustomAnswer}
                             onChange={(e) => setGrillCustomAnswer(e.target.value)}
                           />
-                          <div className="groom-footer-bar" style={{ marginTop: 4 }}>
+                          <div className="refine-footer-bar" style={{ marginTop: 4 }}>
                             <button
                               type="button"
                               className="btn"
@@ -2614,8 +2614,8 @@ export function GroomingStudioView({
                     {/* Shared Understanding Confirmed View */}
                     {activeSession.refinement.grill.completed && (
                       <>
-                        <div className="groom-subcard groom-grill-summary-card">
-                          <div className="groom-subcard-title">
+                        <div className="refine-subcard refine-grill-summary-card">
+                          <div className="refine-subcard-title">
                             <CheckCircle2 size={14} />
                             <span>
                               Shared Understanding Summary
@@ -2624,19 +2624,19 @@ export function GroomingStudioView({
                                 : ''}
                             </span>
                           </div>
-                          <p className="groom-grill-summary-text">
+                          <p className="refine-grill-summary-text">
                             {activeSession.refinement.grill.shared_understanding_summary ||
                               'All design-tree branches settled and ready for Story slicing.'}
                           </p>
                           {activeSession.refinement.inline_technical_decisions.length > 0 && (
                             <div style={{ marginTop: 8 }}>
                               <div
-                                className="groom-muted"
+                                className="refine-muted"
                                 style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}
                               >
                                 Settled Technical Invariants:
                               </div>
-                              <ul className="groom-bullet-list">
+                              <ul className="refine-bullet-list">
                                 {activeSession.refinement.inline_technical_decisions.map((inv) => (
                                   <li key={inv}>{inv}</li>
                                 ))}
@@ -2646,10 +2646,10 @@ export function GroomingStudioView({
                         </div>
 
                         {/* Optional Follow-Up Probe before slicing */}
-                        <div className="groom-inline-prompt">
+                        <div className="refine-inline-prompt">
                           <input
                             type="text"
-                            className="groom-input"
+                            className="refine-input"
                             disabled={isBusy}
                             placeholder="Want to probe another edge case or requirement before slicing?"
                             value={grillFollowUpTopic}
@@ -2668,14 +2668,14 @@ export function GroomingStudioView({
 
                         {/* ADR Gate Editor */}
                         {activeSession.refinement.adr_proposal.required && (
-                          <div className="groom-subcard">
-                            <div className="groom-collision-head">
+                          <div className="refine-subcard">
+                            <div className="refine-collision-head">
                               <div>
-                                <div className="groom-subcard-title">
+                                <div className="refine-subcard-title">
                                   <AlertTriangle size={14} />
                                   <span>Design-Only ADR Gate Triggered</span>
                                 </div>
-                                <div className="mono groom-muted">
+                                <div className="mono refine-muted">
                                   {activeSession.refinement.adr_proposal.path}
                                 </div>
                               </div>
@@ -2698,14 +2698,14 @@ export function GroomingStudioView({
                             </div>
                             <textarea
                               rows={6}
-                              className="groom-textarea mono"
+                              className="refine-textarea mono"
                               value={adrMarkdown}
                               onChange={(e) => setAdrMarkdown(e.target.value)}
                             />
                           </div>
                         )}
 
-                        <div className="groom-footer-bar">
+                        <div className="refine-footer-bar">
                           <button type="button" className="btn" onClick={() => setActiveStep(2)}>
                             ← Back to Grounding
                           </button>
@@ -2730,43 +2730,43 @@ export function GroomingStudioView({
                   <div className="panel-header">
                     <div>
                       <h2 className="panel-title">Stage 3 · Interactive Decision Deck &amp; ADR Gate</h2>
-                      <p className="groom-subtitle">
+                      <p className="refine-subtitle">
                         Lock every design fork before slicing so autonomous workers spend tokens
                         engineering, not guessing.
                       </p>
                     </div>
-                    <span className="groom-pill mono">
+                    <span className="refine-pill mono">
                       {activeSession.refinement.decision_cards.length} Decision Card(s)
                     </span>
                   </div>
-                  <div className="panel-body groom-stage-body">
+                  <div className="panel-body refine-stage-body">
                     {activeSession.refinement.decision_cards.map((card, idx) => (
-                      <div key={card.id} className="groom-decision-card">
-                        <div className="groom-decision-head">
+                      <div key={card.id} className="refine-decision-card">
+                        <div className="refine-decision-head">
                           <strong>
                             {idx + 1}. {card.title}
                           </strong>
-                          <span className="groom-pill mono">{card.category}</span>
+                          <span className="refine-pill mono">{card.category}</span>
                         </div>
-                        <p className="groom-decision-q">{card.question}</p>
+                        <p className="refine-decision-q">{card.question}</p>
                         {card.why_it_matters && (
-                          <p className="groom-muted">
+                          <p className="refine-muted">
                             <strong>Why it matters:</strong> {card.why_it_matters}
                           </p>
                         )}
-                        <div className="groom-options-two">
+                        <div className="refine-options-two">
                           {card.options.map((opt) => {
                             const chosen = decisionSelections[card.id] === opt.id
                             return (
                               <button
                                 key={opt.id}
                                 type="button"
-                                className={`groom-option-btn ${chosen ? 'selected' : ''}`}
+                                className={`refine-option-btn ${chosen ? 'selected' : ''}`}
                                 onClick={() =>
                                   setDecisionSelections((prev) => ({ ...prev, [card.id]: opt.id }))
                                 }
                               >
-                                <div className="groom-option-top">
+                                <div className="refine-option-top">
                                   <span>
                                     {opt.recommended ? '★ ' : ''}
                                     {opt.label}
@@ -2774,10 +2774,10 @@ export function GroomingStudioView({
                                   {chosen && <Check size={14} />}
                                 </div>
                                 {opt.pros.length > 0 && (
-                                  <div className="groom-pros">+ {opt.pros.join(' · ')}</div>
+                                  <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
                                 )}
                                 {opt.cons.length > 0 && (
-                                  <div className="groom-cons">− {opt.cons.join(' · ')}</div>
+                                  <div className="refine-cons">− {opt.cons.join(' · ')}</div>
                                 )}
                               </button>
                             )
@@ -2785,7 +2785,7 @@ export function GroomingStudioView({
                         </div>
                         <input
                           type="text"
-                          className="groom-input"
+                          className="refine-input"
                           placeholder="Optional custom note / override for this decision..."
                           value={customAnswers[card.id] ?? ''}
                           onChange={(e) =>
@@ -2797,14 +2797,14 @@ export function GroomingStudioView({
 
                     {/* ADR Gate Editor */}
                     {activeSession.refinement.adr_proposal.required && (
-                      <div className="groom-subcard">
-                        <div className="groom-collision-head">
+                      <div className="refine-subcard">
+                        <div className="refine-collision-head">
                           <div>
-                            <div className="groom-subcard-title">
+                            <div className="refine-subcard-title">
                               <AlertTriangle size={14} />
                               <span>Design-Only ADR Gate Triggered</span>
                             </div>
-                            <div className="mono groom-muted">
+                            <div className="mono refine-muted">
                               {activeSession.refinement.adr_proposal.path}
                             </div>
                           </div>
@@ -2827,14 +2827,14 @@ export function GroomingStudioView({
                         </div>
                         <textarea
                           rows={6}
-                          className="groom-textarea mono"
+                          className="refine-textarea mono"
                           value={adrMarkdown}
                           onChange={(e) => setAdrMarkdown(e.target.value)}
                         />
                       </div>
                     )}
 
-                    <div className="groom-footer-bar">
+                    <div className="refine-footer-bar">
                       <button type="button" className="btn" onClick={() => setActiveStep(2)}>
                         ← Back to Grounding
                       </button>
@@ -2858,31 +2858,31 @@ export function GroomingStudioView({
 
           {/* STAGE 4: STORY WORKBENCH & LIVE SVG DAG */}
           {activeStep === 4 && activeSession?.draft && (
-            <div className="groom-stage-body">
+            <div className="refine-stage-body">
               <section className="panel">
                 <div className="panel-header">
                   <div>
                     <h2 className="panel-title">Stage 4 · Story Workbench &amp; Live Dependency DAG</h2>
-                    <p className="groom-subtitle">
+                    <p className="refine-subtitle">
                       {activeSession.draft.epic.title} — Click any node to inspect or surgically
                       refine its canonical card.
                     </p>
                   </div>
-                  <span className="groom-pill mono">
+                  <span className="refine-pill mono">
                     {activeSession.draft.stories.length} Stories · Acyclic DAG ✓
                   </span>
                 </div>
                 <div className="panel-body">
-                  <div className="groom-dag-wrap">
+                  <div className="refine-dag-wrap">
                     <svg
                       viewBox={`0 0 ${dagLayout.svgW} ${dagLayout.svgH}`}
-                      className="groom-dag-svg"
+                      className="refine-dag-svg"
                       role="img"
                       aria-label="Draft Story Dependency DAG"
                     >
                       <defs>
                         <marker
-                          id="groom-arrow"
+                          id="refine-arrow"
                           viewBox="0 0 10 10"
                           refX="9"
                           refY="5"
@@ -2923,7 +2923,7 @@ export function GroomingStudioView({
                               fill="none"
                               stroke="var(--text-muted)"
                               strokeWidth="1.6"
-                              markerEnd="url(#groom-arrow)"
+                              markerEnd="url(#refine-arrow)"
                             />
                           )
                         }),
@@ -2948,7 +2948,7 @@ export function GroomingStudioView({
                         return (
                           <g
                             key={st.key}
-                            className="groom-dag-node"
+                            className="refine-dag-node"
                             onClick={() => setSelectedStoryKey(st.key)}
                           >
                             <rect
@@ -3009,13 +3009,13 @@ export function GroomingStudioView({
                   <div className="panel-header">
                     <div>
                       <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, marginBottom: 4 }}>
-                        <span className="groom-pill mono strong">{selectedStory.key}</span>
-                        <span className="groom-pill mono">{selectedStory.priority}</span>
+                        <span className="refine-pill mono strong">{selectedStory.key}</span>
+                        <span className="refine-pill mono">{selectedStory.priority}</span>
                         {selectedStory.estimated_scope && (
-                          <span className="groom-pill mono">{selectedStory.estimated_scope}</span>
+                          <span className="refine-pill mono">{selectedStory.estimated_scope}</span>
                         )}
                         {selectedStory.merge_effort && (
-                          <span className="groom-pill mono">
+                          <span className="refine-pill mono">
                             Merge: {selectedStory.merge_effort}
                           </span>
                         )}
@@ -3040,10 +3040,10 @@ export function GroomingStudioView({
                       </button>
                     </div>
                   </div>
-                  <div className="panel-body groom-stage-body">
+                  <div className="panel-body refine-stage-body">
                     {/* Surgical Per-Story AI Actions */}
-                    <div className="groom-action-strip">
-                      <span className="groom-muted" style={{ fontWeight: 600 }}>
+                    <div className="refine-action-strip">
+                      <span className="refine-muted" style={{ fontWeight: 600 }}>
                         Surgical AI Actions:
                       </span>
                       <button
@@ -3073,10 +3073,10 @@ export function GroomingStudioView({
                         <Zap size={12} />
                         <span>Check PR Collisions</span>
                       </button>
-                      <div className="groom-inline-prompt">
+                      <div className="refine-inline-prompt">
                         <input
                           type="text"
-                          className="groom-input"
+                          className="refine-input"
                           placeholder="Custom refine instruction..."
                           value={customRefinePrompt}
                           onChange={(e) => setCustomRefinePrompt(e.target.value)}
@@ -3093,37 +3093,37 @@ export function GroomingStudioView({
                     </div>
 
                     {storyViewMode === 'markdown' ? (
-                      <pre className="groom-code-block mono">
+                      <pre className="refine-code-block mono">
                         {renderStoryPreviewMarkdown(selectedStory, activeSession.draft.epic.title)}
                       </pre>
                     ) : (
-                      <div className="groom-two-col">
-                        <div className="groom-stage-body">
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title">Problem / Goal</div>
+                      <div className="refine-two-col">
+                        <div className="refine-stage-body">
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title">Problem / Goal</div>
                             <p style={{ margin: 0, fontSize: 13 }}>{selectedStory.problem_goal}</p>
                           </div>
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title">Target Modules</div>
-                            <div className="groom-chip-wrap">
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title">Target Modules</div>
+                            <div className="refine-chip-wrap">
                               {selectedStory.target_modules.map((m) => (
-                                <span key={m} className="groom-pill mono">
+                                <span key={m} className="refine-pill mono">
                                   {m}
                                 </span>
                               ))}
                             </div>
                           </div>
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title">Schema / API / Wire Contract</div>
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title">Schema / API / Wire Contract</div>
                             <p className="mono" style={{ margin: 0, fontSize: 12 }}>
                               {selectedStory.contract_spec}
                             </p>
                           </div>
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title">
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title">
                               Concurrency, State &amp; Security Invariants
                             </div>
-                            <ul className="groom-ul">
+                            <ul className="refine-ul">
                               {selectedStory.invariants.map((inv, i) => (
                                 <li key={i}>{inv}</li>
                               ))}
@@ -3131,18 +3131,18 @@ export function GroomingStudioView({
                           </div>
                         </div>
 
-                        <div className="groom-stage-body">
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title" style={{ color: 'var(--tone-crimson-fg)' }}>
+                        <div className="refine-stage-body">
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title" style={{ color: 'var(--tone-crimson-fg)' }}>
                               <Lock size={13} />
                               <span>Non-Goals &amp; Frozen Boundaries</span>
                             </div>
-                            <div className="groom-muted" style={{ fontSize: 12 }}>
+                            <div className="refine-muted" style={{ fontSize: 12 }}>
                               Out of scope: {selectedStory.non_goals.join(' · ') || 'None specified'}
                             </div>
-                            <div className="groom-chip-wrap">
+                            <div className="refine-chip-wrap">
                               {selectedStory.frozen_boundaries.map((fb) => (
-                                <span key={fb} className="groom-frozen-chip mono">
+                                <span key={fb} className="refine-frozen-chip mono">
                                   <ShieldAlert size={11} />
                                   {fb}
                                 </span>
@@ -3150,11 +3150,11 @@ export function GroomingStudioView({
                             </div>
                           </div>
 
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title" style={{ color: 'var(--tone-amber-fg)' }}>
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title" style={{ color: 'var(--tone-amber-fg)' }}>
                               Adversarial Edge Cases ({selectedStory.adversarial_edge_cases.length})
                             </div>
-                            <ul className="groom-ul">
+                            <ul className="refine-ul">
                               {selectedStory.adversarial_edge_cases.map((c, i) => (
                                 <li key={i}>{c}</li>
                               ))}
@@ -3162,7 +3162,7 @@ export function GroomingStudioView({
                             <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
                               <input
                                 type="text"
-                                className="groom-input"
+                                className="refine-input"
                                 placeholder="Add negative / adversarial edge case..."
                                 value={newEdgeCaseText}
                                 onChange={(e) => setNewEdgeCaseText(e.target.value)}
@@ -3178,11 +3178,11 @@ export function GroomingStudioView({
                             </div>
                           </div>
 
-                          <div className="groom-subcard">
-                            <div className="groom-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
                               Acceptance Criteria &amp; Verification
                             </div>
-                            <ul className="groom-ul">
+                            <ul className="refine-ul">
                               {selectedStory.acceptance_criteria.map((ac, i) => (
                                 <li key={i}>{ac}</li>
                               ))}
@@ -3192,7 +3192,7 @@ export function GroomingStudioView({
                       </div>
                     )}
 
-                    <div className="groom-footer-bar">
+                    <div className="refine-footer-bar">
                       <button type="button" className="btn" onClick={() => setActiveStep(3)}>
                         ← Back to Decisions
                       </button>
@@ -3220,7 +3220,7 @@ export function GroomingStudioView({
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
-                  <p className="groom-subtitle">
+                  <p className="refine-subtitle">
                     Hybrid gate: deterministic validator + cold-context{' '}
                     <code>{activeSession.dor_report.auditor_model || 'vibefab-dor-auditor'}</code>.
                   </p>
@@ -3238,7 +3238,7 @@ export function GroomingStudioView({
                   </button>
                 ) : dorWarns > 0 ? (
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="groom-pill warn mono">
+                    <span className="refine-pill warn mono">
                       <AlertTriangle size={13} />
                       <span>
                         Ready ({dorWarns} Warning{dorWarns === 1 ? '' : 's'})
@@ -3256,16 +3256,16 @@ export function GroomingStudioView({
                     </button>
                   </div>
                 ) : (
-                  <span className="groom-pill ok mono">
+                  <span className="refine-pill ok mono">
                     <CheckCircle2 size={13} />
                     <span>10/10 All Stories Ready</span>
                   </span>
                 )}
               </div>
 
-              <div className="panel-body groom-stage-body">
+              <div className="panel-body refine-stage-body">
                 {/* Sanitization Status */}
-                <div className="groom-sanitize-strip">
+                <div className="refine-sanitize-strip">
                   <span>
                     <strong>Clean-Room Sanitization:</strong>{' '}
                     {activeSession.dor_report.sanitization.passed
@@ -3280,15 +3280,15 @@ export function GroomingStudioView({
                 </div>
 
                 {/* Stories x 10 Gates Matrix */}
-                <div className="groom-matrix-wrap">
-                  <table className="groom-matrix">
+                <div className="refine-matrix-wrap">
+                  <table className="refine-matrix">
                     <thead>
                       <tr>
                         <th>Story</th>
                         {DOR_GATES.map((g) => (
                           <th key={g.id} title={g.title}>
                             <div className="mono">{g.id}</div>
-                            <div className="groom-th-sub">{g.short}</div>
+                            <div className="refine-th-sub">{g.short}</div>
                           </th>
                         ))}
                       </tr>
@@ -3309,7 +3309,7 @@ export function GroomingStudioView({
                               <td key={g.id} style={{ textAlign: 'center' }}>
                                 <button
                                   type="button"
-                                  className={`groom-dor-cell st-${st} ${isSel ? 'selected' : ''}`}
+                                  className={`refine-dor-cell st-${st} ${isSel ? 'selected' : ''}`}
                                   onClick={() =>
                                     setSelectedDorCell({ storyKey: sr.story_key, gateId: g.id })
                                   }
@@ -3335,16 +3335,16 @@ export function GroomingStudioView({
                   const gDef = DOR_GATES.find((x) => x.id === selectedDorCell.gateId)
                   if (!sRep || !gRep || !gDef) return null
                   return (
-                    <div className="groom-subcard">
-                      <div className="groom-collision-head">
+                    <div className="refine-subcard">
+                      <div className="refine-collision-head">
                         <strong>
                           {sRep.story_key} · {gDef.title}
                         </strong>
-                        <span className={`groom-sev-pill st-${gRep.status}`}>{gRep.status}</span>
+                        <span className={`refine-sev-pill st-${gRep.status}`}>{gRep.status}</span>
                       </div>
                       <p style={{ margin: 0, fontSize: 13 }}>{gRep.evidence}</p>
                       {gRep.fix_hint && (
-                        <p className="groom-muted" style={{ margin: 0, fontSize: 12 }}>
+                        <p className="refine-muted" style={{ margin: 0, fontSize: 12 }}>
                           <strong>Fix Hint:</strong> {gRep.fix_hint}
                         </p>
                       )}
@@ -3352,7 +3352,7 @@ export function GroomingStudioView({
                   )
                 })()}
 
-                <div className="groom-footer-bar">
+                <div className="refine-footer-bar">
                   <button type="button" className="btn" onClick={() => setActiveStep(4)}>
                     ← Back to Story Workbench
                   </button>
@@ -3388,21 +3388,21 @@ export function GroomingStudioView({
               <div className="panel-header">
                 <div>
                   <h2 className="panel-title">Stage 6 · Atomic GitHub Publish &amp; Factory Handoff</h2>
-                  <p className="groom-subtitle">
+                  <p className="refine-subtitle">
                     Creates the Epic and Stories in topological order, wires real{' '}
                     <code>depends_on: [#N]</code> + native Sub-issues, and queues work for
                     VibeFab.
                   </p>
                 </div>
                 {activeSession.publish_result && (
-                  <span className="groom-pill ok mono">
+                  <span className="refine-pill ok mono">
                     <CheckCircle2 size={13} />
                     <span>Published</span>
                   </span>
                 )}
               </div>
 
-              <div className="panel-body groom-stage-body">
+              <div className="panel-body refine-stage-body">
                 {dorFails > 0 && !activeSession.publish_result && (
                   <div className="alert-banner urgent">
                     <span>
@@ -3418,11 +3418,11 @@ export function GroomingStudioView({
 
                 {!activeSession.publish_result ? (
                   <>
-                    <div className="groom-subcard">
-                      <div className="groom-collision-head">
+                    <div className="refine-subcard">
+                      <div className="refine-collision-head">
                         <div>
                           <strong>Initial Factory Queue Label</strong>
-                          <div className="groom-muted">
+                          <div className="refine-muted">
                             <code>status:ready</code> makes Wave 1 immediately eligible for{' '}
                             <code>vibefab daemon</code>.
                           </div>
@@ -3447,23 +3447,23 @@ export function GroomingStudioView({
                     </div>
 
                     {dryRunPlan && (
-                      <div className="groom-subcard">
-                        <div className="groom-subcard-title">
+                      <div className="refine-subcard">
+                        <div className="refine-subcard-title">
                           <GitBranch size={14} />
                           <span>Ordered Topological Mutation Plan (Dry-Run Preview)</span>
                         </div>
-                        <ol className="groom-mutation-list mono">
+                        <ol className="refine-mutation-list mono">
                           {dryRunPlan.mutations.map((m) => (
                             <li key={m.order}>
                               <strong>{m.label}</strong>
-                              {m.detail ? <span className="groom-muted"> — {m.detail}</span> : null}
+                              {m.detail ? <span className="refine-muted"> — {m.detail}</span> : null}
                             </li>
                           ))}
                         </ol>
                       </div>
                     )}
 
-                    <div className="groom-footer-bar">
+                    <div className="refine-footer-bar">
                       <button type="button" className="btn" onClick={() => setActiveStep(5)}>
                         ← Back to DoR Matrix
                       </button>
@@ -3485,9 +3485,9 @@ export function GroomingStudioView({
                     </div>
                   </>
                 ) : (
-                  <div className="groom-stage-body">
-                    <div className="groom-subcard">
-                      <div className="groom-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
+                  <div className="refine-stage-body">
+                    <div className="refine-subcard">
+                      <div className="refine-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
                         <CheckCircle2 size={15} />
                         <span>Published to {activeSession.repo_full_name}</span>
                       </div>
@@ -3511,12 +3511,12 @@ export function GroomingStudioView({
                           linked)
                         </div>
                       )}
-                      <div className="groom-list">
+                      <div className="refine-list">
                         {activeSession.publish_result.story_issues.map((si) => {
                           const publishedToBacklog =
                             activeSession.publish_result?.queue_label === 'status:backlog'
                           return (
-                            <div key={si.number} className="groom-collision-head">
+                            <div key={si.number} className="refine-collision-head">
                               <span className="mono" style={{ fontSize: 12 }}>
                                 <strong>#{si.number}</strong> [{si.key}] {si.title}
                               </span>
@@ -3545,10 +3545,10 @@ export function GroomingStudioView({
                       </div>
                     </div>
 
-                    <div className="groom-footer-bar">
+                    <div className="refine-footer-bar">
                       <button type="button" className="btn" onClick={handleNewDraft}>
                         <Plus size={13} />
-                        <span>Groom Another Idea</span>
+                        <span>Refine Another Idea</span>
                       </button>
                       <button type="button" className="btn btn-primary" onClick={onNavigateBoard}>
                         <span>Open Board</span>
@@ -3752,7 +3752,7 @@ export function GroomingStudioView({
                               Scope:
                             </span>
                             {les.applies_to_globs.map((glob) => (
-                              <span key={glob} className="groom-pill mono">
+                              <span key={glob} className="refine-pill mono">
                                 {glob}
                               </span>
                             ))}
@@ -3767,7 +3767,7 @@ export function GroomingStudioView({
                         )}
 
                         <div className="lesson-card-footer">
-                          <span className="mono groom-muted" style={{ fontSize: 11.5 }}>
+                          <span className="mono refine-muted" style={{ fontSize: 11.5 }}>
                             {les.evidence_run_ids && les.evidence_run_ids.length > 0
                               ? `Evidence: ${les.evidence_run_ids.length} ${
                                   les.evidence_run_ids.length === 1 ? 'run' : 'runs'
@@ -3855,7 +3855,7 @@ export function GroomingStudioView({
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                   <FileCode2 size={17} />
                   <h2 id="scaffold-modal-title" className="panel-title">
-                    Starter Repo Grooming Overlay
+                    Starter Repo Refinement Overlay
                   </h2>
                 </div>
                 <p className="modal-subtitle mono">{scaffoldPreview.path}</p>
@@ -3873,7 +3873,7 @@ export function GroomingStudioView({
               </button>
             </div>
             <div className="modal-body">
-              <pre className="groom-code-block mono">{scaffoldPreview.content}</pre>
+              <pre className="refine-code-block mono">{scaffoldPreview.content}</pre>
             </div>
             <div className="modal-footer">
               <span className="modal-footer-hint">Press Esc or click outside to close</span>

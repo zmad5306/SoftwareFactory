@@ -1,4 +1,4 @@
-"""Full CLI parity for VibeFab Grooming Studio (`vibefab groom ...`)."""
+"""Full CLI parity for VibeFab Refinement Studio (`vibefab refine ...`)."""
 
 from __future__ import annotations
 
@@ -24,20 +24,20 @@ from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, resolve_default_config_path
 from vibefab.frontier import default_frontier_registry
 from vibefab.github_client import RestGitHubClient
-from vibefab.grooming.engine import GroomingEngine
-from vibefab.grooming.models import (
+from vibefab.refinement.engine import RefinementEngine
+from vibefab.refinement.models import (
     DOR_GATE_DEFINITIONS,
     ADRPolicyMode,
     DraftStory,
-    GroomingDraft,
-    GroomingLesson,
-    GroomingMode,
-    GroomingSession,
     PublishResult,
+    RefinementDraft,
+    RefinementLesson,
+    RefinementMode,
+    RefinementSession,
     render_epic_markdown,
     render_story_markdown,
 )
-from vibefab.grooming.store import GroomingStore
+from vibefab.refinement.store import RefinementStore
 
 console = Console()
 
@@ -54,8 +54,8 @@ _VALID_LESSON_STATUSES: tuple[str, ...] = ("pending", "promoted", "dismissed")
 _GATE_NAMES: dict[int, str] = {gid: name for gid, name, _ in DOR_GATE_DEFINITIONS}
 
 
-class _GroomCommandGroup(TyperGroup):
-    """Allow legacy/shorthand `vibefab groom "IDEA"` or `vibefab groom --issue N` alongside subcommands."""
+class _RefineCommandGroup(TyperGroup):
+    """Allow legacy/shorthand `vibefab refine "IDEA"` or `vibefab refine --issue N` alongside subcommands."""
 
     def parse_args(self, ctx: Any, args: list[str]) -> list[str]:
         if args and args[0] not in ("-h", "--help") and self.get_command(ctx, args[0]) is None:
@@ -63,22 +63,22 @@ class _GroomCommandGroup(TyperGroup):
         return super().parse_args(ctx, args)
 
 
-groom_cli = typer.Typer(
-    cls=_GroomCommandGroup,
+refine_cli = typer.Typer(
+    cls=_RefineCommandGroup,
     help=(
-        "Grooming Studio CLI: repo grounding, Grill Me / Decision Cards, story slicing, "
+        "Refinement Studio CLI: repo grounding, Grill Me / Decision Cards, story slicing, "
         "10-point DoR audit & auto-fix, GitHub publishing, and lesson harvesting.\n\n"
-        'Shorthand: `vibefab groom "Your idea"` or `vibefab groom --issue 42` '
-        "routes to `vibefab groom run`."
+        'Shorthand: `vibefab refine "Your idea"` or `vibefab refine --issue 42` '
+        "routes to `vibefab refine run`."
     ),
     no_args_is_help=True,
 )
 
 lessons_cli = typer.Typer(
-    help="List, harvest, promote, and dismiss standing grooming invariants from past runs.",
+    help="List, harvest, promote, and dismiss standing refinement invariants from past runs.",
     no_args_is_help=True,
 )
-groom_cli.add_typer(lessons_cli, name="lessons")
+refine_cli.add_typer(lessons_cli, name="lessons")
 
 
 # ---------------------------------------------------------------------------
@@ -159,7 +159,7 @@ def _resolve_repo_path(
     owner_repo = repo_full_name.strip("/")
     safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", owner_repo)
     managed_candidates = (
-        cfg.grooming_worktrees_dir / safe_slug,
+        cfg.refinement_worktrees_dir / safe_slug,
         cfg.workspaces_dir / safe_slug / "repo",
     )
     for cand in managed_candidates:
@@ -181,7 +181,7 @@ def _build_engine(
     cfg: FactoryConfig,
     *,
     repo_path: Path | None = None,
-) -> tuple[GroomingEngine, GroomingStore, AuditStore, Callable[[], None]]:
+) -> tuple[RefinementEngine, RefinementStore, AuditStore, Callable[[], None]]:
     validated_repo: Path | None = None
     if repo_path is not None:
         validated_repo = repo_path.resolve()
@@ -190,7 +190,7 @@ def _build_engine(
             raise typer.Exit(code=1)
 
     audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     gh_box: list[RestGitHubClient] = []
 
     def _github_provider() -> RestGitHubClient:
@@ -208,7 +208,7 @@ def _build_engine(
     def _repo_resolver(repo_name: str) -> Path | None:
         return _resolve_repo_path(cfg, repo_name, explicit_repo_path=validated_repo)
 
-    engine = GroomingEngine(
+    engine = RefinementEngine(
         config=cfg,
         store=store,
         github_provider=_github_provider,
@@ -223,7 +223,7 @@ def _build_engine(
     return engine, store, audit, _close
 
 
-def _require_session(store: GroomingStore, session_id: str) -> GroomingSession:
+def _require_session(store: RefinementStore, session_id: str) -> RefinementSession:
     token = session_id.strip()
     exact = store.get_session(token)
     if exact is not None:
@@ -232,7 +232,7 @@ def _require_session(store: GroomingStore, session_id: str) -> GroomingSession:
     matches = [
         s
         for s in store.list_sessions(limit=200)
-        if s.id.startswith(token) or s.id.removeprefix("groom-").startswith(token)
+        if s.id.startswith(token) or s.id.removeprefix("refine-").startswith(token)
     ]
     if len(matches) == 1:
         return matches[0]
@@ -240,11 +240,11 @@ def _require_session(store: GroomingStore, session_id: str) -> GroomingSession:
         ids = ", ".join(s.id for s in matches[:8])
         console.print(f"[red]Ambiguous session prefix '{token}':[/red] matches {ids}")
         raise typer.Exit(code=1)
-    console.print(f"[red]Grooming session not found:[/red] {token}")
+    console.print(f"[red]Refinement session not found:[/red] {token}")
     raise typer.Exit(code=1)
 
 
-def _require_lesson(store: GroomingStore, lesson_id: str) -> GroomingLesson:
+def _require_lesson(store: RefinementStore, lesson_id: str) -> RefinementLesson:
     token = lesson_id.strip()
     exact = store.get_lesson(token)
     if exact is not None:
@@ -261,7 +261,7 @@ def _require_lesson(store: GroomingStore, lesson_id: str) -> GroomingLesson:
         ids = ", ".join(les.id for les in matches[:8])
         console.print(f"[red]Ambiguous lesson prefix '{token}':[/red] matches {ids}")
         raise typer.Exit(code=1)
-    console.print(f"[red]Grooming lesson not found:[/red] {token}")
+    console.print(f"[red]Refinement lesson not found:[/red] {token}")
     raise typer.Exit(code=1)
 
 
@@ -306,17 +306,17 @@ def _parse_kv_pairs(items: list[str], flag_name: str) -> dict[str, str]:
 
 
 def _run_stage_guarded(
-    engine: GroomingEngine,
+    engine: RefinementEngine,
     session_id: str,
-    fn: Callable[[], GroomingSession],
-) -> GroomingSession:
+    fn: Callable[[], RefinementSession],
+) -> RefinementSession:
     try:
         return fn()
     except KeyboardInterrupt:
         engine.cancel_session(session_id, clear_stale=True)
         console.print(
-            f"\n[yellow]Interrupted grooming stage for {session_id}. "
-            f"Resume anytime with `vibefab groom resume {session_id}`.[/yellow]"
+            f"\n[yellow]Interrupted refinement stage for {session_id}. "
+            f"Resume anytime with `vibefab refine resume {session_id}`.[/yellow]"
         )
         raise typer.Exit(code=130) from None
     except (KeyError, ValueError, RuntimeError) as exc:
@@ -334,8 +334,8 @@ def _emit_json(data: Any) -> None:
 
 
 def _render_providers_table(cfg: FactoryConfig | None = None) -> None:
-    provider_cfg = cfg.grooming.providers if cfg is not None else None
-    table = Table(title="Registered Frontier Grooming Providers")
+    provider_cfg = cfg.refinement.providers if cfg is not None else None
+    table = Table(title="Registered Frontier Refinement Providers")
     table.add_column("Provider", style="cyan")
     table.add_column("Default Model")
     table.add_column("Resume")
@@ -358,7 +358,7 @@ def _render_providers_table(cfg: FactoryConfig | None = None) -> None:
     console.print(table)
 
 
-def _render_grounding(session: GroomingSession) -> None:
+def _render_grounding(session: RefinementSession) -> None:
     g = session.grounding
     if g is None:
         console.print("[yellow]No grounding report yet.[/yellow]")
@@ -421,7 +421,7 @@ def _render_grounding(session: GroomingSession) -> None:
         console.print(f"[dim]Frozen boundaries:[/dim] {fb_str}")
 
 
-def _render_refinement(session: GroomingSession) -> None:
+def _render_refinement(session: RefinementSession) -> None:
     ref = session.refinement
     if ref is None:
         console.print("[yellow]No Stage 3 refinement data yet.[/yellow]")
@@ -493,7 +493,7 @@ def _render_refinement(session: GroomingSession) -> None:
 
 
 def _render_draft(
-    session: GroomingSession,
+    session: RefinementSession,
     *,
     show_markdown: bool = False,
     story_key: str | None = None,
@@ -606,7 +606,7 @@ def _render_single_story_detail(story: DraftStory) -> None:
             console.print(f"  - `{cmd}`")
 
 
-def _render_dor_report(session: GroomingSession) -> None:
+def _render_dor_report(session: RefinementSession) -> None:
     dor = session.dor_report
     if dor is None:
         console.print("[yellow]No DoR report yet.[/yellow]")
@@ -705,11 +705,11 @@ def _render_publish_result(pub: PublishResult) -> None:
         console.print(st_table)
 
 
-def _render_lessons_table(lessons: list[GroomingLesson], repo: str) -> None:
+def _render_lessons_table(lessons: list[RefinementLesson], repo: str) -> None:
     if not lessons:
-        console.print(f"[yellow]No grooming lessons found for {repo}.[/yellow]")
+        console.print(f"[yellow]No refinement lessons found for {repo}.[/yellow]")
         return
-    table = Table(title=f"Grooming Lessons — {repo}")
+    table = Table(title=f"Refinement Lessons — {repo}")
     table.add_column("ID", style="cyan")
     table.add_column("Status")
     table.add_column("Hits", justify="right")
@@ -740,12 +740,12 @@ def _is_interactive_tty() -> bool:
 
 
 def _run_interactive_grill(
-    engine: GroomingEngine,
-    session: GroomingSession,
+    engine: RefinementEngine,
+    session: RefinementSession,
     *,
     interactive: bool = True,
     quiet: bool = False,
-) -> GroomingSession:
+) -> RefinementSession:
     if (
         session.refinement is None
         or session.refinement.grill is None
@@ -844,13 +844,13 @@ def _run_interactive_grill(
 
 
 def _run_interactive_decisions(
-    engine: GroomingEngine,
-    session: GroomingSession,
+    engine: RefinementEngine,
+    session: RefinementSession,
     *,
     interactive: bool = True,
     accept_recommended: bool = False,
     quiet: bool = False,
-) -> GroomingSession:
+) -> RefinementSession:
     ref = session.refinement
     if ref is None:
         return session
@@ -940,8 +940,8 @@ def _run_interactive_decisions(
 
 
 def _drive_pipeline(
-    engine: GroomingEngine,
-    session: GroomingSession,
+    engine: RefinementEngine,
+    session: RefinementSession,
     *,
     interactive: bool,
     accept_recommended: bool,
@@ -952,7 +952,7 @@ def _drive_pipeline(
     adr_mode: str | None,
     allow_dor_override: bool,
     json_output: bool,
-) -> tuple[GroomingSession, PublishResult | None]:
+) -> tuple[RefinementSession, PublishResult | None]:
     """Advance `session` from its current stage through DoR audit and optional publish."""
     if session.stage == "published":
         if not json_output:
@@ -1038,10 +1038,10 @@ def _drive_pipeline(
             _render_publish_result(pub_result)
     elif not json_output:
         console.print(
-            f"[dim]Next: inspect with `vibefab groom show {session.id}`, "
-            f"edit with `vibefab groom edit {session.id}`, "
-            f"preview with `vibefab groom publish {session.id} --dry-run`, "
-            f"or publish with `vibefab groom publish {session.id}`.[/dim]"
+            f"[dim]Next: inspect with `vibefab refine show {session.id}`, "
+            f"edit with `vibefab refine edit {session.id}`, "
+            f"preview with `vibefab refine publish {session.id} --dry-run`, "
+            f"or publish with `vibefab refine publish {session.id}`.[/dim]"
         )
 
     return session, pub_result
@@ -1052,24 +1052,24 @@ def _drive_pipeline(
 # ---------------------------------------------------------------------------
 
 
-@groom_cli.command("providers")
-def cmd_groom_providers(
+@refine_cli.command("providers")
+def cmd_refine_providers(
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """List registered frontier grooming providers and host availability."""
+    """List registered frontier refinement providers and host availability."""
     cfg = _load_optional_config(config)
     if json_output:
-        _emit_json(default_frontier_registry.describe_providers(cfg.grooming.providers))
+        _emit_json(default_frontier_registry.describe_providers(cfg.refinement.providers))
         return
     _render_providers_table(cfg)
 
 
-@groom_cli.command("context")
-def cmd_groom_context(
+@refine_cli.command("context")
+def cmd_refine_context(
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
@@ -1080,7 +1080,7 @@ def cmd_groom_context(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """Inspect repository grooming readiness (agent files, overlay skill, boundaries, PRs, defaults)."""
+    """Inspect repository refinement readiness (agent files, overlay skill, boundaries, PRs, defaults)."""
     cfg = _load_config(config)
     engine, _store, _audit, close = _build_engine(cfg, repo_path=repo_path)
     try:
@@ -1092,7 +1092,7 @@ def cmd_groom_context(
         _emit_json(ctx)
         return
 
-    table = Table(title=f"Grooming Repo Context — {ctx['repo_full_name']}")
+    table = Table(title=f"Refinement Repo Context — {ctx['repo_full_name']}")
     table.add_column("Field", style="cyan")
     table.add_column("Value")
     table.add_row("Branch / SHA", f"{ctx['default_branch']} ({ctx['base_sha'] or '-'})")
@@ -1122,8 +1122,8 @@ def cmd_groom_context(
     console.print(table)
 
 
-@groom_cli.command("new")
-def cmd_groom_new(
+@refine_cli.command("new")
+def cmd_refine_new(
     idea: Annotated[
         str | None,
         typer.Argument(help="Raw idea, bug report, or requirements text"),
@@ -1135,11 +1135,11 @@ def cmd_groom_new(
     ] = None,
     issue: Annotated[
         int | None,
-        typer.Option("--issue", "-i", help="Existing GitHub issue number to groom or re-slice"),
+        typer.Option("--issue", "-i", help="Existing GitHub issue number to refine or re-slice"),
     ] = None,
     mode: Annotated[
         str | None,
-        typer.Option("--mode", help="Grooming mode: idea, bug, security, existing_issue, refactor"),
+        typer.Option("--mode", help="Refinement mode: idea, bug, security, existing_issue, refactor"),
     ] = None,
     adr_policy: Annotated[
         str,
@@ -1158,7 +1158,7 @@ def cmd_groom_new(
     effort: Annotated[str | None, typer.Option("--effort", "-e", help="Override frontier effort")] = None,
     overlay_skill: Annotated[
         str | None,
-        typer.Option("--overlay-skill", help="Override repo grooming overlay skill name or path"),
+        typer.Option("--overlay-skill", help="Override repo refinement overlay skill name or path"),
     ] = None,
     repo_path: Annotated[
         Path | None,
@@ -1171,7 +1171,7 @@ def cmd_groom_new(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Create a new persisted grooming session at Stage 1 (intake) without running frontier stages yet."""
+    """Create a new persisted refinement session at Stage 1 (intake) without running frontier stages yet."""
     _configure_logging(verbose=verbose)
     raw_input = _read_text_input(idea, input_file)
     if not raw_input and issue is None and not title:
@@ -1179,7 +1179,7 @@ def cmd_groom_new(
         raise typer.Exit(code=1)
 
     eff_mode = cast(
-        GroomingMode,
+        RefinementMode,
         _validate_choice(
             "mode",
             mode or ("existing_issue" if issue is not None else "idea"),
@@ -1192,7 +1192,7 @@ def cmd_groom_new(
     engine, _store, _audit, close = _build_engine(cfg, repo_path=repo_path)
     try:
         session = engine.create_session(
-            title=(title or raw_input or f"Groom Issue #{issue}")[:100],
+            title=(title or raw_input or f"Refine Issue #{issue}")[:100],
             raw_input=raw_input,
             mode=eff_mode,
             source_issue_number=issue,
@@ -1212,20 +1212,20 @@ def cmd_groom_new(
         return
 
     console.print(
-        f"[green]Created grooming session[/green] [bold cyan]{session.id}[/bold cyan] "
+        f"[green]Created refinement session[/green] [bold cyan]{session.id}[/bold cyan] "
         f"(mode={session.mode}, provider={session.provider}/{session.model}, "
         f"grill={'on' if session.grill_enabled else 'off'})"
     )
     console.print(
-        f"[dim]Next: `vibefab groom ground {session.id}` or `vibefab groom resume {session.id}`.[/dim]"
+        f"[dim]Next: `vibefab refine ground {session.id}` or `vibefab refine resume {session.id}`.[/dim]"
     )
 
 
-@groom_cli.command("run")
-def cmd_groom_run(
+@refine_cli.command("run")
+def cmd_refine_run(
     idea: Annotated[
         str | None,
-        typer.Argument(help="Raw idea, bug description, or feature request to groom"),
+        typer.Argument(help="Raw idea, bug description, or feature request to refine"),
     ] = None,
     title: Annotated[str | None, typer.Option("--title", "-t", help="Explicit session title")] = None,
     input_file: Annotated[
@@ -1238,11 +1238,11 @@ def cmd_groom_run(
     ] = None,
     issue: Annotated[
         int | None,
-        typer.Option("--issue", "-i", help="Groom or re-slice an existing GitHub issue"),
+        typer.Option("--issue", "-i", help="Refine or re-slice an existing GitHub issue"),
     ] = None,
     mode: Annotated[
         str | None,
-        typer.Option("--mode", help="Grooming mode: idea, bug, security, existing_issue, refactor"),
+        typer.Option("--mode", help="Refinement mode: idea, bug, security, existing_issue, refactor"),
     ] = None,
     adr_policy: Annotated[
         str,
@@ -1267,7 +1267,7 @@ def cmd_groom_run(
     effort: Annotated[str | None, typer.Option("--effort", "-e", help="Override frontier effort")] = None,
     overlay_skill: Annotated[
         str | None,
-        typer.Option("--overlay-skill", help="Override repo grooming overlay skill name or path"),
+        typer.Option("--overlay-skill", help="Override repo refinement overlay skill name or path"),
     ] = None,
     grill: Annotated[
         bool | None,
@@ -1306,7 +1306,7 @@ def cmd_groom_run(
     ] = True,
     list_providers: Annotated[
         bool,
-        typer.Option("--list-providers", help="List available frontier grooming providers and exit"),
+        typer.Option("--list-providers", help="List available frontier refinement providers and exit"),
     ] = False,
     repo_path: Annotated[
         Path | None,
@@ -1315,11 +1315,11 @@ def cmd_groom_run(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Run the 6-stage Grooming Studio pipeline end-to-end from the CLI (idea -> DoR-verified stories)."""
+    """Run the 6-stage Refinement Studio pipeline end-to-end from the CLI (idea -> DoR-verified stories)."""
     if list_providers:
         cfg_opt = _load_optional_config(config)
         if json_output:
-            _emit_json(default_frontier_registry.describe_providers(cfg_opt.grooming.providers))
+            _emit_json(default_frontier_registry.describe_providers(cfg_opt.refinement.providers))
         else:
             _render_providers_table(cfg_opt)
         return
@@ -1335,7 +1335,7 @@ def cmd_groom_run(
         raise typer.Exit(code=1)
 
     eff_mode = cast(
-        GroomingMode,
+        RefinementMode,
         _validate_choice(
             "mode",
             mode or ("existing_issue" if issue is not None else "idea"),
@@ -1349,7 +1349,7 @@ def cmd_groom_run(
     engine, _store, _audit, close = _build_engine(cfg, repo_path=repo_path)
     try:
         session = engine.create_session(
-            title=(title or raw_input or f"Groom Issue #{issue}")[:100],
+            title=(title or raw_input or f"Refine Issue #{issue}")[:100],
             raw_input=raw_input,
             mode=eff_mode,
             source_issue_number=issue,
@@ -1362,7 +1362,7 @@ def cmd_groom_run(
             overlay_skill=overlay_skill,
         )
         if not json_output:
-            console.print(f"[cyan]Created grooming session {session.id}[/cyan]")
+            console.print(f"[cyan]Created refinement session {session.id}[/cyan]")
         session, pub_result = _drive_pipeline(
             engine,
             session,
@@ -1386,9 +1386,9 @@ def cmd_groom_run(
         _emit_json(payload)
 
 
-@groom_cli.command("resume")
-def cmd_groom_resume(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("resume")
+def cmd_refine_resume(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     auto_fix: Annotated[
         bool,
         typer.Option("--auto-fix", help="Automatically run DoR Auto-Fix if Stage 5 audit fails"),
@@ -1436,7 +1436,7 @@ def cmd_groom_resume(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Resume a saved grooming session from its current stage through DoR audit and optional publish."""
+    """Resume a saved refinement session from its current stage through DoR audit and optional publish."""
     if dry_run and publish:
         console.print("[red]Error:[/red] Pass only one of --dry-run or --publish.")
         raise typer.Exit(code=2)
@@ -1454,7 +1454,7 @@ def cmd_groom_resume(
             else:
                 console.print(
                     f"[red]Session {session.id} is marked as running '{session.active_stage_running}'.[/red] "
-                    f"Run `vibefab groom cancel {session.id}` or pass `--force` to clear a stale lock."
+                    f"Run `vibefab refine cancel {session.id}` or pass `--force` to clear a stale lock."
                 )
                 raise typer.Exit(code=1)
 
@@ -1481,8 +1481,8 @@ def cmd_groom_resume(
         _emit_json(payload)
 
 
-@groom_cli.command("list")
-def cmd_groom_list(
+@refine_cli.command("list")
+def cmd_refine_list(
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
@@ -1494,9 +1494,9 @@ def cmd_groom_list(
     ] = False,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """List saved grooming sessions."""
+    """List saved refinement sessions."""
     cfg = _load_config(config)
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     sessions = store.list_sessions(
         repo_full_name=None if all_repos else cfg.target_repo,
         limit=limit,
@@ -1506,10 +1506,10 @@ def cmd_groom_list(
         return
 
     if not sessions:
-        console.print("[yellow]No grooming sessions found.[/yellow]")
+        console.print("[yellow]No refinement sessions found.[/yellow]")
         return
 
-    title = "Grooming Sessions (all repos)" if all_repos else f"Grooming Sessions — {cfg.target_repo}"
+    title = "Refinement Sessions (all repos)" if all_repos else f"Refinement Sessions — {cfg.target_repo}"
     table = Table(title=title)
     table.add_column("Session ID", style="cyan")
     if all_repos:
@@ -1550,9 +1550,9 @@ def cmd_groom_list(
     console.print(table)
 
 
-@groom_cli.command("show")
-def cmd_groom_show(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("show")
+def cmd_refine_show(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     story: Annotated[
         str | None,
         typer.Option("--story", "-s", help="Inspect a specific story key (e.g. S1)"),
@@ -1571,9 +1571,9 @@ def cmd_groom_show(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """Inspect a saved grooming session, its stories, DoR gates, or canonical Markdown."""
+    """Inspect a saved refinement session, its stories, DoR gates, or canonical Markdown."""
     cfg = _load_config(config)
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     session = _require_session(store, session_id)
     turn_records = store.list_turns(session.id) if (turns or json_output) else []
 
@@ -1606,7 +1606,7 @@ def cmd_groom_show(
         meta.append(f"[yellow]Active Stage Running:[/yellow] {session.active_stage_running}")
     if session.last_error:
         meta.append(f"[red]Last Error:[/red] {session.last_error}")
-    console.print(Panel("\n".join(meta), title=f"Grooming Session — {session.id}", border_style="cyan"))
+    console.print(Panel("\n".join(meta), title=f"Refinement Session — {session.id}", border_style="cyan"))
 
     if session.grounding is not None:
         _render_grounding(session)
@@ -1639,16 +1639,16 @@ def cmd_groom_show(
         console.print(t_table)
 
 
-@groom_cli.command("update")
-def cmd_groom_update(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("update")
+def cmd_refine_update(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     title: Annotated[str | None, typer.Option("--title", "-t", help="Update session title")] = None,
     raw_input: Annotated[str | None, typer.Option("--raw-input", help="Replace raw requirements text")] = None,
     input_file: Annotated[
         Path | None,
         typer.Option("--input-file", "-f", help="Replace raw requirements from file"),
     ] = None,
-    mode: Annotated[str | None, typer.Option("--mode", help="Update grooming mode")] = None,
+    mode: Annotated[str | None, typer.Option("--mode", help="Update refinement mode")] = None,
     adr_policy: Annotated[str | None, typer.Option("--adr-policy", help="Update ADR policy")] = None,
     adr_mode: Annotated[
         str | None,
@@ -1667,11 +1667,11 @@ def cmd_groom_update(
     effort: Annotated[str | None, typer.Option("--effort", "-e", help="Update frontier effort")] = None,
     overlay_skill: Annotated[
         str | None,
-        typer.Option("--overlay-skill", help="Update repo grooming overlay skill"),
+        typer.Option("--overlay-skill", help="Update repo refinement overlay skill"),
     ] = None,
     draft_file: Annotated[
         Path | None,
-        typer.Option("--draft-file", help="Apply an updated GroomingDraft JSON file and refresh DoR"),
+        typer.Option("--draft-file", help="Apply an updated RefinementDraft JSON file and refresh DoR"),
     ] = None,
     repo_path: Annotated[
         Path | None,
@@ -1683,7 +1683,7 @@ def cmd_groom_update(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """Update grooming session metadata or apply an edited draft JSON (refreshes deterministic DoR)."""
+    """Update refinement session metadata or apply an edited draft JSON (refreshes deterministic DoR)."""
     patch: dict[str, Any] = {}
     if title is not None:
         patch["title"] = title
@@ -1719,7 +1719,7 @@ def cmd_groom_update(
             console.print(f"[red]Invalid JSON in {draft_file}:[/red] {exc}")
             raise typer.Exit(code=1) from None
         if not isinstance(parsed_draft, dict):
-            console.print("[red]Draft JSON must be an object matching GroomingDraft.[/red]")
+            console.print("[red]Draft JSON must be an object matching RefinementDraft.[/red]")
             raise typer.Exit(code=1)
         patch["draft"] = parsed_draft
 
@@ -1749,9 +1749,9 @@ def cmd_groom_update(
         _render_dor_report(updated)
 
 
-@groom_cli.command("edit")
-def cmd_groom_edit(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("edit")
+def cmd_refine_edit(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     story: Annotated[
         str | None,
         typer.Option("--story", "-s", help="Edit a single story key (e.g. S1) instead of the full draft"),
@@ -1792,7 +1792,7 @@ def cmd_groom_edit(
             return
 
         if session.draft is None:
-            console.print("[red]No drafted stories exist yet. Run `vibefab groom slice` first.[/red]")
+            console.print("[red]No drafted stories exist yet. Run `vibefab refine slice` first.[/red]")
             raise typer.Exit(code=1)
 
         if story is not None:
@@ -1824,9 +1824,9 @@ def cmd_groom_edit(
             console.print("[yellow]No changes made.[/yellow]")
             return
         try:
-            validated_draft = GroomingDraft.model_validate(json.loads(edited))
+            validated_draft = RefinementDraft.model_validate(json.loads(edited))
         except Exception as exc:  # noqa: BLE001
-            console.print(f"[red]Invalid GroomingDraft JSON (not saved):[/red] {exc}")
+            console.print(f"[red]Invalid RefinementDraft JSON (not saved):[/red] {exc}")
             raise typer.Exit(code=1) from None
         updated = engine.update_session(session.id, {"draft": validated_draft.model_dump(mode="json")})
         console.print(f"[green]Saved updated draft for {session.id}.[/green]")
@@ -1836,34 +1836,34 @@ def cmd_groom_edit(
         close()
 
 
-@groom_cli.command("delete")
-def cmd_groom_delete(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("delete")
+def cmd_refine_delete(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     yes: Annotated[bool, typer.Option("--yes", "-y", help="Skip confirmation prompt")] = False,
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
     ] = None,
 ) -> None:
-    """Delete a saved grooming session from local state."""
+    """Delete a saved refinement session from local state."""
     cfg = _load_config(config)
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     session = _require_session(store, session_id)
-    if not yes and not typer.confirm(f"Delete grooming session {session.id} ({session.title})?"):
+    if not yes and not typer.confirm(f"Delete refinement session {session.id} ({session.title})?"):
         raise typer.Exit(code=0)
     store.delete_session(session.id)
-    console.print(f"[green]Deleted grooming session {session.id}.[/green]")
+    console.print(f"[green]Deleted refinement session {session.id}.[/green]")
 
 
-@groom_cli.command("cancel")
-def cmd_groom_cancel(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("cancel")
+def cmd_refine_cancel(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     config: Annotated[
         Path | None,
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
     ] = None,
 ) -> None:
-    """Clear a stuck/stale running stage lock on a grooming session."""
+    """Clear a stuck/stale running stage lock on a refinement session."""
     cfg = _load_config(config)
     engine, store, _audit, close = _build_engine(cfg)
     try:
@@ -1882,9 +1882,9 @@ def cmd_groom_cancel(
 # ---------------------------------------------------------------------------
 
 
-@groom_cli.command("ground")
-def cmd_groom_ground(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("ground")
+def cmd_refine_ground(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     repo_path: Annotated[
         Path | None,
         typer.Option("--repo-path", help="Local path to target repository checkout"),
@@ -1896,7 +1896,7 @@ def cmd_groom_ground(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Run Stage 2 (Repo Grounding) on an existing grooming session."""
+    """Run Stage 2 (Repo Grounding) on an existing refinement session."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
     engine, store, _audit, close = _build_engine(cfg, repo_path=repo_path)
@@ -1912,9 +1912,9 @@ def cmd_groom_ground(
     _render_grounding(session)
 
 
-@groom_cli.command("clarify")
-def cmd_groom_clarify(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("clarify")
+def cmd_refine_clarify(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     interactive: Annotated[
         bool,
         typer.Option("--interactive/--no-interactive", help="Immediately walk through Grill Me / Decision Cards"),
@@ -1967,9 +1967,9 @@ def cmd_groom_clarify(
     _render_refinement(session)
 
 
-@groom_cli.command("grill")
-def cmd_groom_grill(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("grill")
+def cmd_refine_grill(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     option: Annotated[
         str | None,
         typer.Option("--option", help="Option ID to select for the current Grill Me question"),
@@ -2021,9 +2021,9 @@ def cmd_groom_grill(
     _render_refinement(session)
 
 
-@groom_cli.command("decide")
-def cmd_groom_decide(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("decide")
+def cmd_refine_decide(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     select: Annotated[
         list[str] | None,
         typer.Option("--select", help="Select option for a Decision Card: CARD_ID=OPTION_ID (repeatable)"),
@@ -2066,7 +2066,7 @@ def cmd_groom_decide(
     try:
         session = _require_session(store, session_id)
         if session.refinement is None:
-            console.print("[red]No Stage 3 refinement exists yet. Run `vibefab groom clarify` first.[/red]")
+            console.print("[red]No Stage 3 refinement exists yet. Run `vibefab refine clarify` first.[/red]")
             raise typer.Exit(code=1)
 
         has_explicit = bool(selections or custom_answers or eff_adr_mode or adr_markdown is not None or accept_recommended)
@@ -2098,9 +2098,9 @@ def cmd_groom_decide(
     _render_refinement(session)
 
 
-@groom_cli.command("slice")
-def cmd_groom_slice(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("slice")
+def cmd_refine_slice(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     repo_path: Annotated[
         Path | None,
         typer.Option("--repo-path", help="Local path to target repository checkout"),
@@ -2129,9 +2129,9 @@ def cmd_groom_slice(
     _render_dor_report(session)
 
 
-@groom_cli.command("refine")
-def cmd_groom_refine(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("story")
+def cmd_refine_story(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     story_key: Annotated[str, typer.Argument(help="Target story key to refine (e.g. S1)")],
     action: Annotated[
         str,
@@ -2187,9 +2187,9 @@ def cmd_groom_refine(
     _render_dor_report(session)
 
 
-@groom_cli.command("audit")
-def cmd_groom_audit(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("audit")
+def cmd_refine_audit(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     repo_path: Annotated[
         Path | None,
         typer.Option("--repo-path", help="Local path to target repository checkout"),
@@ -2217,9 +2217,9 @@ def cmd_groom_audit(
     _render_dor_report(session)
 
 
-@groom_cli.command("fix")
-def cmd_groom_fix(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("fix")
+def cmd_refine_fix(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     repo_path: Annotated[
         Path | None,
         typer.Option("--repo-path", help="Local path to target repository checkout"),
@@ -2248,9 +2248,9 @@ def cmd_groom_fix(
     _render_dor_report(session)
 
 
-@groom_cli.command("publish")
-def cmd_groom_publish(
-    session_id: Annotated[str, typer.Argument(help="Grooming session ID (or unique prefix)")],
+@refine_cli.command("publish")
+def cmd_refine_publish(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
     queue_label: Annotated[
         str | None,
         typer.Option("--queue-label", help="Initial queue label (status:ready or status:backlog)"),
@@ -2278,7 +2278,7 @@ def cmd_groom_publish(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Publish a groomed session's Epic, Stories, Sub-issues, and optional ADR PR to GitHub (Stage 6)."""
+    """Publish a refined session's Epic, Stories, Sub-issues, and optional ADR PR to GitHub (Stage 6)."""
     eff_adr_mode = _validate_choice("adr-mode", adr_mode, _VALID_ADR_MODES) if adr_mode else None
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
@@ -2331,10 +2331,10 @@ def cmd_lessons_list(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """List harvested grooming lessons and standing invariants."""
+    """List harvested refinement lessons and standing invariants."""
     eff_status = _validate_choice("status", status, _VALID_LESSON_STATUSES) if status else None
     cfg = _load_config(config)
-    store = GroomingStore(db_path=cfg.audit_db_path)
+    store = RefinementStore(db_path=cfg.audit_db_path)
     lessons = store.list_lessons(
         repo_full_name=None if all_repos else cfg.target_repo,
         status=eff_status,
@@ -2358,7 +2358,7 @@ def cmd_lessons_harvest(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Scan recent rework/rejected/needs-human runs and propose standing grooming invariants."""
+    """Scan recent rework/rejected/needs-human runs and propose standing refinement invariants."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
     engine, _store, audit, close = _build_engine(cfg, repo_path=repo_path)
@@ -2391,7 +2391,7 @@ def cmd_lessons_promote(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Promote a harvested lesson into standing grooming invariants (optionally opening a PR)."""
+    """Promote a harvested lesson into standing refinement invariants (optionally opening a PR)."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
     engine, store, _audit, close = _build_engine(cfg, repo_path=repo_path)
@@ -2418,7 +2418,7 @@ def cmd_lessons_dismiss(
     ] = None,
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
 ) -> None:
-    """Dismiss a pending grooming lesson so it is not promoted."""
+    """Dismiss a pending refinement lesson so it is not promoted."""
     cfg = _load_config(config)
     engine, store, _audit, close = _build_engine(cfg)
     try:
@@ -2433,8 +2433,8 @@ def cmd_lessons_dismiss(
     console.print(f"[yellow]Dismissed lesson {updated.id}:[/yellow] {updated.title}")
 
 
-@groom_cli.command("scaffold-overlay")
-def cmd_groom_scaffold_overlay(
+@refine_cli.command("scaffold-overlay")
+def cmd_refine_scaffold_overlay(
     write: Annotated[
         bool,
         typer.Option("--write", help="Write SKILL.md directly into the local repository checkout"),
@@ -2449,7 +2449,7 @@ def cmd_groom_scaffold_overlay(
     ] = None,
     open_pr: Annotated[
         bool,
-        typer.Option("--open-pr", help="Open a GitHub PR adding .agents/skills/vibefab-grooming/SKILL.md"),
+        typer.Option("--open-pr", help="Open a GitHub PR adding .agents/skills/vibefab-refinement/SKILL.md"),
     ] = False,
     repo_path: Annotated[
         Path | None,
@@ -2462,7 +2462,7 @@ def cmd_groom_scaffold_overlay(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Scaffold a repository-specific `.agents/skills/vibefab-grooming/SKILL.md` overlay."""
+    """Scaffold a repository-specific `.agents/skills/vibefab-refinement/SKILL.md` overlay."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config)
     engine, _store, _audit, close = _build_engine(cfg, repo_path=repo_path)

@@ -31,7 +31,7 @@ import {
 } from '../format'
 import type {
   IssueLifecyclePayload,
-  LifecycleGroomingEvent,
+  LifecycleRefinementEvent,
   LifecycleRun,
   LifecycleStep,
   LifecycleTransition,
@@ -200,8 +200,8 @@ function LifecycleDiagramBody({
     return map
   }, [lifecycle.transitions])
 
-  const groomingTransition = useMemo(
-    () => lifecycle.transitions.find((t) => t.from_type === 'grooming') ?? null,
+  const refinementTransition = useMemo(
+    () => lifecycle.transitions.find((t) => t.from_type === 'refinement') ?? null,
     [lifecycle.transitions],
   )
 
@@ -352,16 +352,16 @@ function LifecycleDiagramBody({
         </div>
       )}
 
-      {/* Pre-Run Grooming Studio Event Node(s) */}
-      {lifecycle.grooming_events.length > 0 && (
-        <div className="lifecycle-grooming-group">
-          {lifecycle.grooming_events.map((g: LifecycleGroomingEvent) => (
-            <div key={g.session_id} className="lifecycle-grooming-card">
-              <div className="lifecycle-grooming-head">
+      {/* Pre-Run Refinement Studio Event Node(s) */}
+      {lifecycle.refinement_events.length > 0 && (
+        <div className="lifecycle-refinement-group">
+          {lifecycle.refinement_events.map((g: LifecycleRefinementEvent) => (
+            <div key={g.session_id} className="lifecycle-refinement-card">
+              <div className="lifecycle-refinement-head">
                 <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
                   <span className="badge badge-teal">
                     <Sparkles size={11} />
-                    Grooming · {g.mode}
+                    Refinement · {g.mode}
                   </span>
                   <strong style={{ fontSize: 12.5 }}>{g.title}</strong>
                 </div>
@@ -374,12 +374,12 @@ function LifecycleDiagramBody({
                   </span>
                 </div>
               </div>
-              <div className="lifecycle-grooming-summary">{g.summary}</div>
+              <div className="lifecycle-refinement-summary">{g.summary}</div>
             </div>
           ))}
 
-          {groomingTransition && (
-            <TransitionEdge transition={groomingTransition} />
+          {refinementTransition && (
+            <TransitionEdge transition={refinementTransition} />
           )}
         </div>
       )}

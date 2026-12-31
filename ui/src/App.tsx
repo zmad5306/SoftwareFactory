@@ -19,7 +19,7 @@ import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
 import { GitHubAppModal } from './components/GitHubAppModal'
-import { GroomingStudioView } from './components/GroomingStudioView'
+import { RefinementStudioView } from './components/RefinementStudioView'
 import { IssueDrawer } from './components/IssueDrawer'
 import { LiveMonitorView } from './components/LiveMonitorView'
 import { NotificationsModal } from './components/NotificationsModal'
@@ -33,8 +33,8 @@ import type {
   BoardPayload,
   DaemonState,
   GitHubAuthStatus,
-  GroomingActivity,
-  GroomingSession,
+  RefinementActivity,
+  RefinementSession,
   IssueThroughput,
   LogEntry,
   NotificationItem,
@@ -49,7 +49,7 @@ import type {
   SystemStatsSnapshot,
 } from './types'
 
-type ActiveView = 'groom' | 'board' | 'dag' | 'monitor' | 'history'
+type ActiveView = 'refine' | 'board' | 'dag' | 'monitor' | 'history'
 
 interface BannerState {
   kind: 'error' | 'info' | 'urgent'
@@ -131,15 +131,15 @@ export function App() {
   const [refreshing, setRefreshing] = useState<boolean>(false)
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
-  const [groomIssueNumber, setGroomIssueNumber] = useState<number | null>(null)
-  const [liveGroomSessionsById, setLiveGroomSessionsById] = useState<
-    Record<string, GroomingSession>
+  const [refineIssueNumber, setRefineIssueNumber] = useState<number | null>(null)
+  const [liveRefineSessionsById, setLiveRefineSessionsById] = useState<
+    Record<string, RefinementSession>
   >({})
-  const [liveGroomActivitiesById, setLiveGroomActivitiesById] = useState<
-    Record<string, GroomingActivity[]>
+  const [liveRefineActivitiesById, setLiveRefineActivitiesById] = useState<
+    Record<string, RefinementActivity[]>
   >({})
-  const [liveGroomStartedAtById, setLiveGroomStartedAtById] = useState<Record<string, number>>({})
-  const prevGroomStageByIdRef = useRef<Record<string, string | null>>({})
+  const [liveRefineStartedAtById, setLiveRefineStartedAtById] = useState<Record<string, number>>({})
+  const prevRefineStageByIdRef = useRef<Record<string, string | null>>({})
   const sseSubRef = useRef<EventSubscription | null>(null)
   const resyncInFlightRef = useRef<boolean>(false)
   const overviewRef = useRef<OverviewPayload | null>(null)
@@ -535,25 +535,25 @@ export function App() {
           return
         }
 
-        if (type === 'grooming_session_updated' && ev.session) {
-          const sess = ev.session as GroomingSession
-          const prevStage = prevGroomStageByIdRef.current[sess.id] ?? null
+        if (type === 'refinement_session_updated' && ev.session) {
+          const sess = ev.session as RefinementSession
+          const prevStage = prevRefineStageByIdRef.current[sess.id] ?? null
           const nextStage = sess.active_stage_running ?? null
-          prevGroomStageByIdRef.current[sess.id] = nextStage
+          prevRefineStageByIdRef.current[sess.id] = nextStage
 
-          setLiveGroomSessionsById((prev) => ({ ...prev, [sess.id]: sess }))
+          setLiveRefineSessionsById((prev) => ({ ...prev, [sess.id]: sess }))
           if (nextStage && nextStage !== prevStage) {
             const startedAt = Date.now()
-            setLiveGroomStartedAtById((prev) => ({ ...prev, [sess.id]: startedAt }))
-            setLiveGroomActivitiesById((prev) => ({ ...prev, [sess.id]: [] }))
+            setLiveRefineStartedAtById((prev) => ({ ...prev, [sess.id]: startedAt }))
+            setLiveRefineActivitiesById((prev) => ({ ...prev, [sess.id]: [] }))
           } else if (!nextStage && prevStage) {
-            setLiveGroomStartedAtById((prev) => {
+            setLiveRefineStartedAtById((prev) => {
               if (!(sess.id in prev)) return prev
               const next = { ...prev }
               delete next[sess.id]
               return next
             })
-            setLiveGroomActivitiesById((prev) => {
+            setLiveRefineActivitiesById((prev) => {
               if (!(sess.id in prev)) return prev
               const next = { ...prev }
               delete next[sess.id]
@@ -563,21 +563,21 @@ export function App() {
           return
         }
 
-        if (type === 'grooming_event') {
+        if (type === 'refinement_event') {
           const sid = typeof ev.session_id === 'string' ? ev.session_id : ''
           if (sid) {
-            const activity: GroomingActivity = {
+            const activity: RefinementActivity = {
               stage: typeof ev.stage === 'string' ? ev.stage : '',
               kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
               label: typeof ev.label === 'string' ? ev.label : 'activity',
               status: typeof ev.status === 'string' ? ev.status : 'running',
               timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
             }
-            setLiveGroomActivitiesById((prev) => {
+            setLiveRefineActivitiesById((prev) => {
               const existing = prev[sid] ?? []
               return { ...prev, [sid]: [...existing.slice(-24), activity] }
             })
-            setLiveGroomStartedAtById((prev) => (sid in prev ? prev : { ...prev, [sid]: Date.now() }))
+            setLiveRefineStartedAtById((prev) => (sid in prev ? prev : { ...prev, [sid]: Date.now() }))
           }
           return
         }
@@ -630,10 +630,10 @@ export function App() {
           } else {
             void sseHandlersRef.current.reloadOverviewAndRepos()
           }
-          prevGroomStageByIdRef.current = {}
-          setLiveGroomSessionsById({})
-          setLiveGroomActivitiesById({})
-          setLiveGroomStartedAtById({})
+          prevRefineStageByIdRef.current = {}
+          setLiveRefineSessionsById({})
+          setLiveRefineActivitiesById({})
+          setLiveRefineStartedAtById({})
           setSelectedIssue(null)
           setInspectRunId(null)
           if (typeof ev.target_repo === 'string') {
@@ -879,37 +879,37 @@ export function App() {
     [loadBoardAndRuns],
   )
 
-  const handleClearGroomIssue = useCallback(() => {
-    setGroomIssueNumber(null)
+  const handleClearRefineIssue = useCallback(() => {
+    setRefineIssueNumber(null)
   }, [])
 
-  const handleNavigateBoardFromGroom = useCallback(() => {
+  const handleNavigateBoardFromRefine = useCallback(() => {
     void loadBoardAndRuns(true)
     setView('board')
   }, [loadBoardAndRuns])
 
-  const handleRunIssueFromGroom = useCallback(
+  const handleRunIssueFromRefine = useCallback(
     (issueNum: number, rework?: boolean) => {
       void handleRunIssue(issueNum, Boolean(rework))
     },
     [handleRunIssue],
   )
 
-  const handleGroomSessionDeleted = useCallback((sessionId: string) => {
-    delete prevGroomStageByIdRef.current[sessionId]
-    setLiveGroomSessionsById((prev) => {
+  const handleRefineSessionDeleted = useCallback((sessionId: string) => {
+    delete prevRefineStageByIdRef.current[sessionId]
+    setLiveRefineSessionsById((prev) => {
       if (!(sessionId in prev)) return prev
       const next = { ...prev }
       delete next[sessionId]
       return next
     })
-    setLiveGroomActivitiesById((prev) => {
+    setLiveRefineActivitiesById((prev) => {
       if (!(sessionId in prev)) return prev
       const next = { ...prev }
       delete next[sessionId]
       return next
     })
-    setLiveGroomStartedAtById((prev) => {
+    setLiveRefineStartedAtById((prev) => {
       if (!(sessionId in prev)) return prev
       const next = { ...prev }
       delete next[sessionId]
@@ -1019,10 +1019,10 @@ export function App() {
         : prev,
     )
     if (switched) {
-      prevGroomStageByIdRef.current = {}
-      setLiveGroomSessionsById({})
-      setLiveGroomActivitiesById({})
-      setLiveGroomStartedAtById({})
+      prevRefineStageByIdRef.current = {}
+      setLiveRefineSessionsById({})
+      setLiveRefineActivitiesById({})
+      setLiveRefineStartedAtById({})
       setSelectedIssue(null)
       setInspectRunId(null)
       setInspectEventId(null)
@@ -1165,15 +1165,15 @@ export function App() {
       <nav className="subnav" aria-label="Dashboard views">
         <div className="nav-tabs">
           <button
-            id="nav-tab-groom"
+            id="nav-tab-refine"
             type="button"
-            className={`nav-tab ${view === 'groom' ? 'active' : ''}`}
-            onClick={() => setView('groom')}
+            className={`nav-tab ${view === 'refine' ? 'active' : ''}`}
+            onClick={() => setView('refine')}
           >
             <Sparkles size={15} />
-            <span>Groom</span>
+            <span>Refine</span>
             {(() => {
-              const runningCount = Object.values(liveGroomSessionsById).filter(
+              const runningCount = Object.values(liveRefineSessionsById).filter(
                 (s) =>
                   Boolean(s.active_stage_running) &&
                   (!overview?.target_repo || s.repo_full_name === overview.target_repo),
@@ -1311,18 +1311,18 @@ export function App() {
           </div>
         ) : (
           <>
-            {view === 'groom' && (
-              <GroomingStudioView
+            {view === 'refine' && (
+              <RefinementStudioView
                 activeRepo={overview.target_repo}
                 demoMode={overview.demo_mode}
-                initialIssueNumber={groomIssueNumber}
-                onClearInitialIssue={handleClearGroomIssue}
-                onNavigateBoard={handleNavigateBoardFromGroom}
-                onRunIssue={handleRunIssueFromGroom}
-                liveSessionsById={liveGroomSessionsById}
-                liveActivitiesById={liveGroomActivitiesById}
-                liveStageStartedAtById={liveGroomStartedAtById}
-                onSessionDeleted={handleGroomSessionDeleted}
+                initialIssueNumber={refineIssueNumber}
+                onClearInitialIssue={handleClearRefineIssue}
+                onNavigateBoard={handleNavigateBoardFromRefine}
+                onRunIssue={handleRunIssueFromRefine}
+                liveSessionsById={liveRefineSessionsById}
+                liveActivitiesById={liveRefineActivitiesById}
+                liveStageStartedAtById={liveRefineStartedAtById}
+                onSessionDeleted={handleRefineSessionDeleted}
                 reconnectEpoch={reconnectEpoch}
               />
             )}
@@ -1399,9 +1399,9 @@ export function App() {
           onRunUat={handleRunUat}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}
-          onGroomIssue={(issueNum) => {
-            setGroomIssueNumber(issueNum)
-            setView('groom')
+          onRefineIssue={(issueNum) => {
+            setRefineIssueNumber(issueNum)
+            setView('refine')
           }}
           reconnectEpoch={reconnectEpoch}
         />

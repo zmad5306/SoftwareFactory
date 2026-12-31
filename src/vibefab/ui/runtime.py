@@ -42,10 +42,6 @@ from vibefab.github_auth import (
     verify_github_webhook_signature,
 )
 from vibefab.github_client import GitHubControlPlane, RestGitHubClient
-from vibefab.grooming import (
-    GroomingEngine,
-    GroomingStore,
-)
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import (
     GitHubIssue,
@@ -61,6 +57,10 @@ from vibefab.notifications import (
     sanitize_notifications_config,
 )
 from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.refinement import (
+    RefinementEngine,
+    RefinementStore,
+)
 from vibefab.scheduler import validate_direct_run_eligibility
 from vibefab.ui.board import build_board_payload, build_issue_detail_payload
 from vibefab.ui.repos import (
@@ -234,10 +234,10 @@ class FactoryRuntimeManager:
             config_provider=lambda: self.config.notifications,
             on_notification=self._on_notification_created,
         )
-        self.grooming_store = GroomingStore(db_path=self.audit.db_path)
-        self.grooming_engine = GroomingEngine(
+        self.refinement_store = RefinementStore(db_path=self.audit.db_path)
+        self.refinement_engine = RefinementEngine(
             config=self.config,
-            store=self.grooming_store,
+            store=self.refinement_store,
             github_provider=lambda: self.github,
             repo_path_resolver=self._resolve_local_repo_path,
             audit_store=self.audit,
@@ -289,8 +289,8 @@ class FactoryRuntimeManager:
 
         self._board_cache: dict[str, Any] | None = None
         self._board_cache_at: float = 0.0
-        self._grooming_sync_lock = threading.Lock()
-        self._grooming_fetch_timestamps: dict[str, float] = {}
+        self._refinement_sync_lock = threading.Lock()
+        self._refinement_fetch_timestamps: dict[str, float] = {}
 
         self._log_handler = _RuntimeLogHandler(self)
         self._log_handler.setFormatter(logging.Formatter("%(message)s"))
@@ -1591,12 +1591,12 @@ class FactoryRuntimeManager:
         )
         return self.get_issue_detail(issue_number)
 
-    def _collect_grooming_events_for_issue(
+    def _collect_refinement_events_for_issue(
         self,
         issue_number: int,
         target_repo: str,
     ) -> list[dict[str, Any]]:
-        sessions = self.grooming_store.list_sessions(repo_full_name=target_repo, limit=200)
+        sessions = self.refinement_store.list_sessions(repo_full_name=target_repo, limit=200)
         sessions.sort(key=lambda s: (s.created_at or "", s.updated_at or ""))
         matched: list[dict[str, Any]] = []
 
@@ -1653,18 +1653,18 @@ class FactoryRuntimeManager:
                     extra_cnt = f" +{len(story_refs) - 4}" if len(story_refs) > 4 else ""
                     summary = f"Split #{superseded_num} into {len(story_refs)} stories ({nums}{extra_cnt})"
                 elif updated_num is not None:
-                    summary = f"Groomed & updated #{updated_num} in place"
+                    summary = f"Refined & updated #{updated_num} in place"
                 elif story_refs:
                     nums = ", ".join(f"#{c['number']}" for c in story_refs[:4])
                     extra_cnt = f" +{len(story_refs) - 4}" if len(story_refs) > 4 else ""
                     epic_part = f" under Epic #{pub.epic_issue.number}" if pub.epic_issue else ""
                     summary = f"Published {len(story_refs)} stories ({nums}{extra_cnt}){epic_part}"
                 else:
-                    summary = f"Published grooming session ({sess.mode})"
+                    summary = f"Published refinement session ({sess.mode})"
             elif sess.grounding and sess.grounding.summary:
                 summary = " ".join(sess.grounding.summary.split())[:200]
             else:
-                summary = f"Grooming session ({sess.mode}) at stage {sess.stage}"
+                summary = f"Refinement session ({sess.mode}) at stage {sess.stage}"
 
             status = (
                 "running"
@@ -1694,33 +1694,33 @@ class FactoryRuntimeManager:
 
     @staticmethod
     def _build_cross_run_transitions(
-        grooming_events: list[dict[str, Any]],
+        refinement_events: list[dict[str, Any]],
         lifecycle_runs: list[dict[str, Any]],
     ) -> list[dict[str, Any]]:
         transitions: list[dict[str, Any]] = []
 
-        if grooming_events and lifecycle_runs:
+        if refinement_events and lifecycle_runs:
             first_run = lifecycle_runs[0]
-            # Prefer the latest published grooming session (else the most recent matching session).
-            published = [g for g in grooming_events if g.get("stage") == "published"]
-            g_ev = published[-1] if published else grooming_events[-1]
+            # Prefer the latest published refinement session (else the most recent matching session).
+            published = [g for g in refinement_events if g.get("stage") == "published"]
+            g_ev = published[-1] if published else refinement_events[-1]
             is_split = bool(
                 g_ev.get("superseded_source_issue")
                 or len([c for c in g_ev.get("created_issues") or [] if not c.get("is_epic")]) > 1
             )
             if is_split:
-                label = f"Groomed & split → Run #{first_run['run_index']}"
+                label = f"Refined & split → Run #{first_run['run_index']}"
             elif g_ev.get("updated_issue_number"):
-                label = f"Groomed & updated → Run #{first_run['run_index']}"
+                label = f"Refined & updated → Run #{first_run['run_index']}"
             else:
-                label = f"Groomed → Run #{first_run['run_index']}"
+                label = f"Refined → Run #{first_run['run_index']}"
             transitions.append(
                 {
-                    "from_type": "grooming",
+                    "from_type": "refinement",
                     "from_id": str(g_ev["session_id"]),
                     "to_type": "run",
                     "to_id": str(first_run["run_id"]),
-                    "kind": "groomed",
+                    "kind": "refined",
                     "label": label,
                     "reason": str(g_ev.get("summary") or g_ev.get("title") or ""),
                     "tone": "teal",
@@ -1848,7 +1848,7 @@ class FactoryRuntimeManager:
         audit_runs = self.audit.list_runs_for_issue_chronological(
             issue_number, limit=100, target_repo=target_repo
         )
-        grooming_events = self._collect_grooming_events_for_issue(issue_number, target_repo)
+        refinement_events = self._collect_refinement_events_for_issue(issue_number, target_repo)
 
         active_snapshot: dict[str, Any] | None = None
         with self._lock:
@@ -1865,7 +1865,7 @@ class FactoryRuntimeManager:
                     "rework_events": list(self._active_run.get("rework_events") or []),
                 }
 
-        if issue is None and not audit_runs and not grooming_events and active_snapshot is None:
+        if issue is None and not audit_runs and not refinement_events and active_snapshot is None:
             raise KeyError(f"Issue #{issue_number} not found")
 
         events_by_run = self.audit.get_role_events_for_runs([r.run_id for r in audit_runs])
@@ -2102,7 +2102,7 @@ class FactoryRuntimeManager:
             meta = parse_issue_metadata(issue)
             split_from = _parse_split_from_value(meta.extra.get("split_from"))
         if split_from is None:
-            for g_ev in grooming_events:
+            for g_ev in refinement_events:
                 if g_ev.get("relation") == "created_story" and g_ev.get("superseded_source_issue"):
                     split_from = int(g_ev["superseded_source_issue"])
                     break
@@ -2118,7 +2118,7 @@ class FactoryRuntimeManager:
                     "title": other.title,
                     "state": other.state,
                 }
-        for g_ev in grooming_events:
+        for g_ev in refinement_events:
             if g_ev.get("superseded_source_issue") == issue_number:
                 for ref in g_ev.get("created_issues") or []:
                     if ref.get("is_epic"):
@@ -2216,7 +2216,7 @@ class FactoryRuntimeManager:
             sum(float(r["duration_seconds"]) for r in lifecycle_runs), 1
         )
 
-        transitions = self._build_cross_run_transitions(grooming_events, lifecycle_runs)
+        transitions = self._build_cross_run_transitions(refinement_events, lifecycle_runs)
 
         issue_title = (
             issue.title
@@ -2233,8 +2233,8 @@ class FactoryRuntimeManager:
         )
         if not issue_title and audit_runs:
             issue_title = audit_runs[-1].issue_title
-        if not issue_title and grooming_events:
-            issue_title = str(grooming_events[-1].get("title") or f"Issue #{issue_number}")
+        if not issue_title and refinement_events:
+            issue_title = str(refinement_events[-1].get("title") or f"Issue #{issue_number}")
 
         status_label = _extract_issue_status_label(issue)
         if status_label is None and lifecycle_runs:
@@ -2261,7 +2261,7 @@ class FactoryRuntimeManager:
                 else None
             ),
             "provenance": agg_provenance,
-            "grooming_events": grooming_events,
+            "refinement_events": refinement_events,
             "rescope_lineage": rescope_lineage,
             "runs": lifecycle_runs,
             "transitions": transitions,
@@ -3452,19 +3452,19 @@ class FactoryRuntimeManager:
         return result
 
     # ------------------------------------------------------------------
-    # Grooming Studio (Frontier Prep Workflow)
+    # Refinement Studio (Frontier Prep Workflow)
     # ------------------------------------------------------------------
 
-    def _ensure_synced_grooming_worktree(self, base_clone: Path, safe_slug: str) -> Path:
+    def _ensure_synced_refinement_worktree(self, base_clone: Path, safe_slug: str) -> Path:
         """Maintain a clean detached read-only worktree synced to `origin/<default_branch>`."""
         base_clone = base_clone.resolve()
-        groom_wt = (self.config.grooming_worktrees_dir / safe_slug).resolve()
+        refine_wt = (self.config.refinement_worktrees_dir / safe_slug).resolve()
         default_branch = self.config.default_branch or "main"
 
-        with self._grooming_sync_lock:
+        with self._refinement_sync_lock:
             now = time.monotonic()
-            last_fetch = self._grooming_fetch_timestamps.get(safe_slug, 0.0)
-            needs_fetch = (not (groom_wt / ".git").exists()) or (now - last_fetch >= 30.0)
+            last_fetch = self._refinement_fetch_timestamps.get(safe_slug, 0.0)
+            needs_fetch = (not (refine_wt / ".git").exists()) or (now - last_fetch >= 30.0)
 
             if needs_fetch:
                 fetch_cmd: list[str] = ["git", "-C", str(base_clone)]
@@ -3489,9 +3489,9 @@ class FactoryRuntimeManager:
                         check=False,
                         timeout=20,
                     )
-                    self._grooming_fetch_timestamps[safe_slug] = now
+                    self._refinement_fetch_timestamps[safe_slug] = now
                 except (OSError, subprocess.TimeoutExpired) as exc:
-                    logger.debug("Grooming fetch skipped for %s: %s", safe_slug, exc)
+                    logger.debug("Refinement fetch skipped for %s: %s", safe_slug, exc)
 
             # Resolve target ref: prefer origin/<default_branch>, fall back to HEAD
             target_ref = f"origin/{default_branch}"
@@ -3516,8 +3516,8 @@ class FactoryRuntimeManager:
             target_sha = verify.stdout.strip()
 
             try:
-                groom_wt.parent.mkdir(parents=True, exist_ok=True)
-                if not (groom_wt / ".git").exists():
+                refine_wt.parent.mkdir(parents=True, exist_ok=True)
+                if not (refine_wt / ".git").exists():
                     add_proc = subprocess.run(
                         [
                             "git",
@@ -3527,7 +3527,7 @@ class FactoryRuntimeManager:
                             "add",
                             "--detach",
                             "--force",
-                            str(groom_wt),
+                            str(refine_wt),
                             target_sha,
                         ],
                         capture_output=True,
@@ -3537,14 +3537,14 @@ class FactoryRuntimeManager:
                     )
                     if add_proc.returncode != 0:
                         logger.warning(
-                            "Could not create grooming worktree for %s: %s",
+                            "Could not create refinement worktree for %s: %s",
                             safe_slug,
                             (add_proc.stderr or add_proc.stdout).strip()[:300],
                         )
                         return base_clone
                 else:
                     cur = subprocess.run(
-                        ["git", "-C", str(groom_wt), "rev-parse", "HEAD"],
+                        ["git", "-C", str(refine_wt), "rev-parse", "HEAD"],
                         capture_output=True,
                         text=True,
                         check=False,
@@ -3555,7 +3555,7 @@ class FactoryRuntimeManager:
                             [
                                 "git",
                                 "-C",
-                                str(groom_wt),
+                                str(refine_wt),
                                 "checkout",
                                 "--detach",
                                 "--force",
@@ -3567,13 +3567,13 @@ class FactoryRuntimeManager:
                             timeout=20,
                         )
             except (OSError, subprocess.TimeoutExpired) as exc:
-                logger.warning("Failed syncing grooming worktree for %s: %s", safe_slug, exc)
+                logger.warning("Failed syncing refinement worktree for %s: %s", safe_slug, exc)
                 return base_clone
 
-        return groom_wt if groom_wt.is_dir() else base_clone
+        return refine_wt if refine_wt.is_dir() else base_clone
 
     def _resolve_local_repo_path(self, repo_full_name: str) -> Path | None:
-        """Locate a local checkout of `repo_full_name` for read-only grooming inspection."""
+        """Locate a local checkout of `repo_full_name` for read-only refinement inspection."""
         if self._repos_dir is not None and self._repos_dir.is_dir():
             try:
                 for entry in scan_local_repos(self._repos_dir):
@@ -3584,12 +3584,12 @@ class FactoryRuntimeManager:
             except Exception:  # noqa: BLE001
                 pass
 
-        # Check VibeFab's managed workspace base clone and sync a clean detached grooming worktree
+        # Check VibeFab's managed workspace base clone and sync a clean detached refinement worktree
         owner_repo = repo_full_name.strip("/")
         safe_slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", owner_repo)
         managed_clone = self.config.workspaces_dir / safe_slug / "repo"
         if (managed_clone / ".git").exists():
-            return self._ensure_synced_grooming_worktree(managed_clone, safe_slug)
+            return self._ensure_synced_refinement_worktree(managed_clone, safe_slug)
 
         # Also check sibling workspace folders
         for base in (Path.cwd(), Path.cwd().parent, Path.home()):
@@ -3598,7 +3598,7 @@ class FactoryRuntimeManager:
                     return candidate
         return None
 
-    def _broadcast_grooming_session(self, session_dict: dict[str, Any], event_name: str = "grooming_session_updated") -> None:
+    def _broadcast_refinement_session(self, session_dict: dict[str, Any], event_name: str = "refinement_session_updated") -> None:
         self.broadcast(
             {
                 "type": event_name,
@@ -3610,10 +3610,10 @@ class FactoryRuntimeManager:
             }
         )
 
-    def _grooming_event_cb(self, ev: dict[str, Any]) -> None:
+    def _refinement_event_cb(self, ev: dict[str, Any]) -> None:
         self.broadcast(ev)
 
-    def _run_grooming_task(
+    def _run_refinement_task(
         self,
         session_id: str,
         stage_name: str,
@@ -3622,8 +3622,8 @@ class FactoryRuntimeManager:
         async_run: bool = False,
     ) -> dict[str, Any]:
         if not async_run:
-            existing = self.grooming_store.get_session(session_id)
-            if existing is not None and self.grooming_engine.is_session_running(session_id):
+            existing = self.refinement_store.get_session(session_id)
+            if existing is not None and self.refinement_engine.is_session_running(session_id):
                 running = existing.active_stage_running or "another stage"
                 raise RuntimeError(
                     f"Session '{session_id}' is already running '{running}'."
@@ -3632,49 +3632,49 @@ class FactoryRuntimeManager:
                 running_preview = existing.model_copy(
                     update={"active_stage_running": stage_name, "last_error": None}
                 )
-                self._broadcast_grooming_session(running_preview.model_dump(mode="json"))
+                self._broadcast_refinement_session(running_preview.model_dump(mode="json"))
             try:
                 session = fn()
             except Exception:
-                latest = self.grooming_store.get_session(session_id)
+                latest = self.refinement_store.get_session(session_id)
                 if latest is not None:
-                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+                    self._broadcast_refinement_session(latest.model_dump(mode="json"))
                 raise
             payload: dict[str, Any] = session.model_dump(mode="json")
-            self._broadcast_grooming_session(payload)
+            self._broadcast_refinement_session(payload)
             return payload
 
-        existing = self.grooming_store.get_session(session_id)
+        existing = self.refinement_store.get_session(session_id)
         if existing is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
-        if existing.active_stage_running or self.grooming_engine.is_session_running(session_id):
+            raise KeyError(f"Refinement session '{session_id}' not found.")
+        if existing.active_stage_running or self.refinement_engine.is_session_running(session_id):
             running = existing.active_stage_running or "another stage"
             raise RuntimeError(
                 f"Session '{session_id}' is already running '{running}'."
             )
         existing.active_stage_running = stage_name
         existing.last_error = None
-        self.grooming_store.save_session(existing)
-        self._broadcast_grooming_session(existing.model_dump(mode="json"))
+        self.refinement_store.save_session(existing)
+        self._broadcast_refinement_session(existing.model_dump(mode="json"))
 
         def _bg() -> None:
             try:
                 updated = fn()
-                self._broadcast_grooming_session(updated.model_dump(mode="json"))
+                self._broadcast_refinement_session(updated.model_dump(mode="json"))
             except Exception as exc:  # noqa: BLE001
-                logger.warning("Grooming stage '%s' failed for %s: %s", stage_name, session_id, exc)
-                latest = self.grooming_store.get_session(session_id)
+                logger.warning("Refinement stage '%s' failed for %s: %s", stage_name, session_id, exc)
+                latest = self.refinement_store.get_session(session_id)
                 if latest is not None:
-                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+                    self._broadcast_refinement_session(latest.model_dump(mode="json"))
 
-        threading.Thread(target=_bg, daemon=True, name=f"sf-groom-{stage_name}").start()
+        threading.Thread(target=_bg, daemon=True, name=f"sf-refine-{stage_name}").start()
         return existing.model_dump(mode="json")
 
-    def get_grooming_context(self) -> dict[str, Any]:
-        return self.grooming_engine.inspect_repo_context(self.config.target_repo)
+    def get_refinement_context(self) -> dict[str, Any]:
+        return self.refinement_engine.inspect_repo_context(self.config.target_repo)
 
-    def list_grooming_sessions(self, limit: int = 50) -> dict[str, Any]:
-        sessions = self.grooming_store.list_sessions(
+    def list_refinement_sessions(self, limit: int = 50) -> dict[str, Any]:
+        sessions = self.refinement_store.list_sessions(
             repo_full_name=self.config.target_repo,
             limit=limit,
         )
@@ -3683,19 +3683,19 @@ class FactoryRuntimeManager:
             "sessions": [s.model_dump(mode="json") for s in sessions],
         }
 
-    def get_grooming_session(self, session_id: str) -> dict[str, Any]:
-        session = self.grooming_store.get_session(session_id)
+    def get_refinement_session(self, session_id: str) -> dict[str, Any]:
+        session = self.refinement_store.get_session(session_id)
         if session is None:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
-        turns = self.grooming_store.list_turns(session_id)
+            raise KeyError(f"Refinement session '{session_id}' not found.")
+        turns = self.refinement_store.list_turns(session_id)
         data = session.model_dump(mode="json")
         data["turns"] = [t.model_dump(mode="json") for t in turns]
         return data
 
-    def create_grooming_session(self, payload: dict[str, Any]) -> dict[str, Any]:
+    def create_refinement_session(self, payload: dict[str, Any]) -> dict[str, Any]:
         raw_grill = payload.get("grill_enabled")
         grill_enabled = None if raw_grill is None else bool(raw_grill)
-        session = self.grooming_engine.create_session(
+        session = self.refinement_engine.create_session(
             title=str(payload.get("title") or ""),
             raw_input=str(payload.get("raw_input") or ""),
             mode=payload.get("mode") or "idea",
@@ -3710,38 +3710,38 @@ class FactoryRuntimeManager:
             repo_full_name=self.config.target_repo,
         )
         out = session.model_dump(mode="json")
-        self._broadcast_grooming_session(out)
+        self._broadcast_refinement_session(out)
         return out
 
-    def update_grooming_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
-        saved = self.grooming_engine.update_session(session_id, patch)
+    def update_refinement_session(self, session_id: str, patch: dict[str, Any]) -> dict[str, Any]:
+        saved = self.refinement_engine.update_session(session_id, patch)
         out = saved.model_dump(mode="json")
-        self._broadcast_grooming_session(out)
+        self._broadcast_refinement_session(out)
         return out
 
-    def delete_grooming_session(self, session_id: str) -> dict[str, Any]:
-        deleted = self.grooming_store.delete_session(session_id)
+    def delete_refinement_session(self, session_id: str) -> dict[str, Any]:
+        deleted = self.refinement_store.delete_session(session_id)
         if not deleted:
-            raise KeyError(f"Grooming session '{session_id}' not found.")
+            raise KeyError(f"Refinement session '{session_id}' not found.")
         return {"deleted": True, "session_id": session_id}
 
-    def run_grooming_ground(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
-        return self._run_grooming_task(
+    def run_refinement_ground(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_refinement_task(
             session_id,
             "grounding",
-            lambda: self.grooming_engine.run_grounding(session_id, on_event=self._grooming_event_cb),
+            lambda: self.refinement_engine.run_grounding(session_id, on_event=self._refinement_event_cb),
             async_run=async_run,
         )
 
-    def run_grooming_clarify(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
-        return self._run_grooming_task(
+    def run_refinement_clarify(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_refinement_task(
             session_id,
             "clarifying",
-            lambda: self.grooming_engine.run_clarify(session_id, on_event=self._grooming_event_cb),
+            lambda: self.refinement_engine.run_clarify(session_id, on_event=self._refinement_event_cb),
             async_run=async_run,
         )
 
-    def answer_grooming_grill(
+    def answer_refinement_grill(
         self,
         session_id: str,
         *,
@@ -3750,20 +3750,20 @@ class FactoryRuntimeManager:
         finish_early: bool = False,
         async_run: bool = False,
     ) -> dict[str, Any]:
-        return self._run_grooming_task(
+        return self._run_refinement_task(
             session_id,
             "clarifying",
-            lambda: self.grooming_engine.answer_grill_question(
+            lambda: self.refinement_engine.answer_grill_question(
                 session_id,
                 selected_option_id=selected_option_id,
                 custom_answer=custom_answer,
                 finish_early=finish_early,
-                on_event=self._grooming_event_cb,
+                on_event=self._refinement_event_cb,
             ),
             async_run=async_run,
         )
 
-    def submit_grooming_decisions(
+    def submit_refinement_decisions(
         self,
         session_id: str,
         *,
@@ -3772,7 +3772,7 @@ class FactoryRuntimeManager:
         adr_mode_selected: str | None = None,
         adr_markdown: str | None = None,
     ) -> dict[str, Any]:
-        session = self.grooming_engine.submit_decisions(
+        session = self.refinement_engine.submit_decisions(
             session_id,
             selections=selections,
             custom_answers=custom_answers,
@@ -3780,18 +3780,18 @@ class FactoryRuntimeManager:
             adr_markdown=adr_markdown,
         )
         out = session.model_dump(mode="json")
-        self._broadcast_grooming_session(out)
+        self._broadcast_refinement_session(out)
         return out
 
-    def run_grooming_slice(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
-        return self._run_grooming_task(
+    def run_refinement_slice(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_refinement_task(
             session_id,
             "slicing",
-            lambda: self.grooming_engine.run_slice(session_id, on_event=self._grooming_event_cb),
+            lambda: self.refinement_engine.run_slice(session_id, on_event=self._refinement_event_cb),
             async_run=async_run,
         )
 
-    def refine_grooming_story(
+    def refine_session_story(
         self,
         session_id: str,
         story_key: str,
@@ -3800,38 +3800,38 @@ class FactoryRuntimeManager:
         instruction: str = "",
         async_run: bool = False,
     ) -> dict[str, Any]:
-        return self._run_grooming_task(
+        return self._run_refinement_task(
             session_id,
             f"refine:{story_key}",
-            lambda: self.grooming_engine.refine_story(
+            lambda: self.refinement_engine.refine_story(
                 session_id,
                 story_key,
                 action=action,
                 instruction=instruction,
-                on_event=self._grooming_event_cb,
+                on_event=self._refinement_event_cb,
             ),
             async_run=async_run,
         )
 
-    def run_grooming_dor_audit(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
-        return self._run_grooming_task(
+    def run_refinement_dor_audit(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_refinement_task(
             session_id,
             "dor_audit",
-            lambda: self.grooming_engine.run_dor_audit(session_id, on_event=self._grooming_event_cb),
+            lambda: self.refinement_engine.run_dor_audit(session_id, on_event=self._refinement_event_cb),
             async_run=async_run,
         )
 
-    def run_grooming_auto_fix(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
-        return self._run_grooming_task(
+    def run_refinement_auto_fix(self, session_id: str, *, async_run: bool = False) -> dict[str, Any]:
+        return self._run_refinement_task(
             session_id,
             "auto_fix_dor",
-            lambda: self.grooming_engine.run_auto_fix_dor(
-                session_id, on_event=self._grooming_event_cb
+            lambda: self.refinement_engine.run_auto_fix_dor(
+                session_id, on_event=self._refinement_event_cb
             ),
             async_run=async_run,
         )
 
-    def publish_grooming_session(
+    def publish_refinement_session(
         self,
         session_id: str,
         *,
@@ -3841,8 +3841,8 @@ class FactoryRuntimeManager:
         allow_dor_override: bool = False,
     ) -> dict[str, Any]:
         if not dry_run:
-            existing = self.grooming_store.get_session(session_id)
-            if existing is not None and self.grooming_engine.is_session_running(session_id):
+            existing = self.refinement_store.get_session(session_id)
+            if existing is not None and self.refinement_engine.is_session_running(session_id):
                 running = existing.active_stage_running or "another stage"
                 raise RuntimeError(
                     f"Session '{session_id}' is already running '{running}'."
@@ -3851,9 +3851,9 @@ class FactoryRuntimeManager:
                 running_preview = existing.model_copy(
                     update={"active_stage_running": "publishing", "last_error": None}
                 )
-                self._broadcast_grooming_session(running_preview.model_dump(mode="json"))
+                self._broadcast_refinement_session(running_preview.model_dump(mode="json"))
         try:
-            session, result = self.grooming_engine.publish_session(
+            session, result = self.refinement_engine.publish_session(
                 session_id,
                 queue_label=queue_label,
                 adr_mode=adr_mode,
@@ -3862,34 +3862,34 @@ class FactoryRuntimeManager:
             )
         except Exception:
             if not dry_run:
-                latest = self.grooming_store.get_session(session_id)
+                latest = self.refinement_store.get_session(session_id)
                 if latest is not None:
-                    self._broadcast_grooming_session(latest.model_dump(mode="json"))
+                    self._broadcast_refinement_session(latest.model_dump(mode="json"))
             raise
         if not dry_run:
             self.invalidate_board_cache()
-            self.broadcast({"type": "board_updated", "source": "grooming_publish", "timestamp": datetime.now(UTC).isoformat()})
-            self._broadcast_grooming_session(session.model_dump(mode="json"))
+            self.broadcast({"type": "board_updated", "source": "refinement_publish", "timestamp": datetime.now(UTC).isoformat()})
+            self._broadcast_refinement_session(session.model_dump(mode="json"))
         return {
             "session": session.model_dump(mode="json"),
             "publish_result": result.model_dump(mode="json"),
         }
 
-    def cancel_grooming_session(self, session_id: str) -> dict[str, Any]:
-        canceled = self.grooming_engine.cancel_session(session_id)
+    def cancel_refinement_session(self, session_id: str) -> dict[str, Any]:
+        canceled = self.refinement_engine.cancel_session(session_id)
         return {"canceled": canceled, "session_id": session_id}
 
-    def list_grooming_lessons(self) -> dict[str, Any]:
-        lessons = self.grooming_store.list_lessons(repo_full_name=self.config.target_repo)
+    def list_refinement_lessons(self) -> dict[str, Any]:
+        lessons = self.refinement_store.list_lessons(repo_full_name=self.config.target_repo)
         if not lessons and self.demo_mode:
-            lessons = self.grooming_engine.harvest_lessons(self.audit, repo_full_name=self.config.target_repo)
+            lessons = self.refinement_engine.harvest_lessons(self.audit, repo_full_name=self.config.target_repo)
         return {
             "repo_full_name": self.config.target_repo,
             "lessons": [les.model_dump(mode="json") for les in lessons],
         }
 
-    def harvest_grooming_lessons(self) -> dict[str, Any]:
-        lessons = self.grooming_engine.harvest_lessons(
+    def harvest_refinement_lessons(self) -> dict[str, Any]:
+        lessons = self.refinement_engine.harvest_lessons(
             self.audit,
             repo_full_name=self.config.target_repo,
         )
@@ -3898,16 +3898,16 @@ class FactoryRuntimeManager:
             "lessons": [les.model_dump(mode="json") for les in lessons],
         }
 
-    def promote_grooming_lesson(self, lesson_id: str, *, open_pr: bool = True) -> dict[str, Any]:
-        updated = self.grooming_engine.promote_lesson(lesson_id, open_pr=open_pr)
+    def promote_refinement_lesson(self, lesson_id: str, *, open_pr: bool = True) -> dict[str, Any]:
+        updated = self.refinement_engine.promote_lesson(lesson_id, open_pr=open_pr)
         return {"lesson": updated.model_dump(mode="json")}
 
-    def dismiss_grooming_lesson(self, lesson_id: str) -> dict[str, Any]:
-        updated = self.grooming_engine.dismiss_lesson(lesson_id)
+    def dismiss_refinement_lesson(self, lesson_id: str) -> dict[str, Any]:
+        updated = self.refinement_engine.dismiss_lesson(lesson_id)
         return {"lesson": updated.model_dump(mode="json")}
 
-    def scaffold_grooming_overlay(self, *, open_pr: bool = False) -> dict[str, Any]:
-        return self.grooming_engine.scaffold_repo_overlay(
+    def scaffold_refinement_overlay(self, *, open_pr: bool = False) -> dict[str, Any]:
+        return self.refinement_engine.scaffold_repo_overlay(
             repo_full_name=self.config.target_repo,
             open_pr=open_pr,
         )

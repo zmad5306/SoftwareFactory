@@ -665,7 +665,7 @@ def execute_rescope(
             scope_issues=list(scope_issues or []),
         ),
     )
-    # Strip active status:* labels (matching Grooming Studio split behavior) so
+    # Strip active status:* labels (matching Refinement Studio split behavior) so
     # superseded parent issues are closed cleanly without inflating `status:done`.
     try:
         current_issue = github.get_issue(issue.number)

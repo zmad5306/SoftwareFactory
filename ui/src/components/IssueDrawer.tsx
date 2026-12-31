@@ -37,7 +37,7 @@ interface IssueDrawerProps {
   onRunUat: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string, eventId?: number | null) => void
-  onGroomIssue?: (issueNumber: number) => void
+  onRefineIssue?: (issueNumber: number) => void
   reconnectEpoch?: number
 }
 
@@ -53,7 +53,7 @@ export function IssueDrawer({
   onRunUat,
   onDemoMergePr,
   onInspectRun,
-  onGroomIssue,
+  onRefineIssue,
   reconnectEpoch = 0,
 }: IssueDrawerProps) {
   const [detail, setDetail] = useState<IssueDetail | null>(null)
@@ -472,7 +472,7 @@ export function IssueDrawer({
                   {isBacklog ? (
                     <>
                       <strong>Not ready to run:</strong> This story is parked in{' '}
-                      <code className="mono">status:backlog</code>. Finish grooming or click{' '}
+                      <code className="mono">status:backlog</code>. Finish refining or click{' '}
                       <strong>Mark ready</strong> to apply <code className="mono">status:ready</code>{' '}
                       before starting implementation.
                     </>
@@ -480,7 +480,7 @@ export function IssueDrawer({
                     <>
                       <strong>Not ready to run:</strong> This issue has no factory status label.
                       Click <strong>Mark ready</strong> to apply{' '}
-                      <code className="mono">status:ready</code> (or groom it first) before starting
+                      <code className="mono">status:ready</code> (or refine it first) before starting
                       implementation.
                     </>
                   )}
@@ -512,18 +512,18 @@ export function IssueDrawer({
                 </div>
 
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
-                  {detail.state === 'open' && onGroomIssue && (
+                  {detail.state === 'open' && onRefineIssue && (
                     <button
-                      id="drawer-btn-groom-issue"
+                      id="drawer-btn-refine-issue"
                       type="button"
                       className="btn"
                       onClick={() => {
-                        onGroomIssue(detail.number)
+                        onRefineIssue(detail.number)
                         onClose()
                       }}
                     >
                       <Sparkles size={14} />
-                      <span>Groom / Re-Slice</span>
+                      <span>Refine / Re-Slice</span>
                     </button>
                   )}
                   {isUnready && onMarkReady && (

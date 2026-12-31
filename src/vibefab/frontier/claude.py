@@ -495,7 +495,7 @@ class ClaudeFrontierProvider(FrontierProvider):
         stderr = "".join(stderr_chunks)
 
         if cancel_event is not None and cancel_event.is_set():
-            raise FrontierProviderError("Frontier grooming stage canceled by user.")
+            raise FrontierProviderError("Frontier refinement stage canceled by user.")
         if timeout_val is not None and duration >= timeout_val and proc.returncode != 0:
             raise FrontierProviderError(
                 f"Claude Code frontier turn timed out after {request.timeout_seconds}s."

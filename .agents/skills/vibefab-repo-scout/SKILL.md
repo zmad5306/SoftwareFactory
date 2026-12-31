@@ -1,12 +1,12 @@
 ---
 name: vibefab-repo-scout
-description: Stage 2 Grooming skill that grounds an initiative in live repository reality — inspecting main, agent instruction files, .vibefab.yml, open PR collision hot spots, sequence counters, and frozen boundaries.
-vibefab_role: grooming_scout
+description: Stage 2 Refinement skill that grounds an initiative in live repository reality — inspecting main, agent instruction files, .vibefab.yml, open PR collision hot spots, sequence counters, and frozen boundaries.
+vibefab_role: refinement_scout
 ---
 
 # VibeFab — Live Repository Grounding & Collision Radar (`vibefab-repo-scout`)
 
-Never groom an issue purely from a prompt or memory. Your job is to inspect the **live checked-out repository** (`origin/<default_branch>`) and active GitHub PR/Epic context before a single story is drafted.
+Never refine an issue purely from a prompt or memory. Your job is to inspect the **live checked-out repository** (`origin/<default_branch>`) and active GitHub PR/Epic context before a single story is drafted.
 
 ## Procedure
 
@@ -24,7 +24,7 @@ Never groom an issue purely from a prompt or memory. Your job is to inspect the 
      - `soft` — touches shared constructors, central routers, or schema files (note explicit rebase point).
      - `clear` — disjoint files safe for parallel execution.
 4. **Catalog Frozen / Protected Boundaries:**
-   - Merge `.vibefab.yml` `protected_paths`, `grooming.frozen_boundaries`, repo overlay security boundaries, and security-critical files in the repo (CI workflows, CSP/capability manifests, audit scripts, dependency policy files, unrelated core/crypto crates) that MUST remain untouched unless the initiative explicitly owns them.
+   - Merge `.vibefab.yml` `protected_paths`, `refinement.frozen_boundaries`, repo overlay security boundaries, and security-critical files in the repo (CI workflows, CSP/capability manifests, audit scripts, dependency policy files, unrelated core/crypto crates) that MUST remain untouched unless the initiative explicitly owns them.
 5. **Assess ADR Gate Requirement:**
    - Recommend a **Design-Only ADR first** (`adr_assessment.recommended = true`) if the initiative crosses more than the configured subsystem threshold (default >3 crates/subsystems), alters security/cryptographic trust boundaries, introduces new wire protocols or DB schemas, or requires cross-service lock-ordering contracts.
 

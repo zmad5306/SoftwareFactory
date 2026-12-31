@@ -1,4 +1,4 @@
-"""SQLite persistence store for Grooming Studio sessions, turns, and harvested lessons."""
+"""SQLite persistence store for Refinement Studio sessions, turns, and harvested lessons."""
 
 from __future__ import annotations
 
@@ -8,21 +8,21 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from vibefab.grooming.models import (
+from vibefab.models import TokenUsage
+from vibefab.refinement.models import (
     DoRAuditReport,
-    GroomingDraft,
-    GroomingLesson,
-    GroomingSession,
-    GroomingTurnRecord,
     GroundingReport,
     PublishResult,
+    RefinementDraft,
+    RefinementLesson,
     RefinementPlan,
+    RefinementSession,
+    RefinementTurnRecord,
 )
-from vibefab.models import TokenUsage
 
 
-class GroomingStore:
-    """Persists Grooming Studio state inside VibeFab's SQLite database."""
+class RefinementStore:
+    """Persists Refinement Studio state inside VibeFab's SQLite database."""
 
     def __init__(self, db_path: Path) -> None:
         self.db_path = db_path
@@ -38,7 +38,7 @@ class GroomingStore:
         with self._connect() as conn:
             conn.executescript(
                 """
-                CREATE TABLE IF NOT EXISTS grooming_sessions (
+                CREATE TABLE IF NOT EXISTS refinement_sessions (
                     id TEXT PRIMARY KEY,
                     repo_full_name TEXT NOT NULL,
                     base_branch TEXT NOT NULL DEFAULT 'main',
@@ -70,10 +70,10 @@ class GroomingStore:
                     updated_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_grooming_sessions_repo
-                    ON grooming_sessions(repo_full_name, updated_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_refinement_sessions_repo
+                    ON refinement_sessions(repo_full_name, updated_at DESC);
 
-                CREATE TABLE IF NOT EXISTS grooming_turns (
+                CREATE TABLE IF NOT EXISTS refinement_turns (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     session_id TEXT NOT NULL,
                     stage TEXT NOT NULL,
@@ -87,10 +87,10 @@ class GroomingStore:
                     status TEXT NOT NULL DEFAULT 'ok',
                     error_message TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL,
-                    FOREIGN KEY (session_id) REFERENCES grooming_sessions(id) ON DELETE CASCADE
+                    FOREIGN KEY (session_id) REFERENCES refinement_sessions(id) ON DELETE CASCADE
                 );
 
-                CREATE TABLE IF NOT EXISTS grooming_lessons (
+                CREATE TABLE IF NOT EXISTS refinement_lessons (
                     id TEXT PRIMARY KEY,
                     repo_full_name TEXT NOT NULL,
                     title TEXT NOT NULL,
@@ -101,22 +101,22 @@ class GroomingStore:
                     evidence_summary TEXT NOT NULL DEFAULT '',
                     occurrences INTEGER NOT NULL DEFAULT 1,
                     status TEXT NOT NULL DEFAULT 'pending',
-                    promoted_target TEXT NOT NULL DEFAULT '.agents/skills/vibefab-grooming/references/learned-invariants.md',
+                    promoted_target TEXT NOT NULL DEFAULT '.agents/skills/vibefab-refinement/references/learned-invariants.md',
                     promoted_pr_url TEXT NOT NULL DEFAULT '',
                     created_at TEXT NOT NULL
                 );
 
-                CREATE INDEX IF NOT EXISTS idx_grooming_lessons_repo
-                    ON grooming_lessons(repo_full_name, status, created_at DESC);
+                CREATE INDEX IF NOT EXISTS idx_refinement_lessons_repo
+                    ON refinement_lessons(repo_full_name, status, created_at DESC);
                 """
             )
             existing_cols = {
                 row["name"]
-                for row in conn.execute("PRAGMA table_info(grooming_sessions)").fetchall()
+                for row in conn.execute("PRAGMA table_info(refinement_sessions)").fetchall()
             }
             if "grill_enabled" not in existing_cols:
                 conn.execute(
-                    "ALTER TABLE grooming_sessions ADD COLUMN grill_enabled INTEGER NOT NULL DEFAULT 0"
+                    "ALTER TABLE refinement_sessions ADD COLUMN grill_enabled INTEGER NOT NULL DEFAULT 0"
                 )
 
     @staticmethod
@@ -126,14 +126,14 @@ class GroomingStore:
         return json.dumps(model.model_dump(mode="json"))
 
     @staticmethod
-    def _row_to_session(row: sqlite3.Row) -> GroomingSession:
+    def _row_to_session(row: sqlite3.Row) -> RefinementSession:
         def _load(col: str, cls: Any) -> Any:
             raw = row[col]
             if not raw:
                 return None
             return cls.model_validate(json.loads(raw))
 
-        return GroomingSession(
+        return RefinementSession(
             id=row["id"],
             repo_full_name=row["repo_full_name"],
             base_branch=row["base_branch"],
@@ -156,7 +156,7 @@ class GroomingStore:
             grounding=_load("grounding_json", GroundingReport),
             refinement=_load("refinement_json", RefinementPlan),
             adr_mode_selected=row["adr_mode_selected"],
-            draft=_load("draft_json", GroomingDraft),
+            draft=_load("draft_json", RefinementDraft),
             dor_report=_load("dor_report_json", DoRAuditReport),
             publish_result=_load("publish_result_json", PublishResult),
             activities=json.loads(row["activities_json"] or "[]"),
@@ -165,7 +165,7 @@ class GroomingStore:
             updated_at=row["updated_at"],
         )
 
-    def save_session(self, session: GroomingSession) -> GroomingSession:
+    def save_session(self, session: RefinementSession) -> RefinementSession:
         now = datetime.now(UTC).isoformat()
         if not session.created_at:
             session.created_at = now
@@ -173,7 +173,7 @@ class GroomingStore:
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO grooming_sessions (
+                INSERT OR REPLACE INTO refinement_sessions (
                     id, repo_full_name, base_branch, base_sha, title, mode, raw_input,
                     source_issue_number, adr_policy, sanitization_enabled, grill_enabled, stage,
                     active_stage_running, last_error, provider, model, effort,
@@ -219,10 +219,10 @@ class GroomingStore:
             )
         return session
 
-    def get_session(self, session_id: str) -> GroomingSession | None:
+    def get_session(self, session_id: str) -> RefinementSession | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM grooming_sessions WHERE id = ?",
+                "SELECT * FROM refinement_sessions WHERE id = ?",
                 (session_id,),
             ).fetchone()
         return self._row_to_session(row) if row is not None else None
@@ -232,12 +232,12 @@ class GroomingStore:
         *,
         repo_full_name: str | None = None,
         limit: int = 50,
-    ) -> list[GroomingSession]:
+    ) -> list[RefinementSession]:
         with self._connect() as conn:
             if repo_full_name:
                 rows = conn.execute(
                     """
-                    SELECT * FROM grooming_sessions
+                    SELECT * FROM refinement_sessions
                     WHERE lower(repo_full_name) = lower(?)
                     ORDER BY updated_at DESC
                     LIMIT ?
@@ -246,23 +246,23 @@ class GroomingStore:
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT * FROM grooming_sessions ORDER BY updated_at DESC LIMIT ?",
+                    "SELECT * FROM refinement_sessions ORDER BY updated_at DESC LIMIT ?",
                     (limit,),
                 ).fetchall()
         return [self._row_to_session(r) for r in rows]
 
     def delete_session(self, session_id: str) -> bool:
         with self._connect() as conn:
-            cur = conn.execute("DELETE FROM grooming_sessions WHERE id = ?", (session_id,))
-            conn.execute("DELETE FROM grooming_turns WHERE session_id = ?", (session_id,))
+            cur = conn.execute("DELETE FROM refinement_sessions WHERE id = ?", (session_id,))
+            conn.execute("DELETE FROM refinement_turns WHERE session_id = ?", (session_id,))
             return cur.rowcount > 0
 
-    def record_turn(self, turn: GroomingTurnRecord) -> GroomingTurnRecord:
+    def record_turn(self, turn: RefinementTurnRecord) -> RefinementTurnRecord:
         now = turn.created_at or datetime.now(UTC).isoformat()
         with self._connect() as conn:
             cur = conn.execute(
                 """
-                INSERT INTO grooming_turns (
+                INSERT INTO refinement_turns (
                     session_id, stage, provider, model, effort, skill_used,
                     conversation_id, duration_seconds, usage_json, status,
                     error_message, created_at
@@ -287,14 +287,14 @@ class GroomingStore:
             turn.created_at = now
         return turn
 
-    def list_turns(self, session_id: str) -> list[GroomingTurnRecord]:
+    def list_turns(self, session_id: str) -> list[RefinementTurnRecord]:
         with self._connect() as conn:
             rows = conn.execute(
-                "SELECT * FROM grooming_turns WHERE session_id = ? ORDER BY id ASC",
+                "SELECT * FROM refinement_turns WHERE session_id = ? ORDER BY id ASC",
                 (session_id,),
             ).fetchall()
         return [
-            GroomingTurnRecord(
+            RefinementTurnRecord(
                 id=row["id"],
                 session_id=row["session_id"],
                 stage=row["stage"],
@@ -313,8 +313,8 @@ class GroomingStore:
         ]
 
     @staticmethod
-    def _row_to_lesson(row: sqlite3.Row) -> GroomingLesson:
-        return GroomingLesson(
+    def _row_to_lesson(row: sqlite3.Row) -> RefinementLesson:
+        return RefinementLesson(
             id=row["id"],
             repo_full_name=row["repo_full_name"],
             title=row["title"],
@@ -330,13 +330,13 @@ class GroomingStore:
             created_at=row["created_at"],
         )
 
-    def upsert_lesson(self, lesson: GroomingLesson) -> GroomingLesson:
+    def upsert_lesson(self, lesson: RefinementLesson) -> RefinementLesson:
         now = lesson.created_at or datetime.now(UTC).isoformat()
         lesson.created_at = now
         with self._connect() as conn:
             conn.execute(
                 """
-                INSERT OR REPLACE INTO grooming_lessons (
+                INSERT OR REPLACE INTO refinement_lessons (
                     id, repo_full_name, title, rule_text, applies_to_globs_json,
                     adversarial_test_template, evidence_run_ids_json, evidence_summary,
                     occurrences, status, promoted_target, promoted_pr_url, created_at
@@ -360,10 +360,10 @@ class GroomingStore:
             )
         return lesson
 
-    def get_lesson(self, lesson_id: str) -> GroomingLesson | None:
+    def get_lesson(self, lesson_id: str) -> RefinementLesson | None:
         with self._connect() as conn:
             row = conn.execute(
-                "SELECT * FROM grooming_lessons WHERE id = ?",
+                "SELECT * FROM refinement_lessons WHERE id = ?",
                 (lesson_id,),
             ).fetchone()
         return self._row_to_lesson(row) if row is not None else None
@@ -373,7 +373,7 @@ class GroomingStore:
         *,
         repo_full_name: str | None = None,
         status: str | None = None,
-    ) -> list[GroomingLesson]:
+    ) -> list[RefinementLesson]:
         clauses: list[str] = []
         params: list[Any] = []
         if repo_full_name:
@@ -385,7 +385,7 @@ class GroomingStore:
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
         with self._connect() as conn:
             rows = conn.execute(
-                f"SELECT * FROM grooming_lessons {where} ORDER BY created_at DESC",
+                f"SELECT * FROM refinement_lessons {where} ORDER BY created_at DESC",
                 params,
             ).fetchall()
         return [self._row_to_lesson(r) for r in rows]
@@ -396,7 +396,7 @@ class GroomingStore:
         status: str,
         *,
         promoted_pr_url: str = "",
-    ) -> GroomingLesson | None:
+    ) -> RefinementLesson | None:
         lesson = self.get_lesson(lesson_id)
         if lesson is None:
             return None

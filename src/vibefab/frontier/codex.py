@@ -698,7 +698,7 @@ class CodexFrontierProvider(FrontierProvider):
             last_msg = read_last_message_file(last_msg_path)
 
             if cancel_event is not None and cancel_event.is_set():
-                raise FrontierProviderError("Frontier grooming stage canceled by user.")
+                raise FrontierProviderError("Frontier refinement stage canceled by user.")
             if timeout_val is not None and duration >= timeout_val and proc.returncode != 0:
                 raise FrontierProviderError(
                     f"Codex frontier turn timed out after {request.timeout_seconds}s."

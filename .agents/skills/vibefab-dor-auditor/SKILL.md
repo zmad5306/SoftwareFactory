@@ -1,7 +1,7 @@
 ---
 name: vibefab-dor-auditor
-description: Stage 5 Grooming skill that runs in a fresh cold context to independently audit every drafted Story against the 10-Point Definition-of-Ready (DoR) Gate Checklist and clean-room sanitization rules.
-vibefab_role: grooming_auditor
+description: Stage 5 Refinement skill that runs in a fresh cold context to independently audit every drafted Story against the 10-Point Definition-of-Ready (DoR) Gate Checklist and clean-room sanitization rules.
+vibefab_role: refinement_auditor
 ---
 
 # VibeFab — Cold-Context 10-Point DoR Auditor (`vibefab-dor-auditor`)

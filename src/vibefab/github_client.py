@@ -39,7 +39,7 @@ LEGACY_STATUS_COMMENT_MARKER = "<!-- software-factory-status -->"
 STATUS_COMMENT_MARKERS = (STATUS_COMMENT_MARKER, LEGACY_STATUS_COMMENT_MARKER)
 
 FACTORY_LABEL_SPECS: dict[str, tuple[str, str]] = {
-    StatusLabel.BACKLOG.value: ("6e7781", "Groomed draft parked in backlog"),
+    StatusLabel.BACKLOG.value: ("6e7781", "Refined draft parked in backlog"),
     StatusLabel.READY.value: ("0e8a16", "Queued and ready for VibeFab pickup"),
     StatusLabel.IN_PROGRESS.value: ("1d76db", "Actively worked by VibeFab"),
     StatusLabel.READY_FOR_MERGE.value: ("5319e7", "PR open and ready for final review & merge"),
