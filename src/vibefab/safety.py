@@ -1568,6 +1568,20 @@ class CostBudgetTracker:
         self._timed_completion_tokens = 0
         self._max_tokens_per_second = 0.0
         self._tps_samples = 0
+        self._build_step_count = 1
+
+    @property
+    def build_step_count(self) -> int:
+        return self._build_step_count
+
+    @property
+    def effective_max_tokens(self) -> int:
+        return self.guardrails.effective_max_tokens_for_steps(self._build_step_count)
+
+    def configure_multi_step_budget(self, step_count: int) -> int:
+        """Scale the effective uncached token cap for a multi-step Build plan."""
+        self._build_step_count = max(1, int(step_count))
+        return self.effective_max_tokens
 
     @property
     def elapsed_seconds(self) -> float:
@@ -1622,13 +1636,18 @@ class CostBudgetTracker:
             raise BudgetExceededError(
                 f"Wall-clock time cap exceeded: {int(self.elapsed_seconds)}s > {max_wall}s"
             )
-        if (
-            self.guardrails.max_tokens_per_issue > 0
-            and self.usage.uncached_tokens > self.guardrails.max_tokens_per_issue
-        ):
+        eff_max_tokens = self.effective_max_tokens
+        if eff_max_tokens > 0 and self.usage.uncached_tokens > eff_max_tokens:
+            step_note = (
+                f" (scaled for {self._build_step_count} build steps; "
+                f"base={self.guardrails.max_tokens_per_issue})"
+                if self._build_step_count >= 2
+                and eff_max_tokens != self.guardrails.max_tokens_per_issue
+                else ""
+            )
             raise BudgetExceededError(
                 f"Token cap exceeded: {self.usage.uncached_tokens} uncached tokens "
-                f"({self.usage.total_tokens} total) > {self.guardrails.max_tokens_per_issue}"
+                f"({self.usage.total_tokens} total) > {eff_max_tokens}{step_note}"
             )
         if (
             self.guardrails.max_cost_usd_per_issue > 0

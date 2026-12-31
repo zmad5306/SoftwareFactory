@@ -985,9 +985,25 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
     )
     assert rework_dec.route == "local_build"
 
-    # I. Pre-Merge still protects large multi-step PRs (>500 diff LOC -> consolidated Frontier Merge)
-    big_diff = "diff --git a/gdrive.rs b/gdrive.rs\n@@ -0,0 +1,650 @@\n" + "\n".join(
+    # I. Pre-Merge auto-merges clean low-risk PRs up to 1000 LOC / 12 files,
+    #    and routes larger multi-step PRs (>1000 diff LOC) to Frontier Merge.
+    medium_clean_diff = "diff --git a/gdrive.rs b/gdrive.rs\n@@ -0,0 +1,650 @@\n" + "\n".join(
         f"+let line_{i} = {i};" for i in range(650)
+    )
+    pre_merge_low = evaluate_pre_merge_route(
+        config=cfg,
+        target_config=target,
+        issue=large_driver_issue,
+        metadata=parse_issue_metadata(large_driver_issue),
+        changed_files=cohesive_plan.files_to_modify,
+        diff_text=medium_clean_diff,
+        architect_output=cohesive_plan,
+    )
+    assert pre_merge_low.route == "local_auto_merge"
+    assert pre_merge_low.diff_loc == 650
+
+    big_diff = "diff --git a/gdrive.rs b/gdrive.rs\n@@ -0,0 +1,1150 @@\n" + "\n".join(
+        f"+let line_{i} = {i};" for i in range(1150)
     )
     pre_merge = evaluate_pre_merge_route(
         config=cfg,
@@ -999,7 +1015,7 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
         architect_output=cohesive_plan,
     )
     assert pre_merge.route == "frontier_merge"
-    assert pre_merge.diff_loc == 650
+    assert pre_merge.diff_loc == 1150
 
 
 # ---------------------------------------------------------------------------
@@ -1120,6 +1136,16 @@ def test_ui_runtime_tracks_build_steps_and_router_decision(tmp_path: Path) -> No
     )
     runtime.handle_pipeline_event(
         {
+            "type": "budget_updated",
+            "run_id": "run-ms-1",
+            "issue_number": 63,
+            "max_tokens": 2_800_000,
+            "base_max_tokens": 1_000_000,
+            "build_step_count": 4,
+        }
+    )
+    runtime.handle_pipeline_event(
+        {
             "type": "build_step_started",
             "run_id": "run-ms-1",
             "issue_number": 63,
@@ -1127,6 +1153,7 @@ def test_ui_runtime_tracks_build_steps_and_router_decision(tmp_path: Path) -> No
             "step_index": 2,
             "total_steps": 4,
             "title": "Mock server harness",
+            "max_tokens": 2_800_000,
             "current_action": "Build step 2/4: Mock server harness",
             "build_steps": [
                 {"step_id": "step-1", "title": "JSON helper", "index": 1, "total": 4, "status": "completed"},
@@ -1139,6 +1166,7 @@ def test_ui_runtime_tracks_build_steps_and_router_decision(tmp_path: Path) -> No
 
     active = runtime._active_run
     assert active is not None
+    assert active["max_tokens"] == 2_800_000
     assert active["current_action"] == "Build step 2/4: Mock server harness"
     assert active["active_build_step"]["step_id"] == "step-2"
     assert len(active["build_steps"]) == 4
@@ -1146,3 +1174,621 @@ def test_ui_runtime_tracks_build_steps_and_router_decision(tmp_path: Path) -> No
     assert active["build_steps"][1]["status"] == "active"
     assert active["router_decisions"]["pre_build"]["route"] == "multi_step_local_build"
     assert active["router_decisions"]["pre_build"]["build_steps_count"] == 4
+
+
+# ---------------------------------------------------------------------------
+# 6. Step-Scaled Token Budget, Checkpoint Resumability, CI Auto-Merge & Labels
+# ---------------------------------------------------------------------------
+
+
+def test_step_scaled_token_budget_calculation_and_budget_guard() -> None:
+    import pytest
+
+    from vibefab.config import GuardrailsConfig
+    from vibefab.models import TokenUsage
+    from vibefab.safety import BudgetExceededError, CostBudgetTracker
+
+    g = GuardrailsConfig(
+        max_tokens_per_issue=1_000_000,
+        tokens_per_additional_build_step=600_000,
+        max_scaled_tokens_per_issue=5_000_000,
+    )
+    assert g.effective_max_tokens_for_steps(1) == 1_000_000
+    assert g.effective_max_tokens_for_steps(2) == 1_600_000
+    assert g.effective_max_tokens_for_steps(4) == 2_800_000
+    # Hard safety ceiling clamps large step counts
+    assert g.effective_max_tokens_for_steps(10) == 5_000_000
+
+    # Disabling scaling with tokens_per_additional_build_step=0
+    g_disabled = GuardrailsConfig(
+        max_tokens_per_issue=1_000_000,
+        tokens_per_additional_build_step=0,
+        max_scaled_tokens_per_issue=5_000_000,
+    )
+    assert g_disabled.effective_max_tokens_for_steps(5) == 1_000_000
+
+    # Unlimited base cap stays 0
+    g_unlimited = GuardrailsConfig(max_tokens_per_issue=0)
+    assert g_unlimited.effective_max_tokens_for_steps(4) == 0
+
+    # CostBudgetTracker enforces the scaled cap and includes context in error message
+    tracker = CostBudgetTracker(g)
+    assert tracker.effective_max_tokens == 1_000_000
+    assert tracker.configure_multi_step_budget(4) == 2_800_000
+    assert tracker.build_step_count == 4
+
+    # 1.8M uncached tokens exceeds base 1M, but is well within 4-step scaled 2.8M cap
+    tracker.record(TokenUsage(prompt_tokens=1_500_000, completion_tokens=300_000))
+    # Exceeding 2.8M raises BudgetExceededError mentioning scaled cap & step count
+    with pytest.raises(BudgetExceededError, match=r"2800000.*scaled for 4 build steps"):
+        tracker.record(TokenUsage(prompt_tokens=1_100_000, completion_tokens=0))
+
+
+def test_checkpoint_trailer_detection_and_fail_closed_guards(tmp_path: Path) -> None:
+    from vibefab.graph import (
+        BUILD_STEP_TRAILER_PREFIX,
+        _format_build_step_checkpoint_message,
+        detect_checkpointed_build_steps,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    subprocess.run(
+        ["git", "checkout", "-b", "vibefab/issue-77"], cwd=repo, check=True, capture_output=True
+    )
+
+    msg1 = _format_build_step_checkpoint_message(1, 4, "step-1", "Types & helpers")
+    assert f"{BUILD_STEP_TRAILER_PREFIX} step-1" in msg1
+    (repo / "a.py").write_text("A = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", msg1], cwd=repo, check=True, capture_output=True)
+
+    msg2 = _format_build_step_checkpoint_message(2, 4, "step-2", "Core logic")
+    (repo / "b.py").write_text("B = 2\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", msg2], cwd=repo, check=True, capture_output=True)
+
+    expected = ["step-1", "step-2", "step-3", "step-4"]
+    # Clean worktree with ordered prefix -> detects step-1 & step-2
+    assert detect_checkpointed_build_steps(repo, "main", expected) == ["step-1", "step-2"]
+
+    # Order mismatch -> fails closed
+    assert detect_checkpointed_build_steps(repo, "main", ["step-2", "step-1", "step-3"]) == []
+
+    # Dirty worktree -> fails closed
+    (repo / "dirty.tmp").write_text("untracked\n", encoding="utf-8")
+    assert detect_checkpointed_build_steps(repo, "main", expected) == []
+    (repo / "dirty.tmp").unlink()
+
+    # Interleaved non-checkpoint commit without trailer -> fails closed
+    (repo / "manual.py").write_text("X = 3\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "manual tweak"], cwd=repo, check=True, capture_output=True
+    )
+    assert detect_checkpointed_build_steps(repo, "main", expected) == []
+
+
+def test_multi_step_build_resumes_at_step_k_plus_1_from_branch_checkpoints(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    from vibefab.graph import _format_build_step_checkpoint_message
+    from vibefab.issue_parser import branch_name_for_issue
+
+    factory_config.router = RouterConfig(
+        enabled=True,
+        frontier_plan_enabled=False,
+        multi_step_build_enabled=True,
+        local_auto_merge_enabled=False,
+    )
+    factory_config.external_uat = ExternalUATConfig(enabled=False)
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = github.create_issue(
+        number=55,
+        title="Resume checkpointed multi-step driver",
+        body=(
+            "Implement helper, driver, and wiring.\n\n"
+            "## Acceptance Criteria\n"
+            "- [ ] `step1.py` exists\n"
+            "- [ ] `step2.py` exists\n"
+            "- [ ] `step3.py` wires step1 and step2\n"
+        ),
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    # Pre-seed the local issue branch with checkpointed step-1 & step-2 commits
+    # (simulating a service restart/crash after steps 1 & 2 passed locally on the branch).
+    branch_name = branch_name_for_issue(issue.number, issue.title)
+
+    build_steps_invoked: list[str] = []
+    events: list[dict[str, Any]] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], call_idx: int) -> LLMResponse:
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Implement step1, step2, and step3 wiring.",
+                    "acceptance_criteria": [
+                        "step1.py exists",
+                        "step2.py exists",
+                        "step3.py wires step1 and step2",
+                    ],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "3-step plan",
+                    "files_to_modify": ["step1.py", "step2.py", "step3.py", "test_step3.py"],
+                    "test_plan": ["pytest -q"],
+                    "build_steps": [
+                        {
+                            "step_id": "step-1",
+                            "title": "Alpha helper",
+                            "goal": "Create step1.py",
+                            "files_to_modify": ["step1.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 50,
+                        },
+                        {
+                            "step_id": "step-2",
+                            "title": "Beta helper",
+                            "goal": "Create step2.py",
+                            "files_to_modify": ["step2.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 50,
+                        },
+                        {
+                            "step_id": "step-3",
+                            "title": "Wiring & tests",
+                            "goal": "Create step3.py using alpha() and beta()",
+                            "files_to_modify": ["step3.py", "test_step3.py"],
+                            "targeted_test_command": "pytest -q test_step3.py",
+                            "estimated_loc": 60,
+                        },
+                    ],
+                }
+            )
+        if role == RoleName.BUILD:
+            user_prompt = messages[1]["content"]
+            if len(messages) == 2:
+                build_steps_invoked.append(user_prompt)
+                # Confirm Symbol Compass sees functions from resumed steps 1 & 2!
+                assert "alpha" in user_prompt
+                assert "beta" in user_prompt
+                assert "Step 3/3" in user_prompt
+                return LLMResponse(
+                    content="Writing step3.py and test_step3.py",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="tc-s3-1",
+                            name="write_file",
+                            arguments={
+                                "path": "step3.py",
+                                "content": (
+                                    "from step1 import alpha\n"
+                                    "from step2 import beta\n\n"
+                                    "def total() -> int:\n"
+                                    "    return alpha() + beta()\n"
+                                ),
+                            },
+                        ),
+                        ToolCallRequest(
+                            id="tc-s3-2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_step3.py",
+                                "content": (
+                                    "from step3 import total\n\n"
+                                    "def test_total() -> None:\n"
+                                    "    assert total() == 42\n"
+                                ),
+                            },
+                        ),
+                    ],
+                )
+            return json_response(
+                {
+                    "summary": "Wired step3.py combining alpha() and beta().",
+                    "files_changed": ["step3.py", "test_step3.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.TEST:
+            return json_response({"decision": "pass", "summary": "All tests pass."})
+        if role == RoleName.CODE_REVIEW:
+            return json_response({"decision": "approve", "summary": "LGTM."})
+        if role == RoleName.ACCEPT:
+            return json_response(
+                {
+                    "decision": "accept",
+                    "summary": "All ACs met.",
+                    "criteria_results": [
+                        {
+                            "criterion": "step3.py wires step1 and step2",
+                            "passed": True,
+                            "evidence": "test_step3.py",
+                        }
+                    ],
+                }
+            )
+        raise AssertionError(f"Unexpected role {role}")
+
+    orch, _ = _make_orchestrator(
+        factory_config,
+        github,
+        ScriptedGateway(handler),
+        on_event=events.append,
+    )
+    # Create local branch checkpoints in the workspace's base clone as an earlier interrupted run would
+    seed_handle = orch.workspace.prepare_issue_workspace(
+        issue_number=issue.number,
+        branch_name=branch_name,
+        base_branch="main",
+        is_rework=False,
+    )
+    (seed_handle.worktree_path / "step1.py").write_text(
+        "def alpha() -> int:\n    return 10\n", encoding="utf-8"
+    )
+    orch.workspace.commit_all(
+        seed_handle,
+        _format_build_step_checkpoint_message(1, 3, "step-1", "Alpha helper"),
+    )
+    (seed_handle.worktree_path / "step2.py").write_text(
+        "def beta() -> int:\n    return 32\n", encoding="utf-8"
+    )
+    orch.workspace.commit_all(
+        seed_handle,
+        _format_build_step_checkpoint_message(2, 3, "step-2", "Beta helper"),
+    )
+    seed_handle.preserve_branch = True
+    orch.workspace.cleanup_workspace(seed_handle)
+
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE.value
+
+    # Only Step 3 was invoked in Build (Steps 1 & 2 were skipped via checkpoint trailers!)
+    assert len(build_steps_invoked) == 1
+    resumed_events = [e for e in events if e.get("type") == "build_step_resumed"]
+    assert len(resumed_events) == 1
+    assert resumed_events[0]["completed_step_ids"] == ["step-1", "step-2"]
+    assert resumed_events[0]["next_step_index"] == 3
+
+    # Verify pushed PR branch has 1 clean commit (no leaked wip(step-...) commits!)
+    verify_clone = tmp_path / "verify-clone"
+    assert factory_config.repo_clone_url is not None
+    subprocess.run(
+        ["git", "clone", "-b", branch_name, factory_config.repo_clone_url, str(verify_clone)],
+        check=True,
+        capture_output=True,
+    )
+    log_proc = subprocess.run(
+        ["git", "log", "--format=%s", "origin/main..HEAD"],
+        cwd=verify_clone,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subjects = [s.strip() for s in log_proc.stdout.splitlines() if s.strip()]
+    assert len(subjects) == 1
+    assert subjects[0].startswith("feat: implement #55")
+    assert not any(s.startswith("wip(step-") for s in subjects)
+
+
+def test_local_auto_merge_ci_wait_pass_fail_and_timeout(tmp_path: Path) -> None:
+    from vibefab.github_client import PRCheckItem, PRCIStatus
+    from vibefab.models import PreMergeRouteDecision
+    from vibefab.uat.executor import execute_local_auto_merge
+    from vibefab.workspace.base import WorkspaceHandle
+
+    class _StubWorkspace:
+        def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
+            del handle, against_base
+            return "diff --git a/app.py b/app.py\n@@ -1 +1 @@\n-x = 1\n+x = 2\n"
+
+    case_counter = [0]
+
+    def _make_setup(wait_seconds: int = 30, poll_interval: int = 10) -> tuple[Any, ...]:
+        case_counter[0] += 1
+        run_id = f"run-ci-{case_counter[0]}"
+        cfg = FactoryConfig(
+            target_repo="owner/repo",
+            state_dir=tmp_path / f"state-{case_counter[0]}",
+            router=RouterConfig(
+                enabled=True,
+                local_auto_merge_enabled=True,
+                local_auto_merge_ci_wait_seconds=wait_seconds,
+                local_auto_merge_poll_interval_seconds=poll_interval,
+            ),
+            external_uat=ExternalUATConfig(enabled=True, auto_merge=True),
+        )
+        gh = InMemoryGitHubControlPlane("owner/repo")
+        issue = gh.create_issue(
+            number=10,
+            title="Small fix",
+            body="Clean fix",
+            labels=[StatusLabel.READY_FOR_MERGE.value],
+        )
+        pr = gh.open_or_update_pr(
+            head_branch="vibefab/issue-10-small-fix",
+            base_branch="main",
+            title="[Factory #10] Small fix",
+            body="Closes #10",
+        )
+        audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+        audit.start_run(
+            run_id=run_id,
+            issue_number=10,
+            issue_title="Small fix",
+            is_rework=False,
+            branch_name=pr.head_branch,
+        )
+        handle = WorkspaceHandle(
+            issue_number=10,
+            branch_name=pr.head_branch,
+            base_branch="main",
+            worktree_path=tmp_path,
+            is_rework=False,
+        )
+        decision = PreMergeRouteDecision(
+            route="local_auto_merge",
+            complexity_score=10,
+            risk_level="low",
+            frontier_tier="none",
+            diff_loc=2,
+            changed_files_count=1,
+            reasons=["Clean low-risk PR"],
+        )
+        return cfg, gh, audit, issue, pr, run_id, handle, decision
+
+    # 1. Transient pending CI -> green -> merges cleanly
+    cfg, gh, audit, issue, pr, run_id, handle, decision = _make_setup(
+        wait_seconds=30, poll_interval=10
+    )
+    gh.set_pr_ci_status(
+        pr.number,
+        [
+            PRCIStatus(
+                head_sha="abc123",
+                mergeable=True,
+                mergeable_state="blocked",
+                state="pending",
+                pending_checks=[
+                    PRCheckItem(name="pytest", state="pending", conclusion="in_progress")
+                ],
+            ),
+            PRCIStatus(
+                head_sha="abc123",
+                mergeable=True,
+                mergeable_state="clean",
+                state="passed",
+                checks=[PRCheckItem(name="pytest", state="passed", conclusion="success")],
+            ),
+        ],
+    )
+    now = [0.0]
+    sleeps: list[float] = []
+
+    def _sleep(sec: float) -> None:
+        sleeps.append(sec)
+        now[0] += sec
+
+    outcome_pass = execute_local_auto_merge(
+        config=cfg,
+        target_config=TargetRepoConfig(),
+        github=gh,
+        workspace=_StubWorkspace(),  # type: ignore[arg-type]
+        handle=handle,
+        audit=audit,
+        issue=issue,
+        metadata=parse_issue_metadata(issue),
+        pr=pr,
+        run_id=run_id,
+        iteration=1,
+        pre_merge_decision=decision,
+        sleep_fn=_sleep,
+        monotonic_fn=lambda: now[0],
+    )
+    assert outcome_pass.merged is True
+    assert outcome_pass.local_auto_merged is True
+    assert outcome_pass.final_status == StatusLabel.DONE
+    assert sleeps == [10.0]
+
+    # 2. Failed CI check -> do NOT merge, transition to status:changes-requested with check name & URL
+    cfg, gh, audit, issue, pr, run_id, handle, decision = _make_setup(
+        wait_seconds=30, poll_interval=10
+    )
+    gh.set_pr_ci_status(
+        pr.number,
+        [
+            PRCIStatus(
+                head_sha="def456",
+                mergeable=True,
+                mergeable_state="blocked",
+                state="pending",
+                pending_checks=[
+                    PRCheckItem(name="cargo-clippy", state="pending", conclusion="in_progress")
+                ],
+            ),
+            PRCIStatus(
+                head_sha="def456",
+                mergeable=True,
+                mergeable_state="unstable",
+                state="failed",
+                failing_checks=[
+                    PRCheckItem(
+                        name="cargo-clippy",
+                        state="failed",
+                        conclusion="failure",
+                        details_url="https://github.com/owner/repo/actions/runs/999",
+                    )
+                ],
+            ),
+        ],
+    )
+    now = [0.0]
+    outcome_fail = execute_local_auto_merge(
+        config=cfg,
+        target_config=TargetRepoConfig(),
+        github=gh,
+        workspace=_StubWorkspace(),  # type: ignore[arg-type]
+        handle=handle,
+        audit=audit,
+        issue=issue,
+        metadata=parse_issue_metadata(issue),
+        pr=pr,
+        run_id=run_id,
+        iteration=1,
+        pre_merge_decision=decision,
+        sleep_fn=lambda s: now.__setitem__(0, now[0] + s),
+        monotonic_fn=lambda: now[0],
+    )
+    assert outcome_fail.merged is False
+    assert outcome_fail.final_status == StatusLabel.CHANGES_REQUESTED
+    assert outcome_fail.decision == "request_changes"
+    assert gh._prs[pr.number].state == "open"
+    assert StatusLabel.CHANGES_REQUESTED.value in gh.get_issue(issue.number).labels
+    pr_comments = gh._prs[pr.number].comments
+    assert any("cargo-clippy" in c.body and "actions/runs/999" in c.body for c in pr_comments)
+
+    # 3. Still pending after timeout -> leave cleanly in status:ready-for-merge (non-failing)
+    cfg, gh, audit, issue, pr, run_id, handle, decision = _make_setup(
+        wait_seconds=25, poll_interval=10
+    )
+    gh.set_pr_ci_status(
+        pr.number,
+        PRCIStatus(
+            head_sha="ghi789",
+            mergeable=None,
+            mergeable_state="unknown",
+            state="pending",
+            pending_checks=[PRCheckItem(name="slow-e2e", state="pending", conclusion="queued")],
+        ),
+    )
+    now = [0.0]
+    timeout_sleeps: list[float] = []
+
+    def _sleep_timeout(sec: float) -> None:
+        timeout_sleeps.append(sec)
+        now[0] += sec
+
+    outcome_timeout = execute_local_auto_merge(
+        config=cfg,
+        target_config=TargetRepoConfig(),
+        github=gh,
+        workspace=_StubWorkspace(),  # type: ignore[arg-type]
+        handle=handle,
+        audit=audit,
+        issue=issue,
+        metadata=parse_issue_metadata(issue),
+        pr=pr,
+        run_id=run_id,
+        iteration=1,
+        pre_merge_decision=decision,
+        sleep_fn=_sleep_timeout,
+        monotonic_fn=lambda: now[0],
+    )
+    assert outcome_timeout.merged is False
+    assert outcome_timeout.final_status == StatusLabel.READY_FOR_MERGE
+    assert outcome_timeout.decision == "pending_ci"
+    assert gh._prs[pr.number].state == "open"
+    assert StatusLabel.READY_FOR_MERGE.value in gh.get_issue(issue.number).labels
+    assert timeout_sleeps == [10.0, 10.0, 5.0]
+
+
+def test_greenfield_label_bootstrap_cli_and_repo_switch(
+    tmp_path: Path, monkeypatch: Any
+) -> None:
+    from typer.testing import CliRunner
+
+    from vibefab.cli import app
+    from vibefab.github_client import (
+        default_vibefab_label_specs,
+        ensure_default_labels_best_effort,
+    )
+
+    specs = default_vibefab_label_specs()
+    expected_labels = {
+        "status:ready",
+        "status:backlog",
+        "status:in-progress",
+        "status:changes-requested",
+        "status:ready-for-merge",
+        "status:blocked",
+        "status:needs-human",
+        "status:needs-rescope",
+        "status:done",
+        "priority:P0",
+        "priority:P1",
+        "priority:P2",
+        "priority:P3",
+        "story",
+        "epic",
+    }
+    assert expected_labels.issubset(set(specs.keys()))
+
+    # Idempotent ensure_labels on InMemoryGitHubControlPlane
+    gh = InMemoryGitHubControlPlane("owner/greenfield")
+    created_first = gh.ensure_labels(specs)
+    assert set(created_first) == set(specs.keys())
+    created_second = gh.ensure_labels(specs)
+    assert created_second == []
+
+    # Best-effort helper never raises on read-only / permission errors
+    class _ReadOnlyGitHub:
+        repo = "owner/readonly"
+
+        def ensure_labels(self, _specs: dict[str, tuple[str, str]]) -> list[str]:
+            raise PermissionError("403 Resource not accessible by integration")
+
+    assert ensure_default_labels_best_effort(_ReadOnlyGitHub()) == []
+
+    # CLI `vibefab init-labels` idempotency
+    cli_gh = InMemoryGitHubControlPlane("owner/greenfield")
+
+    class _FakeOrch:
+        def __init__(self, _cfg: Any) -> None:
+            self.github = cli_gh
+
+    monkeypatch.setattr(
+        "vibefab.cli._load_config", lambda _p: FactoryConfig(target_repo="owner/greenfield")
+    )
+    monkeypatch.setattr("vibefab.cli.FactoryOrchestrator", _FakeOrch)
+    runner = CliRunner()
+    res1 = runner.invoke(app, ["init-labels"])
+    assert res1.exit_code == 0
+    assert "Created labels:" in res1.output
+    assert expected_labels.issubset(set(cli_gh.labels.keys()))
+
+    res2 = runner.invoke(app, ["init-labels"])
+    assert res2.exit_code == 0
+    assert "already exist" in res2.output
+
+    # UI runtime switch_repo automatically bootstraps missing labels best-effort
+    cfg = FactoryConfig(target_repo="owner/old", state_dir=tmp_path / ".vibefab-state")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    switched_gh = InMemoryGitHubControlPlane("owner/new-repo")
+    runtime = FactoryRuntimeManager(
+        config=cfg,
+        github=InMemoryGitHubControlPlane("owner/old"),
+        audit=audit,
+        demo_mode=False,
+    )
+    monkeypatch.setattr(
+        FactoryRuntimeManager,
+        "github",
+        property(lambda _self: switched_gh),
+    )
+    runtime.switch_repo("owner/new-repo", default_branch="main")
+    assert expected_labels.issubset(set(switched_gh.labels.keys()))

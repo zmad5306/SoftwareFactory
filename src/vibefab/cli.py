@@ -1017,10 +1017,16 @@ def cmd_init_labels(
         typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
     ] = None,
 ) -> None:
-    """Create VibeFab status:* and priority:P0..P3 labels on the target GitHub repo."""
+    """Create VibeFab status:*, priority:P0..P3, story, and epic labels on the target GitHub repo."""
+    from vibefab.github_client import default_vibefab_label_specs
+
     cfg = _load_config(config)
     orchestrator = FactoryOrchestrator(cfg)
-    created = orchestrator.github.ensure_factory_labels()
+    ensure_labels_fn = getattr(orchestrator.github, "ensure_labels", None)
+    if callable(ensure_labels_fn):
+        created = ensure_labels_fn(default_vibefab_label_specs())
+    else:
+        created = orchestrator.github.ensure_factory_labels()
     if created:
         console.print(f"[green]Created labels:[/green] {', '.join(created)}")
     else:
@@ -2170,6 +2176,19 @@ def cmd_skills_onboard(
                 model=model,
                 effort=effort,
             )
+            if not dry_run and cfg is not None:
+                from vibefab.github_client import ensure_default_labels_best_effort
+
+                try:
+                    ensure_default_labels_best_effort(
+                        FactoryOrchestrator(cfg).github,
+                        repo_name=cfg.target_repo,
+                    )
+                except Exception as label_exc:  # noqa: BLE001
+                    logging.getLogger(__name__).debug(
+                        "Best-effort label bootstrap skipped during skills onboard: %s",
+                        label_exc,
+                    )
     except (FrontierProviderError, ValueError) as exc:
         console.print(f"[red]Onboarding failed:[/red] {exc}")
         raise typer.Exit(code=1) from exc

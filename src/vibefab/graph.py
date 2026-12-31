@@ -104,9 +104,36 @@ def _git_head_sha(worktree_path: Path) -> str:
         pass
     return ""
 
-def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> bool:
-    """Soft-reset local unpushed `wip(step-...)` checkpoint commits so Publish creates one clean commit."""
-    merge_base = ""
+BUILD_STEP_TRAILER_PREFIX = "VibeFab-Build-Step:"
+
+
+def _format_build_step_checkpoint_message(
+    step_index: int,
+    total_steps: int,
+    step_id: str,
+    title: str,
+) -> str:
+    """Format a local WIP checkpoint commit message with a machine-readable step trailer."""
+    clean_title = " ".join((title or step_id).split()).strip()
+    clean_id = step_id.strip() or f"step-{step_index}"
+    return (
+        f"wip(step-{step_index}/{total_steps}): {clean_title}\n\n"
+        f"{BUILD_STEP_TRAILER_PREFIX} {clean_id}"
+    )
+
+
+def _extract_build_step_trailer(commit_message: str) -> str:
+    """Extract the `VibeFab-Build-Step:` trailer value from a commit message, if present."""
+    prefix_lower = BUILD_STEP_TRAILER_PREFIX.lower()
+    for raw_line in reversed((commit_message or "").splitlines()):
+        stripped = raw_line.strip()
+        if stripped.lower().startswith(prefix_lower):
+            return stripped[len(BUILD_STEP_TRAILER_PREFIX) :].strip()
+    return ""
+
+
+def _resolve_branch_merge_base(worktree_path: Path, base_branch: str) -> str:
+    """Resolve git merge-base commit SHA between base_branch and HEAD."""
     for ref in (f"origin/{base_branch}", base_branch):
         try:
             proc = subprocess.run(
@@ -118,16 +145,84 @@ def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> boo
                 timeout=10,
             )
             if proc.returncode == 0 and proc.stdout.strip():
-                merge_base = proc.stdout.strip()
-                break
+                return proc.stdout.strip()
         except Exception:  # noqa: BLE001
             continue
+    return ""
+
+
+def detect_checkpointed_build_steps(
+    worktree_path: Path,
+    base_branch: str,
+    expected_step_ids: list[str],
+) -> list[str]:
+    """Detect an already-checkpointed ordered prefix of BuildSteps on a clean branch.
+
+    Inspects `git log <base>..HEAD` for `VibeFab-Build-Step:` trailers. Fails closed (returns
+    `[]`) if the worktree has uncommitted/untracked changes, if any commit on the branch lacks a
+    step trailer, or if the committed step IDs do not match an ordered prefix of
+    `expected_step_ids`.
+    """
+    if not expected_step_ids:
+        return []
+    try:
+        status_proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if status_proc.returncode != 0 or (status_proc.stdout or "").strip():
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+
+    merge_base = _resolve_branch_merge_base(worktree_path, base_branch)
+    if not merge_base:
+        return []
+
+    try:
+        log_proc = subprocess.run(
+            ["git", "log", "--reverse", "--format=%B%x1e", f"{merge_base}..HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if log_proc.returncode != 0:
+            return []
+    except Exception:  # noqa: BLE001
+        return []
+
+    raw_commits = [rec.strip() for rec in (log_proc.stdout or "").split("\x1e") if rec.strip()]
+    if not raw_commits or len(raw_commits) > len(expected_step_ids):
+        return []
+
+    found_ids: list[str] = []
+    for commit_msg in raw_commits:
+        step_id = _extract_build_step_trailer(commit_msg)
+        if not step_id:
+            return []
+        found_ids.append(step_id)
+
+    for idx, step_id in enumerate(found_ids):
+        if step_id != expected_step_ids[idx]:
+            return []
+    return found_ids
+
+
+def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> bool:
+    """Soft-reset local unpushed `wip(step-...)` checkpoint commits so Publish creates one clean commit."""
+    merge_base = _resolve_branch_merge_base(worktree_path, base_branch)
     if not merge_base:
         return False
 
     try:
         log_proc = subprocess.run(
-            ["git", "log", "--format=%s", f"{merge_base}..HEAD"],
+            ["git", "log", "--format=%B%x1e", f"{merge_base}..HEAD"],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
@@ -136,8 +231,15 @@ def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> boo
         )
         if log_proc.returncode != 0:
             return False
-        subjects = [line.strip() for line in log_proc.stdout.splitlines() if line.strip()]
-        if not subjects or not all(subj.startswith("wip(step-") for subj in subjects):
+        commits = [rec.strip() for rec in (log_proc.stdout or "").split("\x1e") if rec.strip()]
+        if not commits:
+            return False
+
+        def _is_wip_checkpoint(msg: str) -> bool:
+            first_line = msg.splitlines()[0].strip() if msg.splitlines() else ""
+            return first_line.startswith("wip(step-") or bool(_extract_build_step_trailer(msg))
+
+        if not all(_is_wip_checkpoint(msg) for msg in commits):
             return False
         reset_proc = subprocess.run(
             ["git", "reset", "--soft", merge_base],
@@ -846,7 +948,26 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     pre_build.complexity_score,
                     "; ".join(pre_build.reasons[:2]),
                 )
-                if pre_build.route == "auto_split":
+                if pre_build.route == "multi_step_local_build" and len(output.build_steps) >= 2:
+                    eff_max_tokens = ctx.budget.configure_multi_step_budget(len(output.build_steps))
+                    if eff_max_tokens != ctx.config.guardrails.max_tokens_per_issue:
+                        logger.info(
+                            "Scaled issue #%d uncached token budget for %d build steps: %d -> %d",
+                            ctx.issue.number,
+                            len(output.build_steps),
+                            ctx.config.guardrails.max_tokens_per_issue,
+                            eff_max_tokens,
+                        )
+                        _emit_event(
+                            ctx,
+                            "budget_updated",
+                            run_id=state["run_id"],
+                            issue_number=ctx.issue.number,
+                            max_tokens=eff_max_tokens,
+                            base_max_tokens=ctx.config.guardrails.max_tokens_per_issue,
+                            build_step_count=len(output.build_steps),
+                        )
+                elif pre_build.route == "auto_split":
                     updates["plan_scope_issues"] = list(pre_build.reasons)
                     updates["rescope_reason"] = "; ".join(pre_build.reasons)
                     updates["router_rescope_model"] = pre_build.resolved_model
@@ -926,6 +1047,26 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 (bs.step_id.strip() or f"step-{i + 1}")
                 for i, bs in enumerate(build_steps)
             ]
+            prev_budget_cap = ctx.budget.effective_max_tokens
+            eff_max_tokens = ctx.budget.configure_multi_step_budget(total_steps)
+            if eff_max_tokens != prev_budget_cap:
+                logger.info(
+                    "Scaled issue #%d uncached token budget for %d build steps: %d -> %d",
+                    ctx.issue.number,
+                    total_steps,
+                    prev_budget_cap,
+                    eff_max_tokens,
+                )
+                _emit_event(
+                    ctx,
+                    "budget_updated",
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    max_tokens=eff_max_tokens,
+                    base_max_tokens=ctx.config.guardrails.max_tokens_per_issue,
+                    build_step_count=total_steps,
+                )
+
             completed_ids: list[str] = list(state.get("completed_build_step_ids") or [])
             completed_set = set(completed_ids)
 
@@ -953,6 +1094,39 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         }
                     )
                 return snap
+
+            if not completed_ids:
+                resumed_ids = detect_checkpointed_build_steps(
+                    ctx.handle.worktree_path,
+                    ctx.handle.base_branch,
+                    step_ids,
+                )
+                if resumed_ids:
+                    completed_ids = list(resumed_ids)
+                    completed_set = set(completed_ids)
+                    if len(completed_ids) < total_steps:
+                        resume_msg = (
+                            f"Resuming multi-step Build at step {len(completed_ids) + 1}/{total_steps} "
+                            f"(steps 1-{len(completed_ids)} already checkpointed on branch)"
+                        )
+                    else:
+                        resume_msg = (
+                            f"Resuming multi-step Build: all {total_steps}/{total_steps} steps "
+                            "already checkpointed on branch"
+                        )
+                    logger.info(resume_msg)
+                    _emit_event(
+                        ctx,
+                        "build_step_resumed",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        completed_step_ids=list(completed_ids),
+                        next_step_index=min(len(completed_ids) + 1, total_steps),
+                        total_steps=total_steps,
+                        max_tokens=eff_max_tokens,
+                        message=resume_msg,
+                        build_steps=_steps_snapshot(active_idx=None),
+                    )
 
             _update_issue_status(
                 ctx,
@@ -1010,6 +1184,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         title=build_step.title,
                         files_to_modify=list(build_step.files_to_modify),
                         retry_cycle=current_step_retry,
+                        max_tokens=ctx.budget.effective_max_tokens,
                         current_action=action_text,
                         build_steps=_steps_snapshot(active_idx=idx),
                     )
@@ -1054,8 +1229,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             ctx.target_config = refreshed
 
                     if step_output.local_checks_passed:
-                        checkpoint_msg = (
-                            f"wip(step-{idx + 1}/{total_steps}): {build_step.title}"
+                        checkpoint_msg = _format_build_step_checkpoint_message(
+                            idx + 1,
+                            total_steps,
+                            sid,
+                            build_step.title,
                         )
                         checkpoint_committed = bool(
                             ctx.workspace.commit_all(ctx.handle, checkpoint_msg)
@@ -2120,7 +2298,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 if state.get("is_rework")
                 else f"feat: implement #{ctx.issue.number} - {ctx.issue.title}"
             )
-            if not state.get("is_rework") and state.get("completed_build_step_ids"):
+            if not state.get("is_rework"):
                 _squash_local_step_checkpoints(
                     ctx.handle.worktree_path,
                     ctx.handle.base_branch,
