@@ -742,3 +742,81 @@ def test_refine_cli_validation_errors(tmp_path: Path) -> None:
     )
     assert bad_refine.exit_code == 2
     assert "--instruction" in bad_refine.output
+
+
+def test_refine_cli_fast_command_and_publish(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repo_dir = tmp_path / "repo"
+    _init_sample_repo(repo_dir)
+    cfg_path = _write_config(tmp_path)
+    gh = _patch_in_memory_github(monkeypatch)
+
+    # 1. Create a bug session and run `vibefab refine fast <id> --json`
+    new_res = runner.invoke(
+        app,
+        [
+            "refine",
+            "new",
+            "Return 400 on malformed JSON in src/gateway/routes.py",
+            "--title",
+            "Fix gateway 500 error",
+            "--mode",
+            "bug",
+            "--depth",
+            "fast",
+            "--config",
+            str(cfg_path),
+            "--repo-path",
+            str(repo_dir),
+            "--json",
+        ],
+    )
+    assert new_res.exit_code == 0, new_res.output
+    sess_id = json.loads(new_res.output)["id"]
+
+    fast_res = runner.invoke(
+        app,
+        [
+            "refine",
+            "fast",
+            sess_id,
+            "--config",
+            str(cfg_path),
+            "--repo-path",
+            str(repo_dir),
+            "--json",
+        ],
+    )
+    assert fast_res.exit_code == 0, fast_res.output
+    fast_data = json.loads(fast_res.output)
+    assert fast_data["session"]["stage"] == "ready_to_publish"
+    assert fast_data["session"]["grounding"]["grounding_mode"] == "deterministic"
+    assert fast_data["session"]["dor_report"]["auditor_model"] == "deterministic"
+    assert fast_data["session"]["dor_report"]["overall_passed"] is True
+
+    # 2. Run `vibefab refine fast <id> --publish --json` and verify GitHub issues queued
+    fast_pub = runner.invoke(
+        app,
+        [
+            "refine",
+            "fast",
+            sess_id,
+            "--publish",
+            "--queue-label",
+            "status:ready",
+            "--config",
+            str(cfg_path),
+            "--repo-path",
+            str(repo_dir),
+            "--json",
+        ],
+    )
+    assert fast_pub.exit_code == 0, fast_pub.output
+    pub_data = json.loads(fast_pub.output)
+    assert pub_data["session"]["stage"] == "published"
+    assert pub_data["publish_result"] is not None
+    assert len(pub_data["publish_result"]["story_issues"]) >= 1
+    assert len(gh.list_issues(state="open")) >= 1
+

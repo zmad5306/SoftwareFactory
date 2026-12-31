@@ -419,6 +419,31 @@ def _default_refinement_providers() -> dict[str, dict[str, Any]]:
     }
 
 
+RefinementGroundingMode = Literal["deterministic", "local", "frontier"]
+RefinementDepth = Literal["auto", "fast", "full"]
+FrontierTier = Literal["fast", "standard", "deep"]
+AuditSeverityLevel = Literal["critical", "high", "medium", "low"]
+
+_FRONTIER_TIER_DEFAULTS: dict[str, dict[str, tuple[str, str]]] = {
+    "antigravity": {
+        "fast": ("gemini-4-hydrogen", "medium"),
+        "standard": ("gemini-4-neon", "medium"),
+    },
+    "claude": {
+        "fast": ("sonnet", "low"),
+        "standard": ("sonnet", "medium"),
+    },
+    "codex": {
+        "fast": ("default", "low"),
+        "standard": ("default", "medium"),
+    },
+    "mock": {
+        "fast": ("mock-frontier", "low"),
+        "standard": ("mock-frontier", "medium"),
+    },
+}
+
+
 class RefinementConfig(BaseModel):
     """Configuration for the frontier-model Refinement Studio workflow."""
 
@@ -426,6 +451,12 @@ class RefinementConfig(BaseModel):
     provider: str = DEFAULT_UAT_PROVIDER
     model: str = DEFAULT_UAT_MODEL
     effort: str = DEFAULT_UAT_EFFORT
+    grounding_mode: RefinementGroundingMode = "deterministic"
+    refinement_depth: RefinementDepth = "auto"
+    fast_model: str | None = None
+    fast_effort: str | None = None
+    standard_model: str | None = None
+    standard_effort: str | None = None
     auditor_model: str | None = None
     auditor_effort: str | None = None
     skill: str | None = None
@@ -447,6 +478,43 @@ class RefinementConfig(BaseModel):
         """Return provider-specific config merged with built-in defaults if applicable."""
         return _merge_provider_options(_default_refinement_providers(), self.providers, provider_name)
 
+    def resolve_frontier_tier(
+        self,
+        provider_name: str,
+        tier: FrontierTier,
+    ) -> tuple[str, str]:
+        """Resolve `(model, effort)` for a Frontier tier (`fast`, `standard`, `deep`)."""
+        canonical = canonical_provider_name(provider_name or self.provider)
+        if tier == "deep":
+            base_model = (
+                self.model.strip()
+                if canonical == canonical_provider_name(self.provider) and self.model.strip()
+                else default_model_for_provider(canonical)
+            )
+            return base_model, (self.effort or DEFAULT_UAT_EFFORT).strip().lower()
+
+        provider_tiers = _FRONTIER_TIER_DEFAULTS.get(canonical, {})
+        fallback_model = (
+            self.model.strip()
+            if canonical == canonical_provider_name(self.provider) and self.model.strip()
+            else default_model_for_provider(canonical)
+        )
+        default_model, default_effort = provider_tiers.get(
+            tier,
+            (fallback_model, "low" if tier == "fast" else "medium"),
+        )
+        if tier == "fast":
+            eff_model = (self.fast_model or "").strip() or default_model
+            eff_effort = (self.fast_effort or "").strip().lower() or default_effort
+            return eff_model, eff_effort
+        eff_model = (self.standard_model or "").strip() or default_model
+        eff_effort = (self.standard_effort or "").strip().lower() or default_effort
+        return eff_model, eff_effort
+
+
+def _default_auto_remediate_severities() -> list[AuditSeverityLevel]:
+    return ["critical", "high"]
+
 
 class SystemAuditConfig(BaseModel):
     """Configuration for holistic whole-repository Frontier system audits."""
@@ -460,6 +528,13 @@ class SystemAuditConfig(BaseModel):
     auto_trigger_every_n_merges: int = 0
     auto_trigger_on_epic_complete: bool = False
     notify_on_critical_or_high: bool = True
+    auto_remediate_enabled: bool = False
+    auto_remediate_severities: list[AuditSeverityLevel] = Field(
+        default_factory=_default_auto_remediate_severities
+    )
+    auto_remediate_max_issues_per_audit: int = Field(default=6, ge=1, le=50)
+    auto_remediate_queue_label: str = "status:ready"
+    auto_remediate_priority_label: str = "priority:P0"
     providers: dict[str, dict[str, Any]] = Field(default_factory=_default_refinement_providers)
 
     @model_validator(mode="before")

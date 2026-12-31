@@ -45,6 +45,7 @@ class RefinementStore:
                     base_sha TEXT NOT NULL DEFAULT '',
                     title TEXT NOT NULL,
                     mode TEXT NOT NULL DEFAULT 'idea',
+                    refinement_depth TEXT NOT NULL DEFAULT 'auto',
                     raw_input TEXT NOT NULL DEFAULT '',
                     source_issue_number INTEGER,
                     adr_policy TEXT NOT NULL DEFAULT 'auto',
@@ -123,6 +124,10 @@ class RefinementStore:
                 conn.execute(
                     "ALTER TABLE refinement_sessions ADD COLUMN dor_fix_history_json TEXT NOT NULL DEFAULT '[]'"
                 )
+            if "refinement_depth" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE refinement_sessions ADD COLUMN refinement_depth TEXT NOT NULL DEFAULT 'auto'"
+                )
 
     @staticmethod
     def _dump_opt(model: Any) -> str | None:
@@ -146,6 +151,9 @@ class RefinementStore:
             base_sha=row["base_sha"],
             title=row["title"],
             mode=row["mode"],
+            refinement_depth=(
+                row["refinement_depth"] if "refinement_depth" in row_keys and row["refinement_depth"] else "auto"
+            ),
             raw_input=row["raw_input"],
             source_issue_number=row["source_issue_number"],
             adr_policy=row["adr_policy"],
@@ -185,7 +193,7 @@ class RefinementStore:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO refinement_sessions (
-                    id, repo_full_name, base_branch, base_sha, title, mode, raw_input,
+                    id, repo_full_name, base_branch, base_sha, title, mode, refinement_depth, raw_input,
                     source_issue_number, adr_policy, sanitization_enabled, grill_enabled, stage,
                     active_stage_running, last_error, provider, model, effort,
                     overlay_skill, frontier_conversation_id, grounding_json,
@@ -193,7 +201,7 @@ class RefinementStore:
                     dor_fix_history_json, publish_result_json, activities_json, total_usage_json,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -203,6 +211,7 @@ class RefinementStore:
                     session.base_sha,
                     session.title,
                     session.mode,
+                    session.refinement_depth,
                     session.raw_input,
                     session.source_issue_number,
                     session.adr_policy,
@@ -260,6 +269,7 @@ class RefinementStore:
                 "id": session.id,
                 "title": session.title,
                 "mode": session.mode,
+                "refinement_depth": session.refinement_depth,
                 "stage": session.stage,
                 "active_stage_running": session.active_stage_running,
                 "repo_full_name": session.repo_full_name,
@@ -312,6 +322,7 @@ class RefinementStore:
             "id": session.get("id", ""),
             "title": session.get("title", ""),
             "mode": session.get("mode", "idea"),
+            "refinement_depth": session.get("refinement_depth", "auto"),
             "stage": session.get("stage", "intake"),
             "active_stage_running": session.get("active_stage_running"),
             "repo_full_name": session.get("repo_full_name", ""),
@@ -365,6 +376,7 @@ class RefinementStore:
             id,
             title,
             mode,
+            refinement_depth,
             stage,
             active_stage_running,
             repo_full_name,
@@ -427,6 +439,7 @@ class RefinementStore:
                     "id": row["id"],
                     "title": row["title"],
                     "mode": row["mode"],
+                    "refinement_depth": row["refinement_depth"] or "auto",
                     "stage": row["stage"],
                     "active_stage_running": row["active_stage_running"],
                     "repo_full_name": row["repo_full_name"],

@@ -554,3 +554,282 @@ def test_config_system_audit_defaults_and_yaml_parsing() -> None:
     )
     assert finding.severity == "critical"
     assert finding.category == "protocol_reality"
+
+    # Auto-remediation defaults are explicitly opt-in and safe
+    assert cfg.system_audit.auto_remediate_enabled is False
+    assert cfg.system_audit.auto_remediate_severities == ["critical", "high"]
+    assert cfg.system_audit.auto_remediate_max_issues_per_audit == 6
+    assert cfg.system_audit.auto_remediate_queue_label == "status:ready"
+    assert cfg.system_audit.auto_remediate_priority_label == "priority:P0"
+
+
+def test_auto_remediate_deduplication_batching_cap_and_e2e_queue_loop(tmp_path: Path) -> None:
+    """End-to-end test: Holistic Audit -> open-issue dedup -> component batching -> max cap -> 1-Shot Fast Refine -> P0 status:ready GitHub queue + SQLite persistence."""
+    from fastapi.testclient import TestClient
+
+    from vibefab.frontier import FrontierProvider
+    from vibefab.models import GitHubIssue
+    from vibefab.system_audit import (
+        find_duplicate_open_issue_for_finding,
+        group_findings_by_component,
+        normalize_component_group,
+    )
+    from vibefab.ui.runtime import FactoryRuntimeManager
+    from vibefab.ui.server import create_app
+
+    # 1. Unit checks for normalization, dedup, and grouping
+    assert normalize_component_group("crates/veil-storage/src/webdav.rs") == "crates/veil-storage"
+    assert normalize_component_group("crates/veil-server") == "crates/veil-server"
+
+    f_id_match = SystemAuditFinding(
+        id="FIND-001",
+        severity="critical",
+        category="adversarial_security",
+        component="crates/veil-crypto",
+        title="Missing nonce rotation",
+        description="Nonce reused across epochs",
+        evidence_paths=["crates/veil-crypto/src/aead.rs"],
+    )
+    f_sym_match = SystemAuditFinding(
+        id="FIND-099",
+        severity="high",
+        category="protocol_reality",
+        component="crates/veil-storage",
+        title="WebDAV driver follows 302 redirects silently",
+        description="Follows HTTP 302 redirects instead of failing closed.",
+        evidence_paths=["crates/veil-storage/src/webdav.rs"],
+    )
+    f_unique = SystemAuditFinding(
+        id="FIND-050",
+        severity="high",
+        category="integration_drift",
+        component="crates/veil-server",
+        title="Orphaned epoch prune route not mounted in router",
+        description="Handler exists but router omits it.",
+        evidence_paths=["crates/veil-server/src/http.rs"],
+    )
+
+    open_issues = [
+        GitHubIssue(
+            number=201,
+            title="[Story] Fix nonce rotation (FIND-001)",
+            body="Remediates FIND-001 in crates/veil-crypto/src/aead.rs",
+            labels=["story", "status:ready"],
+        ),
+        GitHubIssue(
+            number=202,
+            title="[Story] WebDAV driver follows 302 redirects silently",
+            body="Target: crates/veil-storage/src/webdav.rs",
+            labels=["story", "status:in-progress"],
+        ),
+    ]
+    assert find_duplicate_open_issue_for_finding(f_id_match, open_issues) == 201
+    assert find_duplicate_open_issue_for_finding(f_sym_match, open_issues) == 202
+    assert find_duplicate_open_issue_for_finding(f_unique, open_issues) is None
+
+    batches = group_findings_by_component(
+        [
+            f_unique,
+            SystemAuditFinding(
+                id="FIND-051",
+                severity="critical",
+                category="adversarial_security",
+                component="crates/veil-server/src/auth.rs",
+                title="Token expiry skew",
+                description="Clock skew check missing",
+            ),
+            f_sym_match,
+        ]
+    )
+    assert len(batches) == 2
+    assert batches[0][0] == "crates/veil-server"
+    assert [f.id for f in batches[0][1]] == ["FIND-051", "FIND-050"]
+    assert batches[1][0] == "crates/veil-storage"
+
+    # 2. Full autonomous Audit -> Fast-Refine -> Queue loop with auto_remediate_enabled=True
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    (repo_dir / "src" / "auth.py").write_text("def verify(t): return True\n", encoding="utf-8")
+    (repo_dir / "src" / "storage.py").write_text("def put(b): return b\n", encoding="utf-8")
+
+    state_dir = tmp_path / ".factory-state"
+    cfg = FactoryConfig(
+        target_repo="acme/core",
+        state_dir=state_dir,
+        system_audit=SystemAuditConfig(
+            enabled=True,
+            provider="mock",
+            model="mock-frontier",
+            auto_remediate_enabled=True,
+            auto_remediate_severities=["critical", "high"],
+            auto_remediate_max_issues_per_audit=3,
+            auto_remediate_queue_label="status:ready",
+            auto_remediate_priority_label="priority:P0",
+        ),
+    )
+    cfg.refinement.provider = "mock"
+    cfg.refinement.model = "mock-frontier"
+
+    gh = InMemoryGitHubControlPlane(repo="acme/core")
+    # Seed an existing open issue matching FIND-001 so dedup skips it!
+    gh.create_issue(
+        number=10,
+        title="[Story] Pre-existing remediation for FIND-001",
+        body="Already tracking FIND-001 in src/crypto.py",
+        labels=["story", "status:ready"],
+    )
+
+    audit_store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    ref_store = RefinementStore(db_path=cfg.audit_db_path)
+    ref_engine = RefinementEngine(
+        config=cfg,
+        store=ref_store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo_dir,
+        audit_store=audit_store,
+        demo_mode=True,
+    )
+
+    class _MultiComponentAuditProvider(FrontierProvider):
+        name = "mock"
+        default_model = "mock-frontier"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, req: FrontierTurnRequest, **kwargs: Any) -> FrontierTurnResult:
+            return FrontierTurnResult(
+                provider="mock",
+                model="mock-frontier",
+                effort="high",
+                payload={
+                    "overall_grade": "C-",
+                    "executive_summary": "Found critical auth & storage bugs plus low-severity style note.",
+                    "scorecards": [
+                        {"component": "src/crypto.py", "grade": "D", "strengths": [], "finding_ids": ["FIND-001"]},
+                        {"component": "src/auth.py", "grade": "D", "strengths": [], "finding_ids": ["FIND-002"]},
+                        {"component": "src/storage.py", "grade": "C", "strengths": [], "finding_ids": ["FIND-003"]},
+                    ],
+                    "findings": [
+                        {
+                            "id": "FIND-001",
+                            "severity": "critical",
+                            "category": "adversarial_security",
+                            "component": "src/crypto.py",
+                            "title": "Already tracked crypto issue",
+                            "description": "Duplicate of open issue #10.",
+                            "evidence_paths": ["src/crypto.py"],
+                            "reproduction_or_impact": "Already tracked.",
+                            "recommended_fix": "Already tracked.",
+                        },
+                        {
+                            "id": "FIND-002",
+                            "severity": "critical",
+                            "category": "adversarial_security",
+                            "component": "src/auth.py",
+                            "title": "Missing signature check in auth.verify",
+                            "description": "auth.verify always returns True.",
+                            "evidence_paths": ["src/auth.py"],
+                            "reproduction_or_impact": "Auth bypass.",
+                            "recommended_fix": "Verify Ed25519 signature strictly.",
+                        },
+                        {
+                            "id": "FIND-003",
+                            "severity": "high",
+                            "category": "protocol_reality",
+                            "component": "src/storage.py",
+                            "title": "Storage backend ignores HTTP 412",
+                            "description": "Overwrites existing blob on precondition failure.",
+                            "evidence_paths": ["src/storage.py"],
+                            "reproduction_or_impact": "Data loss.",
+                            "recommended_fix": "Propagate 412 as AlreadyExists.",
+                        },
+                        {
+                            "id": "FIND-004",
+                            "severity": "low",
+                            "category": "test_hygiene",
+                            "component": "src/storage.py",
+                            "title": "Minor naming nit",
+                            "description": "Not eligible for critical/high auto-remediation.",
+                            "evidence_paths": ["src/storage.py"],
+                            "reproduction_or_impact": "None.",
+                            "recommended_fix": "Rename helper.",
+                        },
+                    ],
+                },
+            )
+
+    registry = FrontierProviderRegistry()
+    registry.register("mock", _MultiComponentAuditProvider)
+
+    published_callbacks: list[list[int]] = []
+    sys_engine = SystemAuditEngine(
+        config=cfg,
+        audit_store=audit_store,
+        repo_path_resolver=lambda _r: repo_dir,
+        registry=registry,
+        refinement_engine=ref_engine,
+        github_provider=lambda: gh,
+        on_remediation_published=lambda _r, nums: published_callbacks.append(list(nums)),
+    )
+
+    report = sys_engine.run_audit(trigger="periodic", repo_path=repo_dir)
+    assert report.status == "completed"
+    assert report.auto_remediation is not None
+    ar = report.auto_remediation
+    assert ar.enabled is True
+    assert ar.triggered is True
+    # FIND-001 was deduplicated against open issue #10!
+    assert ar.skipped_duplicate_open_issues.get("FIND-001") == 10
+    # FIND-002 and FIND-003 were queued; FIND-004 (low) was ignored
+    assert len(ar.published_issue_numbers) >= 1
+    assert len(ar.published_issue_numbers) <= cfg.system_audit.auto_remediate_max_issues_per_audit
+    assert len(ar.sessions_created) >= 1
+    assert len(published_callbacks) == 1
+    assert published_callbacks[0] == ar.published_issue_numbers
+
+    # Every published issue has priority:P0 and status:ready
+    for issue_num in ar.published_issue_numbers:
+        gh_issue = gh.get_issue(issue_num)
+        assert "status:ready" in gh_issue.labels
+        assert "priority:P0" in gh_issue.labels
+
+    # Persistence round-trip through SQLite AuditStore preserves auto_remediation + finding links
+    reloaded = audit_store.get_system_audit(report.audit_id)
+    assert reloaded is not None
+    assert reloaded.auto_remediation is not None
+    assert reloaded.auto_remediation.published_issue_numbers == ar.published_issue_numbers
+    by_id = {f.id: f for f in reloaded.findings}
+    assert by_id["FIND-001"].refinement_session_id is None
+    assert by_id["FIND-002"].refinement_session_id is not None
+    assert len(by_id["FIND-002"].published_issue_numbers) >= 1
+    assert by_id["FIND-004"].refinement_session_id is None
+
+    # Re-running audit immediately deduplicates against the newly created open issues -> 0 duplicate issues!
+    report2 = sys_engine.run_audit(trigger="periodic", repo_path=repo_dir)
+    assert report2.auto_remediation is not None
+    assert report2.auto_remediation.published_issue_numbers == []
+    assert "FIND-001" in report2.auto_remediation.skipped_duplicate_open_issues
+    assert "FIND-002" in report2.auto_remediation.skipped_duplicate_open_issues
+
+    # 3. Verify API endpoint POST /api/system-audits/{audit_id}/auto-remediate & list payload fields
+    runtime = FactoryRuntimeManager(config=cfg, github=gh, audit=audit_store, demo_mode=True)
+    app = create_app(runtime)
+    client = TestClient(app)
+    try:
+        list_resp = client.get("/api/system-audits")
+        assert list_resp.status_code == 200
+        list_data = list_resp.json()
+        assert list_data["auto_remediate_enabled"] is True
+        assert list_data["auto_remediate_queue_label"] == "status:ready"
+        assert list_data["auto_remediate_priority_label"] == "priority:P0"
+        assert list_data["auto_remediate_max_issues_per_audit"] == 3
+
+        rem_resp = client.post(f"/api/system-audits/{report.audit_id}/auto-remediate")
+        assert rem_resp.status_code == 200, rem_resp.text
+        rem_data = rem_resp.json()
+        assert rem_data["audit_id"] == report.audit_id
+        assert rem_data["audit"]["auto_remediation"] is not None
+    finally:
+        runtime.close()
+

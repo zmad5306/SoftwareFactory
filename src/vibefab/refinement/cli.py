@@ -30,7 +30,9 @@ from vibefab.refinement.models import (
     ADRPolicyMode,
     DraftStory,
     PublishResult,
+    RefinementDepth,
     RefinementDraft,
+    RefinementGroundingMode,
     RefinementLesson,
     RefinementMode,
     RefinementSession,
@@ -42,6 +44,8 @@ from vibefab.refinement.store import RefinementStore
 console = Console()
 
 _VALID_MODES: tuple[str, ...] = ("idea", "bug", "security", "existing_issue", "refactor")
+_VALID_DEPTHS: tuple[str, ...] = ("auto", "fast", "full")
+_VALID_GROUNDING_MODES: tuple[str, ...] = ("deterministic", "local", "frontier")
 _VALID_ADR_POLICIES: tuple[str, ...] = ("auto", "adr_pr_first", "inline_with_stories")
 _VALID_ADR_MODES: tuple[str, ...] = ("adr_pr_first", "inline_with_stories")
 _VALID_REFINE_ACTIONS: tuple[str, ...] = (
@@ -961,18 +965,34 @@ def _drive_pipeline(
                 _render_publish_result(session.publish_result)
         return session, session.publish_result
 
-    if session.grounding is None or session.stage == "intake":
+    if session.stage == "intake" and engine.resolve_depth(session) == "fast":
         if not json_output:
-            console.print(f"[cyan]Running Stage 2 (Repo Grounding) for {session.id}...[/cyan]")
-        session = _run_stage_guarded(engine, session.id, lambda: engine.run_grounding(session.id))
+            console.print(
+                f"[cyan]Running 1-Shot Fast Refine for {session.id} "
+                "(deterministic grounding -> 1 Frontier call -> deterministic DoR)...[/cyan]"
+            )
+        session = _run_stage_guarded(
+            engine,
+            session.id,
+            lambda: engine.run_fast_refine(session.id, auto_publish=False),
+        )
         if not json_output:
             _render_grounding(session)
+            _render_draft(session)
+            _render_dor_report(session)
+    else:
+        if session.grounding is None or session.stage == "intake":
+            if not json_output:
+                console.print(f"[cyan]Running Stage 2 (Repo Grounding) for {session.id}...[/cyan]")
+            session = _run_stage_guarded(engine, session.id, lambda: engine.run_grounding(session.id))
+            if not json_output:
+                _render_grounding(session)
 
-    if session.refinement is None or session.stage == "grounding":
-        if not json_output:
-            label = "Grill Me Interview via vibefab-grill-me" if session.grill_enabled else "Clarify & ADR"
-            console.print(f"[cyan]Running Stage 3 ({label})...[/cyan]")
-        session = _run_stage_guarded(engine, session.id, lambda: engine.run_clarify(session.id))
+        if session.refinement is None or session.stage == "grounding":
+            if not json_output:
+                label = "Grill Me Interview via vibefab-grill-me" if session.grill_enabled else "Clarify & ADR"
+                console.print(f"[cyan]Running Stage 3 ({label})...[/cyan]")
+            session = _run_stage_guarded(engine, session.id, lambda: engine.run_clarify(session.id))
 
     if session.stage == "clarifying" and session.refinement is not None:
         if session.refinement.grill is not None and session.refinement.grill.active:
@@ -1141,6 +1161,10 @@ def cmd_refine_new(
         str | None,
         typer.Option("--mode", help="Refinement mode: idea, bug, security, existing_issue, refactor"),
     ] = None,
+    depth: Annotated[
+        str | None,
+        typer.Option("--depth", help="Refinement depth: auto, fast (1-shot), full (5-stage)"),
+    ] = None,
     adr_policy: Annotated[
         str,
         typer.Option("--adr-policy", help="ADR policy: auto, adr_pr_first, inline_with_stories"),
@@ -1186,6 +1210,11 @@ def cmd_refine_new(
             _VALID_MODES,
         ),
     )
+    eff_depth = (
+        cast(RefinementDepth, _validate_choice("depth", depth, _VALID_DEPTHS))
+        if depth is not None
+        else None
+    )
     eff_adr_policy = cast(ADRPolicyMode, _validate_choice("adr-policy", adr_policy, _VALID_ADR_POLICIES))
 
     cfg = _load_config(config)
@@ -1195,6 +1224,7 @@ def cmd_refine_new(
             title=(title or raw_input or f"Refine Issue #{issue}")[:100],
             raw_input=raw_input,
             mode=eff_mode,
+            refinement_depth=eff_depth,
             source_issue_number=issue,
             adr_policy=eff_adr_policy,
             sanitization_enabled=sanitize,
@@ -1213,11 +1243,12 @@ def cmd_refine_new(
 
     console.print(
         f"[green]Created refinement session[/green] [bold cyan]{session.id}[/bold cyan] "
-        f"(mode={session.mode}, provider={session.provider}/{session.model}, "
+        f"(mode={session.mode}, depth={session.refinement_depth}, provider={session.provider}/{session.model}, "
         f"grill={'on' if session.grill_enabled else 'off'})"
     )
     console.print(
-        f"[dim]Next: `vibefab refine ground {session.id}` or `vibefab refine resume {session.id}`.[/dim]"
+        f"[dim]Next: `vibefab refine fast {session.id}` (1-shot), "
+        f"`vibefab refine ground {session.id}`, or `vibefab refine resume {session.id}`.[/dim]"
     )
 
 
@@ -1243,6 +1274,10 @@ def cmd_refine_run(
     mode: Annotated[
         str | None,
         typer.Option("--mode", help="Refinement mode: idea, bug, security, existing_issue, refactor"),
+    ] = None,
+    depth: Annotated[
+        str | None,
+        typer.Option("--depth", help="Refinement depth: auto, fast (1-shot), full (5-stage)"),
     ] = None,
     adr_policy: Annotated[
         str,
@@ -1315,7 +1350,7 @@ def cmd_refine_run(
     json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Run the 6-stage Refinement Studio pipeline end-to-end from the CLI (idea -> DoR-verified stories)."""
+    """Run the Refinement Studio pipeline end-to-end from the CLI (auto-routes fast 1-shot vs full 5-stage)."""
     if list_providers:
         cfg_opt = _load_optional_config(config)
         if json_output:
@@ -1342,6 +1377,11 @@ def cmd_refine_run(
             _VALID_MODES,
         ),
     )
+    eff_depth = (
+        cast(RefinementDepth, _validate_choice("depth", depth, _VALID_DEPTHS))
+        if depth is not None
+        else None
+    )
     eff_adr_policy = cast(ADRPolicyMode, _validate_choice("adr-policy", adr_policy, _VALID_ADR_POLICIES))
     eff_adr_mode = _validate_choice("adr-mode", adr_mode, _VALID_ADR_MODES) if adr_mode else None
 
@@ -1352,6 +1392,7 @@ def cmd_refine_run(
             title=(title or raw_input or f"Refine Issue #{issue}")[:100],
             raw_input=raw_input,
             mode=eff_mode,
+            refinement_depth=eff_depth,
             source_issue_number=issue,
             adr_policy=eff_adr_policy,
             sanitization_enabled=sanitize,
@@ -1885,6 +1926,10 @@ def cmd_refine_cancel(
 @refine_cli.command("ground")
 def cmd_refine_ground(
     session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
+    grounding_mode: Annotated[
+        str | None,
+        typer.Option("--grounding-mode", help="Grounding mode: deterministic (0 Frontier tok), local, frontier"),
+    ] = None,
     repo_path: Annotated[
         Path | None,
         typer.Option("--repo-path", help="Local path to target repository checkout"),
@@ -1898,11 +1943,23 @@ def cmd_refine_ground(
 ) -> None:
     """Run Stage 2 (Repo Grounding) on an existing refinement session."""
     _configure_logging(verbose=verbose)
+    eff_ground_mode = (
+        cast(
+            RefinementGroundingMode,
+            _validate_choice("grounding-mode", grounding_mode, _VALID_GROUNDING_MODES),
+        )
+        if grounding_mode is not None
+        else None
+    )
     cfg = _load_config(config)
     engine, store, _audit, close = _build_engine(cfg, repo_path=repo_path)
     try:
         session = _require_session(store, session_id)
-        session = _run_stage_guarded(engine, session.id, lambda: engine.run_grounding(session.id))
+        session = _run_stage_guarded(
+            engine,
+            session.id,
+            lambda: engine.run_grounding(session.id, grounding_mode=eff_ground_mode),
+        )
     finally:
         close()
 
@@ -1910,6 +1967,96 @@ def cmd_refine_ground(
         _emit_json(session.model_dump(mode="json"))
         return
     _render_grounding(session)
+
+
+@refine_cli.command("fast")
+def cmd_refine_fast(
+    session_id: Annotated[str, typer.Argument(help="Refinement session ID (or unique prefix)")],
+    publish: Annotated[
+        bool,
+        typer.Option("--publish", help="Automatically publish to GitHub if deterministic DoR passes"),
+    ] = False,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Preview GitHub publish plan without mutating GitHub"),
+    ] = False,
+    queue_label: Annotated[
+        str | None,
+        typer.Option("--queue-label", help="Initial queue label when publishing (status:ready or status:backlog)"),
+    ] = None,
+    grounding_mode: Annotated[
+        str | None,
+        typer.Option("--grounding-mode", help="Grounding mode: deterministic (default) or local"),
+    ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Local path to target repository checkout"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    json_output: Annotated[bool, typer.Option("--json", help="Emit JSON output")] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run 1-Shot Fast Refine (deterministic grounding -> 1 Frontier call -> deterministic DoR)."""
+    if dry_run and publish:
+        console.print("[red]Error:[/red] Pass only one of --dry-run or --publish.")
+        raise typer.Exit(code=2)
+
+    eff_ground_mode: RefinementGroundingMode | None = None
+    if grounding_mode is not None:
+        eff_ground_mode = cast(
+            RefinementGroundingMode,
+            _validate_choice("grounding-mode", grounding_mode, ("deterministic", "local")),
+        )
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    engine, store, _audit, close = _build_engine(cfg, repo_path=repo_path)
+    pub_result: PublishResult | None = None
+    try:
+        session = _require_session(store, session_id)
+        session = _run_stage_guarded(
+            engine,
+            session.id,
+            lambda: engine.run_fast_refine(
+                session.id,
+                auto_publish=publish,
+                queue_label=queue_label,
+                grounding_mode=eff_ground_mode,
+            ),
+        )
+        if publish and session.publish_result is not None:
+            pub_result = session.publish_result
+        elif dry_run:
+            session, pub_result = engine.publish_session(
+                session.id,
+                queue_label=queue_label,
+                adr_mode="inline_with_stories",
+                dry_run=True,
+            )
+    finally:
+        close()
+
+    if json_output:
+        payload: dict[str, Any] = {"session": session.model_dump(mode="json")}
+        if pub_result is not None:
+            payload["publish_result"] = pub_result.model_dump(mode="json")
+        _emit_json(payload)
+        return
+
+    _render_grounding(session)
+    _render_draft(session)
+    _render_dor_report(session)
+    if pub_result is not None:
+        _render_publish_result(pub_result)
+    elif session.stage == "ready_to_publish":
+        console.print(
+            f"[green]Fast Refine ready to publish![/green] Run "
+            f"`vibefab refine publish {session.id}` (or run optional cold audit via "
+            f"`vibefab refine dor {session.id}`)."
+        )
 
 
 @refine_cli.command("clarify")

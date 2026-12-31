@@ -1,22 +1,29 @@
-"""Deterministic repo probes, DAG validation, sanitization checks, and 10-point DoR engine."""
+"""Deterministic repo probes, grounding, DAG validation, sanitization checks, and 10-point DoR engine."""
 
 from __future__ import annotations
 
 import fnmatch
+import os
 import re
+import subprocess
 from pathlib import Path
+from typing import Literal
 
 from vibefab.config import CollisionHotspotConfig, SanitizationConfig
 from vibefab.frontier.context import RepoRefinementContext
 from vibefab.models import PullRequestInfo
 from vibefab.refinement.models import (
+    ADRAssessment,
+    CandidateModule,
     DoRAuditReport,
     DoRGateResult,
     DraftStory,
+    FrozenBoundaryItem,
     GateStatus,
     GroundingReport,
     OpenPRCollision,
     RefinementDraft,
+    RefinementSession,
     SanitizationFinding,
     SanitizationResult,
     SequenceCounter,
@@ -33,6 +40,142 @@ _VAGUE_AC_PATTERNS: tuple[re.Pattern[str], ...] = (
 )
 
 _MIGRATION_PATH_RE = re.compile(r"(?:migrations?|alembic/versions)/\d+[_-]", re.IGNORECASE)
+
+_SKIP_WALK_DIRS: frozenset[str] = frozenset(
+    {
+        ".git",
+        "node_modules",
+        "target",
+        ".venv",
+        "venv",
+        "__pycache__",
+        "dist",
+        "build",
+        ".vibefab-state",
+        ".factory-state",
+        ".mypy_cache",
+        ".ruff_cache",
+        ".pytest_cache",
+        ".next",
+        ".turbo",
+    }
+)
+
+_SOURCE_EXTENSIONS: frozenset[str] = frozenset(
+    {
+        ".py",
+        ".rs",
+        ".ts",
+        ".tsx",
+        ".js",
+        ".jsx",
+        ".go",
+        ".java",
+        ".kt",
+        ".swift",
+        ".c",
+        ".cc",
+        ".cpp",
+        ".h",
+        ".hpp",
+        ".sql",
+        ".sh",
+        ".toml",
+        ".yml",
+        ".yaml",
+        ".json",
+    }
+)
+
+_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "the",
+        "and",
+        "for",
+        "with",
+        "that",
+        "this",
+        "from",
+        "into",
+        "when",
+        "where",
+        "what",
+        "which",
+        "should",
+        "must",
+        "will",
+        "have",
+        "has",
+        "not",
+        "are",
+        "was",
+        "were",
+        "been",
+        "being",
+        "can",
+        "could",
+        "would",
+        "make",
+        "add",
+        "fix",
+        "update",
+        "use",
+        "using",
+        "used",
+        "all",
+        "any",
+        "only",
+        "also",
+        "then",
+        "than",
+        "more",
+        "most",
+        "some",
+        "such",
+        "each",
+        "both",
+        "after",
+        "before",
+        "over",
+        "under",
+        "between",
+        "through",
+        "during",
+        "without",
+        "within",
+        "ensure",
+        "implement",
+        "support",
+        "allow",
+        "handle",
+        "check",
+        "return",
+        "error",
+        "errors",
+        "issue",
+        "story",
+        "stories",
+        "finding",
+        "findings",
+        "audit",
+        "system",
+        "repo",
+        "code",
+        "file",
+        "files",
+        "test",
+        "tests",
+        "none",
+        "true",
+        "false",
+    }
+)
+
+_PATH_MENTION_RE = re.compile(
+    r"(?:`([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.*-]+)+)`|"
+    r"(?<![A-Za-z0-9_/-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+\.[A-Za-z0-9]{1,8})(?![A-Za-z0-9_.-]))"
+)
+_ADR_NUM_RE = re.compile(r"^ADR-(\d{3,6})[_-]", re.IGNORECASE)
 
 
 def _match_glob(path: str, pattern: str) -> bool:
@@ -97,9 +240,24 @@ def probe_sequence_counters(
                 hs.pattern or r"^(\d{3,6})[_-]",
             )
 
-    # Auto-detect common migration folders if none declared
+    # Auto-detect common root and monorepo/workspace migration folders
     for common in ("migrations", "alembic/versions", "db/migrations"):
         _scan_dir(f"migrations:{common}", repo_path / common, r"^(\d{3,6})[_-]")
+
+    for parent_name in ("crates", "packages", "services", "apps", "src"):
+        parent_dir = repo_path / parent_name
+        if not parent_dir.is_dir():
+            continue
+        for child in sorted(parent_dir.iterdir()):
+            if not child.is_dir():
+                continue
+            mig_dir = child / "migrations"
+            if mig_dir.is_dir():
+                _scan_dir(
+                    f"migrations:{child.name}",
+                    mig_dir,
+                    r"^(\d{3,6})[_-]",
+                )
 
     return counters
 
@@ -708,3 +866,485 @@ def merge_dor_reports(
         summary=auditor.summary or deterministic.summary,
         auditor_model=auditor.auditor_model or "hybrid",
     )
+
+
+def list_repo_files(repo_path: Path, *, max_files: int = 4000) -> list[str]:
+    """Return sorted POSIX-relative tracked/source file paths inside `repo_path`."""
+    if not repo_path.is_dir():
+        return []
+    if (repo_path / ".git").exists():
+        try:
+            proc = subprocess.run(
+                ["git", "-C", str(repo_path), "ls-files"],
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                files = [
+                    line.strip().replace("\\", "/")
+                    for line in proc.stdout.splitlines()
+                    if line.strip()
+                ]
+                if files:
+                    return sorted(files)[:max_files]
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    found: list[str] = []
+    for root, dirs, filenames in os.walk(repo_path):
+        dirs[:] = sorted(d for d in dirs if d not in _SKIP_WALK_DIRS)
+        rel_root = Path(root).relative_to(repo_path)
+        for fname in sorted(filenames):
+            rel = str((rel_root / fname) if str(rel_root) != "." else Path(fname)).replace("\\", "/")
+            found.append(rel)
+            if len(found) >= max_files:
+                return found
+    return found
+
+
+def _infer_module_role(rel_path: str) -> str:
+    lower = rel_path.lower()
+    if _MIGRATION_PATH_RE.search(lower) or lower.endswith(".sql"):
+        return "SQL schema migration"
+    if "/tests/" in f"/{lower}" or Path(lower).name.startswith("test_") or lower.endswith("_test.rs") or lower.endswith(".test.ts"):
+        return "Automated test suite"
+    if any(tok in lower for tok in ("router", "routes", "http", "server", "api", "handler", "endpoint")):
+        return "HTTP / API router & handlers"
+    if any(tok in lower for tok in ("crypto", "auth", "token", "signing", "keystore", "security")):
+        return "Security / cryptography module"
+    if any(tok in lower for tok in ("storage", "store", "db", "repo", "postgres", "sqlite", "s3", "webdav", "drive")):
+        return "Storage / persistence module"
+    if any(tok in lower for tok in ("cli", "main.rs", "main.py", "bin/")):
+        return "CLI / application entrypoint"
+    if lower.endswith((".tsx", ".jsx", ".css", ".html", ".svelte", ".vue")):
+        return "UI component / frontend"
+    if any(tok in lower for tok in ("config", "settings", "model", "schema", "types")):
+        return "Configuration / domain models"
+    if lower.endswith(".sh"):
+        return "Verification / automation script"
+    return "Source module"
+
+
+def _extract_input_keywords(text: str) -> list[str]:
+    """Extract normalized search tokens (including CamelCase / snake_case sub-tokens)."""
+    raw_tokens = re.findall(r"[A-Za-z][A-Za-z0-9_]{2,}", text)
+    keywords: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_tokens:
+        # Split CamelCase and snake_case into parts
+        split_camel = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
+        candidates = [raw.lower(), *(p.lower() for p in split_camel.split("_") if p)]
+        for tok in candidates:
+            if len(tok) < 3 or tok in _STOP_WORDS or tok in seen:
+                continue
+            seen.add(tok)
+            keywords.append(tok)
+    return keywords[:40]
+
+
+def _subsystem_key(rel_path: str) -> str:
+    """Derive a coarse subsystem/crate/package identifier from a relative module path."""
+    parts = [p for p in rel_path.replace("\\", "/").lstrip("./").split("/") if p]
+    if not parts:
+        return "root"
+    if parts[0] in {"crates", "packages", "services", "apps"} and len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    if parts[0] == "src" and len(parts) >= 3:
+        return f"{parts[0]}/{parts[1]}/{parts[2]}" if parts[1] == "vibefab" else f"{parts[0]}/{parts[1]}"
+    if parts[0] == "src" and len(parts) >= 2:
+        return f"src/{parts[1]}"
+    return parts[0]
+
+
+def discover_candidate_modules(
+    repo_path: Path | None,
+    title: str,
+    raw_input: str,
+    *,
+    max_candidates: int = 12,
+) -> list[CandidateModule]:
+    """Deterministically match candidate repository modules from explicit paths and keywords."""
+    combined = f"{title}\n{raw_input}"
+    repo_files = list_repo_files(repo_path) if repo_path is not None else []
+    repo_file_set = set(repo_files)
+
+    results: list[CandidateModule] = []
+    seen_paths: set[str] = set()
+
+    def _add(path: str, *, role: str = "", pattern_notes: str = "", exists: bool = True) -> None:
+        norm = path.strip().replace("\\", "/").lstrip("./").rstrip("/")
+        if not norm or norm in seen_paths:
+            return
+        seen_paths.add(norm)
+        results.append(
+            CandidateModule(
+                path=norm,
+                role=role or _infer_module_role(norm),
+                pattern_notes=pattern_notes,
+                exists_on_main=exists,
+            )
+        )
+
+    # 1. Explicit path mentions from title / raw_input (highest confidence)
+    for m in _PATH_MENTION_RE.finditer(combined):
+        raw_p = (m.group(1) or m.group(2) or "").strip()
+        if not raw_p or raw_p.startswith(("http://", "https://")):
+            continue
+        norm_p = raw_p.replace("\\", "/").lstrip("./").rstrip("/")
+        # Skip obvious non-paths like version numbers or URLs
+        if "://" in norm_p or norm_p.startswith("/api/"):
+            continue
+        if norm_p in repo_file_set:
+            _add(norm_p, pattern_notes="Explicitly referenced in input", exists=True)
+            continue
+        # Suffix match against tracked repo files (e.g. `server/http.rs` -> `crates/veil-server/src/http.rs`)
+        suffix_hits = [f for f in repo_files if f.endswith("/" + norm_p)]
+        if suffix_hits:
+            for hit in suffix_hits[:2]:
+                _add(hit, pattern_notes="Matched path mention from input", exists=True)
+            continue
+        if repo_path is not None:
+            target = repo_path / norm_p
+            if target.is_dir():
+                dir_prefix = norm_p + "/"
+                dir_files = [
+                    f
+                    for f in repo_files
+                    if f.startswith(dir_prefix) and Path(f).suffix.lower() in _SOURCE_EXTENSIONS
+                ]
+                for hit in dir_files[:3]:
+                    _add(hit, pattern_notes=f"Inside referenced directory `{norm_p}`", exists=True)
+            elif "*" not in norm_p and target.parent.is_dir() and norm_p.count("/") >= 1:
+                _add(
+                    norm_p,
+                    role="Proposed new module",
+                    pattern_notes="Referenced in input; parent directory exists on main",
+                    exists=False,
+                )
+        elif "." in Path(norm_p).name:
+            _add(norm_p, pattern_notes="Explicitly referenced in input", exists=True)
+
+        if len(results) >= max_candidates:
+            return results[:max_candidates]
+
+    if not repo_files:
+        return results[:max_candidates]
+
+    # 2. Keyword scoring against tracked source files
+    keywords = _extract_input_keywords(combined)
+    if keywords:
+        scored: list[tuple[int, str]] = []
+        for fpath in repo_files:
+            if fpath in seen_paths:
+                continue
+            ext = Path(fpath).suffix.lower()
+            if ext not in _SOURCE_EXTENSIONS:
+                continue
+            lower_path = fpath.lower()
+            stem = Path(lower_path).stem
+            segments = set(re.split(r"[/._-]+", lower_path))
+            score = 0
+            for kw in keywords:
+                if kw == stem:
+                    score += 6
+                elif kw in segments:
+                    score += 4
+                elif len(kw) >= 4 and kw in lower_path:
+                    score += 2
+            if score > 0:
+                # Slight boost for core source files over lock/config files
+                if ext in {".rs", ".py", ".ts", ".tsx", ".go"}:
+                    score += 1
+                scored.append((score, fpath))
+
+        scored.sort(key=lambda item: (-item[0], len(item[1]), item[1]))
+        for score, fpath in scored:
+            if len(results) >= max_candidates:
+                break
+            _add(
+                fpath,
+                pattern_notes=f"Keyword match (score={score})",
+                exists=True,
+            )
+
+    return results[:max_candidates]
+
+
+def _next_adr_path(repo_path: Path | None, adr_dir: str, title: str) -> str:
+    clean_dir = (adr_dir or "docs/adr").strip().strip("/") or "docs/adr"
+    highest = 0
+    if repo_path is not None:
+        d = repo_path / clean_dir
+        if d.is_dir():
+            for entry in d.iterdir():
+                if not entry.is_file():
+                    continue
+                m = _ADR_NUM_RE.match(entry.name)
+                if m:
+                    highest = max(highest, int(m.group(1)))
+    slug = re.sub(r"[^a-z0-9]+", "-", (title or "design").lower()).strip("-")[:36] or "design"
+    return f"{clean_dir}/ADR-{highest + 1:04d}-{slug}.md"
+
+
+def build_deterministic_grounding(
+    *,
+    session: RefinementSession,
+    repo_path: Path | None,
+    repo_context: RepoRefinementContext | None,
+    open_prs: list[tuple[PullRequestInfo, list[str]]],
+    base_sha: str = "",
+) -> GroundingReport:
+    """Build Stage 2 `GroundingReport` purely deterministically (0 Frontier tokens, <2s)."""
+    hotspots = (
+        repo_context.target_config.refinement.collision_hotspots
+        if repo_context is not None
+        else []
+    )
+    candidates = discover_candidate_modules(repo_path, session.title, session.raw_input)
+    sequences = probe_sequence_counters(repo_path, hotspots) if repo_path is not None else []
+    collisions = probe_open_pr_collisions(open_prs, hotspots)
+
+    # Cross-check open PR touched files against candidate modules so direct/soft file overlap
+    # is flagged even when a file is not declared in `.vibefab.yml` collision_hotspots.
+    candidate_paths = {m.path for m in candidates}
+    candidate_dirs = {str(Path(m.path).parent) for m in candidates if "/" in m.path}
+    files_by_pr = {pr.number: files for pr, files in open_prs}
+    enriched_collisions: list[OpenPRCollision] = []
+    for col in collisions:
+        pr_files = files_by_pr.get(col.pr_number, [])
+        exact_overlap = sorted(set(pr_files) & candidate_paths)
+        dir_overlap = sorted(
+            f for f in pr_files if str(Path(f).parent) in candidate_dirs and f not in exact_overlap
+        )
+        if col.severity == "clear" and (exact_overlap or dir_overlap):
+            overlaps = (exact_overlap or dir_overlap)[:6]
+            enriched_collisions.append(
+                col.model_copy(
+                    update={
+                        "severity": "soft",
+                        "overlapping_paths": overlaps,
+                        "recommendation": (
+                            f"Touches candidate module area ({', '.join(overlaps[:2])}); "
+                            "coordinate rebase point before merging."
+                        ),
+                    }
+                )
+            )
+        elif exact_overlap:
+            merged_paths = list(dict.fromkeys([*col.overlapping_paths, *exact_overlap]))[:8]
+            enriched_collisions.append(
+                col.model_copy(update={"overlapping_paths": merged_paths})
+            )
+        else:
+            enriched_collisions.append(col)
+
+    source_label = repo_context.target_config.source if repo_context is not None else ".vibefab.yml"
+    frozen_items = [
+        FrozenBoundaryItem(
+            path=p,
+            source=source_label,
+            reason="Protected / frozen repository boundary",
+        )
+        for p in (repo_context.frozen_boundaries if repo_context is not None else [])
+    ]
+    verify_cmds = (
+        dict(repo_context.target_config.commands.ordered_verification_steps())
+        if repo_context is not None
+        else {}
+    )
+
+    # Deterministic ADR trigger evaluation
+    subsystems = sorted({_subsystem_key(m.path) for m in candidates})
+    adr_reasons: list[str] = []
+    adr_triggers = (
+        repo_context.target_config.refinement.adr_triggers if repo_context is not None else None
+    )
+    adr_dir = (
+        repo_context.target_config.refinement.adr_dir if repo_context is not None else "docs/adr"
+    )
+    combined_lower = f"{session.title}\n{session.raw_input}".lower()
+    if adr_triggers is not None:
+        if len(subsystems) >= adr_triggers.min_subsystems:
+            adr_reasons.append(
+                f"Spans {len(subsystems)} subsystems ({', '.join(subsystems[:4])})"
+            )
+        matched_kw = [kw for kw in adr_triggers.keywords if kw.strip() and kw.lower() in combined_lower]
+        if matched_kw:
+            adr_reasons.append(f"Matches ADR trigger keywords: {', '.join(matched_kw[:4])}")
+
+    if session.adr_policy == "inline_with_stories":
+        adr_recommended = False
+    elif session.adr_policy == "adr_pr_first":
+        adr_recommended = True
+    else:
+        adr_recommended = bool(
+            adr_reasons and session.mode not in ("bug", "existing_issue")
+        )
+
+    adr_assessment = ADRAssessment(
+        recommended=adr_recommended,
+        reasons=adr_reasons,
+        suggested_adr_path=_next_adr_path(repo_path, adr_dir, session.title),
+    )
+
+    detected_stack = repo_context.target_config.stack if repo_context is not None else "generic"
+    agent_files = [a.path for a in repo_context.agent_files] if repo_context is not None else []
+    overlay = (
+        repo_context.overlay_skill.path
+        if (repo_context is not None and repo_context.overlay_skill is not None)
+        else None
+    )
+    factory_yml_found = bool(
+        repo_context is not None
+        and repo_context.target_config.source.startswith((".vibefab", ".factory"))
+    )
+
+    direct_count = sum(1 for c in enriched_collisions if c.severity == "direct")
+    soft_count = sum(1 for c in enriched_collisions if c.severity == "soft")
+    summary = (
+        f"Deterministic grounding on `{session.repo_full_name}` ({detected_stack} @ "
+        f"{base_sha or session.base_sha or 'HEAD'}, 0 Frontier tokens): "
+        f"{len(candidates)} candidate module(s), {len(sequences)} sequence counter(s), "
+        f"{len(frozen_items)} frozen boundary rule(s), "
+        f"{direct_count} direct / {soft_count} soft open-PR collision(s)."
+    )
+
+    return GroundingReport(
+        base_sha=base_sha or session.base_sha,
+        detected_stack=detected_stack,
+        grounding_mode="deterministic",
+        discovered_agent_files=agent_files,
+        overlay_skill=overlay,
+        factory_yml_found=factory_yml_found,
+        candidate_modules=candidates,
+        sequence_counters=sequences,
+        open_pr_collisions=enriched_collisions,
+        frozen_boundaries=frozen_items,
+        verification_commands=verify_cmds,
+        adr_assessment=adr_assessment,
+        summary=summary,
+    )
+
+
+def resolve_effective_refinement_depth(
+    session: RefinementSession,
+    *,
+    default_depth: Literal["auto", "fast", "full"] = "auto",
+) -> Literal["fast", "full"]:
+    """Resolve whether a RefinementSession should use 1-Shot `fast` or 5-Stage `full` mode."""
+    requested = session.refinement_depth or default_depth
+    if requested == "fast":
+        return "fast"
+    if requested == "full":
+        return "full"
+
+    # `auto` routing rule:
+    # - Fast 1-shot for well-defined bugs, security findings, and existing issue re-slices.
+    # - Fast 1-shot for narrow single-component initiatives without Grill Me / ADR triggers.
+    # - Full 5-stage for ambiguous multi-subsystem ideas / refactor Epics.
+    if session.mode in ("bug", "security", "existing_issue"):
+        return "fast"
+
+    if session.grill_enabled:
+        return "full"
+
+    if session.grounding is not None:
+        g = session.grounding
+        subsystems = {_subsystem_key(m.path) for m in g.candidate_modules}
+        if (
+            1 <= len(subsystems) <= 1
+            and len(g.candidate_modules) <= 4
+            and not g.adr_assessment.recommended
+        ):
+            return "fast"
+
+    return "full"
+
+
+def repair_draft_deterministically(
+    draft: RefinementDraft,
+    *,
+    grounding: GroundingReport | None,
+    repo_context: RepoRefinementContext | None,
+) -> tuple[RefinementDraft, list[str]]:
+    """Repair trivial deterministic DoR omissions in Python (0 Frontier tokens)."""
+    repaired = draft.model_copy(deep=True)
+    notes: list[str] = []
+
+    fallback_frozen: list[str] = []
+    if grounding is not None and grounding.frozen_boundaries:
+        fallback_frozen = [f.path for f in grounding.frozen_boundaries if f.path.strip()]
+    elif repo_context is not None and repo_context.frozen_boundaries:
+        fallback_frozen = [p for p in repo_context.frozen_boundaries if p.strip()]
+    if not fallback_frozen:
+        fallback_frozen = [".github/workflows/**"]
+
+    fallback_verify: list[str] = []
+    if repo_context is not None:
+        fallback_verify = [
+            cmd for _, cmd in repo_context.target_config.commands.ordered_verification_steps()
+        ]
+    elif grounding is not None and grounding.verification_commands:
+        fallback_verify = [v.strip() for v in grounding.verification_commands.values() if v.strip()]
+
+    direct_collision_paths: dict[str, OpenPRCollision] = {}
+    if grounding is not None:
+        for col in grounding.open_pr_collisions:
+            if col.severity == "direct" and col.issue_number is not None:
+                for p in col.overlapping_paths:
+                    direct_collision_paths[p] = col
+
+    for st in repaired.stories:
+        # 1. Normalize [Story] title prefix (Gate 10)
+        clean_title = st.title.strip()
+        if not clean_title:
+            st.title = f"[Story] {st.key}"
+            notes.append(f"{st.key}: filled empty title")
+        elif not clean_title.startswith("[Story]"):
+            if clean_title.lower().startswith("[story]"):
+                st.title = "[Story]" + clean_title[len("[story]") :]
+            else:
+                st.title = f"[Story] {clean_title}"
+            notes.append(f"{st.key}: normalized `[Story]` title prefix")
+
+        # 2. Ensure `story` label (Gate 10)
+        if "story" not in {lbl.strip().lower() for lbl in st.labels if lbl.strip()}:
+            st.labels = ["story", *[lbl.strip() for lbl in st.labels if lbl.strip()]]
+            notes.append(f"{st.key}: added `story` label")
+
+        # 3. Inject repo frozen_boundaries when missing (Gate 5)
+        if not st.frozen_boundaries and fallback_frozen:
+            st.frozen_boundaries = list(fallback_frozen)
+            notes.append(f"{st.key}: injected {len(fallback_frozen)} repo frozen boundary rule(s)")
+
+        # 4. Ensure non_goals has at least a clear scope guard (Gate 5)
+        if not st.non_goals:
+            st.non_goals = ["Unrelated refactoring or modifying files outside target_modules."]
+            notes.append(f"{st.key}: added default non-goal boundary")
+
+        # 5. Inject repo verification_commands when missing (Gate 9)
+        if not st.verification_commands and fallback_verify:
+            st.verification_commands = list(fallback_verify)
+            notes.append(f"{st.key}: injected repo verification commands")
+
+        # 6. Auto-sequence direct open-PR collisions (Gate 8)
+        for mod in st.target_modules:
+            for col_path, col in direct_collision_paths.items():
+                if (
+                    (mod == col_path or Path(mod).parent == Path(col_path).parent)
+                    and col.issue_number is not None
+                    and col.issue_number not in st.depends_on_issues
+                ):
+                    st.depends_on_issues.append(col.issue_number)
+                    notes.append(
+                        f"{st.key}: sequenced after #{col.issue_number} (direct PR #{col.pr_number} overlap)"
+                    )
+
+    ordered, dag_err = toposort_draft_stories(repaired.stories)
+    if dag_err is None:
+        repaired.stories = ordered
+
+    return repaired, notes
+

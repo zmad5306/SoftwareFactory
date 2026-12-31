@@ -41,6 +41,8 @@ from vibefab.models import (
     TokenUsage,
 )
 from vibefab.notifications import NotificationService
+from vibefab.refinement.engine import RefinementEngine
+from vibefab.refinement.store import RefinementStore
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.executor import execute_rescope
 from vibefab.safety import CostBudgetTracker
@@ -102,6 +104,7 @@ class FactoryOrchestrator:
         notifications: NotificationService | None = None,
         system_audit_registry: FrontierProviderRegistry | None = None,
         system_audit_engine: SystemAuditEngine | None = None,
+        refinement_engine: RefinementEngine | None = None,
     ) -> None:
         self.config = config
         self.auth: GitHubAuthProvider | None = auth
@@ -148,12 +151,36 @@ class FactoryOrchestrator:
             config_provider=lambda: self.config.notifications,
             on_notification=lambda notif: self._emit("notification", notification=notif),
         )
+        self.refinement_store = RefinementStore(db_path=self.audit.db_path)
+
+        def _resolve_repo_for_refinement(repo_name: str) -> Path | None:
+            slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", repo_name.strip("/")) or "repo"
+            for cand in (
+                self.config.audit_worktrees_dir / slug,
+                self.config.refinement_worktrees_dir / slug,
+                self.config.workspaces_dir / slug / "repo",
+            ):
+                if (cand / ".git").exists():
+                    return cand
+            return None
+
+        self.refinement_engine = refinement_engine or RefinementEngine(
+            config=self.config,
+            store=self.refinement_store,
+            github_provider=lambda: self.github,
+            repo_path_resolver=_resolve_repo_for_refinement,
+            audit_store=self.audit,
+            registry=frontier_registry or system_audit_registry,
+            local_gateway=self.gateway,
+        )
         self.system_audit = system_audit_engine or SystemAuditEngine(
             config=self.config,
             audit_store=self.audit,
             registry=system_audit_registry,
             notifications=self.notifications,
             git_token_provider=git_token_provider,
+            refinement_engine=self.refinement_engine,
+            github_provider=lambda: self.github,
         )
 
     def _resolve_workspace_for_run(

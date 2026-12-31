@@ -19,6 +19,8 @@ RefinementStage = Literal[
 ]
 
 RefinementMode = Literal["idea", "bug", "security", "existing_issue", "refactor"]
+RefinementDepth = Literal["auto", "fast", "full"]
+RefinementGroundingMode = Literal["deterministic", "local", "frontier"]
 ADRPolicyMode = Literal["auto", "adr_pr_first", "inline_with_stories"]
 GateStatus = Literal["pass", "warn", "fail"]
 
@@ -73,10 +75,11 @@ class ADRAssessment(BaseModel):
 
 
 class GroundingReport(BaseModel):
-    """Stage 2 output produced by `factory-repo-scout` + deterministic repo probes."""
+    """Stage 2 output produced by deterministic/local probes or `factory-repo-scout`."""
 
     base_sha: str = ""
     detected_stack: str = "generic"
+    grounding_mode: RefinementGroundingMode | None = None
     discovered_agent_files: list[str] = Field(default_factory=list)
     overlay_skill: str | None = None
     factory_yml_found: bool = False
@@ -345,6 +348,7 @@ class RefinementSession(BaseModel):
     base_sha: str = ""
     title: str
     mode: RefinementMode = "idea"
+    refinement_depth: RefinementDepth = "auto"
     raw_input: str = ""
     source_issue_number: int | None = None
     adr_policy: ADRPolicyMode = "auto"

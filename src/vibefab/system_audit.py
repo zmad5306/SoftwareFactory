@@ -154,6 +154,7 @@ class SystemAuditFinding(BaseModel):
     reproduction_or_impact: str = ""
     recommended_fix: str = ""
     refinement_session_id: str | None = None
+    published_issue_numbers: list[int] = Field(default_factory=list)
 
     @field_validator("severity", mode="before")
     @classmethod
@@ -180,6 +181,39 @@ class ComponentScorecard(BaseModel):
         return _normalize_grade(str(v or "C"), allow_na=False)
 
 
+class AutoRemediationBatchResult(BaseModel):
+    """Outcome of one component-grouped Fast-Refine auto-remediation batch."""
+
+    component: str
+    finding_ids: list[str] = Field(default_factory=list)
+    session_id: str = ""
+    published_issue_numbers: list[int] = Field(default_factory=list)
+    status: Literal["published", "ready_to_publish", "skipped", "error"] = "published"
+    error: str = ""
+
+
+def _default_auto_remediate_severities() -> list[AuditSeverity]:
+    return ["critical", "high"]
+
+
+class AutoRemediationSummary(BaseModel):
+    """Summary of autonomous Audit -> Fast-Refine -> GitHub Queue remediation."""
+
+    enabled: bool = True
+    triggered: bool = True
+    severities: list[AuditSeverity] = Field(default_factory=_default_auto_remediate_severities)
+    queue_label: str = "status:ready"
+    priority_label: str = "priority:P0"
+    max_issues_per_audit: int = 6
+    skipped_existing_session: list[str] = Field(default_factory=list)
+    skipped_duplicate_open_issues: dict[str, int] = Field(default_factory=dict)
+    capped_finding_ids: list[str] = Field(default_factory=list)
+    batches: list[AutoRemediationBatchResult] = Field(default_factory=list)
+    sessions_created: list[str] = Field(default_factory=list)
+    published_issue_numbers: list[int] = Field(default_factory=list)
+    errors: list[str] = Field(default_factory=list)
+
+
 class SystemAuditReport(BaseModel):
     """Complete persisted report for a holistic whole-repository Frontier audit."""
 
@@ -202,6 +236,7 @@ class SystemAuditReport(BaseModel):
     duration_seconds: float = 0.0
     status: AuditStatus = "running"
     error: str = ""
+    auto_remediation: AutoRemediationSummary | None = None
 
     @field_validator("overall_grade", mode="before")
     @classmethod
@@ -1042,6 +1077,193 @@ def normalize_refinement_mode_override(raw_mode: str | None) -> RefinementMode |
     return alias_map[cleaned]
 
 
+_AUDIT_DEDUP_STOP_WORDS: frozenset[str] = frozenset(
+    {
+        "system",
+        "audit",
+        "finding",
+        "story",
+        "issue",
+        "error",
+        "should",
+        "must",
+        "when",
+        "with",
+        "from",
+        "that",
+        "this",
+        "into",
+        "without",
+        "before",
+        "after",
+        "during",
+        "using",
+        "across",
+        "missing",
+        "lacks",
+        "never",
+        "fails",
+        "check",
+        "checks",
+        "tests",
+        "testing",
+        "client",
+        "server",
+    }
+)
+
+
+def normalize_component_group(component: str) -> str:
+    """Group finding components into clean crate/package batch keys."""
+    clean = (component or "").strip().replace("\\", "/").lstrip("./").rstrip("/")
+    if not clean:
+        return "core"
+    parts = [p for p in clean.split("/") if p]
+    if not parts:
+        return "core"
+    if parts[0] in {"crates", "packages", "services", "apps"} and len(parts) >= 2:
+        return f"{parts[0]}/{parts[1]}"
+    if parts[0] == "src" and len(parts) >= 3 and parts[1] == "vibefab":
+        return f"src/vibefab/{parts[2]}"
+    if parts[0] == "src" and len(parts) >= 2:
+        return f"src/{parts[1]}"
+    if "/" in clean:
+        return str(Path(clean).parent).replace("\\", "/")
+    return clean
+
+
+def _extract_finding_symbols(finding: SystemAuditFinding) -> set[str]:
+    """Extract distinctive code symbol identifiers from backticks and title/description."""
+    text = f"{finding.title}\n{finding.description}"
+    symbols: set[str] = set()
+    # Backticked symbols like `SlidingWindowLimiter` or `TokenSigner.verify()`
+    for raw in re.findall(r"`([^`\n]{4,80})`", text):
+        cleaned = raw.strip().rstrip("()")
+        # Skip plain file paths (handled separately) or HTTP status numbers
+        if "/" in cleaned or cleaned.isdigit() or " " in cleaned:
+            continue
+        if len(cleaned) >= 5:
+            symbols.add(cleaned.lower())
+            if "." in cleaned:
+                tail = cleaned.split(".")[-1]
+                if len(tail) >= 5:
+                    symbols.add(tail.lower())
+            if "::" in cleaned:
+                tail = cleaned.split("::")[-1]
+                if len(tail) >= 5:
+                    symbols.add(tail.lower())
+    # CamelCase / snake_case identifiers in title
+    for tok in re.findall(r"\b(?:[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[a-z]+_[a-z0-9_]{3,})\b", finding.title):
+        if len(tok) >= 6:
+            symbols.add(tok.lower())
+    return symbols
+
+
+def _extract_finding_title_keywords(title: str) -> set[str]:
+    tokens = re.findall(r"[A-Za-z][A-Za-z0-9_]{4,}", title.lower())
+    return {t for t in tokens if t not in _AUDIT_DEDUP_STOP_WORDS}
+
+
+def find_duplicate_open_issue_for_finding(
+    finding: SystemAuditFinding,
+    open_issues: list[Any],
+    *,
+    audit_id: str = "",
+) -> int | None:
+    """Return an open GitHub issue number if it already tracks remediation for `finding`."""
+    fid = (finding.id or "").strip()
+    fid_rx = re.compile(rf"\b{re.escape(fid)}\b", re.IGNORECASE) if fid else None
+    comp_norm = normalize_component_group(finding.component).lower()
+    comp_raw = (finding.component or "").strip().replace("\\", "/").lower()
+    comp_stem = Path(comp_raw).stem.lower() if comp_raw else ""
+
+    path_anchors: set[str] = set()
+    for p in [comp_raw, comp_norm, *(ep.strip().replace("\\", "/").lower() for ep in finding.evidence_paths)]:
+        if not p:
+            continue
+        path_anchors.add(p)
+        base = Path(p).name
+        if len(base) >= 5 and "." in base:
+            path_anchors.add(base)
+    if len(comp_stem) >= 5 and comp_stem not in _AUDIT_DEDUP_STOP_WORDS:
+        path_anchors.add(comp_stem)
+
+    symbols = _extract_finding_symbols(finding)
+    title_kws = _extract_finding_title_keywords(finding.title)
+
+    for iss in open_issues:
+        if getattr(iss, "state", "open") != "open":
+            continue
+        if getattr(iss, "is_pull_request", False):
+            continue
+        issue_num = int(getattr(iss, "number", 0) or 0)
+        if issue_num <= 0:
+            continue
+        issue_title = str(getattr(iss, "title", "") or "")
+        issue_body = str(getattr(iss, "body", "") or "")
+        haystack = f"{issue_title}\n{issue_body}"
+        haystack_lower = haystack.lower()
+
+        # 1. Exact audit_id + finding_id anchor
+        if audit_id and audit_id.lower() in haystack_lower and fid_rx and fid_rx.search(haystack):
+            return issue_num
+
+        # 2. Component / evidence-path overlap + symbol or title-keyword signature overlap
+        has_component_overlap = any(anchor in haystack_lower for anchor in path_anchors)
+        matching_kws = {kw for kw in title_kws if kw in haystack_lower}
+
+        if fid_rx and fid_rx.search(haystack) and (has_component_overlap or len(matching_kws) >= 2):
+            return issue_num
+
+        if has_component_overlap:
+            if any(
+                re.search(rf"(?<![a-z0-9_]){re.escape(sym)}(?![a-z0-9_])", haystack_lower)
+                for sym in symbols
+            ):
+                return issue_num
+            if title_kws:
+                ratio = len(matching_kws) / len(title_kws)
+                if len(matching_kws) >= 3 or (len(matching_kws) >= 2 and ratio >= 0.5):
+                    return issue_num
+
+    return None
+
+
+def group_findings_by_component(
+    findings: list[SystemAuditFinding],
+) -> list[tuple[str, list[SystemAuditFinding]]]:
+    """Group findings by normalized component (crate/package), ordered by highest severity first."""
+    buckets: dict[str, list[SystemAuditFinding]] = {}
+    for finding in findings:
+        key = normalize_component_group(finding.component)
+        buckets.setdefault(key, []).append(finding)
+
+    ordered_batches: list[tuple[str, list[SystemAuditFinding]]] = []
+    for comp, items in buckets.items():
+        items.sort(key=lambda f: (SEVERITY_ORDER.get(f.severity, 9), f.id))
+        ordered_batches.append((comp, items))
+
+    ordered_batches.sort(
+        key=lambda pair: (
+            min(SEVERITY_ORDER.get(f.severity, 9) for f in pair[1]),
+            pair[0],
+        )
+    )
+    return ordered_batches
+
+
+def _parse_priority_override(
+    priority_label: str,
+) -> tuple[Literal["P0", "P1", "P2", "P3"], list[str]]:
+    """Parse `priority:P0`..`priority:P3` into `(DraftStory.priority, extra_labels)`."""
+    clean = (priority_label or "").strip()
+    m = re.match(r"^(?:priority:)?(P[0-3])$", clean, re.IGNORECASE)
+    if m:
+        prio = m.group(1).upper()
+        return prio, []  # type: ignore[return-value]
+    return "P0", ([clean] if clean else [])
+
+
 class SystemAuditEngine:
     """Orchestrates whole-repo read-only Frontier audits, persistence, notifications, and Refinement handoff."""
 
@@ -1054,6 +1276,9 @@ class SystemAuditEngine:
         registry: FrontierProviderRegistry | None = None,
         notifications: NotificationService | None = None,
         git_token_provider: Callable[[], str | None] | None = None,
+        refinement_engine: RefinementEngine | None = None,
+        github_provider: Callable[[], Any] | None = None,
+        on_remediation_published: Callable[[SystemAuditReport, list[int]], None] | None = None,
         demo_mode: bool = False,
     ) -> None:
         self.config = config
@@ -1062,6 +1287,9 @@ class SystemAuditEngine:
         self.registry = registry or default_frontier_registry
         self.notifications = notifications
         self._git_token_provider = git_token_provider
+        self.refinement_engine = refinement_engine
+        self._github_provider = github_provider
+        self._on_remediation_published = on_remediation_published
         self.demo_mode = demo_mode
         self._lock = threading.RLock()
         self._worktree_lock = threading.Lock()
@@ -1440,6 +1668,8 @@ class SystemAuditEngine:
             )
             self._emit_lifecycle("system_audit_completed", report, on_event)
             self._maybe_notify_findings(report)
+            if self.config.system_audit.auto_remediate_enabled:
+                report = self.auto_remediate_report(report, on_event=on_event)
             return report
         except Exception as exc:  # noqa: BLE001
             err_msg = str(exc)
@@ -1516,6 +1746,8 @@ class SystemAuditEngine:
         )
         self._emit_lifecycle("system_audit_completed", demo, on_event)
         self._maybe_notify_findings(demo)
+        if self.config.system_audit.auto_remediate_enabled:
+            demo = self.auto_remediate_report(demo, on_event=on_event)
         return demo
 
     def _maybe_notify_findings(self, report: SystemAuditReport) -> None:
@@ -1530,6 +1762,285 @@ class SystemAuditEngine:
             self.notifications.notify_system_audit_findings(report)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Failed to dispatch system audit notification: %s", exc)
+
+    def auto_remediate_report(
+        self,
+        report: SystemAuditReport,
+        *,
+        refinement_engine: RefinementEngine | None = None,
+        github: Any | None = None,
+        force: bool = False,
+        on_event: EventCallback | None = None,
+    ) -> SystemAuditReport:
+        """Autonomously batch matching audit findings by component, Fast-Refine, and queue on GitHub."""
+        sa_cfg = self.config.system_audit
+        if not force and not sa_cfg.auto_remediate_enabled:
+            return report
+
+        severities = list(sa_cfg.auto_remediate_severities) or ["critical", "high"]
+        allowed_sevs = set(severities)
+        max_issues = max(1, int(sa_cfg.auto_remediate_max_issues_per_audit))
+        queue_label = (sa_cfg.auto_remediate_queue_label or "status:ready").strip() or "status:ready"
+        priority_label = (sa_cfg.auto_remediate_priority_label or "priority:P0").strip() or "priority:P0"
+        priority_override, extra_prio_labels = _parse_priority_override(priority_label)
+
+        summary = AutoRemediationSummary(
+            enabled=sa_cfg.auto_remediate_enabled or force,
+            triggered=True,
+            severities=severities,  # type: ignore[arg-type]
+            queue_label=queue_label,
+            priority_label=priority_label,
+            max_issues_per_audit=max_issues,
+        )
+
+        eff_refinement = refinement_engine or self.refinement_engine
+        if eff_refinement is None:
+            msg = "Auto-remediation skipped: no RefinementEngine configured."
+            logger.warning(msg)
+            summary.errors.append(msg)
+            report.auto_remediation = summary
+            self.audit_store.save_system_audit(report)
+            self._emit_lifecycle("system_audit_updated", report, on_event)
+            return report
+
+        eff_github = github
+        if eff_github is None and self._github_provider is not None:
+            try:
+                eff_github = self._github_provider()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Auto-remediation could not resolve GitHub client: %s", exc)
+                eff_github = None
+
+        open_issues: list[Any] = []
+        if eff_github is not None:
+            try:
+                open_issues = list(eff_github.list_issues(state="open"))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Auto-remediation open-issue deduplication fetch failed: %s", exc)
+                open_issues = []
+
+        # 1. Filter by severity, skip findings already linked to refinement, and deduplicate vs open GitHub issues
+        eligible: list[SystemAuditFinding] = []
+        for finding in report.findings:
+            if finding.severity not in allowed_sevs:
+                continue
+            if finding.refinement_session_id:
+                summary.skipped_existing_session.append(finding.id)
+                continue
+            dup_issue = find_duplicate_open_issue_for_finding(
+                finding,
+                open_issues,
+                audit_id=report.audit_id,
+            )
+            if dup_issue is not None:
+                summary.skipped_duplicate_open_issues[finding.id] = dup_issue
+                continue
+            eligible.append(finding)
+
+        if not eligible:
+            self._record_activity(
+                report.audit_id,
+                {
+                    "kind": "check",
+                    "label": (
+                        "Auto-remediation: 0 new eligible findings "
+                        f"({len(summary.skipped_duplicate_open_issues)} open duplicate(s), "
+                        f"{len(summary.skipped_existing_session)} already in refinement)"
+                    ),
+                    "status": "ok",
+                    "timestamp": datetime.now(UTC).isoformat(),
+                },
+                on_event,
+            )
+            report.auto_remediation = summary
+            self.audit_store.save_system_audit(report)
+            self._emit_lifecycle("system_audit_updated", report, on_event)
+            return report
+
+        # 2. Group remaining findings by component into clean batches
+        batches = group_findings_by_component(eligible)
+        remaining_budget = max_issues
+        findings_by_id = {f.id: f for f in report.findings}
+
+        self._record_activity(
+            report.audit_id,
+            {
+                "kind": "stage",
+                "label": (
+                    f"Auto-remediation starting: {len(eligible)} finding(s) across "
+                    f"{len(batches)} component batch(es) (cap={max_issues}, {priority_label} -> {queue_label})"
+                ),
+                "status": "running",
+                "timestamp": datetime.now(UTC).isoformat(),
+            },
+            on_event,
+        )
+
+        # 3. For each component batch: create fast-refine session, run 1-shot fast refine, and auto-publish
+        for comp_key, batch_findings in batches:
+            batch_fids = [f.id for f in batch_findings]
+            if remaining_budget <= 0:
+                summary.capped_finding_ids.extend(batch_fids)
+                summary.batches.append(
+                    AutoRemediationBatchResult(
+                        component=comp_key,
+                        finding_ids=batch_fids,
+                        status="skipped",
+                        error=f"Reached auto_remediate_max_issues_per_audit cap ({max_issues}).",
+                    )
+                )
+                continue
+
+            batch_res = AutoRemediationBatchResult(
+                component=comp_key,
+                finding_ids=batch_fids,
+                status="error",
+            )
+            try:
+                default_title, raw_input, inferred_mode = build_refinement_brief_from_findings(
+                    report, batch_findings
+                )
+                audit_anchor = (
+                    f"System Audit `{report.audit_id}` · Findings: {', '.join(batch_fids)} "
+                    f"· Component: `{comp_key}`"
+                )
+                enriched_input = (
+                    f"{raw_input}\n\n"
+                    f"## Autonomous Queue Metadata\n"
+                    f"- Include `{audit_anchor}` in each story's Problem / Goal so future re-audits deduplicate cleanly.\n"
+                    f"- Max stories for this batch: {remaining_budget}\n"
+                )
+                session = eff_refinement.create_session(
+                    title=default_title,
+                    raw_input=enriched_input,
+                    mode=inferred_mode,
+                    refinement_depth="fast",
+                    adr_policy="inline_with_stories",
+                    grill_enabled=False,
+                    repo_full_name=report.target_repo,
+                )
+                batch_res.session_id = session.id
+                summary.sessions_created.append(session.id)
+
+                for fid in batch_fids:
+                    if fid in findings_by_id:
+                        findings_by_id[fid].refinement_session_id = session.id
+                self.audit_store.save_system_audit(report)
+
+                session = eff_refinement.run_fast_refine(
+                    session.id,
+                    auto_publish=False,
+                    priority_override=priority_override,
+                    extra_labels=extra_prio_labels,
+                    max_stories=remaining_budget,
+                    create_epic=False,
+                    on_event=on_event,
+                )
+
+                # Ensure every drafted story embeds the audit + finding ID anchor for reliable future dedup
+                if session.draft is not None and session.draft.stories:
+                    anchor_line = f"[{audit_anchor}]"
+                    changed_anchor = False
+                    for st in session.draft.stories:
+                        if report.audit_id not in st.problem_goal and not any(
+                            fid in st.problem_goal for fid in batch_fids
+                        ):
+                            st.problem_goal = (
+                                f"{st.problem_goal.strip()}\n\n{anchor_line}"
+                                if st.problem_goal.strip()
+                                else anchor_line
+                            )
+                            changed_anchor = True
+                    if changed_anchor:
+                        eff_refinement.store.save_session(session)
+
+                if session.dor_report is not None and session.dor_report.overall_passed:
+                    session, pub_res = eff_refinement.publish_session(
+                        session.id,
+                        queue_label=queue_label,
+                        adr_mode="inline_with_stories",
+                        dry_run=False,
+                    )
+                    created_nums = [ref.number for ref in pub_res.story_issues]
+                    batch_res.published_issue_numbers = created_nums
+                    batch_res.status = "published"
+                    summary.published_issue_numbers.extend(created_nums)
+                    remaining_budget = max(0, remaining_budget - len(created_nums))
+                    for fid in batch_fids:
+                        if fid in findings_by_id:
+                            existing_nums = findings_by_id[fid].published_issue_numbers
+                            findings_by_id[fid].published_issue_numbers = list(
+                                dict.fromkeys([*existing_nums, *created_nums])
+                            )
+                    self._record_activity(
+                        report.audit_id,
+                        {
+                            "kind": "tool",
+                            "label": (
+                                f"Auto-remediated `{comp_key}` ({', '.join(batch_fids)}) -> "
+                                f"queued {', '.join(f'#{n}' for n in created_nums)} ({priority_label}, {queue_label})"
+                            ),
+                            "status": "ok",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        },
+                        on_event,
+                    )
+                else:
+                    fail_cnt = (
+                        session.dor_report.failing_gate_count
+                        if session.dor_report is not None
+                        else 1
+                    )
+                    batch_res.status = "ready_to_publish"
+                    batch_res.error = (
+                        f"Deterministic DoR left {fail_cnt} blocking gate failure(s); "
+                        f"session {session.id} saved for review."
+                    )
+                    summary.errors.append(f"{comp_key}: {batch_res.error}")
+            except Exception as exc:  # noqa: BLE001
+                err_text = str(exc)
+                logger.warning(
+                    "Auto-remediation batch '%s' (%s) failed for audit %s: %s",
+                    comp_key,
+                    ", ".join(batch_fids),
+                    report.audit_id,
+                    err_text,
+                )
+                batch_res.status = "error"
+                batch_res.error = err_text
+                summary.errors.append(f"{comp_key}: {err_text}")
+
+            summary.batches.append(batch_res)
+            report.auto_remediation = summary
+            self.audit_store.save_system_audit(report)
+
+        report.auto_remediation = summary
+        self.audit_store.save_system_audit(report)
+        self._record_activity(
+            report.audit_id,
+            {
+                "kind": "stage",
+                "label": (
+                    f"Auto-remediation complete: queued {len(summary.published_issue_numbers)} "
+                    f"issue(s) across {len(summary.sessions_created)} fast-refine session(s)"
+                    + (
+                        f", skipped {len(summary.skipped_duplicate_open_issues)} open duplicate(s)"
+                        if summary.skipped_duplicate_open_issues
+                        else ""
+                    )
+                ),
+                "status": "ok" if not summary.errors else "warn",
+                "timestamp": datetime.now(UTC).isoformat(),
+            },
+            on_event,
+        )
+        self._emit_lifecycle("system_audit_updated", report, on_event)
+        if summary.published_issue_numbers and self._on_remediation_published is not None:
+            try:
+                self._on_remediation_published(report, list(summary.published_issue_numbers))
+            except Exception:  # noqa: BLE001
+                logger.debug("Ignoring on_remediation_published callback error", exc_info=True)
+        return report
 
     def run_audit(
         self,
@@ -1600,6 +2111,8 @@ class SystemAuditEngine:
             title=eff_title,
             raw_input=raw_input,
             mode=eff_mode,
+            refinement_depth="fast",
+            adr_policy="inline_with_stories",
             grill_enabled=False,
             repo_full_name=report.target_repo,
         )
@@ -1616,6 +2129,8 @@ __all__ = [
     "AuditSeverity",
     "AuditStatus",
     "AuditTrigger",
+    "AutoRemediationBatchResult",
+    "AutoRemediationSummary",
     "ComponentScorecard",
     "FrontierProviderError",
     "SEVERITY_ORDER",
@@ -1629,6 +2144,9 @@ __all__ = [
     "compose_system_audit_prompt",
     "discover_system_audit_overlay_skill",
     "ensure_readonly_audit_worktree",
+    "find_duplicate_open_issue_for_finding",
+    "group_findings_by_component",
+    "normalize_component_group",
     "normalize_refinement_mode_override",
     "parse_system_audit_payload",
 ]

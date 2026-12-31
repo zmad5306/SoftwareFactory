@@ -377,6 +377,13 @@ refinement:
   provider: "antigravity"           # antigravity | claude | codex | command | mock
   model: "gemini-4-neon"
   effort: "high"
+  grounding_mode: "deterministic"   # deterministic (0 Frontier tok, <2s) | local (0 Frontier tok) | frontier
+  refinement_depth: "auto"          # auto (fast for bugs/security/existing_issue, full for epics) | fast | full
+  # Optional tier overrides for 1-Shot Fast Refine (provider-aware defaults when omitted):
+  # fast_model: "gemini-4-hydrogen" # Defaults: antigravity=gemini-4-hydrogen/medium, claude=sonnet/low, codex=default/low
+  # fast_effort: "medium"
+  # standard_model: "gemini-4-neon" # Defaults: antigravity=gemini-4-neon/medium, claude=sonnet/medium, codex=default/medium
+  # standard_effort: "medium"
   # auditor_model: "gemini-4-neon"  # Optional separate model for cold-context 10-point DoR audit
   # auditor_effort: "high"
   # skill: "vibefab-refinement"       # Optional repo overlay override
@@ -414,7 +421,8 @@ refinement:
 # Inspects the live default branch in a clean detached read-only worktree across 5 lenses:
 # (1) Cross-PR Integration & Wiring, (2) Conformance & Backend Parity,
 # (3) Adversarial Security & Crypto Invariants, (4) External Protocol Reality (Mock-Echo Check),
-# and (5) Test & Verification Hygiene. Findings can be sent directly into Refinement Studio.
+# and (5) Test & Verification Hygiene. Findings can be sent directly into Refinement Studio
+# or autonomously queued via 1-Shot Fast Refine when `auto_remediate_enabled: true`.
 system_audit:
   enabled: true
   provider: "antigravity"           # antigravity | claude | codex | command | mock
@@ -425,6 +433,15 @@ system_audit:
   auto_trigger_every_n_merges: 0    # 0 = manual only; e.g. 10 auto-runs non-blocking after every 10 merged PRs
   auto_trigger_on_epic_complete: false
   notify_on_critical_or_high: true  # Push in-app/external notification when Critical or High findings appear
+  # Autonomous Audit-to-Queue Self-Healing (opt-in): automatically batches new Critical/High
+  # findings by component, runs 1-Shot Fast Refine, and queues P0 stories directly on GitHub.
+  auto_remediate_enabled: false
+  auto_remediate_severities:
+    - "critical"
+    - "high"
+  auto_remediate_max_issues_per_audit: 6    # Safety cap per audit so queue cannot be flooded
+  auto_remediate_queue_label: "status:ready"
+  auto_remediate_priority_label: "priority:P0"
   providers:
     antigravity:
       binary: "agy"

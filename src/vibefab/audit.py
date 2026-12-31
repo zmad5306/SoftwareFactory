@@ -708,7 +708,8 @@ class AuditStore:
                     duration_seconds REAL NOT NULL DEFAULT 0.0,
                     status TEXT NOT NULL DEFAULT 'running',
                     error TEXT NOT NULL DEFAULT '',
-                    artifact_path TEXT NOT NULL DEFAULT ''
+                    artifact_path TEXT NOT NULL DEFAULT '',
+                    auto_remediation_json TEXT NOT NULL DEFAULT ''
                 );
 
                 CREATE INDEX IF NOT EXISTS idx_system_audits_repo_created
@@ -729,6 +730,13 @@ class AuditStore:
             for col_name, col_def in migrations:
                 if col_name not in cols:
                     conn.execute(f"ALTER TABLE runs ADD COLUMN {col_name} {col_def}")
+            sa_cols = {
+                row["name"] for row in conn.execute("PRAGMA table_info(system_audits)").fetchall()
+            }
+            if "auto_remediation_json" not in sa_cols:
+                conn.execute(
+                    "ALTER TABLE system_audits ADD COLUMN auto_remediation_json TEXT NOT NULL DEFAULT ''"
+                )
 
     def start_run(
         self,
@@ -1501,6 +1509,7 @@ class AuditStore:
     @staticmethod
     def _row_to_system_audit(row: sqlite3.Row) -> SystemAuditReport:
         from vibefab.system_audit import (
+            AutoRemediationSummary,
             ComponentScorecard,
             SystemAuditFinding,
             SystemAuditReport,
@@ -1523,6 +1532,15 @@ class AuditStore:
             )
         except json.JSONDecodeError:
             raw_focus = []
+
+        auto_remediation: AutoRemediationSummary | None = None
+        if "auto_remediation_json" in keys and row["auto_remediation_json"]:
+            try:
+                raw_ar = json.loads(row["auto_remediation_json"])
+                if isinstance(raw_ar, dict):
+                    auto_remediation = AutoRemediationSummary.model_validate(raw_ar)
+            except (json.JSONDecodeError, ValueError):
+                auto_remediation = None
 
         scorecards = [
             ComponentScorecard.model_validate(item)
@@ -1563,6 +1581,7 @@ class AuditStore:
             duration_seconds=float(row["duration_seconds"] or 0.0),
             status=row["status"] if row["status"] in {"running", "completed", "failed"} else "completed",
             error=str(row["error"] or ""),
+            auto_remediation=auto_remediation,
         )
 
     def save_system_audit(self, report: SystemAuditReport) -> Path:
@@ -1573,6 +1592,11 @@ class AuditStore:
             json.dumps(report.model_dump(), indent=2),
             encoding="utf-8",
         )
+        auto_rem_json = (
+            json.dumps(report.auto_remediation.model_dump())
+            if report.auto_remediation is not None
+            else ""
+        )
         with self._connect() as conn:
             conn.execute(
                 """
@@ -1581,8 +1605,9 @@ class AuditStore:
                     overall_grade, executive_summary, scorecards_json, findings_json,
                     model, provider, effort, focus_components_json, skill_used,
                     prompt_tokens, cached_tokens, completion_tokens, estimated_cost_usd,
-                    created_at, duration_seconds, status, error, artifact_path
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    created_at, duration_seconds, status, error, artifact_path,
+                    auto_remediation_json
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     report.audit_id,
@@ -1608,6 +1633,7 @@ class AuditStore:
                     report.status,
                     report.error,
                     str(artifact_path),
+                    auto_rem_json,
                 ),
             )
         return artifact_path
