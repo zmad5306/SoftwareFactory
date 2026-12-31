@@ -8,7 +8,7 @@ vibefab_role: refinement_slicer
 
 Decompose the grounded, decision-locked specification into a clean **Epic → Stories** hierarchy (or a single standalone Story for small self-contained fixes) optimized for autonomous coding agents to implement cleanly in **1–2 turns**.
 
-## Five Strict Slicing Rules
+## Seven Strict Slicing Rules
 
 1. **One Story = One Green, Mergeable PR:**
    - Every Story MUST leave `main` compiling, formatted, lint-clean, and passing 100% of CI tests. Never split a Story so PR #1 breaks the build until PR #2 lands.
@@ -30,6 +30,14 @@ Decompose the grounded, decision-locked specification into a clean **Epic → St
    - Flag disjoint stories that share no files or sequence counters with the same `wave` and distinct `parallel_lane` labels so factory workers can run safely without merge conflicts.
 5. **Reserve Shared Sequence Numbers Upfront:**
    - When multiple Stories need sequential DB migrations or version slots, assign each Story its exact reserved sequence tag (e.g., `mig 0015` on `S2`, `mig 0016` on `S3`) and strictly chain their `depends_on_keys`.
+6. **No Parity-Breaking Stories (Shared Conformance Invariant):**
+   - If the repository maintains dual or multiple backend implementations (e.g., `InMemory` + `Postgres`, or multiple storage/driver backends) covered by a shared conformance suite, any Story that adds or extends a method on the shared trait/interface **MUST** update ALL active backend implementations and any required schema migrations together in the same Story.
+   - **NEVER** slice a trait change so that one backend ships with `todo!()`, `unimplemented!()`, `NotImplementedError`, or `Internal("not implemented")` / `Unsupported` stubs, and **NEVER** instruct or allow carving out, skipping (`#[ignore]`, `@pytest.mark.skip`, `.skip(`), or conditionally splitting tests in the shared conformance suite.
+7. **Mandatory Epic Integration & Wiring Capstone Story:**
+   - Whenever an Epic slices a subsystem or feature into **2 or more Stories**, you **MUST** include a final **Integration & Wiring Capstone Story** whose `depends_on_keys` includes all sibling implementation stories in that Epic.
+   - The Capstone Story's Acceptance Criteria MUST explicitly verify:
+     - Zero unwired orphan traits, stores, handlers, or `InMemory`-only islands remain in production code.
+     - End-to-end live wiring is exercised by real integration tests (e.g., HTTP/RPC routers calling real stores, `main`/server startup wiring non-mock production backends, and full shared conformance suites green across every active backend).
 
 ## Mandatory Canonical Card Elements (Every Story)
 

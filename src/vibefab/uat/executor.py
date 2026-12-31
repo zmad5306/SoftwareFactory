@@ -10,6 +10,7 @@ from typing import Any
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, TargetRepoConfig
 from vibefab.github_client import GitHubControlPlane
+from vibefab.integrity import format_integrity_violations, run_diff_integrity_guards
 from vibefab.models import (
     CommandEvidence,
     GitHubIssue,
@@ -32,6 +33,7 @@ from vibefab.uat.models import (
     ExternalUATRequest,
     ExternalUATRunResult,
     ResolvedUATSettings,
+    UATFinding,
 )
 from vibefab.uat.skill import build_uat_prompt, resolve_uat_settings
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
@@ -214,6 +216,12 @@ def execute_external_uat(
 
     changed_files = workspace.get_changed_files(handle)
     diff_text = workspace.get_diff(handle, against_base=True)
+    integrity_report = run_diff_integrity_guards(
+        diff_text,
+        conformance_suites=target_config.conformance_suites,
+        ban_production_stubs=target_config.ban_production_stubs,
+        worktree_path=handle.worktree_path,
+    )
     prompt = build_uat_prompt(
         repo_name=config.target_repo,
         issue=issue,
@@ -224,6 +232,7 @@ def execute_external_uat(
         target_config=target_config,
         skill=settings.skill,
         qa_command_evidence=qa_command_evidence,
+        integrity_report=integrity_report,
     )
     request = ExternalUATRequest(
         repo_name=config.target_repo,
@@ -271,6 +280,7 @@ def execute_external_uat(
             structured_output={
                 "error": err_msg,
                 "settings": settings.model_dump(mode="json"),
+                "integrity_report": integrity_report.model_dump(),
             },
         )
         fallback_status = (
@@ -287,6 +297,39 @@ def execute_external_uat(
         )
 
     verdict = result.verdict
+    if not integrity_report.passed:
+        # Fail closed: never allow a PR with deterministic conformance carve-outs or production stubs to merge.
+        for v in integrity_report.violations:
+            verdict.findings.append(
+                UATFinding(
+                    severity="critical",
+                    file=v.file,
+                    line=v.line,
+                    message=f"[{v.kind}] {v.message}",
+                    suggestion=(
+                        "Restore full shared conformance test parity across all backends"
+                        if v.kind == "conformance_carve_out"
+                        else "Replace stubbed production code with a complete implementation"
+                    ),
+                )
+            )
+        if verdict.decision == "approve":
+            verdict.decision = "request_changes"
+            verdict.summary = (
+                f"Blocked by deterministic integrity guard ({integrity_report.summary}). "
+                + verdict.summary
+            ).strip()
+        violation_lines = "\n".join(f"- {line}" for line in format_integrity_violations(integrity_report))
+        integrity_feedback = (
+            "Deterministic conformance/stub integrity violations must be resolved before merge:\n"
+            + violation_lines
+        )
+        verdict.feedback = (
+            f"{verdict.feedback}\n\n{integrity_feedback}".strip()
+            if verdict.feedback.strip()
+            else integrity_feedback
+        )
+
     model_label = f"{result.provider}/{result.model} ({result.effort})"
     transcript: list[dict[str, Any]] = [
         {"role": "user", "content": prompt[:12_000]},
@@ -308,6 +351,7 @@ def execute_external_uat(
         transcript=transcript,
         structured_output={
             "verdict": verdict.model_dump(),
+            "integrity_report": integrity_report.model_dump(),
             "provider": result.provider,
             "model": result.model,
             "effort": result.effort,

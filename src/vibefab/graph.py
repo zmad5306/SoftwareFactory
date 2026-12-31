@@ -13,7 +13,9 @@ from langgraph.graph import END, START, StateGraph
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
+from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, GitHubControlPlane
+from vibefab.integrity import format_integrity_report_markdown
 from vibefab.llm import LLMGateway
 from vibefab.models import (
     ArchitectOutput,
@@ -36,6 +38,7 @@ from vibefab.rescope.executor import execute_rescope
 from vibefab.roles.runner import (
     _run_deterministic_checks,
     format_verification_failures,
+    run_adversarial_security_review,
     run_architect,
     run_developer,
     run_internal_uat,
@@ -138,6 +141,8 @@ class PipelineContext:
     uat_provider: ExternalUATProvider | None = None
     rescope_registry: RescopeProviderRegistry | None = None
     rescope_provider: RescopeProvider | None = None
+    frontier_registry: FrontierProviderRegistry | None = None
+    adversarial_security_provider: FrontierProvider | None = None
     skip_external_uat: bool = False
     uat_provider_name: str | None = None
     uat_model: str | None = None
@@ -265,13 +270,22 @@ def render_pr_description(
             ", ".join(f"`{m}`" for m in frontier_models) if frontier_models else "`frontier`"
         )
         used_fallback = bool(provenance.get("used_fallback_unblock"))
+        used_adv_sec = bool(provenance.get("used_adversarial_security"))
         local_calls = int(provenance.get("local_calls") or 0)
         frontier_calls = int(provenance.get("frontier_calls") or 0)
         local_uncached = int(provenance.get("local_uncached_tokens") or 0)
         frontier_uncached = int(provenance.get("frontier_uncached_tokens") or 0)
 
-        if used_fallback:
+        if used_fallback and used_adv_sec:
+            impl_summary = (
+                f"Local ({local_model_str}) + Fallback Unblock + Adversarial Security ({frontier_model_str})"
+            )
+        elif used_fallback:
             impl_summary = f"Local ({local_model_str}) + Fallback Unblock ({frontier_model_str})"
+        elif used_adv_sec:
+            impl_summary = (
+                f"Local ({local_model_str}) + Frontier Adversarial Security ({frontier_model_str})"
+            )
         else:
             impl_summary = f"100% Local ({local_model_str})"
 
@@ -320,6 +334,8 @@ def render_pr_description(
         hygiene_block = format_hygiene_warnings_block(qa.command_evidence)
         if hygiene_block:
             lines.extend(["", "> [!WARNING]", *[f"> {ln}" for ln in hygiene_block.splitlines()]])
+        if qa.integrity_report is not None:
+            lines.append(format_integrity_report_markdown(qa.integrity_report))
         if qa.ui_verification is not None and qa.ui_verification.executed:
             lines.extend(["", "### Headless UI Verification", format_ui_verification_summary(qa.ui_verification)])
     else:
@@ -847,10 +863,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         )
 
         changed_files = ctx.workspace.get_changed_files(ctx.handle)
+        adv_cfg = ctx.config.adversarial_security
         routing = plan_specialist_reviews(
             changed_files=changed_files,
             protected_paths=ctx.target_config.protected_paths,
             architect_risk_surfaces=list(arch_out.risk_surfaces),
+            adversarial_security_paths=ctx.target_config.adversarial_security_paths,
+            trigger_on_protected_paths=adv_cfg.trigger_on_protected_paths,
+            adversarial_risk_surfaces=adv_cfg.trigger_on_risk_surfaces,
         )
         _emit_event(
             ctx,
@@ -861,10 +881,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             touched_files=routing.touched_files,
             protected_paths_hit=routing.protected_paths_hit,
             reasons=routing.reasons,
+            adversarial_security_required=routing.adversarial_security_required and adv_cfg.enabled,
+            adversarial_security_paths_hit=routing.adversarial_security_paths_hit,
+            adversarial_security_reasons=routing.adversarial_security_reasons,
         )
 
         reviews: dict[str, CodeReviewOutput] = {}
         rejection_blocks: list[str] = []
+        warning_notes: list[str] = []
 
         try:
             for reviewer_role in routing.reviewers:
@@ -930,18 +954,128 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         + "\n".join(finding_lines)
                     )
 
+            # Risk-tiered Frontier Adversarial Security Review runs immediately after local
+            # specialist reviews pass so high-risk diffs receive an attacker-mindset frontier audit
+            # before Accept/Publish without spending Frontier tokens on locally failing diffs.
+            if not rejection_blocks and routing.adversarial_security_required and adv_cfg.enabled:
+                step += 1
+                logger.info(
+                    "=== Phase %d: Frontier Adversarial Security Review (issue #%d, provider=%s/%s) ===",
+                    step,
+                    ctx.issue.number,
+                    adv_cfg.provider,
+                    adv_cfg.model,
+                )
+                _update_issue_status(
+                    ctx,
+                    run_id=state["run_id"],
+                    stage=RoleName.ADVERSARIAL_SECURITY.value,
+                    status=StatusLabel.IN_PROGRESS,
+                    rework_cycles=rework_cycles,
+                    detail=(
+                        f"High-risk security surface detected ({'; '.join(routing.adversarial_security_reasons)}); "
+                        f"running Frontier Adversarial Security Review via `{adv_cfg.provider}/{adv_cfg.model}`..."
+                    ),
+                )
+                try:
+                    (
+                        adv_output,
+                        adv_transcript,
+                        adv_usage,
+                        adv_model_label,
+                        adv_audit_decision,
+                    ) = run_adversarial_security_review(
+                        config=ctx.config,
+                        workspace=ctx.workspace,
+                        handle=ctx.handle,
+                        issue=ctx.issue,
+                        po_output=po_out,
+                        architect_output=arch_out,
+                        routing=routing,
+                        repo_instructions_source=ctx.repo_instructions_source,
+                        repo_instructions=ctx.repo_instructions,
+                        phase_skill=ctx.phase_skills.get(RoleName.SECURITY_REVIEW.value),
+                        frontier_registry=ctx.frontier_registry,
+                        provider_override=ctx.adversarial_security_provider,
+                        on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    )
+                    ctx.budget.record(adv_usage)
+                    _record_role_step(
+                        ctx,
+                        run_id=state["run_id"],
+                        role=RoleName.ADVERSARIAL_SECURITY,
+                        model=adv_model_label,
+                        iteration=step,
+                        decision=adv_audit_decision,
+                        usage=adv_usage,
+                        transcript=adv_transcript,
+                        structured_output=adv_output.model_dump(),
+                        rework_cycles=rework_cycles,
+                        summary=adv_output.summary,
+                    )
+                    reviews[RoleName.ADVERSARIAL_SECURITY.value] = adv_output
+                    logger.info(
+                        "=== adversarial_security done: decision=%s findings=%d (tokens=%d) ===",
+                        adv_audit_decision,
+                        len(adv_output.findings),
+                        adv_usage.total_tokens,
+                    )
+                    if adv_output.decision == "reject":
+                        finding_lines = [
+                            f"- [{f.severity}] {f.file}:{f.line or ''} {f.message} ({f.suggestion})"
+                            for f in adv_output.findings
+                        ]
+                        rejection_blocks.append(
+                            f"[adversarial_security Requested Changes]\n{adv_output.summary}\n"
+                            + "\n".join(finding_lines)
+                        )
+                except BudgetExceededError:
+                    raise
+                except Exception as adv_exc:  # noqa: BLE001
+                    err_msg = (
+                        f"Frontier Adversarial Security Review ({adv_cfg.provider}/{adv_cfg.model}) "
+                        f"failed: {adv_exc}"
+                    )
+                    if adv_cfg.on_provider_error == "needs_human":
+                        logger.error("%s — escalating to status:needs-human.", err_msg)
+                        return {
+                            "step_counter": step,
+                            "current_stage": RoleName.ADVERSARIAL_SECURITY.value,
+                            "escalation_reason": err_msg,
+                        }
+                    logger.warning(
+                        "%s — falling back to local security_review result (`on_provider_error=fallback_local`).",
+                        err_msg,
+                    )
+                    warning_notes.append(
+                        f"Warning: {err_msg}; fell back to local security_review."
+                    )
+                    _emit_event(
+                        ctx,
+                        "adversarial_security_fallback",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        provider=adv_cfg.provider,
+                        model=adv_cfg.model,
+                        error=str(adv_exc),
+                        policy=adv_cfg.on_provider_error,
+                    )
+
             overall_decision: Literal["approve", "reject"] = (
                 "reject" if rejection_blocks else "approve"
             )
+            base_summary = (
+                "All review checks approved."
+                if overall_decision == "approve"
+                else f"{len(rejection_blocks)} reviewer(s) requested changes."
+            )
+            if warning_notes:
+                base_summary = f"{base_summary} {' '.join(warning_notes)}"
             bundle = SpecialistReviewBundle(
                 decision=overall_decision,
                 routing=routing,
                 reviews=reviews,
-                summary=(
-                    "All review checks approved."
-                    if overall_decision == "approve"
-                    else f"{len(rejection_blocks)} reviewer(s) requested changes."
-                ),
+                summary=base_summary,
             )
             updates: FactoryGraphState = {
                 "step_counter": step,

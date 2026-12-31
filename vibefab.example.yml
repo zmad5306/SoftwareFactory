@@ -328,6 +328,45 @@ fallback:
       skip_git_repo_check: false
       extra_args: []
 
+# Risk-tiered Frontier Adversarial Security Review (read-only).
+# Invoked ONLY when a diff touches high-risk paths (`adversarial_security_paths` or `protected_paths`
+# in target repo `.vibefab.yml`) or Plan flags high-risk surfaces (`crypto`, `auth`, `keystore`,
+# `protocol`, `session`, `concurrency`) so routine PRs stay ~90% local while high-risk changes get
+# an attacker-mindset frontier audit before Accept/Publish.
+adversarial_security:
+  enabled: true
+  provider: "antigravity"      # antigravity | claude | codex | command | mock
+  model: "gemini-4-neon"
+  effort: "high"
+  timeout_seconds: 600
+  trigger_on_protected_paths: true
+  trigger_on_risk_surfaces:
+    - "crypto"
+    - "auth"
+    - "keystore"
+    - "protocol"
+    - "session"
+    - "concurrency"
+  on_provider_error: "fallback_local"   # fallback_local | needs_human
+  providers:
+    antigravity:
+      binary: "agy"
+      mode: "auto"
+      sandbox: false
+      dangerously_skip_permissions: false
+      extra_args: []
+    claude:
+      binary: "claude"
+      permission_mode: ""
+      dangerously_skip_permissions: false
+      extra_args: []
+    codex:
+      binary: "codex"
+      sandbox: "read-only"
+      dangerously_bypass_approvals_and_sandbox: false
+      skip_git_repo_check: false
+      extra_args: []
+
 # Frontier-model Refinement Studio (proactive idea -> DoR-verified GitHub Epics & Stories).
 # Built-in providers: `antigravity` (`agy`), `claude` (`claude`), and `codex` (`codex`) all support
 # session resume, structured JSON schemas, and live stream telemetry; extensible via `command` or `mock`.

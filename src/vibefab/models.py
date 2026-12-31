@@ -89,6 +89,7 @@ class RoleName(StrEnum):
     TEST = "test"
     CODE_REVIEW = "code_review"
     SECURITY_REVIEW = "security_review"
+    ADVERSARIAL_SECURITY = "adversarial_security"
     UX_UI_REVIEW = "ux_ui_review"
     ACCEPT = "accept"
     MERGE = "merge"
@@ -126,6 +127,7 @@ LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
     "qa_gate": RoleName.TEST,
     "code_reviewer": RoleName.CODE_REVIEW,
     "security_reviewer": RoleName.SECURITY_REVIEW,
+    "adversarial_security_review": RoleName.ADVERSARIAL_SECURITY,
     "ux_ui_reviewer": RoleName.UX_UI_REVIEW,
     "internal_uat": RoleName.ACCEPT,
     "external_uat": RoleName.MERGE,
@@ -291,10 +293,24 @@ class ArchitectOutput(BaseModel):
     files_to_modify: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
     build_brief: list[str] = Field(default_factory=list)
-    risk_surfaces: list[Literal["security", "ui"]] = Field(default_factory=list)
+    risk_surfaces: list[str] = Field(default_factory=list)
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""
     missing_prerequisites: list[str] = Field(default_factory=list)
+
+    @field_validator("risk_surfaces", mode="before")
+    @classmethod
+    def _normalize_risk_surfaces(cls, value: Any) -> Any:
+        if not isinstance(value, list):
+            return value
+        normalized: list[str] = []
+        seen: set[str] = set()
+        for item in value:
+            cleaned = str(item or "").strip().lower()
+            if cleaned and cleaned not in seen:
+                seen.add(cleaned)
+                normalized.append(cleaned)
+        return normalized
 
 
 class CommandEvidence(BaseModel):
@@ -351,6 +367,9 @@ class ReviewRoutingPlan(BaseModel):
     touched_files: list[str] = Field(default_factory=list)
     protected_paths_hit: list[str] = Field(default_factory=list)
     reasons: dict[str, str] = Field(default_factory=dict)
+    adversarial_security_required: bool = False
+    adversarial_security_paths_hit: list[str] = Field(default_factory=list)
+    adversarial_security_reasons: list[str] = Field(default_factory=list)
 
 
 class SpecialistReviewBundle(BaseModel):
@@ -359,6 +378,28 @@ class SpecialistReviewBundle(BaseModel):
     decision: Literal["approve", "reject"] = "approve"
     routing: ReviewRoutingPlan = Field(default_factory=ReviewRoutingPlan)
     reviews: dict[str, CodeReviewOutput] = Field(default_factory=dict)
+    summary: str = ""
+
+
+class IntegrityViolation(BaseModel):
+    """Single deterministic diff integrity violation (conformance carve-out or production stub)."""
+
+    kind: Literal["conformance_carve_out", "production_stub"]
+    severity: Literal["critical", "major"] = "critical"
+    file: str
+    line: int | None = None
+    symbol: str = ""
+    message: str
+    snippet: str = ""
+
+
+class IntegrityCheckReport(BaseModel):
+    """Structured result of deterministic conformance anti-carve-out and production stub checks."""
+
+    passed: bool = True
+    checked_files: list[str] = Field(default_factory=list)
+    conformance_files_checked: list[str] = Field(default_factory=list)
+    violations: list[IntegrityViolation] = Field(default_factory=list)
     summary: str = ""
 
 
@@ -421,6 +462,7 @@ class QATestOutput(BaseModel):
     summary: str = ""
     command_evidence: list[CommandEvidence] = Field(default_factory=list)
     ui_verification: UIVerificationReport | None = None
+    integrity_report: IntegrityCheckReport | None = None
     failures: list[str] = Field(default_factory=list)
     notes: str = ""
 

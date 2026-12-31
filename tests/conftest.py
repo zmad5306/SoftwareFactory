@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 
-from vibefab.config import FactoryConfig, GuardrailsConfig
+from vibefab.config import AdversarialSecurityConfig, FactoryConfig, GuardrailsConfig
 from vibefab.llm import LLMResponse
 from vibefab.models import RoleName, TokenUsage
 
@@ -130,4 +130,5 @@ def factory_config(tmp_path: Path, disposable_repo: tuple[Path, Path]) -> Factor
             max_cost_usd_per_issue=1.00,
             command_timeout_seconds=60,
         ),
+        adversarial_security=AdversarialSecurityConfig(enabled=False),
     )

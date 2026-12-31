@@ -88,6 +88,8 @@ export function normalizeStageKey(stage: string): string {
     stage === 'review' ||
     stage === 'code_review' ||
     stage === 'security_review' ||
+    stage === 'adversarial_security' ||
+    stage === 'adversarial_security_review' ||
     stage === 'ux_ui_review' ||
     stage === 'code_reviewer' ||
     stage === 'security_reviewer' ||
@@ -224,6 +226,8 @@ export function formatRoleName(role: string): string {
     test: 'Test',
     code_review: 'Code review',
     security_review: 'Security review',
+    adversarial_security: 'Adversarial security',
+    adversarial_security_review: 'Adversarial security',
     ux_ui_review: 'UX/UI review',
     review: 'Review',
     accept: 'Accept',
@@ -267,6 +271,12 @@ export function formatProvenanceBadge(badge?: string | null): {
         tone: 'amber',
         description: 'A frontier model stepped in to unblock a stalled local build',
       }
+    case 'frontier_security_audited':
+      return {
+        label: 'Frontier sec audit',
+        tone: 'cobalt',
+        description: 'High-risk diff received a read-only frontier adversarial security review',
+      }
     case 'frontier_merged':
       return {
         label: 'Frontier merged',
@@ -298,7 +308,9 @@ export function formatTierLabel(tier?: string | null): string {
 export function tierTone(tier?: string | null, role?: string | null): string {
   if (tier === 'deterministic') return 'slate'
   if (tier === 'frontier') {
-    return role === 'fallback_unblock' ? 'amber' : 'cobalt'
+    if (role === 'fallback_unblock') return 'amber'
+    if (role === 'adversarial_security' || role === 'adversarial_security_review') return 'ochre'
+    return 'cobalt'
   }
   return 'emerald'
 }

@@ -197,6 +197,27 @@ export interface ReviewRoutingLive {
   reviewers: string[]
   protected_paths_hit: string[]
   reasons: Record<string, string>
+  adversarial_security_required?: boolean
+  adversarial_security_paths_hit?: string[]
+  adversarial_security_reasons?: string[]
+}
+
+export interface IntegrityViolation {
+  kind: 'conformance_carve_out' | 'production_stub' | string
+  severity: 'critical' | 'major' | string
+  file: string
+  line?: number | null
+  symbol?: string
+  message: string
+  snippet?: string
+}
+
+export interface IntegrityCheckReport {
+  passed: boolean
+  checked_files: string[]
+  conformance_files_checked: string[]
+  violations: IntegrityViolation[]
+  summary: string
 }
 
 export type ExecutionTier = 'local' | 'frontier' | 'deterministic'
@@ -206,6 +227,7 @@ export type ProvenanceBadge =
   | 'frontier_merged'
   | 'frontier_unblocked'
   | 'frontier_rescoped'
+  | 'frontier_security_audited'
 
 export interface RunProvenance {
   local_calls: number
@@ -213,6 +235,7 @@ export interface RunProvenance {
   deterministic_calls?: number
   frontier_calls_by_purpose: {
     fallback_unblock: number
+    adversarial_security?: number
     merge: number
     rescope: number
   }
@@ -225,6 +248,7 @@ export interface RunProvenance {
   local_share_pct: number
   frontier_share_pct: number
   used_fallback_unblock: boolean
+  used_adversarial_security?: boolean
   used_frontier_merge?: boolean
   used_frontier_rescope?: boolean
   local_models?: string[]
@@ -236,6 +260,7 @@ export interface ProvenanceSummary {
   total_runs: number
   local_only_runs: number
   fallback_unblocked_runs: number
+  adversarial_security_runs?: number
   frontier_merged_runs: number
   frontier_rescoped_runs?: number
   local_calls: number
@@ -243,6 +268,7 @@ export interface ProvenanceSummary {
   deterministic_calls?: number
   frontier_calls_by_purpose: {
     fallback_unblock: number
+    adversarial_security?: number
     merge: number
     rescope: number
   }
@@ -309,6 +335,7 @@ export interface ActiveRunState {
   last_activity_at?: string
   dev_commands?: QaCommandProgress[]
   qa_commands?: QaCommandProgress[]
+  integrity_guard?: IntegrityCheckReport | null
   review_routing?: ReviewRoutingLive | null
   activities?: LiveActivityItem[]
   stages: ActiveStageRecord[]

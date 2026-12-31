@@ -90,6 +90,8 @@ function shortStageLabel(step: LifecycleStep): string {
     test: 'Test',
     code_review: 'Code Rev',
     security_review: 'Sec Rev',
+    adversarial_security: 'Adv Sec',
+    adversarial_security_review: 'Adv Sec',
     ux_ui_review: 'UX Rev',
     accept: 'Accept',
     publish: 'Publish',
@@ -103,6 +105,9 @@ function tierBadgeMeta(step: LifecycleStep): { label: string; kind: 'frontier-am
   const eff = step.effective_role || step.stage
   if (step.tier === 'frontier') {
     if (eff === 'fallback_unblock') return { label: 'Unblock', kind: 'frontier-amber' }
+    if (eff === 'adversarial_security' || eff === 'adversarial_security_review') {
+      return { label: 'Adv Sec', kind: 'frontier-amber' }
+    }
     if (eff === 'merge') return { label: 'Merge', kind: 'frontier-cobalt' }
     if (eff === 'rescoper') return { label: 'Rescope', kind: 'frontier-cobalt' }
     return { label: 'Frontier', kind: 'frontier-cobalt' }
@@ -207,7 +212,12 @@ function LifecycleDiagramBody({
 
   const prov = lifecycle.provenance
   const provBadge = formatProvenanceBadge(prov.badge)
-  const hasFrontier = prov.frontier_calls > 0 || prov.used_fallback_unblock || prov.used_frontier_merge
+  const advSecCalls = prov.frontier_calls_by_purpose?.adversarial_security ?? 0
+  const hasFrontier =
+    prov.frontier_calls > 0 ||
+    prov.used_fallback_unblock ||
+    prov.used_adversarial_security ||
+    prov.used_frontier_merge
 
   const prPillTone =
     lifecycle.pr_state === 'merged'
@@ -288,6 +298,15 @@ function LifecycleDiagramBody({
                 ? `Local ${prov.local_share_pct.toFixed(0)}% · Frontier ${prov.frontier_share_pct.toFixed(0)}%`
                 : '100% Local'}
             </span>
+            {(prov.used_adversarial_security || advSecCalls > 0) && (
+              <span
+                className="badge badge-ochre mono"
+                title="Frontier Adversarial Security Review calls on this issue"
+              >
+                <ShieldAlert size={10} />
+                Adv sec ×{Math.max(1, advSecCalls)}
+              </span>
+            )}
           </div>
 
           {compact && onExpand && (
@@ -771,7 +790,9 @@ function LifecycleDiagramBody({
                   inspected.step.tier === 'frontier'
                     ? inspected.step.effective_role === 'fallback_unblock'
                       ? 'amber'
-                      : 'cobalt'
+                      : inspected.step.effective_role === 'adversarial_security'
+                        ? 'ochre'
+                        : 'cobalt'
                     : inspected.step.tier === 'deterministic'
                       ? 'slate'
                       : 'emerald'
@@ -779,7 +800,9 @@ function LifecycleDiagramBody({
               >
                 {inspected.step.tier === 'frontier' && <Sparkles size={10} />}
                 {inspected.step.tier === 'frontier'
-                  ? 'Frontier'
+                  ? inspected.step.effective_role === 'adversarial_security'
+                    ? 'Frontier · Adv Sec'
+                    : 'Frontier'
                   : inspected.step.tier === 'deterministic'
                     ? 'Deterministic'
                     : 'Local'}

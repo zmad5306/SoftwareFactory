@@ -172,6 +172,7 @@ export function LiveMonitorView({
 
   const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run)
   const isFallbackActive = activeRun?.current_stage === 'fallback_unblock'
+  const isAdversarialSecActive = activeRun?.current_stage === 'adversarial_security'
   const liveProvenance = activeRun ? activeRun.provenance : runtime.last_run?.provenance
 
   // Heartbeat & forward-progress timers
@@ -204,6 +205,7 @@ export function LiveMonitorView({
   const recentActivities = [...(activeRun?.activities || [])].reverse()
   const devCommands = activeRun?.dev_commands || []
   const qaCommands = activeRun?.qa_commands || []
+  const integrityGuard = activeRun?.integrity_guard || null
   const routing = activeRun?.review_routing || null
 
   return (
@@ -278,6 +280,12 @@ export function LiveMonitorView({
                     <span className="badge badge-amber" id="live-fallback-badge">
                       <Sparkles size={11} />
                       Fallback unblock
+                    </span>
+                  )}
+                  {isAdversarialSecActive && (
+                    <span className="badge badge-ochre" id="live-adversarial-sec-badge">
+                      <ShieldAlert size={11} />
+                      Frontier adv sec
                     </span>
                   )}
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
@@ -658,6 +666,45 @@ export function LiveMonitorView({
                     </div>
                   )}
 
+                  {/* Live deterministic integrity guard */}
+                  {integrityGuard && (
+                    <div style={{ marginTop: 8 }}>
+                      <div className="qa-pill-row" style={{ marginTop: 0 }}>
+                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                          Integrity guard
+                        </span>
+                        <span
+                          className={`badge badge-${integrityGuard.passed ? 'emerald' : 'crimson'} mono`}
+                          title={integrityGuard.summary}
+                        >
+                          {integrityGuard.passed ? (
+                            <CheckCircle2 size={11} />
+                          ) : (
+                            <ShieldAlert size={11} />
+                          )}
+                          <span>
+                            {integrityGuard.passed
+                              ? 'Conformance & stubs clean'
+                              : `${integrityGuard.violations.length} violation(s)`}
+                          </span>
+                        </span>
+                      </div>
+                      {!integrityGuard.passed && integrityGuard.violations.length > 0 && (
+                        <div className="issue-reason blocker" style={{ marginTop: 6, fontSize: 12 }}>
+                          {integrityGuard.violations.slice(0, 4).map((v, idx) => (
+                            <div key={idx}>
+                              <span className="mono" style={{ fontWeight: 700 }}>
+                                [{v.kind}] {v.file}
+                                {v.line ? `:${v.line}` : ''}:
+                              </span>{' '}
+                              {v.message}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Live reviewer routing pills */}
                   {routing && routing.reviewers.length > 0 && (
                     <div className="qa-pill-row">
@@ -685,6 +732,32 @@ export function LiveMonitorView({
                           </span>
                         )
                       })}
+                      {routing.adversarial_security_required && (() => {
+                        const advDone = activeRun.stages.find(
+                          (s) => s.role === 'adversarial_security',
+                        )
+                        const advActive = activeRun.current_stage === 'adversarial_security'
+                        return (
+                          <span
+                            className={`badge badge-${
+                              advDone
+                                ? statusTone(advDone.decision)
+                                : advActive
+                                  ? 'ochre'
+                                  : 'cobalt'
+                            }`}
+                            title={(routing.adversarial_security_reasons || []).join('; ')}
+                          >
+                            {advActive ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : (
+                              <Sparkles size={11} />
+                            )}
+                            Adversarial security (Frontier)
+                            {advDone ? ` · ${advDone.decision}` : ''}
+                          </span>
+                        )
+                      })()}
                       {routing.protected_paths_hit.length > 0 && (
                         <span className="badge badge-amber">
                           <ShieldAlert size={11} />
@@ -702,7 +775,8 @@ export function LiveMonitorView({
                   liveProvenance.frontier_calls > 0 ||
                   liveProvenance.local_uncached_tokens > 0 ||
                   liveProvenance.frontier_uncached_tokens > 0 ||
-                  liveProvenance.used_fallback_unblock) && (
+                  liveProvenance.used_fallback_unblock ||
+                  liveProvenance.used_adversarial_security) && (
                   <div className="live-provenance-row" id="live-provenance-split">
                     <div className="live-provenance-head">
                       <span style={{ fontWeight: 600, fontSize: 12 }}>
@@ -713,6 +787,8 @@ export function LiveMonitorView({
                         {formatTokens(liveProvenance.local_uncached_tokens)} tok) · Frontier{' '}
                         {liveProvenance.frontier_calls} calls (
                         {formatTokens(liveProvenance.frontier_uncached_tokens)} tok)
+                        {liveProvenance.frontier_calls > 0 &&
+                          ` [unblock ${liveProvenance.frontier_calls_by_purpose?.fallback_unblock ?? 0}, adv sec ${liveProvenance.frontier_calls_by_purpose?.adversarial_security ?? 0}, merge ${liveProvenance.frontier_calls_by_purpose?.merge ?? 0}, rescope ${liveProvenance.frontier_calls_by_purpose?.rescope ?? 0}]`}
                       </span>
                     </div>
                     <div className="provenance-bar">
