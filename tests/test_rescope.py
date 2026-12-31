@@ -31,8 +31,12 @@ from vibefab.rescope import (
     extract_rescope_plan_from_text,
     rewrite_issue_depends_on,
 )
-from vibefab.rescope.executor import _toposort_children
-from vibefab.scheduler import build_queue_snapshot
+from vibefab.rescope.executor import (
+    _toposort_children,
+    extract_tracked_sub_issues,
+    maybe_complete_tracking_parent,
+)
+from vibefab.scheduler import build_queue_snapshot, validate_direct_run_eligibility
 
 
 def test_extract_rescope_plan_from_fenced_and_envelope_json() -> None:
@@ -263,18 +267,29 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
 
     assert summary is not None
     assert summary.issue_number == 10
-    assert summary.final_status == StatusLabel.DONE
-    assert "3 atomic child issue(s)" in summary.reason
+    assert summary.final_status == StatusLabel.TRACKING
+    assert "3 linked sub-issue(s)" in summary.reason
 
-    # Parent #10 is closed with status:* labels stripped (no status:done inflation)
-    # and a decomposition summary comment.
+    # Parent #10 stays OPEN with its PO-authored title and body 100% untouched,
+    # labeled status:tracking, with native sub-issues linked and a summary comment.
     parent = github.get_issue(10)
-    assert parent.state == "closed"
-    assert not any(lbl.lower().startswith("status:") for lbl in parent.labels)
+    assert parent.state == "open"
+    assert parent.title == "[Story] SecretBuffer, PurgeRegistry & Valgrind Suite"
+    assert parent.body == "<!-- factory-meta\ndepends_on: [#9]\n-->\n\nMega-story."
+    assert parent.has_label(StatusLabel.TRACKING.value)
+    assert not parent.has_label(StatusLabel.READY.value)
     assert "area:crypto" in parent.labels
-    assert any("Created Atomic Child Issues" in c.body for c in parent.comments)
+    assert any("Created Sub-Issues" in c.body for c in parent.comments)
+    assert extract_tracked_sub_issues(parent, github.list_issues(state="all")) == [12, 13, 14]
+    # Native GitHub sub-issue links recorded for #12, #13, #14.
+    assert github._sub_issues[10] == [100_012, 100_013, 100_014]
 
-    # Board excludes the closed superseded parent #10 from Done, keeping real completed #9.
+    # Direct dispatch rejects status:tracking parents unless --allow-unready is used.
+    with pytest.raises(ValueError, match="status:tracking"):
+        validate_direct_run_eligibility(parent)
+
+    # Board places the open tracking parent #10 in waiting_on_dependencies (never Done or Untracked),
+    # showing live sub-issue progress while keeping real completed #9 in Done.
     from vibefab.ui.board import build_board_payload
 
     board = build_board_payload(
@@ -286,6 +301,10 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
     done_nums = [i["number"] for i in board["issues"] if i["bucket"] == "done"]
     assert 9 in done_nums
     assert 10 not in done_nums
+    parent_card = next(i for i in board["issues"] if i["number"] == 10)
+    assert parent_card["bucket"] == "waiting_on_dependencies"
+    assert parent_card["status_label"] == StatusLabel.TRACKING.value
+    assert "Tracking sub-issues (0/3 done)" in parent_card["reason"]
 
     # Children #12, #13, #14 created with proper DAG chaining and inherited labels.
     c1, c2, c3 = github.get_issue(12), github.get_issue(13), github.get_issue(14)
@@ -297,15 +316,45 @@ def test_po_scope_check_auto_rescopes_creates_children_and_rewires_dependents(
     assert parse_issue_metadata(c2).depends_on == [12]
     assert parse_issue_metadata(c3).depends_on == [13]
 
-    # Downstream #11 was automatically re-wired from #10 -> #14.
+    # Downstream PO issue #11 body is UNTOUCHED and naturally waits on open parent #10.
     downstream = github.get_issue(11)
-    assert parse_issue_metadata(downstream).depends_on == [14]
-    assert "Depends on: #14" in downstream.body
+    assert downstream.body == "<!-- factory-meta\ndepends_on: [#10]\n-->\n\nDepends on: #10"
+    assert parse_issue_metadata(downstream).depends_on == [10]
 
-    # Scheduler now sees #12 as eligible and #13, #14, #11 waiting in exact DAG order.
+    # Scheduler sees #12 as eligible, #10 as tracking (never dispatched), and #13, #14, #11 waiting.
     snap = build_queue_snapshot(github.list_issues(state="all"))
     assert [w.issue.number for w in snap.ready_eligible] == [12]
-    assert dict(snap.waiting_on_dependencies) == {11: [14], 13: [12], 14: [13]}
+    assert snap.tracking == [10]
+    assert dict(snap.waiting_on_dependencies) == {11: [10], 13: [12], 14: [13]}
+
+    # Completing #12 and #13 keeps tracking parent #10 open and downstream #11 waiting.
+    github.set_status_label(12, StatusLabel.DONE)
+    github.close_issue(12)
+    assert maybe_complete_tracking_parent(github, github.get_issue(12)) == []
+    assert github.get_issue(10).state == "open"
+    assert github.get_issue(10).has_label(StatusLabel.TRACKING.value)
+
+    github.set_status_label(13, StatusLabel.DONE)
+    github.close_issue(13)
+    assert maybe_complete_tracking_parent(github, github.get_issue(13)) == []
+    assert github.get_issue(10).state == "open"
+
+    # Completing final sub-issue #14 auto-closes tracking parent #10 (without altering its body)
+    # and immediately unblocks downstream #11 in the scheduler!
+    github.set_status_label(14, StatusLabel.DONE)
+    github.close_issue(14)
+    closed_parents = maybe_complete_tracking_parent(github, github.get_issue(14))
+    assert closed_parents == [10]
+
+    completed_parent = github.get_issue(10)
+    assert completed_parent.state == "closed"
+    assert completed_parent.has_label(StatusLabel.DONE.value)
+    assert completed_parent.body == "<!-- factory-meta\ndepends_on: [#9]\n-->\n\nMega-story."
+    assert any("VibeFab Sub-Issues Complete" in c.body for c in completed_parent.comments)
+
+    snap_after = build_queue_snapshot(github.list_issues(state="all"))
+    assert [w.issue.number for w in snap_after.ready_eligible] == [11]
+    assert snap_after.tracking == []
 
 
 def test_rescope_dry_run_proposes_split_without_mutating_issues(

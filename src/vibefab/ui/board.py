@@ -108,7 +108,15 @@ def build_board_payload(
             latest_run_by_issue[run.issue_number] = run
 
     # Parse metadata once and compute reverse dependency map (dependents).
+    from vibefab.rescope.executor import extract_tracked_sub_issues
+
     meta_by_num = {i.number: parse_issue_metadata(i) for i in non_pr_issues}
+    tracking_set = set(snapshot.tracking)
+    tracked_subs_map: dict[int, list[int]] = {
+        i.number: extract_tracked_sub_issues(i, non_pr_issues)
+        for i in non_pr_issues
+        if i.number in tracking_set
+    }
     dependents_map: dict[int, list[int]] = {i.number: [] for i in non_pr_issues}
     referenced_closed: set[int] = set()
     for issue in non_pr_issues:
@@ -118,6 +126,12 @@ def build_board_payload(
             dep_issue = issues_by_num.get(dep)
             if dep_issue is not None and dep_issue.state == "closed":
                 referenced_closed.add(dep)
+        for sub_num in tracked_subs_map.get(issue.number, []):
+            if sub_num in dependents_map and issue.number not in dependents_map[sub_num]:
+                dependents_map[sub_num].append(issue.number)
+            sub_issue = issues_by_num.get(sub_num)
+            if sub_issue is not None and sub_issue.state == "closed":
+                referenced_closed.add(sub_num)
 
     bucket_counts: dict[str, int] = {
         "changes_requested": 0,
@@ -171,7 +185,7 @@ def build_board_payload(
             bucket = "changes_requested"
         elif any(w.issue.number == issue.number for w in snapshot.ready_eligible):
             bucket = "ready_eligible"
-        elif issue.number in waiting_map:
+        elif issue.number in waiting_map or issue.number in tracking_set:
             bucket = "waiting_on_dependencies"
         else:
             bucket = "untracked"
@@ -179,8 +193,10 @@ def build_board_payload(
         bucket_counts[bucket] += 1
         included_numbers.add(issue.number)
 
+        tracked_subs = tracked_subs_map.get(issue.number, [])
+        effective_deps = list(dict.fromkeys([*meta.depends_on, *tracked_subs]))
         unmet: list[int] = []
-        for dep in meta.depends_on:
+        for dep in effective_deps:
             dep_issue = issues_by_num.get(dep)
             if dep_issue is None or dep_issue.state != "closed":
                 unmet.append(dep)
@@ -192,6 +208,19 @@ def build_board_payload(
             reason = _extract_reason_from_comments(issue) or (
                 latest_run.reason if latest_run is not None else ""
             )
+        elif issue.number in tracking_set:
+            if tracked_subs:
+                done_cnt = sum(
+                    1
+                    for s in tracked_subs
+                    if (sub := issues_by_num.get(s)) is not None and sub.state == "closed"
+                )
+                sub_refs = ", ".join(f"#{s}" for s in tracked_subs)
+                reason = (
+                    f"Tracking sub-issues ({done_cnt}/{len(tracked_subs)} done): {sub_refs}"
+                )
+            else:
+                reason = "Tracking linked sub-issues"
         elif bucket == "waiting_on_dependencies":
             reason = "Waiting on " + ", ".join(f"#{d}" for d in unmet)
 
@@ -206,7 +235,7 @@ def build_board_payload(
                 "priority": f"P{meta.priority.value}",
                 "priority_rank": meta.priority.value,
                 "queue_position": queue_pos_map.get(issue.number),
-                "depends_on": meta.depends_on,
+                "depends_on": effective_deps,
                 "unmet_dependencies": unmet,
                 "dependents": sorted(dependents_map.get(issue.number, [])),
                 "acceptance_criteria_count": len(meta.acceptance_criteria),

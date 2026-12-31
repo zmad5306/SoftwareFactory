@@ -89,6 +89,10 @@ def default_vibefab_label_specs() -> dict[str, tuple[str, str]]:
             "e07a5f",
             "Oversized or poorly scoped issue; needs decomposition into stories",
         ),
+        StatusLabel.TRACKING.value: (
+            "0075ca",
+            "Parent issue decomposed into sub-issues; auto-closes when all sub-issues complete",
+        ),
         StatusLabel.DONE.value: ("1f883d", "Accepted and merged"),
         Priority.P0.label: ("b60205", "Critical priority"),
         Priority.P1.label: ("d93f0b", "High priority"),

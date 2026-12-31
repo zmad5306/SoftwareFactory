@@ -506,6 +506,16 @@ def execute_local_auto_merge(
 
     if merged:
         github.set_status_label(issue.number, StatusLabel.DONE)
+        try:
+            from vibefab.rescope.executor import maybe_complete_tracking_parent
+
+            maybe_complete_tracking_parent(github, issue)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Tracking parent completion check failed after merging #%d: %s",
+                issue.number,
+                exc,
+            )
         return ExternalUATExecutionOutcome(
             final_status=StatusLabel.DONE,
             decision="approve",
@@ -818,6 +828,16 @@ def execute_external_uat(
 
         if merged:
             github.set_status_label(issue.number, StatusLabel.DONE)
+            try:
+                from vibefab.rescope.executor import maybe_complete_tracking_parent
+
+                maybe_complete_tracking_parent(github, issue)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Tracking parent completion check failed after merging #%d: %s",
+                    issue.number,
+                    exc,
+                )
             return ExternalUATExecutionOutcome(
                 final_status=StatusLabel.DONE,
                 decision="approve",

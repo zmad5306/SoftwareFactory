@@ -16,11 +16,12 @@ Use this skill whenever you are:
 
 ## Sizing Golden Rules (Why Issues Succeed on Local Models)
 
-`VibeFab` runs every issue through a 6-role fresh-context pipeline (Product Owner → Architect → Developer → Pre-Review QA → Specialist Reviewers → Internal UAT). Issues that land cleanly in **0–1 rework cycles** share these exact properties:
+`VibeFab` runs every issue through a Frontier Plan + Multi-Step Fresh-Context Local Build pipeline (Spec → Plan → Multi-Step Build → Test → Review → Accept → Publish → Merge). Because Multi-Step Build decomposes each story internally into sequential fresh-context steps on a single branch, stories should stay **human-recognizable and cohesive** rather than shattered into tiny micro-tickets:
 
 1. **One cohesive capability per story:**
-   - Target **~150–400 LOC** of production code + tests across **2–5 focused files**.
-   - **Never glue multiple independent subsystems with `&` or commas** in one story.
+   - Target **~400–1,800 LOC** of production code + tests for one end-to-end capability, driver, or vertical slice across **≤2–3 subsystems**.
+   - Prefer **2–4 sub-issues** when splitting an oversized epic/story — never shatter a single coherent feature into 6+ tiny micro-slices.
+   - **Never glue multiple independent product tracks or cloud drivers** into one story.
 2. **Separate high-friction risk surfaces:**
    - Keep raw `unsafe` OS FFI separate from safe higher-level lifecycle managers and separate from OS-level verification harnesses (Valgrind, `/proc/self/mem`, seccomp, Docker CI).
    - Keep backend API/DB schemas separate from frontend UI modals/views.
@@ -71,9 +72,9 @@ For each atomic story:
 
 When invoked headlessly by `VibeFab` (`vibefab rescope` or inline on Scope Check rejection):
 
-1. **Do NOT run `gh issue create`, `gh issue edit`, `git push`, or modify repository files.** `VibeFab` deterministically creates all child issues, re-wires `depends_on` on downstream issues, comments on the parent, and closes the parent from your JSON output.
+1. **Do NOT run `gh issue create`, `gh issue edit`, `git push`, or modify repository files.** `VibeFab` deterministically creates all child issues, links them as native GitHub sub-issues under the **open, unmodified parent issue** (`status:tracking`), and auto-closes the parent once all sub-issues complete.
 2. Inspect the repository read-only if helpful to ground file paths, crate names, and existing traits.
-3. Split into **2 to 6 atomic child stories** (hard cap configured by `rescope.max_child_issues`), using short `key` slugs (`"part-1"`, `"secret-buffer"`, etc.) to express intra-split `depends_on_keys`.
+3. Split into **2 to 4 cohesive, human-recognizable sub-issues** (hard cap configured by `rescope.max_child_issues`), using short `key` slugs (`"part-1"`, `"secret-buffer"`, etc.) to express intra-split `depends_on_keys`.
 4. Set `terminal_keys` to the child key(s) that downstream issues (previously depending on the parent) should now depend on.
 5. Return ONLY valid JSON matching the `RescopePlan` schema:
 
