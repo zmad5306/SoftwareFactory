@@ -3,6 +3,7 @@ import {
   GitFork,
   History,
   KanbanSquare,
+  ShieldCheck,
   Sparkles,
   X,
 } from 'lucide-react'
@@ -27,6 +28,7 @@ import { RepoManagerModal } from './components/RepoManagerModal'
 import { RunHistoryView } from './components/RunHistoryView'
 import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
+import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
 import { formatStatusLabel } from './format'
 import type {
@@ -46,10 +48,12 @@ import type {
   RuntimeState,
   SkillsStatusPayload,
   StreamEvent,
+  SystemAuditActivity,
+  SystemAuditReport,
   SystemStatsSnapshot,
 } from './types'
 
-type ActiveView = 'refine' | 'board' | 'dag' | 'monitor' | 'history'
+type ActiveView = 'refine' | 'audit' | 'board' | 'dag' | 'monitor' | 'history'
 
 interface BannerState {
   kind: 'error' | 'info' | 'urgent'
@@ -132,6 +136,7 @@ export function App() {
   const [busyAction, setBusyAction] = useState<boolean>(false)
   const [selectedIssue, setSelectedIssue] = useState<number | null>(initialCallback.initialIssue)
   const [refineIssueNumber, setRefineIssueNumber] = useState<number | null>(null)
+  const [refineSessionId, setRefineSessionId] = useState<string | null>(null)
   const [liveRefineSessionsById, setLiveRefineSessionsById] = useState<
     Record<string, RefinementSession>
   >({})
@@ -139,6 +144,10 @@ export function App() {
     Record<string, RefinementActivity[]>
   >({})
   const [liveRefineStartedAtById, setLiveRefineStartedAtById] = useState<Record<string, number>>({})
+  const [liveAuditsById, setLiveAuditsById] = useState<Record<string, SystemAuditReport>>({})
+  const [liveAuditActivitiesById, setLiveAuditActivitiesById] = useState<
+    Record<string, SystemAuditActivity[]>
+  >({})
   const prevRefineStageByIdRef = useRef<Record<string, string | null>>({})
   const sseSubRef = useRef<EventSubscription | null>(null)
   const resyncInFlightRef = useRef<boolean>(false)
@@ -582,6 +591,39 @@ export function App() {
           return
         }
 
+        if (
+          (type === 'system_audit_started' ||
+            type === 'system_audit_completed' ||
+            type === 'system_audit_failed' ||
+            type === 'system_audit_updated') &&
+          ev.audit
+        ) {
+          const auditReport = ev.audit as SystemAuditReport
+          setLiveAuditsById((prev) => ({ ...prev, [auditReport.audit_id]: auditReport }))
+          if (type === 'system_audit_started') {
+            setLiveAuditActivitiesById((prev) => ({ ...prev, [auditReport.audit_id]: [] }))
+          }
+          return
+        }
+
+        if (type === 'system_audit_event') {
+          const aid = typeof ev.audit_id === 'string' ? ev.audit_id : ''
+          if (aid) {
+            const activity: SystemAuditActivity = {
+              kind: typeof ev.kind === 'string' ? ev.kind : 'tool',
+              label: typeof ev.label === 'string' ? ev.label : 'Inspecting repository...',
+              detail: typeof ev.detail === 'string' ? ev.detail : undefined,
+              status: typeof ev.status === 'string' ? ev.status : 'running',
+              timestamp: typeof ev.timestamp === 'string' ? ev.timestamp : new Date().toISOString(),
+            }
+            setLiveAuditActivitiesById((prev) => {
+              const existing = prev[aid] ?? []
+              return { ...prev, [aid]: [...existing.slice(-149), activity] }
+            })
+          }
+          return
+        }
+
         if (type === 'profile_switched') {
           const updatedOverview = ev.overview as OverviewPayload | undefined
           if (updatedOverview) {
@@ -634,6 +676,8 @@ export function App() {
           setLiveRefineSessionsById({})
           setLiveRefineActivitiesById({})
           setLiveRefineStartedAtById({})
+          setLiveAuditsById({})
+          setLiveAuditActivitiesById({})
           setSelectedIssue(null)
           setInspectRunId(null)
           if (typeof ev.target_repo === 'string') {
@@ -1130,6 +1174,7 @@ export function App() {
           void loadSkillsStatus(false)
           setSkillsModalOpen(true)
         }}
+        onOpenAudit={() => setView('audit')}
         onOpenMonitor={() => setView('monitor')}
         onReconnect={() => {
           sseSubRef.current?.reconnectNow('manual')
@@ -1186,6 +1231,21 @@ export function App() {
                 </>
               )
             })()}
+          </button>
+
+          <button
+            id="nav-tab-audit"
+            type="button"
+            className={`nav-tab ${view === 'audit' ? 'active' : ''}`}
+            onClick={() => setView('audit')}
+          >
+            <ShieldCheck size={15} />
+            <span>Audit</span>
+            {Object.values(liveAuditsById).some(
+              (a) =>
+                a.status === 'running' &&
+                (!overview?.target_repo || a.target_repo === overview.target_repo),
+            ) && <span className="conn-dot running" />}
           </button>
 
           <button
@@ -1317,12 +1377,28 @@ export function App() {
                 demoMode={overview.demo_mode}
                 initialIssueNumber={refineIssueNumber}
                 onClearInitialIssue={handleClearRefineIssue}
+                initialSessionId={refineSessionId}
+                onClearInitialSession={() => setRefineSessionId(null)}
                 onNavigateBoard={handleNavigateBoardFromRefine}
                 onRunIssue={handleRunIssueFromRefine}
                 liveSessionsById={liveRefineSessionsById}
                 liveActivitiesById={liveRefineActivitiesById}
                 liveStageStartedAtById={liveRefineStartedAtById}
                 onSessionDeleted={handleRefineSessionDeleted}
+                reconnectEpoch={reconnectEpoch}
+              />
+            )}
+
+            {view === 'audit' && (
+              <SystemAuditView
+                activeRepo={overview.target_repo}
+                demoMode={overview.demo_mode}
+                liveAuditsById={liveAuditsById}
+                liveActivitiesById={liveAuditActivitiesById}
+                onOpenRefinementSession={(sessionId) => {
+                  setRefineSessionId(sessionId)
+                  setView('refine')
+                }}
                 reconnectEpoch={reconnectEpoch}
               />
             )}

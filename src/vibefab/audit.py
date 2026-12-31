@@ -7,7 +7,7 @@ import shutil
 import sqlite3
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from vibefab.models import (
     RoleName,
@@ -16,6 +16,11 @@ from vibefab.models import (
     ThroughputStats,
     TokenUsage,
 )
+
+if TYPE_CHECKING:
+    from vibefab.system_audit import (
+        SystemAuditReport,
+    )
 
 ExecutionTier = Literal["local", "frontier", "deterministic"]
 ProvenanceBadge = Literal[
@@ -33,6 +38,7 @@ FRONTIER_ROLES: frozenset[str] = frozenset(
         "rescope",
         "rescoper",
         "refinement",
+        "system_audit",
     }
 )
 
@@ -564,11 +570,18 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
 class AuditStore:
     """Persists factory run summaries in SQLite and full role transcripts/diffs on disk."""
 
-    def __init__(self, db_path: Path, artifacts_dir: Path) -> None:
+    def __init__(
+        self,
+        db_path: Path,
+        artifacts_dir: Path,
+        system_audits_dir: Path | None = None,
+    ) -> None:
         self.db_path = db_path
         self.artifacts_dir = artifacts_dir
+        self.system_audits_dir = system_audits_dir or (self.db_path.parent / "system-audits")
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
         self.artifacts_dir.mkdir(parents=True, exist_ok=True)
+        self.system_audits_dir.mkdir(parents=True, exist_ok=True)
         self._init_schema()
 
     def _connect(self) -> sqlite3.Connection:
@@ -643,6 +656,35 @@ class AuditStore:
                     ON notifications(id DESC);
                 CREATE INDEX IF NOT EXISTS idx_notifications_ack
                     ON notifications(acknowledged, id DESC);
+
+                CREATE TABLE IF NOT EXISTS system_audits (
+                    audit_id TEXT PRIMARY KEY,
+                    target_repo TEXT NOT NULL DEFAULT '',
+                    commit_sha TEXT NOT NULL DEFAULT '',
+                    merged_prs_since_last_audit INTEGER NOT NULL DEFAULT 0,
+                    trigger TEXT NOT NULL DEFAULT 'manual',
+                    overall_grade TEXT NOT NULL DEFAULT 'N/A',
+                    executive_summary TEXT NOT NULL DEFAULT '',
+                    scorecards_json TEXT NOT NULL DEFAULT '[]',
+                    findings_json TEXT NOT NULL DEFAULT '[]',
+                    model TEXT NOT NULL DEFAULT '',
+                    provider TEXT NOT NULL DEFAULT '',
+                    effort TEXT NOT NULL DEFAULT '',
+                    focus_components_json TEXT NOT NULL DEFAULT '[]',
+                    skill_used TEXT NOT NULL DEFAULT '',
+                    prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                    cached_tokens INTEGER NOT NULL DEFAULT 0,
+                    completion_tokens INTEGER NOT NULL DEFAULT 0,
+                    estimated_cost_usd REAL NOT NULL DEFAULT 0.0,
+                    created_at TEXT NOT NULL,
+                    duration_seconds REAL NOT NULL DEFAULT 0.0,
+                    status TEXT NOT NULL DEFAULT 'running',
+                    error TEXT NOT NULL DEFAULT '',
+                    artifact_path TEXT NOT NULL DEFAULT ''
+                );
+
+                CREATE INDEX IF NOT EXISTS idx_system_audits_repo_created
+                    ON system_audits(target_repo, created_at DESC);
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -1396,4 +1438,214 @@ class AuditStore:
                 "UPDATE notifications SET delivery_results_json = ? WHERE id = ?",
                 (json.dumps(delivery_results), notification_id),
             )
+
+    # ------------------------------------------------------------------
+    # Holistic System Audits
+    # ------------------------------------------------------------------
+
+    def _safe_system_audit_path(self, audit_id: str) -> Path:
+        cleaned = (audit_id or "").strip()
+        if not cleaned or "/" in cleaned or "\\" in cleaned or ".." in cleaned or "\x00" in cleaned:
+            raise ValueError(f"Invalid audit_id: '{audit_id}'")
+        root = self.system_audits_dir.resolve()
+        candidate = (root / f"{cleaned}.json").resolve()
+        try:
+            candidate.relative_to(root)
+        except ValueError as exc:
+            raise ValueError(f"Invalid audit_id path traversal: '{audit_id}'") from exc
+        return candidate
+
+    @staticmethod
+    def _row_to_system_audit(row: sqlite3.Row) -> SystemAuditReport:
+        from vibefab.system_audit import (
+            ComponentScorecard,
+            SystemAuditFinding,
+            SystemAuditReport,
+        )
+
+        keys = row.keys()
+        try:
+            raw_scorecards = json.loads(row["scorecards_json"] or "[]")
+        except json.JSONDecodeError:
+            raw_scorecards = []
+        try:
+            raw_findings = json.loads(row["findings_json"] or "[]")
+        except json.JSONDecodeError:
+            raw_findings = []
+        try:
+            raw_focus = (
+                json.loads(row["focus_components_json"] or "[]")
+                if "focus_components_json" in keys
+                else []
+            )
+        except json.JSONDecodeError:
+            raw_focus = []
+
+        scorecards = [
+            ComponentScorecard.model_validate(item)
+            for item in (raw_scorecards if isinstance(raw_scorecards, list) else [])
+            if isinstance(item, dict)
+        ]
+        findings = [
+            SystemAuditFinding.model_validate(item)
+            for item in (raw_findings if isinstance(raw_findings, list) else [])
+            if isinstance(item, dict)
+        ]
+        focus_components = (
+            [str(c) for c in raw_focus if str(c).strip()] if isinstance(raw_focus, list) else []
+        )
+
+        return SystemAuditReport(
+            audit_id=str(row["audit_id"]),
+            target_repo=str(row["target_repo"] or ""),
+            commit_sha=str(row["commit_sha"] or ""),
+            merged_prs_since_last_audit=int(row["merged_prs_since_last_audit"] or 0),
+            trigger=row["trigger"] if row["trigger"] in {"manual", "periodic", "epic_complete"} else "manual",
+            overall_grade=str(row["overall_grade"] or "N/A"),
+            executive_summary=str(row["executive_summary"] or ""),
+            scorecards=scorecards,
+            findings=findings,
+            model=str(row["model"] or ""),
+            provider=str(row["provider"] or ""),
+            effort=str(row["effort"] or "") if "effort" in keys else "",
+            focus_components=focus_components,
+            skill_used=str(row["skill_used"] or "") if "skill_used" in keys else "",
+            usage=TokenUsage(
+                prompt_tokens=int(row["prompt_tokens"] or 0),
+                cached_tokens=int(row["cached_tokens"] or 0),
+                completion_tokens=int(row["completion_tokens"] or 0),
+                estimated_cost_usd=float(row["estimated_cost_usd"] or 0.0),
+            ),
+            created_at=str(row["created_at"] or ""),
+            duration_seconds=float(row["duration_seconds"] or 0.0),
+            status=row["status"] if row["status"] in {"running", "completed", "failed"} else "completed",
+            error=str(row["error"] or ""),
+        )
+
+    def save_system_audit(self, report: SystemAuditReport) -> Path:
+        """Persist a `SystemAuditReport` into SQLite (`system_audits`) and JSON artifact on disk."""
+        self.system_audits_dir.mkdir(parents=True, exist_ok=True)
+        artifact_path = self._safe_system_audit_path(report.audit_id)
+        artifact_path.write_text(
+            json.dumps(report.model_dump(), indent=2),
+            encoding="utf-8",
+        )
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO system_audits (
+                    audit_id, target_repo, commit_sha, merged_prs_since_last_audit, trigger,
+                    overall_grade, executive_summary, scorecards_json, findings_json,
+                    model, provider, effort, focus_components_json, skill_used,
+                    prompt_tokens, cached_tokens, completion_tokens, estimated_cost_usd,
+                    created_at, duration_seconds, status, error, artifact_path
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    report.audit_id,
+                    report.target_repo,
+                    report.commit_sha,
+                    report.merged_prs_since_last_audit,
+                    report.trigger,
+                    report.overall_grade,
+                    report.executive_summary,
+                    json.dumps([s.model_dump() for s in report.scorecards]),
+                    json.dumps([f.model_dump() for f in report.findings]),
+                    report.model,
+                    report.provider,
+                    report.effort,
+                    json.dumps(list(report.focus_components)),
+                    report.skill_used,
+                    report.usage.prompt_tokens,
+                    report.usage.cached_tokens,
+                    report.usage.completion_tokens,
+                    report.usage.estimated_cost_usd,
+                    report.created_at,
+                    report.duration_seconds,
+                    report.status,
+                    report.error,
+                    str(artifact_path),
+                ),
+            )
+        return artifact_path
+
+    def get_system_audit(self, audit_id: str) -> SystemAuditReport | None:
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT * FROM system_audits WHERE audit_id = ?",
+                (audit_id,),
+            ).fetchone()
+        return self._row_to_system_audit(row) if row is not None else None
+
+    def list_system_audits(
+        self,
+        *,
+        target_repo: str | None = None,
+        limit: int = 50,
+    ) -> list[SystemAuditReport]:
+        clamped = max(1, min(limit, 200))
+        with self._connect() as conn:
+            if target_repo:
+                rows = conn.execute(
+                    "SELECT * FROM system_audits WHERE lower(target_repo) = lower(?) "
+                    "ORDER BY created_at DESC LIMIT ?",
+                    (target_repo, clamped),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM system_audits ORDER BY created_at DESC LIMIT ?",
+                    (clamped,),
+                ).fetchall()
+        return [self._row_to_system_audit(row) for row in rows]
+
+    def link_system_audit_findings_to_refinement(
+        self,
+        audit_id: str,
+        finding_ids: list[str],
+        refinement_session_id: str,
+    ) -> SystemAuditReport | None:
+        """Persist `refinement_session_id` onto selected findings in both SQLite and JSON artifact."""
+        report = self.get_system_audit(audit_id)
+        if report is None:
+            return None
+        wanted = {fid.strip() for fid in finding_ids if fid and fid.strip()}
+        changed = False
+        for finding in report.findings:
+            if finding.id in wanted:
+                finding.refinement_session_id = refinement_session_id
+                changed = True
+        if changed:
+            self.save_system_audit(report)
+        return report
+
+    def count_merged_runs_since(
+        self,
+        target_repo: str,
+        *,
+        since_iso: str | None = None,
+    ) -> int:
+        """Count distinct completed `status:done` runs for `target_repo` since `since_iso`."""
+        with self._connect() as conn:
+            if since_iso:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT issue_number) AS cnt
+                    FROM runs
+                    WHERE lower(target_repo) = lower(?)
+                      AND final_status = ?
+                      AND COALESCE(NULLIF(finished_at, ''), started_at) > ?
+                    """,
+                    (target_repo, StatusLabel.DONE.value, since_iso),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(DISTINCT issue_number) AS cnt
+                    FROM runs
+                    WHERE lower(target_repo) = lower(?)
+                      AND final_status = ?
+                    """,
+                    (target_repo, StatusLabel.DONE.value),
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
 

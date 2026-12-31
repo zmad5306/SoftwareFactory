@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import logging
+import re
 import threading
 import time
 import uuid
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
 from typing import Any
 
 from vibefab.audit import AuditStore
@@ -18,6 +20,7 @@ from vibefab.config import (
     load_repo_agent_instructions,
     resolve_sandbox_config,
 )
+from vibefab.frontier import FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAuthProvider,
     create_github_auth_provider,
@@ -53,6 +56,7 @@ from vibefab.skills import (
     onboard_repo_skills,
     validate_repo_skills,
 )
+from vibefab.system_audit import AuditTrigger, SystemAuditEngine, SystemAuditReport
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
 from vibefab.uat.executor import execute_external_uat
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
@@ -66,6 +70,7 @@ from vibefab.workspace.git_worktree import (
 )
 
 logger = logging.getLogger(__name__)
+_PARENT_EPIC_RE = re.compile(r"Parent\s+Epic\s*:\s*#(\d+)", re.IGNORECASE)
 
 
 def _default_clone_url(config: FactoryConfig) -> str:
@@ -93,6 +98,8 @@ class FactoryOrchestrator:
         rescope_provider: RescopeProvider | None = None,
         auth: GitHubAuthProvider | None = None,
         notifications: NotificationService | None = None,
+        system_audit_registry: FrontierProviderRegistry | None = None,
+        system_audit_engine: SystemAuditEngine | None = None,
     ) -> None:
         self.config = config
         self.auth: GitHubAuthProvider | None = auth
@@ -136,6 +143,13 @@ class FactoryOrchestrator:
             audit=self.audit,
             config_provider=lambda: self.config.notifications,
             on_notification=lambda notif: self._emit("notification", notification=notif),
+        )
+        self.system_audit = system_audit_engine or SystemAuditEngine(
+            config=self.config,
+            audit_store=self.audit,
+            registry=system_audit_registry,
+            notifications=self.notifications,
+            git_token_provider=git_token_provider,
         )
 
     def _resolve_workspace_for_run(
@@ -798,6 +812,102 @@ class FactoryOrchestrator:
 
         return None
 
+    def evaluate_system_audit_trigger(self, summary: RunSummary) -> AuditTrigger | None:
+        """Determine whether a merged run should auto-trigger a background holistic system audit."""
+        sa_cfg = self.config.system_audit
+        if not sa_cfg.enabled:
+            return None
+        if summary.final_status != StatusLabel.DONE:
+            return None
+
+        target_repo = summary.target_repo or self.config.target_repo
+        if self.system_audit.get_running_audit_id(target_repo) is not None:
+            return None
+
+        if sa_cfg.auto_trigger_every_n_merges > 0:
+            prior = [
+                a
+                for a in self.audit.list_system_audits(target_repo=target_repo, limit=10)
+                if a.status in {"completed", "running"}
+            ]
+            since_iso = prior[0].created_at if prior else None
+            merged_since = self.audit.count_merged_runs_since(target_repo, since_iso=since_iso)
+            if merged_since >= sa_cfg.auto_trigger_every_n_merges:
+                return "periodic"
+
+        if sa_cfg.auto_trigger_on_epic_complete:
+            try:
+                merged_issue = self.github.get_issue(summary.issue_number)
+                match = _PARENT_EPIC_RE.search(merged_issue.body or "")
+                if match:
+                    epic_num = int(match.group(1))
+                    all_issues = self.github.list_issues(state="all")
+                    siblings = [
+                        iss
+                        for iss in all_issues
+                        if any(
+                            int(m.group(1)) == epic_num
+                            for m in _PARENT_EPIC_RE.finditer(iss.body or "")
+                        )
+                    ]
+                    if siblings and all(
+                        iss.state == "closed" or iss.has_label(StatusLabel.DONE.value)
+                        for iss in siblings
+                    ):
+                        return "epic_complete"
+                elif merged_issue.has_label("epic") and merged_issue.state == "closed":
+                    return "epic_complete"
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Skipping epic-complete system audit check: %s", exc)
+
+        return None
+
+    def maybe_auto_trigger_system_audit(
+        self,
+        summary: RunSummary,
+        *,
+        blocking: bool = False,
+        repo_path: Path | None = None,
+    ) -> threading.Thread | SystemAuditReport | None:
+        """Spawn a non-blocking background holistic audit when periodic or epic thresholds are met."""
+        trigger = self.evaluate_system_audit_trigger(summary)
+        if trigger is None:
+            return None
+
+        target_repo = summary.target_repo or self.config.target_repo
+        try:
+            report, cancel_ev = self.system_audit.start_audit_record(
+                target_repo=target_repo,
+                trigger=trigger,
+            )
+        except RuntimeError:
+            return None
+
+        logger.info(
+            "Auto-triggering holistic system audit %s for %s (trigger=%s, merged_since=%d)",
+            report.audit_id,
+            target_repo,
+            trigger,
+            report.merged_prs_since_last_audit,
+        )
+        if blocking:
+            return self.system_audit.execute_prepared_audit(
+                report,
+                cancel_ev,
+                repo_path=repo_path,
+                on_event=self.on_event,
+            )
+
+        thread = threading.Thread(
+            target=self.system_audit.execute_prepared_audit,
+            args=(report, cancel_ev),
+            kwargs={"repo_path": repo_path, "on_event": self.on_event},
+            name=f"vibefab-sysaudit-{report.audit_id}",
+            daemon=True,
+        )
+        thread.start()
+        return thread
+
     def run_daemon(
         self,
         max_polls: int | None = None,
@@ -842,6 +952,13 @@ class FactoryOrchestrator:
                     completed.append(summary)
                     if on_summary is not None:
                         on_summary(summary)
+                    # Non-blocking background holistic system audit when merge/epic threshold fires.
+                    try:
+                        self.maybe_auto_trigger_system_audit(summary, blocking=False)
+                    except Exception as audit_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to auto-trigger holistic system audit: %s", audit_exc
+                        )
                     # Avoid tight-looping if a standalone Merge or rescope run left the issue in the same state.
                     if not (
                         (

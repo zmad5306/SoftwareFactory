@@ -120,6 +120,20 @@ class SkillsOnboardRequest(BaseModel):
     open_pr: bool = False
 
 
+class SystemAuditRunRequest(BaseModel):
+    focus_components: list[str] | None = None
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    async_run: bool = True
+
+
+class SystemAuditSendToRefinementRequest(BaseModel):
+    finding_ids: list[str] | str = "all_high_critical"
+    mode: str | None = None
+    title: str | None = None
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -975,6 +989,70 @@ def create_app(
                 dry_run=req.dry_run,
                 open_pr=req.open_pr,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Holistic Whole-Repository System Audits
+    # ------------------------------------------------------------------
+
+    @app.get("/api/system-audits")
+    async def api_list_system_audits(
+        limit: int = Query(default=50, ge=1, le=200),
+        scope: str = Query(default="repo"),
+    ) -> dict[str, Any]:
+        return await asyncio.to_thread(runtime.list_system_audits, limit=limit, scope=scope)
+
+    @app.post("/api/system-audits/run")
+    async def api_run_system_audit(body: SystemAuditRunRequest | None = None) -> dict[str, Any]:
+        req = body or SystemAuditRunRequest()
+        try:
+            return await asyncio.to_thread(
+                runtime.run_system_audit,
+                focus_components=req.focus_components,
+                provider=req.provider,
+                model=req.model,
+                effort=req.effort,
+                async_run=req.async_run,
+            )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    @app.get("/api/system-audits/{audit_id}")
+    async def api_get_system_audit(audit_id: str) -> dict[str, Any]:
+        try:
+            return await asyncio.to_thread(runtime.get_system_audit, audit_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    @app.post("/api/system-audits/{audit_id}/cancel")
+    def api_cancel_system_audit(audit_id: str) -> dict[str, Any]:
+        return runtime.cancel_system_audit(audit_id)
+
+    @app.post("/api/system-audits/{audit_id}/send-to-refinement")
+    async def api_system_audit_send_to_refinement(
+        audit_id: str,
+        body: SystemAuditSendToRefinementRequest | None = None,
+    ) -> dict[str, Any]:
+        req = body or SystemAuditSendToRefinementRequest()
+        try:
+            return await asyncio.to_thread(
+                runtime.send_system_audit_to_refinement,
+                audit_id,
+                finding_ids=req.finding_ids,
+                mode=req.mode,
+                title=req.title,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:
