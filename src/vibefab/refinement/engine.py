@@ -35,6 +35,7 @@ from vibefab.refinement.models import (
     ADRAssessment,
     ADRPolicyMode,
     ADRProposal,
+    AutoFixPatch,
     CandidateModule,
     DecisionCard,
     DecisionOption,
@@ -334,6 +335,187 @@ def _merge_unique_str(existing: list[str], incoming: list[str]) -> list[str]:
             seen.add(clean)
             out.append(clean)
     return out
+
+
+_RESTRUCTURE_GATE_IDS: frozenset[int] = frozenset({1, 2})
+
+
+def _preserve_story_metadata(
+    orig: DraftStory,
+    patched: DraftStory,
+    *,
+    failing_gate_ids: set[int],
+) -> DraftStory:
+    """Restore non-empty baseline metadata accidentally dropped by an LLM patch."""
+    out = patched.model_copy(deep=True)
+    if not out.title.strip() and orig.title.strip():
+        out.title = orig.title
+    if not out.problem_goal.strip() and orig.problem_goal.strip():
+        out.problem_goal = orig.problem_goal
+    if not out.target_modules and orig.target_modules:
+        out.target_modules = list(orig.target_modules)
+    if not out.contract_spec.strip() and orig.contract_spec.strip():
+        out.contract_spec = orig.contract_spec
+    if not out.invariants and orig.invariants:
+        out.invariants = list(orig.invariants)
+    if not out.non_goals and orig.non_goals:
+        out.non_goals = list(orig.non_goals)
+    if not out.frozen_boundaries and orig.frozen_boundaries:
+        out.frozen_boundaries = list(orig.frozen_boundaries)
+    if not out.adversarial_edge_cases and orig.adversarial_edge_cases:
+        out.adversarial_edge_cases = list(orig.adversarial_edge_cases)
+    if not out.acceptance_criteria and orig.acceptance_criteria:
+        out.acceptance_criteria = list(orig.acceptance_criteria)
+    if not out.verification_commands and orig.verification_commands:
+        out.verification_commands = list(orig.verification_commands)
+    if not out.labels and orig.labels:
+        out.labels = list(orig.labels)
+    if not out.estimated_scope.strip() and orig.estimated_scope.strip():
+        out.estimated_scope = orig.estimated_scope
+    if not out.depends_on_keys and orig.depends_on_keys and not (_RESTRUCTURE_GATE_IDS & failing_gate_ids):
+        out.depends_on_keys = list(orig.depends_on_keys)
+    if not out.depends_on_issues and orig.depends_on_issues and 8 not in failing_gate_ids:
+        out.depends_on_issues = list(orig.depends_on_issues)
+    if (
+        not out.reserved_sequence.strip()
+        and orig.reserved_sequence.strip()
+        and not ({2, 8} & failing_gate_ids)
+    ):
+        out.reserved_sequence = orig.reserved_sequence
+    if out.merge_model is None and orig.merge_model is not None:
+        out.merge_model = orig.merge_model
+    if out.merge_effort is None and orig.merge_effort is not None:
+        out.merge_effort = orig.merge_effort
+    return out
+
+
+def _preserve_epic_metadata(
+    orig: DraftEpic,
+    candidate: DraftEpic | None,
+    *,
+    epic_sanitization_failed: bool = False,
+) -> DraftEpic:
+    """Preserve baseline Epic metadata when an LLM patch omits or blanks it."""
+    if candidate is None:
+        return orig.model_copy(deep=True)
+    out = candidate.model_copy(deep=True)
+    if orig.create_epic:
+        if not out.create_epic and not out.title.strip():
+            return orig.model_copy(deep=True)
+        if not out.title.strip() and orig.title.strip():
+            out.title = orig.title
+        if not out.summary.strip() and orig.summary.strip() and not epic_sanitization_failed:
+            out.summary = orig.summary
+        if not out.milestone.strip() and orig.milestone.strip():
+            out.milestone = orig.milestone
+        if not out.adr_reference.strip() and orig.adr_reference.strip():
+            out.adr_reference = orig.adr_reference
+        if not out.labels and orig.labels:
+            out.labels = list(orig.labels)
+    return out
+
+
+def _preserve_draft_metadata(
+    original: RefinementDraft,
+    candidate: RefinementDraft,
+    *,
+    grounding: GroundingReport | None = None,
+    failing_gates_by_key: dict[str, set[int]] | None = None,
+    epic_sanitization_failed: bool = False,
+) -> RefinementDraft:
+    """Preserve Epic and per-story baseline metadata across restructure/split updates."""
+    orig_by_key = {st.key: st for st in original.stories}
+    fallback_frozen = (
+        [f.path for f in grounding.frozen_boundaries]
+        if (grounding and grounding.frozen_boundaries)
+        else next((list(st.frozen_boundaries) for st in original.stories if st.frozen_boundaries), [])
+    )
+    fallback_verify = (
+        list(grounding.verification_commands.values())
+        if (grounding and grounding.verification_commands)
+        else next(
+            (list(st.verification_commands) for st in original.stories if st.verification_commands),
+            [],
+        )
+    )
+    gates_map = failing_gates_by_key or {}
+    rebuilt_stories: list[DraftStory] = []
+    for st in candidate.stories:
+        orig = orig_by_key.get(st.key)
+        if orig is not None:
+            rebuilt_stories.append(
+                _preserve_story_metadata(
+                    orig,
+                    st,
+                    failing_gate_ids=gates_map.get(st.key, set()),
+                )
+            )
+        else:
+            copied = st.model_copy(deep=True)
+            if not copied.frozen_boundaries and fallback_frozen:
+                copied.frozen_boundaries = list(fallback_frozen)
+            if not copied.verification_commands and fallback_verify:
+                copied.verification_commands = list(fallback_verify)
+            if not copied.labels:
+                copied.labels = ["story"]
+            rebuilt_stories.append(copied)
+
+    return RefinementDraft(
+        epic=_preserve_epic_metadata(
+            original.epic,
+            candidate.epic,
+            epic_sanitization_failed=epic_sanitization_failed,
+        ),
+        stories=rebuilt_stories,
+        rationale=candidate.rationale.strip() or original.rationale,
+    )
+
+
+def _detect_deterministic_regressions(
+    pre_det: DoRAuditReport,
+    post_det: DoRAuditReport,
+    *,
+    protected_keys: set[str],
+) -> tuple[list[tuple[str, int, str]], list[tuple[str, int, str]]]:
+    """Compare pre/post deterministic DoR checks and return (protected_regressions, other_regressions)."""
+    pre_map: dict[str, dict[int, DoRGateResult]] = {
+        sr.story_key: {g.gate_id: g for g in sr.gates} for sr in pre_det.stories
+    }
+    post_map: dict[str, dict[int, DoRGateResult]] = {
+        sr.story_key: {g.gate_id: g for g in sr.gates} for sr in post_det.stories
+    }
+    protected_regs: list[tuple[str, int, str]] = []
+    other_regs: list[tuple[str, int, str]] = []
+    for key, post_gates in post_map.items():
+        pre_gates = pre_map.get(key)
+        if pre_gates is None:
+            continue
+        for gate_id, post_g in post_gates.items():
+            pre_g = pre_gates.get(gate_id)
+            if pre_g is not None and pre_g.status != "fail" and post_g.status == "fail":
+                entry = (key, gate_id, post_g.evidence or "deterministic gate regressed to fail")
+                if key in protected_keys:
+                    protected_regs.append(entry)
+                else:
+                    other_regs.append(entry)
+    return protected_regs, other_regs
+
+
+def _format_readonly_stories_summary(stories: list[DraftStory]) -> str:
+    """Compact read-only context summary of sibling/passing stories for DAG & scope awareness."""
+    summary = [
+        {
+            "key": st.key,
+            "title": st.title,
+            "wave": st.wave,
+            "depends_on_keys": st.depends_on_keys,
+            "depends_on_issues": st.depends_on_issues,
+            "reserved_sequence": st.reserved_sequence,
+            "target_modules": st.target_modules,
+        }
+        for st in stories
+    ]
+    return f"```json\n{json.dumps(summary, indent=2)}\n```"
 
 
 def _build_grill_task_body(
@@ -1331,6 +1513,142 @@ class RefinementEngine:
             "as a single monolith story.\n"
         )
 
+    def _build_grounded_context_markdown(
+        self,
+        session: RefinementSession,
+        *,
+        max_raw_input_chars: int = 8000,
+    ) -> str:
+        """Build a concise, reusable grounded-context block shared by Slice, Refine, Auto-Fix, and DoR Audit."""
+        header_lines = [
+            "### Initiative Context",
+            f"- **Title:** {session.title}",
+            f"- **Repository:** `{session.repo_full_name}` (branch `{session.base_branch}`)",
+            f"- **Mode:** `{session.mode}`"
+            + (
+                f" (Source Issue #{session.source_issue_number})"
+                if session.source_issue_number is not None
+                else ""
+            ),
+            f"- **ADR Mode:** `{session.adr_mode_selected}`",
+        ]
+        raw = (session.raw_input or "").strip()
+        if len(raw) > max_raw_input_chars:
+            raw = (
+                raw[:max_raw_input_chars].rstrip()
+                + f"\n... [truncated {len(raw) - max_raw_input_chars} chars]"
+            )
+
+        sections: list[str] = [
+            "\n".join(header_lines),
+            f"### Raw Requirements\n{raw or '(none)'}",
+        ]
+
+        prior_history = self._build_prior_run_history_markdown(session).strip()
+        if prior_history:
+            sections.append(prior_history)
+
+        if session.grounding is not None:
+            g = session.grounding
+            grounding_facts: dict[str, Any] = {
+                "base_sha": g.base_sha or session.base_sha,
+                "detected_stack": g.detected_stack,
+                "candidate_modules": [m.model_dump() for m in g.candidate_modules],
+                "frozen_boundaries": [f.model_dump() for f in g.frozen_boundaries],
+                "sequence_counters": [s.model_dump() for s in g.sequence_counters],
+                "open_pr_collisions": [c.model_dump() for c in g.open_pr_collisions],
+                "verification_commands": g.verification_commands,
+            }
+            if g.summary.strip():
+                grounding_facts["summary"] = g.summary.strip()
+            sections.append(
+                "### Grounded Repository Facts (GroundingReport)\n"
+                f"```json\n{json.dumps(grounding_facts, indent=2)}\n```"
+            )
+        elif session.base_sha:
+            sections.append(
+                "### Grounded Repository Facts (GroundingReport)\n"
+                f"```json\n{json.dumps({'base_sha': session.base_sha}, indent=2)}\n```"
+            )
+
+        decision_lines: list[str] = [
+            "### Locked Human & Architectural Decisions",
+            f"- **Selected ADR Mode:** `{session.adr_mode_selected}`",
+        ]
+        if session.refinement is not None:
+            if session.refinement.decision_cards:
+                locked_cards = [
+                    {
+                        "id": dc.id,
+                        "title": dc.title,
+                        "category": dc.category,
+                        "question": dc.question,
+                        "selected_option_id": dc.selected_option_id,
+                        "locked_answer": _format_answer_summary(dc),
+                        **(
+                            {"custom_answer": dc.custom_answer.strip()}
+                            if dc.custom_answer.strip()
+                            else {}
+                        ),
+                    }
+                    for dc in session.refinement.decision_cards
+                ]
+                decision_lines.append(
+                    "#### Locked Decision Cards\n"
+                    f"```json\n{json.dumps(locked_cards, indent=2)}\n```"
+                )
+            if session.refinement.inline_technical_decisions:
+                decision_lines.append(
+                    "#### Locked Inline Technical Decisions\n"
+                    + "\n".join(
+                        f"- {item.strip()}"
+                        for item in session.refinement.inline_technical_decisions
+                        if item.strip()
+                    )
+                )
+            adr = session.refinement.adr_proposal
+            if adr.required or adr.markdown.strip():
+                adr_md = adr.markdown.strip()
+                if len(adr_md) > 4000:
+                    adr_md = (
+                        adr_md[:4000].rstrip()
+                        + f"\n... [truncated {len(adr_md) - 4000} chars]"
+                    )
+                adr_block = [
+                    "#### Locked ADR Proposal",
+                    f"- **Path:** `{adr.path or '(unspecified)'}`",
+                    f"- **Title:** {adr.title or session.title}",
+                ]
+                if adr_md:
+                    adr_block.append(f"\n{adr_md}")
+                decision_lines.append("\n".join(adr_block))
+        sections.append("\n\n".join(decision_lines))
+
+        if (
+            session.refinement is not None
+            and session.refinement.grill is not None
+            and (
+                session.refinement.grill.active
+                or session.refinement.grill.exchanges
+                or session.refinement.grill.shared_understanding_summary.strip()
+            )
+        ):
+            gr = session.refinement.grill
+            qa_lines = "\n".join(
+                f"{ex.turn}. **[{ex.branch}]** {ex.question.question}\n"
+                f"   - **Locked Decision:** {ex.answer_summary}"
+                for ex in gr.exchanges
+            )
+            grill_parts = [
+                "### Grill Me Shared Understanding & Locked Q&A Transcript",
+                gr.shared_understanding_summary or "(none)",
+            ]
+            if qa_lines:
+                grill_parts.append(qa_lines)
+            sections.append("\n\n".join(grill_parts))
+
+        return "\n\n".join(sections)
+
     def _fetch_open_prs_with_files(self) -> list[tuple[PullRequestInfo, list[str]]]:
         result: list[tuple[PullRequestInfo, list[str]]] = []
         try:
@@ -1906,35 +2224,11 @@ class RefinementEngine:
                     }
                 )
             else:
-                grill_section = ""
-                if (
-                    session.refinement is not None
-                    and session.refinement.grill is not None
-                    and session.refinement.grill.active
-                ):
-                    gr = session.refinement.grill
-                    qa_lines = "\n".join(
-                        f"{ex.turn}. **[{ex.branch}]** {ex.question.question}\n"
-                        f"   - **Locked Decision:** {ex.answer_summary}"
-                        for ex in gr.exchanges
-                    )
-                    grill_section = (
-                        "\n### Grill Me Shared Understanding & Locked Q&A Transcript\n"
-                        f"{gr.shared_understanding_summary or '(none)'}\n\n"
-                        f"{qa_lines}\n"
-                    )
-                prior_history = self._build_prior_run_history_markdown(session)
+                grounded_ctx = self._build_grounded_context_markdown(session)
                 task_body = (
-                    f"## Slice & Author Canonical Story Cards\n"
-                    f"- **Title:** {session.title}\n"
+                    "## Slice & Author Canonical Story Cards\n"
                     f"- **Max Stories:** {self.config.refinement.max_stories_per_epic}\n\n"
-                    f"### Raw Requirements\n{session.raw_input}\n"
-                    f"{prior_history}\n"
-                    f"### Grounding Report (Live Repo + Pinned Open PR Collisions)\n"
-                    f"```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n"
-                    f"{grill_section}\n"
-                    f"### Locked Architectural Decisions & ADR\n"
-                    f"```json\n{json.dumps(session.refinement.model_dump() if session.refinement else {}, indent=2)}\n```\n"
+                    f"{grounded_ctx}\n"
                 )
                 res = self._invoke_frontier(
                     session=session,
@@ -2029,27 +2323,140 @@ class RefinementEngine:
                     }
                 )
             else:
-                task_body = (
-                    f"## Surgical Story Refinement (`{action}` on `{story_key}`)\n"
-                    f"Instruction: {instruction or action}\n\n"
-                    f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
-                    "Return the full updated `RefinementDraft` JSON modifying ONLY the requested story "
-                    "(or splitting it cleanly with updated downstream `depends_on_keys`)."
-                )
-                res = self._invoke_frontier(
-                    session=session,
-                    stage=f"refine:{story_key}",
-                    core_skill_name="vibefab-story-slicer",
-                    task_body=task_body,
-                    json_schema=RefinementDraft.model_json_schema(),
-                    required_keys=("stories",),
+                original_draft = session.draft.model_copy(deep=True)
+                pre_det = run_deterministic_dor_checks(
+                    draft=original_draft,
+                    grounding=session.grounding,
                     repo_path=repo_path,
                     repo_context=repo_ctx,
-                    resume_session=True,
-                    on_event=on_event,
-                    cancel_event=cancel_ev,
+                    sanitization_enabled=session.sanitization_enabled,
                 )
-                session.draft = RefinementDraft.model_validate(res.payload)
+                grounded_ctx = self._build_grounded_context_markdown(session)
+                sibling_stories = [st for st in original_draft.stories if st.key != story_key]
+                sibling_keys = {st.key for st in sibling_stories}
+
+                if action == "split":
+                    task_body = (
+                        f"## Story Split Refinement (`split` on `{story_key}`)\n"
+                        f"Instruction: {instruction or action}\n\n"
+                        f"{grounded_ctx}\n\n"
+                        f"### Protected Sibling Stories (Keep Unchanged Except `depends_on_keys`)\n"
+                        f"Keys: {json.dumps(sorted(sibling_keys))}\n\n"
+                        f"### Current Draft\n```json\n{json.dumps(original_draft.model_dump(), indent=2)}\n```\n\n"
+                        "Return the updated `RefinementDraft` JSON splitting ONLY `"
+                        f"{story_key}` cleanly and updating downstream `depends_on_keys` where needed. "
+                        "Keep all sibling stories unchanged and preserve all required fields "
+                        "(`frozen_boundaries`, `verification_commands`, `labels`, `depends_on_issues`, `epic`)."
+                    )
+                    res = self._invoke_frontier(
+                        session=session,
+                        stage=f"refine:{story_key}",
+                        core_skill_name="vibefab-story-slicer",
+                        task_body=task_body,
+                        json_schema=RefinementDraft.model_json_schema(),
+                        required_keys=("stories",),
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        resume_session=True,
+                        on_event=on_event,
+                        cancel_event=cancel_ev,
+                    )
+                    candidate = _preserve_draft_metadata(
+                        original_draft,
+                        RefinementDraft.model_validate(res.payload),
+                        grounding=session.grounding,
+                    )
+                    ordered, _ = toposort_draft_stories(candidate.stories)
+                    candidate.stories = ordered
+                    post_det = run_deterministic_dor_checks(
+                        draft=candidate,
+                        grounding=session.grounding,
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        sanitization_enabled=session.sanitization_enabled,
+                    )
+                    protected_regs, _ = _detect_deterministic_regressions(
+                        pre_det, post_det, protected_keys=sibling_keys
+                    )
+                    if protected_regs:
+                        orig_by_key = {st.key: st for st in original_draft.stories}
+                        non_dag_reg_keys = {k for k, gid, _ in protected_regs if gid != 2}
+                        if non_dag_reg_keys:
+                            restored_stories: list[DraftStory] = []
+                            for st in candidate.stories:
+                                if st.key in non_dag_reg_keys and st.key in orig_by_key:
+                                    preserved = orig_by_key[st.key].model_copy(deep=True)
+                                    preserved.depends_on_keys = list(st.depends_on_keys)
+                                    restored_stories.append(preserved)
+                                else:
+                                    restored_stories.append(st)
+                            candidate.stories = restored_stories
+                        reg_summary = "; ".join(f"{k} G{gid}: {ev}" for k, gid, ev in protected_regs[:4])
+                        logger.warning("refine_story(%s, split) detected sibling regressions: %s", story_key, reg_summary)
+                        session.activities.append(
+                            {
+                                "stage": f"refine:{story_key}",
+                                "kind": "check",
+                                "label": f"Guarded sibling regression during split: {reg_summary[:180]}",
+                                "status": "warn",
+                                "timestamp": datetime.now(UTC).isoformat(),
+                            }
+                        )
+                    session.draft = candidate
+                else:
+                    sibling_block = (
+                        f"### Read-Only Sibling Stories (DO NOT MODIFY OR RETURN)\n"
+                        f"{_format_readonly_stories_summary(sibling_stories)}\n\n"
+                        if sibling_stories
+                        else ""
+                    )
+                    task_body = (
+                        f"## Surgical Story Refinement (`{action}` on `{story_key}`)\n"
+                        f"Instruction: {instruction or action}\n\n"
+                        f"{grounded_ctx}\n\n"
+                        f"{sibling_block}"
+                        f"### Target Story To Patch (`{story_key}`)\n"
+                        f"```json\n{json.dumps(target.model_dump(), indent=2)}\n```\n\n"
+                        "Return ONLY a compact `AutoFixPatch` JSON containing the single updated story `"
+                        f"{story_key}` in `patched_stories` (set `epic` to `null`). "
+                        "Sibling stories are preserved byte-for-byte in Python and MUST NOT be modified. "
+                        "Preserve all required fields (`frozen_boundaries`, `verification_commands`, `labels`, `depends_on_keys`, `depends_on_issues`)."
+                    )
+                    res = self._invoke_frontier(
+                        session=session,
+                        stage=f"refine:{story_key}",
+                        core_skill_name="vibefab-story-slicer",
+                        task_body=task_body,
+                        json_schema=AutoFixPatch.model_json_schema(),
+                        required_keys=("patched_stories",),
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        resume_session=True,
+                        on_event=on_event,
+                        cancel_event=cancel_ev,
+                    )
+                    patch = AutoFixPatch.model_validate(res.payload)
+                    patched_by_key = {st.key: st for st in patch.patched_stories}
+                    patched_target = patched_by_key.get(story_key)
+                    if patched_target is None and len(patch.patched_stories) == 1:
+                        only_story = patch.patched_stories[0].model_copy(deep=True)
+                        only_story.key = story_key
+                        patched_target = only_story
+
+                    merged_stories: list[DraftStory] = []
+                    for orig in original_draft.stories:
+                        if orig.key == story_key and patched_target is not None:
+                            merged_stories.append(
+                                _preserve_story_metadata(orig, patched_target, failing_gate_ids=set())
+                            )
+                        else:
+                            merged_stories.append(orig.model_copy(deep=True))
+
+                    session.draft = RefinementDraft(
+                        epic=_preserve_epic_metadata(original_draft.epic, patch.epic),
+                        stories=merged_stories,
+                        rationale=original_draft.rationale,
+                    )
 
             ordered, _ = toposort_draft_stories(session.draft.stories)
             session.draft.stories = ordered
@@ -2124,12 +2531,26 @@ class RefinementEngine:
                     TokenUsage(prompt_tokens=2900, completion_tokens=900, estimated_cost_usd=0.03),
                 )
             else:
-                prior_history = self._build_prior_run_history_markdown(session)
+                grounded_ctx = self._build_grounded_context_markdown(session)
+                prior_autofix_section = ""
+                if session.dor_fix_history:
+                    history_bullets = "\n".join(
+                        f"- {entry}" for entry in session.dor_fix_history[-5:]
+                    )
+                    prior_autofix_section = (
+                        "\n### Prior Auto-Fix Context\n"
+                        "The following DoR auto-fix round(s) were just applied to address previously failing gates:\n"
+                        f"{history_bullets}\n\n"
+                        "**Cold Verification Guidance:**\n"
+                        "1. Verify every previously failing gate listed above is genuinely resolved in the updated draft.\n"
+                        "2. Fail ONLY concrete, blocking defects — do not request stylistic rewrites or ping-pong on gates that already satisfy the 10-point DoR checklist.\n"
+                    )
                 task_body = (
                     "## Cold-Context 10-Point Definition-of-Ready Audit\n"
                     "Evaluate every Story independently across gates 1..10.\n"
-                    f"{prior_history}\n"
-                    f"### Grounding Report\n```json\n{json.dumps(session.grounding.model_dump() if session.grounding else {}, indent=2)}\n```\n\n"
+                    "Respect all choices in **Locked Human & Architectural Decisions** (Decision Cards, Inline Technical Decisions, and Grill Me Q&A) as already settled by the user — do NOT flag locked user decisions as Gate 3 ambiguities.\n\n"
+                    f"{grounded_ctx}\n"
+                    f"{prior_autofix_section}\n"
                     f"### Drafted Epic & Stories\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n\n"
                     f"### Deterministic Pre-Check Findings\n```json\n{json.dumps(det_report.model_dump(), indent=2)}\n```\n"
                 )
@@ -2179,19 +2600,61 @@ class RefinementEngine:
         *,
         on_event: EventCallback | None = None,
     ) -> RefinementSession:
-        """Repair every failing DoR gate in the draft and immediately re-run Stage 5 DoR Audit."""
+        """Repair blocking failing DoR gates surgically while preserving passing stories, then re-audit."""
         session, cancel_ev = self._begin_stage(session_id, "auto_fix_dor")
         try:
             if session.draft is None:
                 raise ValueError("No drafted stories to auto-fix.")
             repo_path, repo_ctx = self._load_repo_context(session)
-            current_dor = session.dor_report or run_deterministic_dor_checks(
-                draft=session.draft,
+            original_draft = session.draft.model_copy(deep=True)
+            pre_det = run_deterministic_dor_checks(
+                draft=original_draft,
                 grounding=session.grounding,
                 repo_path=repo_path,
                 repo_context=repo_ctx,
                 sanitization_enabled=session.sanitization_enabled,
             )
+            current_dor = session.dor_report or pre_det
+
+            # Target ONLY blocking "fail" gates — never churn passing stories over advisory "warn" gates.
+            failing_gates_by_key: dict[str, list[DoRGateResult]] = {}
+            for sr in current_dor.stories:
+                fails = [g for g in sr.gates if g.status == "fail"]
+                if fails:
+                    failing_gates_by_key[sr.story_key] = fails
+
+            failing_story_keys = [st.key for st in original_draft.stories if st.key in failing_gates_by_key]
+            passing_story_keys = [st.key for st in original_draft.stories if st.key not in failing_gates_by_key]
+            failing_set = set(failing_story_keys)
+            passing_set = set(passing_story_keys)
+            epic_sanitization_failed = any(
+                f.story_key == "EPIC" for f in current_dor.sanitization.findings
+            )
+
+            if not failing_story_keys and not epic_sanitization_failed:
+                session.activities.append(
+                    {
+                        "stage": "auto_fix_dor",
+                        "kind": "check",
+                        "label": "No blocking DoR failures to auto-fix; re-verifying draft.",
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self._finish_stage(session)
+                return self.run_dor_audit(session_id, on_event=on_event)
+
+            _, pre_dag_error = toposort_draft_stories(original_draft.stories)
+            needs_restructure = pre_dag_error is not None or any(
+                g.gate_id in _RESTRUCTURE_GATE_IDS
+                for fails in failing_gates_by_key.values()
+                for g in fails
+            )
+            round_num = len(session.dor_fix_history) + 1
+            repaired_targets_desc = ", ".join(
+                f"{key} [gates {', '.join(str(g.gate_id) for g in failing_gates_by_key[key])}]"
+                for key in failing_story_keys
+            ) or "EPIC [gate 10]"
 
             if self._effective_provider_name(session.provider) == "mock":
                 verify_cmds = (
@@ -2205,6 +2668,8 @@ class RefinementEngine:
                     else [".github/workflows/**"]
                 )
                 for st in session.draft.stories:
+                    if st.key not in failing_set:
+                        continue
                     if not st.title.startswith("[Story]"):
                         st.title = f"[Story] {st.title}"
                     if "story" not in {lbl.lower() for lbl in st.labels}:
@@ -2236,37 +2701,263 @@ class RefinementEngine:
                         st.acceptance_criteria.append(
                             f"Zero diffs to frozen boundaries; `{joined_cmd}` pass with 0 warnings"
                         )
+                changelog = (
+                    f"Round {round_num} (mock-surgical): Repaired {repaired_targets_desc}; "
+                    f"preserved passing stories verbatim [{', '.join(passing_story_keys) or 'none'}]."
+                )
+                session.dor_fix_history.append(changelog)
+                session.activities.append(
+                    {
+                        "stage": "auto_fix_dor",
+                        "kind": "tool",
+                        "label": changelog[:200],
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
             else:
                 failing_summary = [
                     {
-                        "story_key": sr.story_key,
-                        "failing_gates": [g.model_dump() for g in sr.gates if g.status in ("fail", "warn")],
+                        "story_key": key,
+                        "failing_gates": [g.model_dump() for g in failing_gates_by_key[key]],
                     }
-                    for sr in current_dor.stories
-                    if any(g.status in ("fail", "warn") for g in sr.gates)
+                    for key in failing_story_keys
                 ]
-                prior_history = self._build_prior_run_history_markdown(session)
-                task_body = (
-                    "## Auto-Fix Failing 10-Point DoR Gates\n"
-                    "Repair every failing/warning gate below while keeping all passing stories intact.\n"
-                    f"{prior_history}\n"
-                    f"### Failing Gates\n```json\n{json.dumps(failing_summary, indent=2)}\n```\n\n"
-                    f"### Current Draft\n```json\n{json.dumps(session.draft.model_dump(), indent=2)}\n```\n"
-                )
-                res = self._invoke_frontier(
-                    session=session,
-                    stage="auto_fix_dor",
-                    core_skill_name="vibefab-story-slicer",
-                    task_body=task_body,
-                    json_schema=RefinementDraft.model_json_schema(),
-                    required_keys=("stories",),
+                grounded_ctx = self._build_grounded_context_markdown(session)
+                failing_gate_ids_by_key: dict[str, set[int]] = {
+                    key: {g.gate_id for g in gates} for key, gates in failing_gates_by_key.items()
+                }
+                fix_notes: list[str] = []
+
+                if not needs_restructure:
+                    # Surgical mode: ask LLM for ONLY patched failing stories; keep passing stories byte-for-byte intact.
+                    passing_stories = [st for st in original_draft.stories if st.key in passing_set]
+                    failing_stories = [st for st in original_draft.stories if st.key in failing_set]
+                    passing_block = (
+                        "### Passing Stories (READ-ONLY CONTEXT — DO NOT MODIFY OR RETURN)\n"
+                        f"These stories already passed all blocking DoR gates and are preserved verbatim in Python: "
+                        f"{json.dumps(passing_story_keys)}\n"
+                        f"{_format_readonly_stories_summary(passing_stories)}\n\n"
+                        if passing_stories
+                        else ""
+                    )
+                    epic_block = (
+                        f"### Current Epic (Sanitization Required — Return Sanitized `epic`)\n"
+                        f"```json\n{json.dumps(original_draft.epic.model_dump(), indent=2)}\n```\n\n"
+                        if epic_sanitization_failed
+                        else ""
+                    )
+                    epic_instruction = (
+                        "Update `epic` to remove forbidden sanitization matches while preserving its metadata."
+                        if epic_sanitization_failed
+                        else "Set `epic` to `null` (the existing Epic is preserved automatically)."
+                    )
+                    task_body = (
+                        "## Auto-Fix Failing 10-Point DoR Gates (Surgical Mode)\n"
+                        "Repair ONLY the blocking `fail` gates below for the failing stories listed.\n"
+                        f"{grounded_ctx}\n\n"
+                        f"### Blocking Failing Gates (`status == \"fail\"` Only)\n"
+                        f"```json\n{json.dumps(failing_summary, indent=2)}\n```\n\n"
+                        f"{passing_block}"
+                        f"{epic_block}"
+                        f"### Failing Stories To Patch ({json.dumps(failing_story_keys)})\n"
+                        f"```json\n{json.dumps([st.model_dump() for st in failing_stories], indent=2)}\n```\n\n"
+                        "Return ONLY a compact `AutoFixPatch` JSON with:\n"
+                        f"- `patched_stories`: ONLY the patched versions of {json.dumps(failing_story_keys)} "
+                        "(do NOT return passing stories; keep all existing required fields such as "
+                        "`frozen_boundaries`, `verification_commands`, `labels`, `depends_on_keys`, `depends_on_issues`).\n"
+                        f"- `epic`: {epic_instruction}\n"
+                        "- `fix_notes`: concise 1-line summary of each repaired gate.\n"
+                    )
+                    res = self._invoke_frontier(
+                        session=session,
+                        stage="auto_fix_dor",
+                        core_skill_name="vibefab-story-slicer",
+                        task_body=task_body,
+                        json_schema=AutoFixPatch.model_json_schema(),
+                        required_keys=("patched_stories",),
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        resume_session=True,
+                        on_event=on_event,
+                        cancel_event=cancel_ev,
+                    )
+                    patch = AutoFixPatch.model_validate(res.payload)
+                    fix_notes = [n.strip() for n in patch.fix_notes if n.strip()][:6]
+                    patched_by_key = {st.key: st for st in patch.patched_stories}
+
+                    merged_stories: list[DraftStory] = []
+                    missing_patched: list[str] = []
+                    for orig in original_draft.stories:
+                        if orig.key in passing_set:
+                            # Byte-for-byte preservation of passing stories.
+                            merged_stories.append(orig.model_copy(deep=True))
+                        elif orig.key in patched_by_key:
+                            merged_stories.append(
+                                _preserve_story_metadata(
+                                    orig,
+                                    patched_by_key[orig.key],
+                                    failing_gate_ids=failing_gate_ids_by_key.get(orig.key, set()),
+                                )
+                            )
+                        else:
+                            missing_patched.append(orig.key)
+                            merged_stories.append(orig.model_copy(deep=True))
+
+                    if missing_patched:
+                        logger.warning(
+                            "Surgical DoR auto-fix omitted failing story keys %s; kept originals.",
+                            missing_patched,
+                        )
+                        session.activities.append(
+                            {
+                                "stage": "auto_fix_dor",
+                                "kind": "check",
+                                "label": f"Auto-fix patch omitted failing stories: {', '.join(missing_patched)}",
+                                "status": "warn",
+                                "timestamp": datetime.now(UTC).isoformat(),
+                            }
+                        )
+
+                    candidate_draft = RefinementDraft(
+                        epic=(
+                            _preserve_epic_metadata(
+                                original_draft.epic,
+                                patch.epic,
+                                epic_sanitization_failed=epic_sanitization_failed,
+                            )
+                            if (
+                                patch.epic is not None
+                                and (
+                                    epic_sanitization_failed
+                                    or any(10 in gids for gids in failing_gate_ids_by_key.values())
+                                )
+                            )
+                            else original_draft.epic.model_copy(deep=True)
+                        ),
+                        stories=merged_stories,
+                        rationale=original_draft.rationale,
+                    )
+                    fix_mode_label = "surgical"
+                else:
+                    # Restructure mode: Gate 1 (PR Size / Split) or Gate 2 (DAG Deps) failed.
+                    task_body = (
+                        "## Auto-Fix Failing 10-Point DoR Gates (Restructure / Split Mode)\n"
+                        "A PR-size/split (Gate 1) or DAG dependency (Gate 2) blocking failure requires restructuring.\n"
+                        "Split or rewire the failing story/stories cleanly, while keeping all passing stories "
+                        f"({json.dumps(passing_story_keys)}) unchanged EXCEPT updating their `depends_on_keys` "
+                        "if an upstream dependency was split.\n"
+                        "Preserve all required fields (`frozen_boundaries`, `verification_commands`, `labels`, "
+                        "`depends_on_issues`, `contract_spec`, `adversarial_edge_cases`, `acceptance_criteria`, and `epic`) "
+                        "across every story.\n\n"
+                        f"{grounded_ctx}\n\n"
+                        f"### Blocking Failing Gates (`status == \"fail\"` Only)\n"
+                        f"```json\n{json.dumps(failing_summary, indent=2)}\n```\n\n"
+                        f"### Current Draft\n```json\n{json.dumps(original_draft.model_dump(), indent=2)}\n```\n"
+                    )
+                    res = self._invoke_frontier(
+                        session=session,
+                        stage="auto_fix_dor",
+                        core_skill_name="vibefab-story-slicer",
+                        task_body=task_body,
+                        json_schema=RefinementDraft.model_json_schema(),
+                        required_keys=("stories",),
+                        repo_path=repo_path,
+                        repo_context=repo_ctx,
+                        resume_session=True,
+                        on_event=on_event,
+                        cancel_event=cancel_ev,
+                    )
+                    candidate_draft = _preserve_draft_metadata(
+                        original_draft,
+                        RefinementDraft.model_validate(res.payload),
+                        grounding=session.grounding,
+                        failing_gates_by_key=failing_gate_ids_by_key,
+                        epic_sanitization_failed=epic_sanitization_failed,
+                    )
+                    fix_mode_label = "restructure"
+
+                ordered, _ = toposort_draft_stories(candidate_draft.stories)
+                candidate_draft.stories = ordered
+                post_det = run_deterministic_dor_checks(
+                    draft=candidate_draft,
+                    grounding=session.grounding,
                     repo_path=repo_path,
                     repo_context=repo_ctx,
-                    resume_session=True,
-                    on_event=on_event,
-                    cancel_event=cancel_ev,
+                    sanitization_enabled=session.sanitization_enabled,
                 )
-                session.draft = RefinementDraft.model_validate(res.payload)
+                protected_regs, other_regs = _detect_deterministic_regressions(
+                    pre_det, post_det, protected_keys=passing_set
+                )
+                if protected_regs:
+                    orig_by_key = {st.key: st for st in original_draft.stories}
+                    non_dag_reg_keys = {k for k, gid, _ in protected_regs if gid != 2}
+                    if non_dag_reg_keys:
+                        restored_list: list[DraftStory] = []
+                        for st in candidate_draft.stories:
+                            if st.key in non_dag_reg_keys and st.key in orig_by_key:
+                                preserved = orig_by_key[st.key].model_copy(deep=True)
+                                preserved.depends_on_keys = list(st.depends_on_keys)
+                                restored_list.append(preserved)
+                            else:
+                                restored_list.append(st)
+                        candidate_draft.stories, _ = toposort_draft_stories(restored_list)
+                        post_det = run_deterministic_dor_checks(
+                            draft=candidate_draft,
+                            grounding=session.grounding,
+                            repo_path=repo_path,
+                            repo_context=repo_ctx,
+                            sanitization_enabled=session.sanitization_enabled,
+                        )
+                    reg_summary = "; ".join(f"{k} G{gid}: {ev}" for k, gid, ev in protected_regs[:4])
+                    logger.warning(
+                        "DoR auto-fix (%s) detected deterministic regressions on passing stories: %s",
+                        fix_mode_label,
+                        reg_summary,
+                    )
+                    session.activities.append(
+                        {
+                            "stage": "auto_fix_dor",
+                            "kind": "check",
+                            "label": f"Deterministic regression guard ({fix_mode_label}): {reg_summary[:180]}",
+                            "status": "warn",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    )
+                if other_regs:
+                    other_summary = "; ".join(f"{k} G{gid}: {ev}" for k, gid, ev in other_regs[:4])
+                    logger.warning(
+                        "DoR auto-fix (%s) introduced deterministic regressions on patched stories: %s",
+                        fix_mode_label,
+                        other_summary,
+                    )
+                    session.activities.append(
+                        {
+                            "stage": "auto_fix_dor",
+                            "kind": "check",
+                            "label": f"Deterministic regression warning: {other_summary[:180]}",
+                            "status": "warn",
+                            "timestamp": datetime.now(UTC).isoformat(),
+                        }
+                    )
+
+                session.draft = candidate_draft
+                notes_suffix = f" Notes: {'; '.join(fix_notes)}" if fix_notes else ""
+                changelog = (
+                    f"Round {round_num} ({fix_mode_label}): Repaired {repaired_targets_desc}; "
+                    f"preserved passing stories [{', '.join(passing_story_keys) or 'none'}]."
+                    f"{notes_suffix}"
+                )
+                session.dor_fix_history.append(changelog[:600])
+                session.activities.append(
+                    {
+                        "stage": "auto_fix_dor",
+                        "kind": "tool",
+                        "label": changelog[:200],
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
 
             self._finish_stage(session)
             return self.run_dor_audit(session_id, on_event=on_event)

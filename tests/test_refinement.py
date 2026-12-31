@@ -1426,3 +1426,879 @@ def test_publish_session_broadcasts_publishing_stage_and_clears_on_complete(tmp_
         runtime.close()
 
 
+def _make_seeded_live_engine(
+    tmp_path: Path,
+    provider_cls: type[Any],
+) -> tuple[RefinementEngine, Any]:
+    from vibefab.frontier.base import FrontierProviderRegistry
+    from vibefab.refinement.models import (
+        CandidateModule,
+        DecisionCard,
+        DecisionOption,
+        DoRAuditReport,
+        DoRGateResult,
+        FrozenBoundaryItem,
+        GroundingReport,
+        OpenPRCollision,
+        RefinementPlan,
+        SequenceCounter,
+        StoryDoRReport,
+    )
+
+    repo = _make_sample_repo(tmp_path)
+    reg = FrontierProviderRegistry()
+    reg.register("stub", provider_cls)
+    cfg = FactoryConfig(target_repo="owner/demo", state_dir=tmp_path / ".factory-state")
+    cfg.refinement.provider = "stub"
+    cfg.refinement.model = "stub-model"
+    store = RefinementStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane("owner/demo")
+    engine = RefinementEngine(
+        config=cfg,
+        store=store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _: repo,
+        registry=reg,
+        demo_mode=False,
+    )
+    sess = engine.create_session(
+        title="Epoch Rotation Engine",
+        raw_input="Implement fail-closed WKEK epoch rotation with 409 CONFLICT_STALE_STATE recovery.",
+        mode="idea",
+        grill_enabled=False,
+    )
+    sess.grounding = GroundingReport(
+        base_sha="deadbeef",
+        detected_stack="rust",
+        candidate_modules=[
+            CandidateModule(path="crates/veil-server/src/http.rs", role="HTTP router"),
+        ],
+        sequence_counters=[
+            SequenceCounter(
+                name="sql_migrations",
+                current_max="0014",
+                next_available="0015",
+                location="crates/veil-server/migrations/",
+            )
+        ],
+        open_pr_collisions=[
+            OpenPRCollision(
+                pr_number=145,
+                issue_number=140,
+                pr_title="Add health route",
+                severity="soft",
+                overlapping_paths=["crates/veil-server/src/http.rs"],
+                recommendation="Note rebase point.",
+            )
+        ],
+        frozen_boundaries=[
+            FrozenBoundaryItem(path="deny.toml", source=".factory.yml", reason="Dependency policy"),
+            FrozenBoundaryItem(path="scripts/audit-unsafe.sh", source=".factory.yml", reason="Unsafe gate"),
+        ],
+        verification_commands={
+            "lint": "cargo fmt --all -- --check && cargo clippy --workspace -- -D warnings",
+            "test": "cargo test --workspace",
+        },
+        summary="Grounded against sample rust workspace.",
+    )
+    sess.refinement = RefinementPlan(
+        needs_human_input=False,
+        decision_cards=[
+            DecisionCard(
+                id="conflict-code",
+                title="Stale Epoch Error Semantics",
+                category="API Contract",
+                question="What status code should stale epoch commits return?",
+                options=[
+                    DecisionOption(
+                        id="http-409",
+                        label="Return HTTP 409 CONFLICT_STALE_STATE with current_epoch",
+                        recommended=True,
+                    ),
+                    DecisionOption(id="http-412", label="Return HTTP 412", recommended=False),
+                ],
+                selected_option_id="http-409",
+                custom_answer="Always include retry_after_ms=0 in payload",
+            )
+        ],
+        inline_technical_decisions=[
+            "Zero .await while unwrapped cryptographic keys are live.",
+            "Lock parent workspace row FOR UPDATE before child epoch rows.",
+        ],
+    )
+    sess.adr_mode_selected = "adr_pr_first"
+    sess.draft = RefinementDraft(
+        epic=DraftEpic(
+            create_epic=True,
+            title="[Epic] Epoch Rotation Engine",
+            summary="Coordinate epoch rotation safely across server and client.",
+            milestone="Phase 2",
+            labels=["epic", "phase-2"],
+            adr_reference="docs/adr/ADR-0019-epoch.md",
+        ),
+        stories=[
+            DraftStory(
+                key="S1",
+                title="[Story] Core Epoch Envelope Types",
+                layer="Core",
+                wave=1,
+                depends_on_keys=[],
+                priority="P0",
+                labels=["story", "area:crypto"],
+                problem_goal="Define epoch envelope types with redacted Debug.",
+                target_modules=["crates/veil-server/src/http.rs"],
+                contract_spec="EpochEnvelope { version: u16, epoch: u64 }",
+                invariants=["Redacted Debug prints [REDACTED]"],
+                non_goals=["HTTP routes (S2)"],
+                frozen_boundaries=["deny.toml", "scripts/audit-unsafe.sh"],
+                adversarial_edge_cases=[
+                    "Epoch downgrade -> fail closed with EpochDowngrade",
+                    "Truncated payload -> MalformedEnvelope",
+                    "Oversized >64KB payload -> PayloadTooLarge",
+                ],
+                acceptance_criteria=[
+                    "Unit tests verify encode/decode roundtrip",
+                    "Negative tests assert downgrade, truncation, and oversized rejection",
+                ],
+                verification_commands=[
+                    "cargo fmt --all -- --check && cargo clippy --workspace -- -D warnings",
+                    "cargo test --workspace",
+                ],
+            ),
+            DraftStory(
+                key="S2",
+                title="[Story] Server Epoch Rotation Endpoint",
+                layer="Server",
+                wave=2,
+                depends_on_keys=["S1"],
+                depends_on_issues=[138],
+                reserved_sequence="mig 0015",
+                priority="P1",
+                labels=["story", "area:server"],
+                problem_goal="Expose POST /v1/epoch/rotate returning 409 on stale epoch.",
+                target_modules=["crates/veil-server/src/http.rs"],
+                contract_spec="POST /v1/epoch/rotate -> 201 or 409 CONFLICT_STALE_STATE",
+                invariants=["Lock workspace row FOR UPDATE first"],
+                non_goals=["Client retry loop (S3)"],
+                frozen_boundaries=["deny.toml", "scripts/audit-unsafe.sh"],
+                adversarial_edge_cases=[
+                    "Stale epoch -> 409 CONFLICT_STALE_STATE",
+                    "Concurrent rotation race -> single 201 winner, loser 409",
+                    "Non-admin caller -> 403 FORBIDDEN",
+                ],
+                acceptance_criteria=[
+                    "Integration tests assert 201, 409, and 403 paths",
+                    "Concurrency race test passes with zero SQL deadlocks",
+                ],
+                verification_commands=[
+                    "cargo fmt --all -- --check && cargo clippy --workspace -- -D warnings",
+                    "cargo test --workspace",
+                ],
+            ),
+            DraftStory(
+                key="S3",
+                title="[Story] Client 409 Recovery Loop",
+                layer="Client",
+                wave=3,
+                depends_on_keys=["S2"],
+                priority="P1",
+                labels=["story", "area:client"],
+                problem_goal="Retry 409 CONFLICT_STALE_STATE up to 2 times.",
+                target_modules=["crates/veil-server/src/http.rs"],
+                contract_spec="Retry on 409 max 2 times; preserve staged blob on 408/429/5xx.",
+                invariants=["Bounded retry cap of 2"],
+                non_goals=["Server endpoints (S2)"],
+                frozen_boundaries=["deny.toml", "scripts/audit-unsafe.sh"],
+                adversarial_edge_cases=[
+                    "Transient 503 -> preserves staged blob",
+                ],
+                acceptance_criteria=[
+                    "Client recovery works well",
+                ],
+                verification_commands=[
+                    "cargo fmt --all -- --check && cargo clippy --workspace -- -D warnings",
+                    "cargo test --workspace",
+                ],
+            ),
+        ],
+    )
+    # S1: all pass; S2: 1 advisory "warn" (0 fails); S3: Gate 6 & Gate 7 "fail"
+    sess.dor_report = DoRAuditReport(
+        overall_passed=False,
+        failing_gate_count=2,
+        warning_gate_count=1,
+        stories=[
+            StoryDoRReport(
+                story_key="S1",
+                passed=True,
+                gates=[DoRGateResult(gate_id=i, status="pass") for i in range(1, 11)],
+            ),
+            StoryDoRReport(
+                story_key="S2",
+                passed=True,
+                gates=[
+                    DoRGateResult(
+                        gate_id=i,
+                        status="warn" if i == 4 else "pass",
+                        evidence="Advisory path note on S2" if i == 4 else "ok",
+                    )
+                    for i in range(1, 11)
+                ],
+            ),
+            StoryDoRReport(
+                story_key="S3",
+                passed=False,
+                gates=[
+                    DoRGateResult(
+                        gate_id=i,
+                        status="fail" if i in (6, 7) else "pass",
+                        evidence=(
+                            "Only 1 adversarial edge case (need >= 3)"
+                            if i == 6
+                            else ("Vague AC wording 'works well'" if i == 7 else "ok")
+                        ),
+                    )
+                    for i in range(1, 11)
+                ],
+            ),
+        ],
+        summary="S3 failed gates 6 and 7; S2 has advisory warn on gate 4.",
+        auditor_model="stub-model",
+    )
+    sess.frontier_conversation_id = "conv-prior-1"
+    store.save_session(sess)
+    return engine, sess
+
+
+def test_auto_fix_dor_injects_grounded_context_targets_fail_only_and_preserves_passing_stories(
+    tmp_path: Path,
+) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+    from vibefab.models import TokenUsage
+
+    recorded: list[FrontierTurnRequest] = []
+
+    class _SurgicalStubProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            recorded.append(request)
+            if request.stage == "auto_fix_dor":
+                # Return ONLY S3 (intentionally dropping verification_commands/frozen_boundaries
+                # to test metadata preservation, AND trying to sneak a mutated S1 which MUST be ignored).
+                payload: dict[str, Any] = {
+                    "patched_stories": [
+                        {
+                            "key": "S1",
+                            "title": "[Story] CORRUPTED S1 THAT MUST BE IGNORED",
+                            "target_modules": [],
+                        },
+                        {
+                            "key": "S3",
+                            "title": "[Story] Client 409 Recovery Loop",
+                            "layer": "Client",
+                            "wave": 3,
+                            "depends_on_keys": [],  # accidentally dropped -> must be restored!
+                            "priority": "P1",
+                            "labels": ["story", "area:client"],
+                            "problem_goal": "Retry 409 CONFLICT_STALE_STATE up to 2 times.",
+                            "target_modules": ["crates/veil-server/src/http.rs"],
+                            "contract_spec": "Retry on 409 max 2 times; preserve staged blob on 408/429/5xx.",
+                            "invariants": ["Bounded retry cap of 2"],
+                            "non_goals": ["Server endpoints (S2)"],
+                            "frozen_boundaries": [],  # accidentally dropped -> must be restored!
+                            "adversarial_edge_cases": [
+                                "Transient 503 -> preserves staged blob without rollback",
+                                "3 consecutive 409 responses -> fails closed with RetryExhausted",
+                                "Definitive 400 response -> rolls back staged blob deterministically",
+                            ],
+                            "acceptance_criteria": [
+                                "Integration test verifies 409 recovery succeeds within 2 retries",
+                                "Negative tests verify 503 preservation, 400 rollback, and RetryExhausted",
+                            ],
+                            "verification_commands": [],  # accidentally dropped -> must be restored!
+                        },
+                    ],
+                    "epic": None,
+                    "fix_notes": [
+                        "S3 Gate 6: Added 2 concrete negative failure modes (total 3).",
+                        "S3 Gate 7: Replaced vague AC with objective integration test criteria.",
+                    ],
+                }
+            else:
+                # Cold DoR audit passes everything
+                payload = {
+                    "overall_passed": True,
+                    "failing_gate_count": 0,
+                    "warning_gate_count": 0,
+                    "stories": [
+                        {
+                            "story_key": k,
+                            "passed": True,
+                            "gates": [{"gate_id": i, "status": "pass", "evidence": "ok"} for i in range(1, 11)],
+                        }
+                        for k in ("S1", "S2", "S3")
+                    ],
+                    "summary": "All 3 stories pass 10/10 DoR gates.",
+                }
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload=payload,
+                conversation_id="conv-prior-1",
+                usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _SurgicalStubProvider)
+    assert sess.draft is not None
+    orig_s1 = sess.draft.stories[0].model_dump()
+    orig_s2 = sess.draft.stories[1].model_dump()
+    orig_epic = sess.draft.epic.model_dump()
+
+    fixed = engine.run_auto_fix_dor(sess.id)
+    assert fixed.draft is not None
+    assert fixed.dor_report is not None
+    assert fixed.dor_report.overall_passed is True
+
+    # 1. Verify auto_fix_dor prompt received full grounded context & locked decisions
+    fix_req = next(r for r in recorded if r.stage == "auto_fix_dor")
+    assert "Implement fail-closed WKEK epoch rotation" in fix_req.prompt
+    assert "deny.toml" in fix_req.prompt
+    assert "scripts/audit-unsafe.sh" in fix_req.prompt
+    assert "0015" in fix_req.prompt
+    assert "cargo fmt --all -- --check" in fix_req.prompt
+    assert "Return HTTP 409 CONFLICT_STALE_STATE with current_epoch" in fix_req.prompt
+    assert "Always include retry_after_ms=0 in payload" in fix_req.prompt
+    assert "Lock parent workspace row FOR UPDATE before child epoch rows." in fix_req.prompt
+    assert fix_req.required_keys == ("patched_stories",)
+
+    # 2. Verify only "fail" gates targeted (S2's advisory "warn" gate is NOT in Failing Gates)
+    assert "Advisory path note on S2" not in fix_req.prompt
+    assert "Vague AC wording" in fix_req.prompt
+
+    # 3. Verify passing stories S1 and S2 + Epic remained byte-for-byte intact
+    by_key = {st.key: st for st in fixed.draft.stories}
+    assert by_key["S1"].model_dump() == orig_s1
+    assert by_key["S2"].model_dump() == orig_s2
+    assert fixed.draft.epic.model_dump() == orig_epic
+
+    # 4. Verify S3 was fixed AND accidentally dropped metadata was deterministically restored
+    assert len(by_key["S3"].adversarial_edge_cases) == 3
+    assert by_key["S3"].depends_on_keys == ["S2"]
+    assert by_key["S3"].frozen_boundaries == ["deny.toml", "scripts/audit-unsafe.sh"]
+    assert len(by_key["S3"].verification_commands) == 2
+
+    # 5. Verify cold DoR audit ran with resume_session=False (session_id=None),
+    # received locked decisions AND Prior Auto-Fix Context
+    audit_req = next(r for r in recorded if r.stage == "dor_audit")
+    assert audit_req.session_id is None
+    assert "Locked Human & Architectural Decisions" in audit_req.prompt
+    assert "Return HTTP 409 CONFLICT_STALE_STATE with current_epoch" in audit_req.prompt
+    assert "Lock parent workspace row FOR UPDATE before child epoch rows." in audit_req.prompt
+    assert "Prior Auto-Fix Context" in audit_req.prompt
+    assert "S3 [gates 6, 7]" in audit_req.prompt
+    assert "S3 Gate 6: Added 2 concrete negative failure modes" in audit_req.prompt
+    assert len(fixed.dor_fix_history) == 1
+
+
+def test_auto_fix_dor_skips_llm_when_only_warn_gates_exist(tmp_path: Path) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+    from vibefab.refinement.models import DoRAuditReport, DoRGateResult, StoryDoRReport
+
+    stages_called: list[str] = []
+
+    class _WarnOnlyStubProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            stages_called.append(request.stage)
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload={
+                    "overall_passed": True,
+                    "stories": [
+                        {
+                            "story_key": k,
+                            "passed": True,
+                            "gates": [{"gate_id": i, "status": "pass"} for i in range(1, 11)],
+                        }
+                        for k in ("S1", "S2")
+                    ],
+                    "summary": "Pass.",
+                },
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _WarnOnlyStubProvider)
+    assert sess.draft is not None
+    # Keep only S1 and S2 (both pass deterministically), give S2 a single advisory "warn"
+    sess.draft.stories = sess.draft.stories[:2]
+    orig_stories = [st.model_dump() for st in sess.draft.stories]
+    sess.dor_report = DoRAuditReport(
+        overall_passed=True,
+        failing_gate_count=0,
+        warning_gate_count=1,
+        stories=[
+            StoryDoRReport(
+                story_key="S1",
+                passed=True,
+                gates=[DoRGateResult(gate_id=i, status="pass") for i in range(1, 11)],
+            ),
+            StoryDoRReport(
+                story_key="S2",
+                passed=True,
+                gates=[
+                    DoRGateResult(gate_id=i, status="warn" if i == 4 else "pass")
+                    for i in range(1, 11)
+                ],
+            ),
+        ],
+    )
+    engine.store.save_session(sess)
+
+    res = engine.run_auto_fix_dor(sess.id)
+    assert stages_called == ["dor_audit"]
+    assert res.draft is not None
+    assert [st.model_dump() for st in res.draft.stories] == orig_stories
+
+
+def test_auto_fix_dor_restructure_mode_splits_failing_story_and_preserves_metadata(
+    tmp_path: Path,
+) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+    from vibefab.refinement.models import DoRAuditReport, DoRGateResult, StoryDoRReport
+
+    recorded: list[FrontierTurnRequest] = []
+
+    class _RestructureStubProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            recorded.append(request)
+            if request.stage == "auto_fix_dor":
+                # Split failing S1 into S1a -> S1b and update downstream S2 depends_on_keys to ["S1b"],
+                # while intentionally omitting epic metadata and S1b/S2 verification_commands to test preservation.
+                return FrontierTurnResult(
+                    provider="stub",
+                    model="stub-model",
+                    effort="high",
+                    payload={
+                        "epic": {"create_epic": False, "title": "", "summary": ""},
+                        "stories": [
+                            {
+                                "key": "S1a",
+                                "title": "[Story] Core Epoch Envelope Structs",
+                                "depends_on_keys": [],
+                                "labels": ["story"],
+                                "problem_goal": "Define envelope structs.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "EpochEnvelope struct",
+                                "non_goals": ["Codec (S1b)"],
+                                "frozen_boundaries": [],  # must inherit fallback
+                                "adversarial_edge_cases": ["A", "B", "C"],
+                                "acceptance_criteria": ["Unit test 1", "Unit test 2"],
+                                "verification_commands": [],  # must inherit fallback
+                            },
+                            {
+                                "key": "S1b",
+                                "title": "[Story] Core Epoch Codec & Validation",
+                                "depends_on_keys": ["S1a"],
+                                "labels": ["story"],
+                                "problem_goal": "Implement fail-closed codec.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "encode/decode canonical bytes",
+                                "non_goals": ["HTTP endpoints (S2)"],
+                                "frozen_boundaries": ["deny.toml"],
+                                "adversarial_edge_cases": ["Downgrade", "Truncated", "Oversized"],
+                                "acceptance_criteria": ["Roundtrip test", "Negative tests"],
+                                "verification_commands": [],
+                            },
+                            {
+                                "key": "S2",
+                                "title": "[Story] Server Epoch Rotation Endpoint",
+                                "depends_on_keys": ["S1b"],
+                                "depends_on_issues": [],  # accidentally dropped -> must be restored!
+                                "reserved_sequence": "",  # accidentally dropped -> must be restored!
+                                "labels": ["story", "area:server"],
+                                "problem_goal": "Expose POST /v1/epoch/rotate returning 409 on stale epoch.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "POST /v1/epoch/rotate -> 201 or 409 CONFLICT_STALE_STATE",
+                                "non_goals": ["Client retry loop"],
+                                "frozen_boundaries": [],  # accidentally dropped -> must be restored!
+                                "adversarial_edge_cases": [
+                                    "Stale epoch -> 409",
+                                    "Concurrent race -> single winner",
+                                    "Non-admin -> 403",
+                                ],
+                                "acceptance_criteria": [
+                                    "Integration tests assert 201, 409, and 403 paths",
+                                    "Concurrency race test passes with zero SQL deadlocks",
+                                ],
+                                "verification_commands": [],  # accidentally dropped -> must be restored!
+                            },
+                        ],
+                    },
+                )
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload={
+                    "overall_passed": True,
+                    "stories": [
+                        {
+                            "story_key": k,
+                            "passed": True,
+                            "gates": [{"gate_id": i, "status": "pass"} for i in range(1, 11)],
+                        }
+                        for k in ("S1a", "S1b", "S2")
+                    ],
+                    "summary": "Split stories pass 10/10.",
+                },
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _RestructureStubProvider)
+    assert sess.draft is not None
+    sess.draft.stories = sess.draft.stories[:2]  # S1 and S2
+    orig_epic = sess.draft.epic.model_dump()
+    # Mark S1 failing Gate 1 (PR Size -> triggers restructure mode) while S2 passes
+    sess.dor_report = DoRAuditReport(
+        overall_passed=False,
+        failing_gate_count=1,
+        stories=[
+            StoryDoRReport(
+                story_key="S1",
+                passed=False,
+                gates=[
+                    DoRGateResult(
+                        gate_id=i,
+                        status="fail" if i == 1 else "pass",
+                        evidence="Story S1 bundles structs + codec (>600 LOC); split." if i == 1 else "ok",
+                    )
+                    for i in range(1, 11)
+                ],
+            ),
+            StoryDoRReport(
+                story_key="S2",
+                passed=True,
+                gates=[DoRGateResult(gate_id=i, status="pass") for i in range(1, 11)],
+            ),
+        ],
+    )
+    engine.store.save_session(sess)
+
+    fixed = engine.run_auto_fix_dor(sess.id)
+    assert fixed.draft is not None
+    assert fixed.dor_report is not None and fixed.dor_report.overall_passed is True
+
+    fix_req = next(r for r in recorded if r.stage == "auto_fix_dor")
+    assert fix_req.required_keys == ("stories",)
+    assert "Restructure / Split Mode" in fix_req.prompt
+
+    by_key = {st.key: st for st in fixed.draft.stories}
+    assert list(by_key.keys()) == ["S1a", "S1b", "S2"]
+    assert by_key["S1b"].depends_on_keys == ["S1a"]
+    assert by_key["S2"].depends_on_keys == ["S1b"]
+    # Epic and dropped metadata restored deterministically
+    assert fixed.draft.epic.model_dump() == orig_epic
+    assert by_key["S1a"].frozen_boundaries == ["deny.toml", "scripts/audit-unsafe.sh"]
+    assert len(by_key["S1a"].verification_commands) == 2
+    assert by_key["S2"].depends_on_issues == [138]
+    assert by_key["S2"].reserved_sequence == "mig 0015"
+    assert by_key["S2"].frozen_boundaries == ["deny.toml", "scripts/audit-unsafe.sh"]
+    assert len(by_key["S2"].verification_commands) == 2
+
+
+def test_refine_story_uses_grounded_context_and_preserves_siblings_verbatim(
+    tmp_path: Path,
+) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+
+    recorded: list[FrontierTurnRequest] = []
+
+    class _RefineStubProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            recorded.append(request)
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload={
+                    "patched_stories": [
+                        {
+                            "key": "S3",
+                            "title": "[Story] Client 409 Recovery Loop",
+                            "target_modules": ["crates/veil-server/src/http.rs"],
+                            "contract_spec": "Retry on 409 max 2 times; preserve staged blob on 408/429/5xx.",
+                            "adversarial_edge_cases": [
+                                "Transient 503 -> preserves staged blob",
+                                "3 consecutive 409 -> RetryExhausted",
+                                "400 Bad Request -> rolls back staged blob",
+                            ],
+                            "acceptance_criteria": [
+                                "Integration test verifies 409 recovery succeeds within 2 retries",
+                                "Negative tests assert 503 preservation and 400 rollback",
+                            ],
+                            # Intentionally omit frozen_boundaries, verification_commands, depends_on_keys
+                            "frozen_boundaries": [],
+                            "verification_commands": [],
+                            "depends_on_keys": [],
+                        }
+                    ],
+                    "epic": None,
+                    "fix_notes": ["Tightened adversarial edge cases on S3."],
+                },
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _RefineStubProvider)
+    assert sess.draft is not None
+    orig_s1 = sess.draft.stories[0].model_dump()
+    orig_s2 = sess.draft.stories[1].model_dump()
+    orig_epic = sess.draft.epic.model_dump()
+
+    updated = engine.refine_story(
+        sess.id,
+        "S3",
+        action="tighten_edge_cases",
+        instruction="Ensure 409 retry cap and 503 preservation are covered.",
+    )
+    assert updated.draft is not None
+    assert len(recorded) == 1
+    req = recorded[0]
+    assert req.required_keys == ("patched_stories",)
+    assert "Implement fail-closed WKEK epoch rotation" in req.prompt
+    assert "deny.toml" in req.prompt
+    assert "Return HTTP 409 CONFLICT_STALE_STATE with current_epoch" in req.prompt
+
+    by_key = {st.key: st for st in updated.draft.stories}
+    assert by_key["S1"].model_dump() == orig_s1
+    assert by_key["S2"].model_dump() == orig_s2
+    assert updated.draft.epic.model_dump() == orig_epic
+    assert len(by_key["S3"].adversarial_edge_cases) == 3
+    assert by_key["S3"].depends_on_keys == ["S2"]
+    assert by_key["S3"].frozen_boundaries == ["deny.toml", "scripts/audit-unsafe.sh"]
+    assert len(by_key["S3"].verification_commands) == 2
+
+
+def test_dor_audit_cold_context_includes_locked_decisions_and_grill_qa(tmp_path: Path) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+    from vibefab.refinement.models import (
+        DecisionCard,
+        DecisionOption,
+        GrillExchange,
+        GrillInterviewState,
+    )
+
+    recorded: list[FrontierTurnRequest] = []
+
+    class _AuditStubProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            recorded.append(request)
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload={
+                    "overall_passed": True,
+                    "stories": [
+                        {
+                            "story_key": k,
+                            "passed": True,
+                            "gates": [{"gate_id": i, "status": "pass"} for i in range(1, 11)],
+                        }
+                        for k in ("S1", "S2")
+                    ],
+                    "summary": "Cold audit respected locked user decisions.",
+                },
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _AuditStubProvider)
+    assert sess.draft is not None and sess.refinement is not None
+    sess.draft.stories = sess.draft.stories[:2]
+    sess.refinement.grill = GrillInterviewState(
+        active=True,
+        completed=True,
+        shared_understanding_summary="Use fail-closed HTTP 409 with zero-wait retry hint.",
+        exchanges=[
+            GrillExchange(
+                turn=1,
+                branch="Conflict Semantics",
+                question=DecisionCard(
+                    id="q1",
+                    title="Retry Backoff",
+                    question="Should client sleep before retrying 409?",
+                    options=[DecisionOption(id="no-sleep", label="Immediate bounded retry (max 2)", recommended=True)],
+                    selected_option_id="no-sleep",
+                ),
+                answer_summary="Immediate bounded retry (max 2) with zero sleep",
+            )
+        ],
+    )
+    engine.store.save_session(sess)
+
+    audited = engine.run_dor_audit(sess.id)
+    assert audited.dor_report is not None and audited.dor_report.overall_passed is True
+    assert len(recorded) == 1
+    req = recorded[0]
+    assert req.session_id is None  # cold context
+    assert "Locked Human & Architectural Decisions" in req.prompt
+    assert "Return HTTP 409 CONFLICT_STALE_STATE with current_epoch" in req.prompt
+    assert "Always include retry_after_ms=0 in payload" in req.prompt
+    assert "Zero .await while unwrapped cryptographic keys are live." in req.prompt
+    assert "Grill Me Shared Understanding & Locked Q&A Transcript" in req.prompt
+    assert "Immediate bounded retry (max 2) with zero sleep" in req.prompt
+    assert "do NOT flag locked user decisions as Gate 3 ambiguities" in req.prompt
+
+
+def test_auto_fix_dor_restructure_guards_passing_story_against_deterministic_regression(
+    tmp_path: Path,
+) -> None:
+    from vibefab.frontier.base import FrontierProvider, FrontierTurnResult
+    from vibefab.refinement.models import DoRAuditReport, DoRGateResult, StoryDoRReport
+
+    class _RegressingRestructureProvider(FrontierProvider):
+        name = "stub"
+        default_model = "stub-model"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_turn(self, request: FrontierTurnRequest, **_kwargs: Any) -> FrontierTurnResult:
+            if request.stage == "auto_fix_dor":
+                # Split S1 into S1a + S1b, rewire S2 -> S1b, BUT accidentally regress passing S2
+                # by shrinking adversarial_edge_cases to 1 and introducing vague AC "works well".
+                return FrontierTurnResult(
+                    provider="stub",
+                    model="stub-model",
+                    effort="high",
+                    payload={
+                        "epic": {"create_epic": True, "title": "[Epic] Epoch Rotation Engine"},
+                        "stories": [
+                            {
+                                "key": "S1a",
+                                "title": "[Story] Core Epoch Structs",
+                                "depends_on_keys": [],
+                                "labels": ["story"],
+                                "problem_goal": "Structs.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "EpochEnvelope",
+                                "frozen_boundaries": ["deny.toml"],
+                                "adversarial_edge_cases": ["A", "B", "C"],
+                                "acceptance_criteria": ["Test 1", "Test 2"],
+                                "verification_commands": ["cargo test --workspace"],
+                            },
+                            {
+                                "key": "S1b",
+                                "title": "[Story] Core Epoch Codec",
+                                "depends_on_keys": ["S1a"],
+                                "labels": ["story"],
+                                "problem_goal": "Codec.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "Codec bytes",
+                                "frozen_boundaries": ["deny.toml"],
+                                "adversarial_edge_cases": ["A", "B", "C"],
+                                "acceptance_criteria": ["Test 1", "Test 2"],
+                                "verification_commands": ["cargo test --workspace"],
+                            },
+                            {
+                                "key": "S2",
+                                "title": "[Story] Server Epoch Rotation Endpoint",
+                                "depends_on_keys": ["S1b"],
+                                "labels": ["story"],
+                                "problem_goal": "Server.",
+                                "target_modules": ["crates/veil-server/src/http.rs"],
+                                "contract_spec": "POST /v1/epoch/rotate",
+                                "frozen_boundaries": ["deny.toml"],
+                                "adversarial_edge_cases": ["Only one left"],  # Gate 6 regression!
+                                "acceptance_criteria": ["Endpoint works well"],  # Gate 7 regression!
+                                "verification_commands": ["cargo test --workspace"],
+                            },
+                        ],
+                    },
+                )
+            return FrontierTurnResult(
+                provider="stub",
+                model="stub-model",
+                effort="high",
+                payload={
+                    "overall_passed": True,
+                    "stories": [
+                        {
+                            "story_key": k,
+                            "passed": True,
+                            "gates": [{"gate_id": i, "status": "pass"} for i in range(1, 11)],
+                        }
+                        for k in ("S1a", "S1b", "S2")
+                    ],
+                    "summary": "Pass.",
+                },
+            )
+
+    engine, sess = _make_seeded_live_engine(tmp_path, _RegressingRestructureProvider)
+    assert sess.draft is not None
+    sess.draft.stories = sess.draft.stories[:2]
+    orig_s2_cases = list(sess.draft.stories[1].adversarial_edge_cases)
+    orig_s2_acs = list(sess.draft.stories[1].acceptance_criteria)
+    sess.dor_report = DoRAuditReport(
+        overall_passed=False,
+        failing_gate_count=1,
+        stories=[
+            StoryDoRReport(
+                story_key="S1",
+                passed=False,
+                gates=[
+                    DoRGateResult(gate_id=i, status="fail" if i == 2 else "pass")
+                    for i in range(1, 11)
+                ],
+            ),
+            StoryDoRReport(
+                story_key="S2",
+                passed=True,
+                gates=[DoRGateResult(gate_id=i, status="pass") for i in range(1, 11)],
+            ),
+        ],
+    )
+    engine.store.save_session(sess)
+
+    fixed = engine.run_auto_fix_dor(sess.id)
+    assert fixed.draft is not None
+    assert fixed.dor_report is not None and fixed.dor_report.overall_passed is True
+    by_key = {st.key: st for st in fixed.draft.stories}
+    # S2 kept its rewired depends_on_keys=["S1b"] while non-DAG regressions were reverted cleanly
+    assert by_key["S2"].depends_on_keys == ["S1b"]
+    assert by_key["S2"].adversarial_edge_cases == orig_s2_cases
+    assert by_key["S2"].acceptance_criteria == orig_s2_acs
+    assert any(
+        "Deterministic regression guard" in str(act.get("label", ""))
+        for act in fixed.activities
+    )
+
+
+
+
