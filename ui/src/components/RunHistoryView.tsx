@@ -15,6 +15,7 @@ import {
 import { memo, useEffect, useState } from 'react'
 import { api } from '../api'
 import {
+  buildRunOutcomeBriefing,
   formatDuration,
   formatFrontierPurposeSummary,
   formatProvenanceBadge,
@@ -744,21 +745,31 @@ export const RunHistoryView = memo(function RunHistoryView({
                 </div>
               )}
 
-              {detail.run.reason && (
-                <div style={{ padding: '10px 16px 0' }}>
-                  <div
-                    className={`issue-reason ${
-                      detail.run.final_status === 'status:needs-human'
-                        ? 'blocker'
-                        : detail.run.final_status === 'status:blocked'
-                          ? 'ochre'
-                          : ''
-                    }`}
-                  >
-                    {detail.run.reason}
+              {(() => {
+                const outcome = buildRunOutcomeBriefing(detail.run)
+                return (
+                  <div style={{ padding: '10px 16px 0' }}>
+                    <div
+                      className={`plain-status-brief tone-${outcome.tone}`}
+                      style={{ marginBottom: 0 }}
+                      id="run-history-outcome-brief"
+                    >
+                      <div className="plain-status-brief-head">
+                        <span className="plain-status-brief-kicker">Outcome</span>
+                        <strong>{outcome.headline}</strong>
+                      </div>
+                      {outcome.detail && (
+                        <p className="plain-status-brief-detail">{outcome.detail}</p>
+                      )}
+                      {outcome.nextStep && (
+                        <p className="plain-status-brief-next">
+                          <span>Next:</span> {outcome.nextStep}
+                        </p>
+                      )}
+                    </div>
                   </div>
-                </div>
-              )}
+                )
+              })()}
 
               <div className="inspector-tabs" role="tablist">
                 <button

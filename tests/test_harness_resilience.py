@@ -240,7 +240,7 @@ def test_plan_max_files_tripwire_routes_directly_to_rescope(
         raise AssertionError(f"Unexpected role {role} after Plan scope tripwire")
 
     def _mock_rescoper(req: RescopeRequest) -> RescopeRunResult:
-        assert "exceeds rescope.plan_max_files=4" in req.prompt
+        assert "4-file breakdown threshold" in req.prompt
         assert "src/a.py" in req.prompt
         plan = RescopePlan(
             decision="split",

@@ -748,7 +748,7 @@ class FactoryRuntimeManager:
                     else "stage_starting"
                 )
                 self._active_run["current_action"] = (
-                    "Starting fallback unblock..."
+                    "Starting Frontier assist..."
                     if stage == "fallback_unblock"
                     else f"Starting {stage.replace('_', ' ')}..."
                 )
@@ -1413,7 +1413,7 @@ class FactoryRuntimeManager:
                 self._active_run["active_tier"] = "frontier"
                 self._active_run["active_model"] = model_label
                 self._active_run["current_action"] = (
-                    f"Frontier adversarial security review via {model_label}..."
+                    f"Running Frontier security audit ({model_label})..."
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
@@ -1422,9 +1422,9 @@ class FactoryRuntimeManager:
                     {
                         "kind": "frontier",
                         "role": "adversarial_security",
-                        "label": f"Adversarial security: {model_label}",
+                        "label": f"Security audit ({model_label})",
                         "detail": "; ".join(str(r) for r in adv_sec_reasons)
-                        or "High-risk diff routed to Frontier security audit",
+                        or "Sensitive changes routed to Frontier security audit",
                         "status": "running",
                         "timestamp": ts,
                     }
@@ -1439,8 +1439,8 @@ class FactoryRuntimeManager:
                     {
                         "kind": "frontier",
                         "role": "adversarial_security",
-                        "label": f"Adversarial security fallback ({provider}/{model})",
-                        "detail": f"Provider failed; fell back to local security_review ({err[:160]})",
+                        "label": f"Security audit fallback ({provider}/{model})",
+                        "detail": f"Frontier provider unavailable; fell back to local security review ({err[:160]})",
                         "status": "warn",
                         "timestamp": ts,
                     }
@@ -1472,8 +1472,8 @@ class FactoryRuntimeManager:
                     {
                         "kind": "frontier",
                         "role": "fallback_unblock",
-                        "label": f"Fallback unblock: {model_label}",
-                        "detail": reason or "Frontier model stepping in after local stall",
+                        "label": f"Frontier assist ({model_label})",
+                        "detail": reason or "Frontier model stepping in to finish this build",
                         "status": "warn",
                         "timestamp": ts,
                     }
@@ -1492,15 +1492,15 @@ class FactoryRuntimeManager:
                 self._active_run["current_phase"] = "rescope_cli_running"
                 self._active_run["active_tier"] = "frontier"
                 self._active_run["active_model"] = model_label
-                self._active_run["current_action"] = f"Rescoping issue via {model_label}..."
+                self._active_run["current_action"] = f"Breaking issue into smaller tasks ({model_label})..."
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._append_activity_unlocked(
                     {
                         "kind": "frontier",
                         "role": "rescoper",
-                        "label": f"Rescope: {model_label}",
-                        "detail": "Splitting oversized issue into atomic stories",
+                        "label": f"Task breakdown ({model_label})",
+                        "detail": "Breaking oversized issue into smaller tasks",
                         "status": "running",
                         "timestamp": ts,
                     }
@@ -1510,16 +1510,14 @@ class FactoryRuntimeManager:
                 provider = str(event.get("provider") or "")
                 model = str(event.get("model") or "")
                 effort = str(event.get("effort") or "")
-                skill = str(event.get("skill") or "")
                 self._in_flight_tier = "frontier"
                 self._in_flight_uncached = 0
                 self._active_run["current_stage"] = "merge"
                 self._active_run["current_phase"] = "uat_cli_running"
                 self._active_run["active_tier"] = "frontier"
                 self._active_run["active_model"] = f"{provider}/{model} ({effort})"
-                skill_part = f" via /{skill}" if skill else ""
                 self._active_run["current_action"] = (
-                    f"Running merge gate ({provider}/{model}, effort={effort}{skill_part})..."
+                    f"Running final Merge gate review ({model})..."
                 )
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
@@ -1527,8 +1525,8 @@ class FactoryRuntimeManager:
                     {
                         "kind": "frontier",
                         "role": "merge",
-                        "label": f"Merge gate: {provider}/{model} ({effort})",
-                        "detail": f"Skill: {skill}" if skill else "Default merge rules",
+                        "label": f"Merge gate review ({model})",
+                        "detail": "Checking all acceptance criteria, diff quality, and security before merge",
                         "status": "running",
                         "timestamp": ts,
                     }
@@ -1558,15 +1556,30 @@ class FactoryRuntimeManager:
                 if event.get("pr_url"):
                     self._active_run["pr_url"] = str(event["pr_url"])
                 self._recompute_active_provenance_unlocked()
+                decision_raw = str(event.get("decision") or "")
+                decision_labels = {
+                    "proceed": "Done",
+                    "approve": "Approved",
+                    "pass": "Passed",
+                    "reject": "Rejected",
+                    "fail": "Failed",
+                    "request_changes": "Changes requested",
+                    "needs_rescope": "Needs breakdown",
+                    "blocked": "Blocked",
+                    "error": "Error",
+                    "published": "PR updated",
+                    "merged": "Merged",
+                }
+                decision_label = decision_labels.get(decision_raw.lower(), decision_raw.replace("_", " ").capitalize())
                 self._append_activity_unlocked(
                     {
                         "kind": "stage",
                         "role": str(event.get("role") or ""),
-                        "label": f"Stage complete: {event.get('decision', '')}",
+                        "label": f"Finished: {decision_label}" if decision_label else "Stage complete",
                         "detail": str(event.get("summary") or ""),
                         "status": (
                             "error"
-                            if event.get("decision")
+                            if decision_raw
                             in {"fail", "reject", "blocked", "request_changes", "error"}
                             else "ok"
                         ),
@@ -1608,26 +1621,36 @@ class FactoryRuntimeManager:
                     self._active_run["router_decisions"] = rd
                     self._active_run["last_activity_at"] = ts
                     route_val = str(decision_obj.get("route") or "")
-                    tier_val = str(decision_obj.get("frontier_tier") or "none")
                     risk_val = str(decision_obj.get("risk_level") or "low")
                     consolidated = bool(decision_obj.get("consolidated_adversarial_security", False))
                     reasons_list = [str(r) for r in (decision_obj.get("reasons") or []) if r]
                     phase_label = (
-                        "Plan Router"
+                        "Plan routing"
                         if phase == "plan"
-                        else ("Pre-Build Router" if phase == "pre_build" else "Pre-Merge Router")
+                        else ("Build routing" if phase == "pre_build" else "Merge routing")
                     )
-                    tier_tag = (
-                        f"{tier_val} + Adversarial"
-                        if consolidated
-                        else (tier_val if tier_val != "none" else "0 Frontier")
-                    )
+                    route_labels = {
+                        "frontier_plan": "Frontier Plan",
+                        "local_plan": "Local Plan",
+                        "local_build": "Local Build",
+                        "multi_step_local_build": "Multi-Step Local Build",
+                        "frontier_build_escape": "Frontier Assist",
+                        "auto_split": "Auto-Split into Tasks",
+                        "needs_human": "Needs Human Review",
+                        "local_auto_merge": "Local Auto-Merge",
+                        "frontier_merge": (
+                            "Frontier Merge + Security Audit"
+                            if consolidated
+                            else "Frontier Merge"
+                        ),
+                    }
+                    route_label = route_labels.get(route_val, route_val.replace("_", " "))
                     self._append_activity_unlocked(
                         {
                             "kind": "routing",
                             "role": "router",
-                            "label": f"{phase_label}: {route_val} ({tier_tag})",
-                            "detail": "; ".join(reasons_list[:2]) or f"risk={risk_val}",
+                            "label": f"{phase_label}: {route_label}",
+                            "detail": "; ".join(reasons_list[:2]) or f"{risk_val.capitalize()} risk",
                             "status": (
                                 "warn"
                                 if risk_val == "high" or route_val in {"auto_split", "frontier_build_escape", "needs_human"}
