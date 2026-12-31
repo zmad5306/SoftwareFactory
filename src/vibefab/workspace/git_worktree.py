@@ -152,6 +152,34 @@ def build_command_env(
     return cmd_env
 
 
+_EPHEMERAL_BUILD_DIRS: frozenset[str] = frozenset(
+    {
+        "node_modules",
+        ".venv",
+        "__pycache__",
+        ".pytest_cache",
+        ".mypy_cache",
+        ".ruff_cache",
+    }
+)
+
+
+def _is_ephemeral_build_artifact(rel_path: str, worktree_root: Path) -> bool:
+    """Return True if `rel_path` sits inside an ephemeral build/cache directory (e.g. Cargo `target/`)."""
+    parts = Path(rel_path.replace("\\", "/")).parts
+    dir_parts = parts[:-1]
+    if any(part in _EPHEMERAL_BUILD_DIRS for part in dir_parts):
+        return True
+    # Guard Rust Cargo build output directories (`target/`) even on greenfield repos lacking `.gitignore`.
+    return "target" in dir_parts and (
+        (worktree_root / "Cargo.toml").is_file()
+        or any(
+            (worktree_root / "target" / marker).exists()
+            for marker in ("debug", "release", ".rustc_info.json", "CACHEDIR.TAG")
+        )
+    )
+
+
 class GitWorktreeRunner:
     """Manages a cached clone + per-issue git worktrees with branch sync and conflict capture."""
 
@@ -641,6 +669,8 @@ class GitWorktreeRunner:
             check=False,
         )
         for rel_path in [line.strip() for line in untracked.stdout.splitlines() if line.strip()]:
+            if _is_ephemeral_build_artifact(rel_path, handle.worktree_path):
+                continue
             if Path(rel_path).name in {
                 "Cargo.lock",
                 "package-lock.json",
@@ -667,8 +697,9 @@ class GitWorktreeRunner:
         ):
             proc = self._run_git(git_args, cwd=handle.worktree_path, check=False)
             for line in proc.stdout.splitlines():
-                if line.strip():
-                    changed.add(line.strip())
+                rel = line.strip()
+                if rel and not _is_ephemeral_build_artifact(rel, handle.worktree_path):
+                    changed.add(rel)
         return sorted(changed)
 
     def get_status(self, handle: WorkspaceHandle) -> str:
@@ -752,6 +783,31 @@ class GitWorktreeRunner:
             )
 
         self._run_git(["add", "-A"], cwd=handle.worktree_path)
+
+        # Never commit newly-added ephemeral build/cache artifacts (e.g. Cargo `target/`,
+        # `node_modules/`, `__pycache__/`) even on greenfield repos without `.gitignore` yet.
+        added_proc = self._run_git(
+            ["diff", "--cached", "--name-only", "--diff-filter=A"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        ephemeral_staged = [
+            rel.strip()
+            for rel in added_proc.stdout.splitlines()
+            if rel.strip() and _is_ephemeral_build_artifact(rel.strip(), handle.worktree_path)
+        ]
+        if ephemeral_staged:
+            # Batch unstage in chunks to stay well under OS argv limits.
+            for idx in range(0, len(ephemeral_staged), 200):
+                self._run_git(
+                    ["reset", "-q", "HEAD", "--", *ephemeral_staged[idx : idx + 200]],
+                    cwd=handle.worktree_path,
+                    check=False,
+                )
+            logger.info(
+                "Skipped staging %d ephemeral build artifact file(s) during commit_all",
+                len(ephemeral_staged),
+            )
 
         merging = self._merge_in_progress(handle)
         staged = self._run_git(
