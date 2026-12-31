@@ -43,6 +43,7 @@ import type {
   SystemStatsSnapshot,
 } from '../types'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
+import { RouterBadge } from './RouterBadge'
 import { ServerStatsPanel } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
@@ -288,6 +289,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       Frontier adv sec
                     </span>
                   )}
+                  <RouterBadge
+                    id="live-router-badge"
+                    decisions={activeRun.router_decisions}
+                  />
                   <span className="badge badge-cobalt mono">{activeRun.profile}</span>
                   {activeRun.sandbox_backend && (
                     <SandboxBackendBadge
@@ -322,6 +327,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       {showIssueHistory ? <ChevronUp size={13} /> : <ChevronDown size={13} />}
                     </button>
                   )}
+                  <RouterBadge
+                    id="last-run-router-badge"
+                    decisions={runtime.last_run.router_decisions}
+                  />
                   {runtime.last_run.sandbox_backend && (
                     <SandboxBackendBadge
                       backend={runtime.last_run.sandbox_backend}

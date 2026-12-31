@@ -285,6 +285,8 @@ def render_child_issue_body(
     parent: GitHubIssue,
     child: RescopedChildIssue,
     resolved_deps: list[int],
+    *,
+    parent_split_depth: int = 0,
 ) -> str:
     """Render a VibeFab-ready GitHub issue body for a rescoped child story."""
     deps_yaml = "[" + ", ".join(f"#{n}" for n in resolved_deps) + "]"
@@ -292,6 +294,7 @@ def render_child_issue_body(
         "<!-- vibefab-meta",
         f"depends_on: {deps_yaml}",
         f"split_from: #{parent.number}",
+        f"split_depth: {max(0, int(parent_split_depth)) + 1}",
         "-->",
         "",
         f"> Split from #{parent.number} (`{parent.title}`)",
@@ -616,6 +619,14 @@ def execute_rescope(
         )
 
     # auto_apply=True: create child issues in topological order, re-wire dependents, close parent.
+    from vibefab.router import compute_split_depth
+
+    parent_split_depth = compute_split_depth(
+        issue,
+        metadata,
+        github=github,
+        all_issues=open_issues,
+    )
     key_to_number: dict[str, int] = {}
     created_issues: list[GitHubIssue] = []
 
@@ -629,7 +640,12 @@ def execute_rescope(
         resolved_deps.extend(child.depends_on_issues)
         resolved_deps = list(dict.fromkeys(d for d in resolved_deps if d != issue.number))
 
-        child_body = render_child_issue_body(issue, child, resolved_deps)
+        child_body = render_child_issue_body(
+            issue,
+            child,
+            resolved_deps,
+            parent_split_depth=parent_split_depth,
+        )
         child_labels = _inherited_labels(issue, child)
         created = github.create_issue(
             title=child.title,

@@ -595,6 +595,7 @@ class FactoryRuntimeManager:
             "qa_commands": [],
             "integrity_guard": None,
             "review_routing": None,
+            "router_decisions": {"pre_build": None, "pre_merge": None},
             "activities": [],
             "stages": [],
             "rework_events": [],
@@ -1434,14 +1435,55 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "router_decision" and self._active_run is not None:
+                phase = str(event.get("phase") or "").strip().lower()
+                decision_obj = event.get("decision")
+                if isinstance(decision_obj, dict) and phase in {"pre_build", "pre_merge"}:
+                    rd = self._active_run.get("router_decisions")
+                    if not isinstance(rd, dict):
+                        rd = {"pre_build": None, "pre_merge": None}
+                    rd[phase] = dict(decision_obj)
+                    self._active_run["router_decisions"] = rd
+                    self._active_run["last_activity_at"] = ts
+                    route_val = str(decision_obj.get("route") or "")
+                    tier_val = str(decision_obj.get("frontier_tier") or "none")
+                    risk_val = str(decision_obj.get("risk_level") or "low")
+                    consolidated = bool(decision_obj.get("consolidated_adversarial_security", False))
+                    reasons_list = [str(r) for r in (decision_obj.get("reasons") or []) if r]
+                    phase_label = "Pre-Build Router" if phase == "pre_build" else "Pre-Merge Router"
+                    tier_tag = (
+                        f"{tier_val} + Adversarial"
+                        if consolidated
+                        else (tier_val if tier_val != "none" else "0 Frontier")
+                    )
+                    self._append_activity_unlocked(
+                        {
+                            "kind": "routing",
+                            "role": "router",
+                            "label": f"{phase_label}: {route_val} ({tier_tag})",
+                            "detail": "; ".join(reasons_list[:2]) or f"risk={risk_val}",
+                            "status": (
+                                "warn"
+                                if risk_val == "high" or route_val in {"auto_split", "frontier_build_escape", "needs_human"}
+                                else "ok"
+                            ),
+                            "timestamp": ts,
+                        }
+                    )
+
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
                     last_dict = dict(event["summary"])
                     rid = str(last_dict.get("run_id") or "")
                     if rid:
                         last_dict["provenance"] = self.audit.get_run_provenance(rid)
-                    elif self._active_run and isinstance(self._active_run.get("provenance"), dict):
-                        last_dict["provenance"] = dict(self._active_run["provenance"])
+                        if not last_dict.get("router_decisions"):
+                            last_dict["router_decisions"] = self.audit.get_router_decisions(rid)
+                    elif self._active_run:
+                        if isinstance(self._active_run.get("provenance"), dict):
+                            last_dict["provenance"] = dict(self._active_run["provenance"])
+                        if isinstance(self._active_run.get("router_decisions"), dict):
+                            last_dict["router_decisions"] = dict(self._active_run["router_decisions"])
                     self._last_run = last_dict
                 self._active_run = None
                 self._in_flight_tier = "local"
@@ -1452,6 +1494,7 @@ class FactoryRuntimeManager:
 
             if self._active_run is not None:
                 tp_raw = self._active_run.get("throughput") or {}
+                rd_raw = self._active_run.get("router_decisions")
                 active_snapshot = {
                     **self._active_run,
                     "throughput": {
@@ -1459,6 +1502,9 @@ class FactoryRuntimeManager:
                         "recent_points": list(tp_raw.get("recent_points") or []),
                     },
                     "provenance": dict(self._active_run.get("provenance") or {}),
+                    "router_decisions": (
+                        dict(rd_raw) if isinstance(rd_raw, dict) else {"pre_build": None, "pre_merge": None}
+                    ),
                     "dev_commands": list(self._active_run["dev_commands"]),
                     "qa_commands": list(self._active_run["qa_commands"]),
                     "activities": list(self._active_run["activities"]),
@@ -1753,6 +1799,23 @@ class FactoryRuntimeManager:
                     "trigger_on_risk_surfaces": list(adv_sec.trigger_on_risk_surfaces),
                     "on_provider_error": adv_sec.on_provider_error,
                 },
+                "router": {
+                    "enabled": self.config.router.enabled,
+                    "local_max_files": self.config.router.local_max_files,
+                    "local_max_subsystems": self.config.router.local_max_subsystems,
+                    "local_max_estimated_loc": self.config.router.local_max_estimated_loc,
+                    "auto_split_oversized": self.config.router.auto_split_oversized,
+                    "max_split_depth": self.config.router.max_split_depth,
+                    "allow_frontier_build_escape": self.config.router.allow_frontier_build_escape,
+                    "max_frontier_builds_per_day": self.config.router.max_frontier_builds_per_day,
+                    "local_auto_merge_enabled": self.config.router.local_auto_merge_enabled,
+                    "local_auto_merge_max_loc": self.config.router.local_auto_merge_max_loc,
+                    "local_auto_merge_max_files": self.config.router.local_auto_merge_max_files,
+                    "local_auto_merge_max_rework_cycles": self.config.router.local_auto_merge_max_rework_cycles,
+                    "consolidate_adversarial_and_merge": self.config.router.consolidate_adversarial_and_merge,
+                    "skip_frontier_test_rerun_when_verified": self.config.router.skip_frontier_test_rerun_when_verified,
+                    "escalate_tier_on_retry": self.config.router.escalate_tier_on_retry,
+                },
                 "external_uat": {
                     "enabled": ext_uat.enabled,
                     "provider": ext_uat.provider,
@@ -1798,12 +1861,18 @@ class FactoryRuntimeManager:
             active_copy: dict[str, Any] | None = None
             if self._active_run is not None:
                 tp_raw = self._active_run.get("throughput") or {}
+                rd_raw = self._active_run.get("router_decisions")
                 active_copy = {
                     **self._active_run,
                     "throughput": {
                         **tp_raw,
                         "recent_points": list(tp_raw.get("recent_points") or []),
                     },
+                    "router_decisions": (
+                        dict(rd_raw)
+                        if isinstance(rd_raw, dict)
+                        else {"pre_build": None, "pre_merge": None}
+                    ),
                 }
             return {
                 "worker_state": "running" if self._worker_running else "idle",
@@ -2227,11 +2296,15 @@ class FactoryRuntimeManager:
                 self._active_run is not None
                 and self._active_run.get("issue_number") == issue_number
             ):
+                rd_raw = self._active_run.get("router_decisions")
                 active_snapshot = {
                     **self._active_run,
                     "usage": dict(self._active_run.get("usage") or {}),
                     "throughput": dict(self._active_run.get("throughput") or {}),
                     "provenance": dict(self._active_run.get("provenance") or {}),
+                    "router_decisions": (
+                        dict(rd_raw) if isinstance(rd_raw, dict) else {"pre_build": None, "pre_merge": None}
+                    ),
                     "stages": list(self._active_run.get("stages") or []),
                     "rework_events": list(self._active_run.get("rework_events") or []),
                 }
@@ -2239,7 +2312,9 @@ class FactoryRuntimeManager:
         if issue is None and not audit_runs and not refinement_events and active_snapshot is None:
             raise KeyError(f"Issue #{issue_number} not found")
 
-        events_by_run = self.audit.get_role_events_for_runs([r.run_id for r in audit_runs])
+        run_ids_all = [r.run_id for r in audit_runs]
+        events_by_run = self.audit.get_role_events_for_runs(run_ids_all)
+        router_by_run = self.audit.get_runs_router_decisions_map(run_ids_all)
         lifecycle_runs: list[dict[str, Any]] = []
         all_raw_events: list[dict[str, Any]] = []
         throughput_inputs: list[RunSummary] = list(reversed(audit_runs))
@@ -2249,6 +2324,9 @@ class FactoryRuntimeManager:
             all_raw_events.extend(raw_events)
             steps = build_lifecycle_steps(raw_events, load_artifacts=True)
             prov = compute_run_provenance(raw_events)
+            rd = router_by_run.get(run.run_id) or (
+                run.router_decisions.model_dump() if run.router_decisions is not None else None
+            )
             is_live_match = bool(
                 active_snapshot is not None and active_snapshot.get("run_id") == run.run_id
             )
@@ -2283,6 +2361,7 @@ class FactoryRuntimeManager:
                     "usage": usage_dict,
                     "throughput": run.throughput.model_dump(),
                     "provenance": prov,
+                    "router_decisions": rd,
                     "current_stage": None,
                     "current_action": None,
                     "steps": steps,
@@ -2409,6 +2488,10 @@ class FactoryRuntimeManager:
                 "estimated_cost_usd": round(live_usage_obj.estimated_cost_usd, 6),
             }
 
+            live_rd = active_snapshot.get("router_decisions")
+            if isinstance(live_rd, dict) and not (live_rd.get("pre_build") or live_rd.get("pre_merge")):
+                live_rd = None
+
             if target_entry is not None:
                 target_entry["is_live"] = True
                 target_entry["final_status"] = StatusLabel.IN_PROGRESS.value
@@ -2419,6 +2502,8 @@ class FactoryRuntimeManager:
                 target_entry["usage"] = live_usage_dict
                 target_entry["throughput"] = live_tp_obj.model_dump()
                 target_entry["provenance"] = live_prov
+                if live_rd is not None:
+                    target_entry["router_decisions"] = live_rd
                 target_entry["duration_seconds"] = live_dur
                 target_entry["current_stage"] = cur_stage or None
                 target_entry["current_action"] = cur_action or None
@@ -2448,6 +2533,7 @@ class FactoryRuntimeManager:
                         "usage": live_usage_dict,
                         "throughput": live_tp_obj.model_dump(),
                         "provenance": live_prov,
+                        "router_decisions": live_rd,
                         "current_stage": cur_stage or None,
                         "current_action": cur_action or None,
                         "steps": live_steps,
@@ -2617,6 +2703,13 @@ class FactoryRuntimeManager:
         if status_label is None and lifecycle_runs:
             status_label = str(lifecycle_runs[-1]["final_status"])
 
+        latest_router_decisions: dict[str, Any] | None = None
+        for r_item in reversed(lifecycle_runs):
+            rd_item = r_item.get("router_decisions")
+            if isinstance(rd_item, dict) and (rd_item.get("pre_build") or rd_item.get("pre_merge")):
+                latest_router_decisions = rd_item
+                break
+
         return {
             "target_repo": target_repo,
             "issue_number": issue_number,
@@ -2638,6 +2731,7 @@ class FactoryRuntimeManager:
                 else None
             ),
             "provenance": agg_provenance,
+            "router_decisions": latest_router_decisions,
             "refinement_events": refinement_events,
             "rescope_lineage": rescope_lineage,
             "runs": lifecycle_runs,

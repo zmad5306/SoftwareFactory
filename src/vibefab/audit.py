@@ -5,12 +5,13 @@ from __future__ import annotations
 import json
 import shutil
 import sqlite3
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from vibefab.models import (
     RoleName,
+    RunRouterDecisions,
     RunSummary,
     StatusLabel,
     ThroughputStats,
@@ -725,6 +726,7 @@ class AuditStore:
                 ("generation_seconds", "REAL NOT NULL DEFAULT 0.0"),
                 ("timed_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("tps_samples", "INTEGER NOT NULL DEFAULT 0"),
+                ("router_decisions_json", "TEXT NOT NULL DEFAULT ''"),
             )
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -827,6 +829,11 @@ class AuditStore:
         return diff_path
 
     def finish_run(self, summary: RunSummary) -> None:
+        router_json = (
+            json.dumps(summary.router_decisions.model_dump())
+            if summary.router_decisions is not None
+            else ""
+        )
         with self._connect() as conn:
             conn.execute(
                 """
@@ -849,6 +856,7 @@ class AuditStore:
                     reason = ?,
                     sandbox_backend = ?,
                     sandbox_services_json = ?,
+                    router_decisions_json = CASE WHEN ? != '' THEN ? ELSE router_decisions_json END,
                     started_at = ?,
                     finished_at = ?
                 WHERE run_id = ?
@@ -873,6 +881,8 @@ class AuditStore:
                     summary.reason,
                     summary.sandbox_backend or "worktree",
                     json.dumps(list(summary.sandbox_services)),
+                    router_json,
+                    router_json,
                     summary.started_at,
                     summary.finished_at,
                     summary.run_id,
@@ -890,6 +900,14 @@ class AuditStore:
                     raw_services = [str(item) for item in loaded if str(item).strip()]
             except (TypeError, ValueError):
                 raw_services = []
+        router_decisions: RunRouterDecisions | None = None
+        if "router_decisions_json" in keys and row["router_decisions_json"]:
+            try:
+                loaded_rd = json.loads(row["router_decisions_json"])
+                if isinstance(loaded_rd, dict):
+                    router_decisions = RunRouterDecisions.model_validate(loaded_rd)
+            except Exception:  # noqa: BLE001
+                router_decisions = None
         return RunSummary(
             run_id=row["run_id"],
             target_repo=row["target_repo"] if "target_repo" in keys else "",
@@ -927,6 +945,7 @@ class AuditStore:
                 row["sandbox_backend"] if "sandbox_backend" in keys and row["sandbox_backend"] else "worktree"
             ),
             sandbox_services=raw_services,
+            router_decisions=router_decisions,
             started_at=row["started_at"],
             finished_at=row["finished_at"],
         )
@@ -1691,4 +1710,161 @@ class AuditStore:
                     (target_repo, StatusLabel.DONE.value),
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # Complexity & Risk Router Decisions + History Queries
+    # ------------------------------------------------------------------
+
+    def save_router_decisions(
+        self,
+        run_id: str,
+        decisions: RunRouterDecisions | dict[str, Any],
+    ) -> Path:
+        """Persist `router_decisions` (pre_build + pre_merge) in run artifacts and SQLite."""
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            raise ValueError(f"Invalid run_id for router decisions artifact: '{run_id}'")
+        run_dir.mkdir(parents=True, exist_ok=True)
+        payload = (
+            decisions.model_dump()
+            if isinstance(decisions, RunRouterDecisions)
+            else RunRouterDecisions.model_validate(decisions).model_dump()
+        )
+        existing = self.get_router_decisions(run_id) or {}
+        merged: dict[str, Any] = {
+            "pre_build": payload.get("pre_build") or existing.get("pre_build"),
+            "pre_merge": payload.get("pre_merge") or existing.get("pre_merge"),
+        }
+        artifact_path = run_dir / "router_decisions.json"
+        artifact_path.write_text(json.dumps(merged, indent=2), encoding="utf-8")
+        with self._connect() as conn:
+            conn.execute(
+                "UPDATE runs SET router_decisions_json = ? WHERE run_id = ?",
+                (json.dumps(merged), run_id),
+            )
+        return artifact_path
+
+    def get_router_decisions(self, run_id: str) -> dict[str, Any] | None:
+        """Return persisted `router_decisions` dict for `run_id`, or None if unavailable."""
+        with self._connect() as conn:
+            row = conn.execute(
+                "SELECT router_decisions_json FROM runs WHERE run_id = ?",
+                (run_id,),
+            ).fetchone()
+        if row is not None and row["router_decisions_json"]:
+            try:
+                loaded = json.loads(row["router_decisions_json"])
+                if isinstance(loaded, dict) and (loaded.get("pre_build") or loaded.get("pre_merge")):
+                    return loaded
+            except (TypeError, ValueError):
+                pass
+        run_dir = self._safe_run_artifact_dir(run_id)
+        if run_dir is None:
+            return None
+        artifact_path = run_dir / "router_decisions.json"
+        if not artifact_path.is_file():
+            return None
+        try:
+            loaded = json.loads(artifact_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict) and (loaded.get("pre_build") or loaded.get("pre_merge")):
+                return loaded
+        except (OSError, json.JSONDecodeError):
+            return None
+        return None
+
+    def get_runs_router_decisions_map(
+        self,
+        run_ids: list[str],
+    ) -> dict[str, dict[str, Any] | None]:
+        """Batch-load persisted `router_decisions` for a list of run IDs."""
+        unique_ids = list(dict.fromkeys(r for r in run_ids if r))
+        if not unique_ids:
+            return {}
+        result: dict[str, dict[str, Any] | None] = {rid: None for rid in unique_ids}
+        placeholders = ",".join("?" for _ in unique_ids)
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT run_id, router_decisions_json FROM runs WHERE run_id IN ({placeholders})",
+                unique_ids,
+            ).fetchall()
+        for row in rows:
+            rid = str(row["run_id"] or "")
+            raw = row["router_decisions_json"]
+            if rid in result and raw:
+                try:
+                    loaded = json.loads(raw)
+                    if isinstance(loaded, dict) and (
+                        loaded.get("pre_build") or loaded.get("pre_merge")
+                    ):
+                        result[rid] = loaded
+                except (TypeError, ValueError):
+                    pass
+        return result
+
+    def get_issue_local_failure_stats(
+        self,
+        issue_number: int,
+        *,
+        target_repo: str | None = None,
+    ) -> tuple[int, bool]:
+        """Return `(prior_failed_local_runs, prior_local_cap_exhausted)` for an issue."""
+        runs = self.list_runs_for_issue(issue_number, limit=50, target_repo=target_repo)
+        failed_local = 0
+        cap_exhausted = False
+        cap_markers = (
+            "token",
+            "budget",
+            "cost",
+            "rework",
+            "stagnant",
+            "stalled",
+            "wall-clock",
+            "wall time",
+            "exceeded maximum",
+        )
+        for run in runs:
+            if run.final_status != StatusLabel.NEEDS_HUMAN:
+                continue
+            events = self.get_role_events(run.run_id)
+            prov = compute_run_provenance(events)
+            if prov["local_calls"] > 0 or not events:
+                failed_local += 1
+                reason_low = (run.reason or "").lower()
+                if any(marker in reason_low for marker in cap_markers):
+                    cap_exhausted = True
+        return failed_local, cap_exhausted
+
+    def count_frontier_build_escapes_since(
+        self,
+        *,
+        hours: int = 24,
+        target_repo: str | None = None,
+    ) -> int:
+        """Count Frontier build escape (`fallback_unblock`) events in the trailing `hours` window."""
+        cutoff = (datetime.now(UTC) - timedelta(hours=max(1, hours))).isoformat()
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE lower(r.target_repo) = lower(?)
+                      AND lower(re.role) = ?
+                      AND re.created_at >= ?
+                    """,
+                    (target_repo, RoleName.FALLBACK_UNBLOCK.value, cutoff),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events
+                    WHERE lower(role) = ?
+                      AND created_at >= ?
+                    """,
+                    (RoleName.FALLBACK_UNBLOCK.value, cutoff),
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
 
