@@ -2,6 +2,8 @@ import {
   Activity,
   AlertTriangle,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Clock,
   Cpu,
   GitBranch,
@@ -79,6 +81,32 @@ function formatSecs(secs: number): string {
   return `${mins}m ${rem}s`
 }
 
+function summarizeReworkEvent(rw: {
+  summary?: string
+  feedback: string
+  rejecting_gate: string
+}): string {
+  const direct = (rw.summary || '').trim()
+  if (direct) return direct
+  const raw = (rw.feedback || '').trim()
+  if (!raw) return `Rejected at ${formatRoleName(rw.rejecting_gate)}`
+  const primary = raw.split('## Previous Unresolved Feedback')[0].trim() || raw
+  const cmdMatch = primary.match(
+    /Command\s+[`']([^`']+)[`'](?:\s+\[[^\]]+\])?(?:\s+\([^)]*\))?\s+failed(?:\s+with)?\s*\(?exit(?:\s+code)?\s+(-?\d+)\)?/i,
+  )
+  if (cmdMatch) {
+    return `${cmdMatch[1]} failed (exit ${cmdMatch[2]})`
+  }
+  const cleaned = primary
+    .replace(/^\[[^\]]+\]\s*/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+  if (cleaned.length <= 150) return cleaned
+  const clipped = cleaned.slice(0, 149)
+  const lastSpace = clipped.lastIndexOf(' ')
+  return `${(lastSpace > 40 ? clipped.slice(0, lastSpace) : clipped).replace(/[\s,;:-]+$/, '')}…`
+}
+
 export const LiveMonitorView = memo(function LiveMonitorView({
   overview,
   board,
@@ -112,6 +140,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [pollInterval, setPollInterval] = useState<number>(overview.poll_interval_seconds)
   const [autoScroll, setAutoScroll] = useState(true)
   const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
+  const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
 
@@ -1024,32 +1053,43 @@ export const LiveMonitorView = memo(function LiveMonitorView({
 
               {/* Live Rework Loop Events */}
               {activeRun && activeRun.rework_events.length > 0 && (
-                <div style={{ marginBottom: 14 }}>
-                  {activeRun.rework_events.map((rw, idx) => (
-                    <div
-                      key={idx}
-                      className="issue-reason ochre"
-                      style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 6 }}
-                    >
-                      <RotateCcw size={14} />
-                      <span>
-                        {rw.is_dev_retry ? (
-                          <>
-                            <strong>
-                              Build retry #{rw.dev_retry_cycles || idx + 1}
-                            </strong>{' '}
-                            (fresh session, not counted as rework): {rw.feedback}
-                          </>
-                        ) : (
-                          <>
-                            <strong>Rework cycle {rw.rework_cycles}</strong> from{' '}
-                            <span className="mono">{formatRoleName(rw.rejecting_gate)}</span>:{' '}
-                            {rw.feedback}
-                          </>
+                <div className="rework-event-list">
+                  {activeRun.rework_events.map((rw, idx) => {
+                    const summaryText = summarizeReworkEvent(rw)
+                    const detailText = (rw.feedback || '').trim()
+                    const hasMoreDetail = detailText.length > 0 && detailText !== summaryText
+                    const isOpen = !!expandedReworkIdx[idx]
+                    return (
+                      <div key={idx} className="rework-event-card">
+                        <button
+                          type="button"
+                          className="rework-event-toggle"
+                          disabled={!hasMoreDetail}
+                          onClick={() =>
+                            setExpandedReworkIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                          }
+                          aria-expanded={isOpen}
+                        >
+                          <RotateCcw size={13} style={{ flexShrink: 0 }} />
+                          <strong className="rework-event-tag">
+                            {rw.is_dev_retry
+                              ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
+                              : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
+                          </strong>
+                          <span className="rework-event-summary">{summaryText}</span>
+                          {hasMoreDetail && (
+                            <span className="rework-event-chevron">
+                              <span>{isOpen ? 'Hide' : 'Details'}</span>
+                              {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                            </span>
+                          )}
+                        </button>
+                        {isOpen && hasMoreDetail && (
+                          <pre className="rework-event-details mono">{detailText}</pre>
                         )}
-                      </span>
-                    </div>
-                  ))}
+                      </div>
+                    )
+                  })}
                 </div>
               )}
 
