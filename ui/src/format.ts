@@ -291,9 +291,9 @@ export function formatProvenanceBadge(badge?: string | null): {
       }
     case 'frontier_rescoped':
       return {
-        label: 'Rescoped',
+        label: 'Task breakdown',
         tone: 'teal',
-        description: 'Split into smaller stories by a frontier rescoper',
+        description: 'Broken down into tracked implementation tasks',
       }
     case 'local_only':
     default:
