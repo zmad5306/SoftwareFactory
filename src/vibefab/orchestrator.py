@@ -262,6 +262,7 @@ class FactoryOrchestrator:
         uat_model: str | None = None,
         uat_effort: str | None = None,
         uat_skill: str | None = None,
+        bypass_plan_cache: bool = False,
     ) -> RunSummary:
         # Refresh full issue (including comments) and open PR review comments.
         issue = self.github.get_issue(work_item.issue.number)
@@ -456,6 +457,7 @@ class FactoryOrchestrator:
                 sandbox_config=sandbox_cfg,
                 phase_skills=phase_skills,
                 skill_report=skill_report,
+                bypass_plan_cache=bypass_plan_cache,
             )
             summary = execute_issue_pipeline(ctx, run_id=run_id)
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
@@ -507,6 +509,7 @@ class FactoryOrchestrator:
             uat_model=uat_model,
             uat_effort=uat_effort,
             uat_skill=uat_skill,
+            bypass_plan_cache=force_rework,
         )
 
     def run_uat(
