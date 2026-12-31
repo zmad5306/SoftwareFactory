@@ -44,7 +44,7 @@ from vibefab.refinement.store import RefinementStore
 console = Console()
 
 _VALID_MODES: tuple[str, ...] = ("idea", "bug", "security", "existing_issue", "refactor")
-_VALID_DEPTHS: tuple[str, ...] = ("auto", "fast", "full")
+_VALID_DEPTHS: tuple[str, ...] = ("auto", "fast", "guided", "full")
 _VALID_GROUNDING_MODES: tuple[str, ...] = ("deterministic", "local", "frontier")
 _VALID_ADR_POLICIES: tuple[str, ...] = ("auto", "adr_pr_first", "inline_with_stories")
 _VALID_ADR_MODES: tuple[str, ...] = ("adr_pr_first", "inline_with_stories")
@@ -1018,13 +1018,16 @@ def _drive_pipeline(
         if not json_output:
             _render_draft(session)
 
-    if session.stage == "slicing" or session.dor_report is None or not session.dor_report.auditor_model:
+    if (
+        engine.config.refinement.require_cold_dor_audit
+        and (session.stage == "slicing" or session.dor_report is None or session.dor_report.auditor_model in ("", "deterministic"))
+    ):
         if not json_output:
-            console.print("[cyan]Running Stage 5 (Cold-Context 10-Point DoR Audit)...[/cyan]")
+            console.print("[cyan]Running Cold-Context 10-Point DoR Audit...[/cyan]")
         session = _run_stage_guarded(engine, session.id, lambda: engine.run_dor_audit(session.id))
         if not json_output:
             _render_dor_report(session)
-    elif not json_output:
+    elif session.dor_report is not None and not json_output:
         _render_dor_report(session)
 
     if session.dor_report is not None and not session.dor_report.overall_passed:

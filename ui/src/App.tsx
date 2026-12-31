@@ -1430,7 +1430,7 @@ export function App() {
             onClick={() => navigateToView('refine')}
           >
             <Sparkles size={15} />
-            <span>Refine</span>
+            <span>Intake</span>
             {runningRefineCount > 0 && (
               <>
                 <span className="conn-dot running" />

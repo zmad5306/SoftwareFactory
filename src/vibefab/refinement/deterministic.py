@@ -531,7 +531,7 @@ def run_deterministic_dor_checks(
                     fix_hint="Split epic-sized scope into cohesive feature Stories (~300-1,500 LOC each).",
                 )
             )
-        elif len(st.target_modules) > 12:
+        elif len(st.target_modules) > 16:
             gates.append(
                 DoRGateResult(
                     gate_id=1,
@@ -539,9 +539,9 @@ def run_deterministic_dor_checks(
                     source="deterministic",
                     evidence=(
                         f"Story lists {len(st.target_modules)} target modules across "
-                        f"{len(story_subsystems)} subsystem(s)."
+                        f"{len(story_subsystems)} subsystem(s) — verify this is one cohesive feature rather than multiple unrelated capabilities."
                     ),
-                    fix_hint="Verify this represents one cohesive capability (multi-step Build handles seam steps internally).",
+                    fix_hint="Keep cohesive features together (multi-step Build decomposes internally), and split only if bundling independent features.",
                 )
             )
         else:
@@ -1269,19 +1269,19 @@ def build_deterministic_grounding(
 def resolve_effective_refinement_depth(
     session: RefinementSession,
     *,
-    default_depth: Literal["auto", "fast", "full"] = "auto",
+    default_depth: Literal["auto", "fast", "guided", "full"] = "fast",
 ) -> Literal["fast", "full"]:
-    """Resolve whether a RefinementSession should use 1-Shot `fast` or 5-Stage `full` mode."""
+    """Resolve whether a RefinementSession should use 1-Shot `fast` or Guided/Full mode."""
     requested = session.refinement_depth or default_depth
     if requested == "fast":
         return "fast"
-    if requested == "full":
+    if requested in ("guided", "full"):
         return "full"
 
     # `auto` routing rule:
     # - Fast 1-shot for well-defined bugs, security findings, and existing issue re-slices.
     # - Fast 1-shot for narrow single-component initiatives without Grill Me / ADR triggers.
-    # - Full 5-stage for ambiguous multi-subsystem ideas / refactor Epics.
+    # - Guided Spec for ambiguous multi-subsystem ideas / refactor Epics.
     if session.mode in ("bug", "security", "existing_issue"):
         return "fast"
 

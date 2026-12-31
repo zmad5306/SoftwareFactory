@@ -508,22 +508,23 @@ export function IssueDrawer({
                       <ExternalLink size={12} />
                     </a>
                   )}
-                </div>
-
-                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   {detail.state === 'open' && onRefineIssue && (
                     <button
                       id="drawer-btn-refine-issue"
                       type="button"
-                      className="btn"
+                      className="btn btn-sm btn-ghost"
+                      title="Open this issue in Backlog Intake (optional)"
                       onClick={() => {
                         onRefineIssue(detail.number)
                       }}
                     >
-                      <Sparkles size={14} />
-                      <span>Refine / Re-Slice</span>
+                      <Sparkles size={12} />
+                      <span>Open in Intake</span>
                     </button>
                   )}
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', justifyContent: 'flex-end' }}>
                   {isUnready && onMarkReady && (
                     <button
                       id="drawer-btn-mark-ready"

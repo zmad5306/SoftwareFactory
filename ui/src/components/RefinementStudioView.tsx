@@ -4,24 +4,23 @@ import {
   BookOpen,
   Check,
   CheckCircle2,
+  ChevronDown,
   ChevronRight,
   Code2,
-  Cpu,
   ExternalLink,
-  FileCode2,
   GitBranch,
-  GitPullRequest,
   Layers,
   Loader2,
   Lock,
   MessageSquare,
+  Pencil,
   Play,
   Plus,
   RefreshCw,
-  Scissors,
   Send,
   ShieldAlert,
   ShieldCheck,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   Wand2,
@@ -74,78 +73,48 @@ interface SessionNotice {
   message: string
 }
 
-const STAGES: { id: number; key: string; label: string; skill: string }[] = [
-  { id: 1, key: 'intake', label: '1. Idea Intake', skill: 'vibefab-refine' },
-  { id: 2, key: 'grounding', label: '2. Repo Grounding', skill: 'vibefab-repo-scout' },
-  { id: 3, key: 'clarifying', label: '3. Clarify & ADR', skill: 'vibefab-arch-refiner' },
-  { id: 4, key: 'slicing', label: '4. Slice & Draft', skill: 'vibefab-story-slicer' },
-  { id: 5, key: 'dor_audit', label: '5. 10-Point DoR', skill: 'vibefab-dor-auditor' },
-  { id: 6, key: 'publish', label: '6. GitHub Publish', skill: 'deterministic-publisher' },
-]
-
-const DOR_GATES: { id: number; short: string; title: string }[] = [
-  { id: 1, short: 'PR Size', title: '1. Single PR sized?' },
-  { id: 2, short: 'DAG Deps', title: '2. Dependencies explicit & acyclic?' },
-  { id: 3, short: 'No Ambiguity', title: '3. Zero architectural ambiguity?' },
-  { id: 4, short: 'Real Paths', title: '4. Exact target modules named?' },
-  { id: 5, short: 'Frozen', title: '5. Frozen boundaries stated?' },
-  { id: 6, short: 'Adversarial', title: '6. Negative / adversarial cases listed?' },
-  { id: 7, short: 'Objective AC', title: '7. Objective Acceptance Criteria?' },
-  { id: 8, short: 'PR Collisions', title: '8. No hidden collision with open PRs?' },
-  { id: 9, short: 'Verify Cmds', title: '9. Verification commands stated?' },
-  { id: 10, short: 'Meta/Sanitize', title: '10. Labels, Milestone, Epic & sanitization?' },
+const STAGES: { id: number; key: string; label: string; subtitle: string }[] = [
+  { id: 1, key: 'describe', label: '1. Describe', subtitle: 'Quick Draft or Grill Me' },
+  { id: 2, key: 'review', label: '2. Review Draft', subtitle: 'Stories, DAG & checks' },
+  { id: 3, key: 'publish', label: '3. Publish', subtitle: 'Queue on GitHub' },
 ]
 
 const INTAKE_MODES: { value: RefinementMode; label: string }[] = [
-  { value: 'idea', label: 'New Feature / Epic' },
+  { value: 'idea', label: 'New Feature' },
   { value: 'bug', label: 'Bug Report' },
   { value: 'security', label: 'Security Finding' },
-  { value: 'existing_issue', label: 'Refine Existing Issue' },
-  { value: 'refactor', label: 'Architecture Refactor' },
+  { value: 'refactor', label: 'Refactor' },
 ]
 
 function stageToStepNumber(stage: RefinementSession['stage']): number {
   switch (stage) {
     case 'intake':
-      return 1
     case 'grounding':
-      return 2
     case 'clarifying':
-      return 3
+      return 1
     case 'slicing':
-      return 4
     case 'dor_audit':
-      return 5
     case 'ready_to_publish':
+      return 2
     case 'published':
-      return 6
+      return 3
   }
 }
 
 function runningStageToStepNumber(activeStageRunning: string | null | undefined): number | null {
   if (!activeStageRunning) return null
-  if (activeStageRunning === 'grounding') return 2
-  if (activeStageRunning === 'clarifying') return 3
+  if (activeStageRunning === 'grounding' || activeStageRunning === 'clarifying') return 1
   if (
     activeStageRunning === 'slicing' ||
     activeStageRunning === 'fast_refine' ||
+    activeStageRunning === 'dor_audit' ||
+    activeStageRunning === 'auto_fix_dor' ||
     activeStageRunning.startsWith('refine:')
   ) {
-    return 4
+    return 2
   }
-  if (activeStageRunning === 'dor_audit' || activeStageRunning === 'auto_fix_dor') return 5
-  if (activeStageRunning === 'publish' || activeStageRunning === 'publishing') return 6
+  if (activeStageRunning === 'publish' || activeStageRunning === 'publishing') return 3
   return null
-}
-
-function hasCompletedColdDorAudit(report: RefinementSession['dor_report'] | undefined): boolean {
-  if (!report) return false
-  const auditorModel = (report.auditor_model || '').trim().toLowerCase()
-  if (auditorModel === 'deterministic') return false
-  if (auditorModel !== '') return true
-  return report.stories.some((story) =>
-    story.gates.some((gate) => gate.source === 'auditor' || gate.source === 'hybrid'),
-  )
 }
 
 function parseRunningStageStartMs(session: RefinementSession | null): number | null {
@@ -162,15 +131,6 @@ function parseRunningStageStartMs(session: RefinementSession | null): number | n
   return Number.isFinite(fallback) ? fallback : null
 }
 
-function stageStepMissingData(session: RefinementSession | null, step: number): boolean {
-  if (step === 2) return !session?.grounding
-  if (step === 3) return !session?.refinement
-  if (step === 4) return !session?.draft
-  if (step === 5) return !session?.dor_report
-  if (step === 6) return !session?.draft
-  return false
-}
-
 function toSessionSummary(sess: RefinementSession): RefinementSessionSummary {
   const pub = sess.publish_result
   const publishedCount = pub
@@ -180,7 +140,7 @@ function toSessionSummary(sess: RefinementSession): RefinementSessionSummary {
     id: sess.id,
     title: sess.title,
     mode: sess.mode,
-    refinement_depth: sess.refinement_depth ?? 'auto',
+    refinement_depth: sess.refinement_depth ?? 'fast',
     stage: sess.stage,
     active_stage_running: sess.active_stage_running,
     repo_full_name: sess.repo_full_name,
@@ -222,23 +182,23 @@ function mergeSessionUpdates(
 function runningStageDefaultLabel(activeStageRunning: string): string {
   switch (activeStageRunning) {
     case 'grounding':
-      return 'Running Stage 2: Live Repo Grounding & Collision Radar...'
+      return 'Inspecting live repository context (0 Frontier tokens)...'
     case 'clarifying':
-      return 'Running Stage 3: Identifying architectural forks & ADR gate...'
+      return 'Preparing Grill Me spec question...'
     case 'slicing':
-      return 'Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...'
+      return 'Drafting concise human Stories & dependency DAG...'
     case 'fast_refine':
-      return 'Running 1-Shot Fast Refine (deterministic grounding → 1 Frontier pass → deterministic DoR)...'
+      return 'Running Quick Draft (deterministic grounding → 1 Frontier call → checks)...'
     case 'dor_audit':
-      return 'Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...'
+      return 'Running legacy Cold DoR Audit...'
     case 'auto_fix_dor':
-      return 'Auto-fixing failing DoR gates & re-running cold auditor...'
+      return 'Running legacy DoR Auto-Fix...'
     case 'publish':
     case 'publishing':
-      return 'Running Stage 6: Publishing Epic & Stories to GitHub...'
+      return 'Publishing Stories to GitHub...'
     default:
       if (activeStageRunning.startsWith('refine:')) {
-        return `Refining ${activeStageRunning.slice('refine:'.length)}...`
+        return `Updating ${activeStageRunning.slice('refine:'.length)}...`
       }
       return `Running ${activeStageRunning}...`
   }
@@ -248,29 +208,23 @@ const STAGE_PROGRESS_COPY: Record<
   number,
   { title: string; subtitle: string; backLabel: string }
 > = {
-  2: {
-    title: 'Stage 2 · Live Repo Grounding & Collision Radar',
+  1: {
+    title: 'Guided Spec · Preparing Grill Me Q&A',
     subtitle:
-      'Inspecting live origin branch, candidate modules, sequence counters, frozen boundaries, and active open PR collisions.',
-    backLabel: '← View Stage 1 (Intake)',
+      'Running deterministic repo grounding (0 Frontier tokens) and preparing the next high-leverage product or architecture decision.',
+    backLabel: '← Back to Describe',
+  },
+  2: {
+    title: 'Drafting Human Stories & Dependency DAG',
+    subtitle:
+      'Grounding against the live repository and drafting concise, end-to-end Stories with deterministic structural checks.',
+    backLabel: '← Back to Describe',
   },
   3: {
-    title: 'Stage 3 · Interactive Decision Deck & ADR Gate',
+    title: 'Publishing to GitHub',
     subtitle:
-      'Analyzing architectural ambiguities, generating human Decision Cards, and evaluating whether a Design-Only ADR is needed.',
-    backLabel: '← View Stage 2 (Grounding)',
-  },
-  4: {
-    title: 'Stage 4 · Story Workbench & Live Dependency DAG',
-    subtitle:
-      'Locking selected decisions and slicing the initiative into atomic, independently shippable Stories with an acyclic dependency DAG.',
-    backLabel: '← View Stage 3 (Decisions)',
-  },
-  5: {
-    title: 'Stage 5 · 10-Point Definition-of-Ready (DoR) Gate',
-    subtitle:
-      'Running deterministic structural checks and cold-context 10-Point DoR auditing across every drafted Story.',
-    backLabel: '← View Stage 4 (Stories)',
+      'Creating Stories (and optional Epic / ADR) in topological order with resolved depends_on links.',
+    backLabel: '← Back to Review Draft',
   },
 }
 
@@ -354,16 +308,20 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   const [intakeTitle, setIntakeTitle] = useState<string>('')
   const [intakeBody, setIntakeBody] = useState<string>('')
   const [intakeMode, setIntakeMode] = useState<RefinementMode>('idea')
-  const [refinementDepth, setRefinementDepth] = useState<RefinementDepth>('auto')
+  const [refinementDepth, setRefinementDepth] = useState<RefinementDepth>('fast')
   const [intakeIssueNum, setIntakeIssueNum] = useState<string>('')
   const [adrPolicy, setAdrPolicy] = useState<ADRPolicyMode>('auto')
   const [sanitizationEnabled, setSanitizationEnabled] = useState<boolean>(false)
-  const [grillEnabled, setGrillEnabled] = useState<boolean>(true)
+  const [grillEnabled, setGrillEnabled] = useState<boolean>(false)
   const [provider, setProvider] = useState<string>('antigravity')
   const [model, setModel] = useState<string>('gemini-4-neon')
   const [effort, setEffort] = useState<string>('high')
 
-  // Stage 3 local decision & Grill Me interview state
+  // Advanced disclosure (collapsed by default)
+  const [advancedOpen, setAdvancedOpen] = useState<boolean>(false)
+  const [showGroundingJson, setShowGroundingJson] = useState<boolean>(false)
+
+  // Guided Spec (Grill Me / Decision Cards) state
   const [decisionSelections, setDecisionSelections] = useState<Record<string, string>>({})
   const [customAnswers, setCustomAnswers] = useState<Record<string, string>>({})
   const [grillSelectedOption, setGrillSelectedOption] = useState<string>('')
@@ -372,19 +330,18 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   const [adrMode, setAdrMode] = useState<'adr_pr_first' | 'inline_with_stories'>('adr_pr_first')
   const [adrMarkdown, setAdrMarkdown] = useState<string>('')
 
-  // Stage 4 Story Workbench state
+  // Step 2 Review Draft state (including inline edit)
   const [selectedStoryKey, setSelectedStoryKey] = useState<string>('')
   const [storyViewMode, setStoryViewMode] = useState<'structured' | 'markdown'>('structured')
   const [customRefinePrompt, setCustomRefinePrompt] = useState<string>('')
   const [newEdgeCaseText, setNewEdgeCaseText] = useState<string>('')
+  const [editingStoryKey, setEditingStoryKey] = useState<string | null>(null)
+  const [editStoryTitle, setEditStoryTitle] = useState<string>('')
+  const [editStoryGoal, setEditStoryGoal] = useState<string>('')
+  const [editStoryContract, setEditStoryContract] = useState<string>('')
+  const [editStoryAcs, setEditStoryAcs] = useState<string>('')
 
-  // Stage 5 DoR Matrix inspector
-  const [selectedDorCell, setSelectedDorCell] = useState<{ storyKey: string; gateId: number }>({
-    storyKey: '',
-    gateId: 1,
-  })
-
-  // Stage 6 Publish state (scoped to session_id so plans never bleed across sessions)
+  // Step 3 Publish state (scoped to session_id so plans never bleed across sessions)
   const [queueLabel, setQueueLabel] = useState<'status:ready' | 'status:backlog'>('status:ready')
   const [dryRunState, setDryRunState] = useState<{
     sessionId: string
@@ -393,7 +350,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   const dryRunPlan =
     activeSession && dryRunState?.sessionId === activeSession.id ? dryRunState.plan : null
 
-  // Lessons modal & Overlay scaffold preview
+  // Legacy Lessons modal & Overlay scaffold preview (tucked under Advanced)
   const [lessonsOpen, setLessonsOpen] = useState<boolean>(false)
   const [lessons, setLessons] = useState<RefinementLesson[]>([])
   const [lessonFilter, setLessonFilter] = useState<'all' | 'pending' | 'promoted' | 'dismissed'>('all')
@@ -526,7 +483,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       setIntakeTitle(sess.title)
       setIntakeBody(sess.raw_input)
       setIntakeMode(sess.mode)
-      setRefinementDepth(sess.refinement_depth ?? 'auto')
+      setRefinementDepth(sess.refinement_depth ?? 'fast')
       setIntakeIssueNum(sess.source_issue_number ? String(sess.source_issue_number) : '')
       setAdrPolicy(sess.adr_policy)
       setSanitizationEnabled(sess.sanitization_enabled)
@@ -540,6 +497,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         setGrillFollowUpTopic('')
         setCustomRefinePrompt('')
         setNewEdgeCaseText('')
+        setEditingStoryKey(null)
       }
 
       if (sess.refinement) {
@@ -583,14 +541,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             ? prev
             : sess.draft!.stories[0].key,
         )
-        setSelectedDorCell((prev) =>
-          isSameSession && sess.draft?.stories.some((s) => s.key === prev.storyKey)
-            ? prev
-            : { storyKey: sess.draft!.stories[0].key, gateId: 1 },
-        )
       } else {
         setSelectedStoryKey('')
-        setSelectedDorCell({ storyKey: '', gateId: 1 })
+        setEditingStoryKey(null)
       }
     },
     [],
@@ -636,11 +589,13 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           return full
         }
         syncFromSession(full, { preserveFormEdits: opts?.preserveFormEdits })
+        const missingStepData =
+          (activeStepRef.current === 2 || activeStepRef.current === 3) && !full.draft
         if (
           opts?.targetStep === undefined &&
           !full.active_stage_running &&
           full.last_error &&
-          stageStepMissingData(full, activeStepRef.current)
+          missingStepData
         ) {
           setActiveStep(stageToStepNumber(full.stage))
         }
@@ -649,7 +604,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         if (detailRequestIdRef.current === reqId) {
           setGlobalNotice({
             kind: 'error',
-            message: err instanceof Error ? err.message : 'Failed to load refinement session',
+            message: err instanceof Error ? err.message : 'Failed to load intake session',
           })
         }
         return null
@@ -746,7 +701,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         if (!canceled) {
           setGlobalNotice({
             kind: 'error',
-            message: err instanceof Error ? err.message : 'Failed to load Refinement Studio context',
+            message: err instanceof Error ? err.message : 'Failed to load Backlog Intake context',
           })
         }
       } finally {
@@ -822,7 +777,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }, [initialSessionId, selectSessionById])
 
-  // Pre-populate Stage 1 intake when launched from an existing issue without re-fetching repo context
+  // Pre-populate Step 1 intake when launched from an existing issue
   useEffect(() => {
     if (!initialIssueNumber) return
     draftTokenRef.current += 1
@@ -830,9 +785,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     activeSessionIdRef.current = null
     setActiveSession(null)
     setIntakeMode('existing_issue')
+    setRefinementDepth('fast')
     setGrillEnabled(false)
     setIntakeIssueNum(String(initialIssueNumber))
-    setIntakeTitle(`Refine Issue #${initialIssueNumber}`)
+    setIntakeTitle(`Issue #${initialIssueNumber}`)
     setIntakeBody('')
     setDecisionSelections({})
     setCustomAnswers({})
@@ -841,10 +797,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setGrillCustomAnswer('')
     setGrillFollowUpTopic('')
     setSelectedStoryKey('')
-    setSelectedDorCell({ storyKey: '', gateId: 1 })
+    setEditingStoryKey(null)
     setCustomRefinePrompt('')
     setNewEdgeCaseText('')
     setDraftErrorMsg(null)
+    setAdvancedOpen(true)
     setActiveStep(1)
     onClearInitialIssueRef.current?.()
   }, [initialIssueNumber])
@@ -875,7 +832,6 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           cached!.active_stage_running === updated.active_stage_running &&
           cached!.last_error === updated.last_error
 
-        // Immediately patch lightweight status fields on the active session so spinners/pills update instantly
         setActiveSession((prev) =>
           prev && prev.id === updated.id
             ? {
@@ -901,7 +857,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }, [liveSessionsById, selectSessionById])
 
-  // Quietly reconcile refinement sessions & lessons after SSE reconnects (e.g. laptop wake)
+  // Quietly reconcile sessions & lessons after SSE reconnects
   const activeSessionRef = useRef<RefinementSession | null>(activeSession)
   useEffect(() => {
     activeSessionRef.current = activeSession
@@ -941,7 +897,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }, [reconnectEpoch, selectSessionById])
 
-  // Tick elapsed seconds once per second while any refinement session is running
+  // Tick elapsed seconds once per second while any session is running
   const hasAnyRunningSession = useMemo(
     () =>
       Boolean(creatingDraft) ||
@@ -959,9 +915,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     return () => window.clearInterval(id)
   }, [hasAnyRunningSession])
 
-  // Automatically fetch dry-run publish manifest when entering Stage 6
+  // Automatically fetch dry-run publish manifest when entering Step 3 (Publish)
   useEffect(() => {
-    if (activeStep !== 6 || !activeSession?.draft || activeSession.publish_result) return
+    if (activeStep !== 3 || !activeSession?.draft || activeSession.publish_result) return
     const targetId = activeSession.id
     let canceled = false
     void api
@@ -1009,8 +965,8 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setIntakeTitle('')
     setIntakeBody('')
     setIntakeMode('idea')
-    setRefinementDepth('auto')
-    setGrillEnabled(true)
+    setRefinementDepth('fast')
+    setGrillEnabled(false)
     setIntakeIssueNum('')
     setDecisionSelections({})
     setCustomAnswers({})
@@ -1019,7 +975,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setGrillCustomAnswer('')
     setGrillFollowUpTopic('')
     setSelectedStoryKey('')
-    setSelectedDorCell({ storyKey: '', gateId: 1 })
+    setEditingStoryKey(null)
     setCustomRefinePrompt('')
     setNewEdgeCaseText('')
     setDraftErrorMsg(null)
@@ -1030,20 +986,20 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     resetDraft(false)
   }
 
-  const handleStartGrounding = async () => {
-    const prevStep = activeStep
+  // Path B: Guided Spec (Grill Me) — runs deterministic grounding (0 Frontier tokens) then starts Grill Me inline on Step 1
+  const handleStartGuidedSpec = async () => {
     const existingSess = activeSession
     const myDraftToken = existingSess ? null : ++draftTokenRef.current
     const startedAt = Date.now()
-    const stageLabel = 'Running Stage 2: Live Repo Grounding & Collision Radar...'
+    const stageLabel = 'Grounding repo context & starting Guided Spec (Grill Me)...'
 
-    setActiveStep(2)
+    setActiveStep(1)
     let targetSessionId: string | null = existingSess?.id ?? null
     let stageToken: number | null = null
 
     if (existingSess) {
       clearSessionNotice(existingSess.id)
-      stageToken = beginPendingStage(existingSess.id, 2, 'grounding', stageLabel, startedAt)
+      stageToken = beginPendingStage(existingSess.id, 1, 'clarifying', stageLabel, startedAt)
     } else {
       setDraftErrorMsg(null)
       setCreatingDraft({ token: myDraftToken!, startedAt })
@@ -1054,20 +1010,20 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
       if (!sess) {
         sess = await api.createRefinementSession({
-          title: intakeTitle.trim() || (parsedIssue ? `Refine Issue #${parsedIssue}` : 'New Initiative'),
+          title: intakeTitle.trim() || (parsedIssue ? `Issue #${parsedIssue}` : 'New Feature'),
           raw_input: intakeBody,
           mode: intakeMode,
-          refinement_depth: refinementDepth,
+          refinement_depth: 'guided',
           source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
-          grill_enabled: grillEnabled,
+          grill_enabled: true,
           provider,
           model,
           effort,
         })
         targetSessionId = sess.id
-        stageToken = beginPendingStage(sess.id, 2, 'grounding', stageLabel, startedAt)
+        stageToken = beginPendingStage(sess.id, 1, 'clarifying', stageLabel, startedAt)
         setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
         const stillOnThisDraft =
           activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
@@ -1080,10 +1036,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           title: intakeTitle.trim() || sess.title,
           raw_input: intakeBody,
           mode: intakeMode,
-          refinement_depth: refinementDepth,
+          refinement_depth: 'guided',
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
-          grill_enabled: grillEnabled,
+          grill_enabled: true,
           provider,
           model,
           effort,
@@ -1092,24 +1048,19 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       }
 
       const grounded = await api.groundRefinementSession(sess.id, false)
-      const stillViewing = activeSessionIdRef.current === grounded.id
-      upsertSessionInList(grounded, stillViewing)
+      upsertSessionInList(grounded, activeSessionIdRef.current === grounded.id)
+
+      const clarified = await api.clarifyRefinementSession(grounded.id, false)
+      const stillViewing = activeSessionIdRef.current === clarified.id
+      upsertSessionInList(clarified, stillViewing)
       if (stillViewing) {
-        setActiveStep(2)
+        setActiveStep(1)
       }
-      setSessionNotice(grounded.id, {
-        kind: 'info',
-        message: 'Grounded initiative against live repository & open PRs.',
-      })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Repo grounding failed'
+      const msg = err instanceof Error ? err.message : 'Guided Spec interview failed to start'
       if (targetSessionId) {
-        if (activeSessionIdRef.current === targetSessionId && !sess?.grounding) {
-          setActiveStep(prevStep)
-        }
         setSessionNotice(targetSessionId, { kind: 'error', message: msg })
       } else if (activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken) {
-        setActiveStep(prevStep)
         setDraftErrorMsg(msg)
       }
     } finally {
@@ -1122,21 +1073,21 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }
 
+  // Path A (Default): Quick Draft (1-Shot) — deterministic grounding (0 tok) -> 1 Frontier pass -> deterministic checks -> Review Draft (Step 2)
   const handleFastRefine = async (autoPublish = false) => {
     const prevStep = activeStep
     const existingSess = activeSession
     const myDraftToken = existingSess ? null : ++draftTokenRef.current
     const startedAt = Date.now()
-    const stageLabel =
-      'Running 1-Shot Fast Refine (deterministic grounding → single Frontier pass → deterministic DoR)...'
+    const stageLabel = 'Running Quick Draft (deterministic grounding → 1 Frontier call → checks)...'
 
-    setActiveStep(4)
+    setActiveStep(2)
     let targetSessionId: string | null = existingSess?.id ?? null
     let stageToken: number | null = null
 
     if (existingSess) {
       clearSessionNotice(existingSess.id)
-      stageToken = beginPendingStage(existingSess.id, 4, 'fast_refine', stageLabel, startedAt)
+      stageToken = beginPendingStage(existingSess.id, 2, 'fast_refine', stageLabel, startedAt)
     } else {
       setDraftErrorMsg(null)
       setCreatingDraft({ token: myDraftToken!, startedAt })
@@ -1147,10 +1098,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const parsedIssue = intakeIssueNum.trim() ? Number.parseInt(intakeIssueNum.trim(), 10) : null
       if (!sess) {
         sess = await api.createRefinementSession({
-          title: intakeTitle.trim() || (parsedIssue ? `Refine Issue #${parsedIssue}` : 'New Initiative'),
+          title: intakeTitle.trim() || (parsedIssue ? `Issue #${parsedIssue}` : 'New Story'),
           raw_input: intakeBody,
           mode: intakeMode,
-          refinement_depth: refinementDepth === 'full' ? 'fast' : refinementDepth,
+          refinement_depth: 'fast',
           source_issue_number: Number.isFinite(parsedIssue) ? parsedIssue : null,
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
@@ -1160,7 +1111,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           effort,
         })
         targetSessionId = sess.id
-        stageToken = beginPendingStage(sess.id, 4, 'fast_refine', stageLabel, startedAt)
+        stageToken = beginPendingStage(sess.id, 2, 'fast_refine', stageLabel, startedAt)
         setCreatingDraft((prev) => (prev?.token === myDraftToken ? null : prev))
         const stillOnThisDraft =
           activeSessionIdRef.current === null && draftTokenRef.current === myDraftToken
@@ -1173,7 +1124,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           title: intakeTitle.trim() || sess.title,
           raw_input: intakeBody,
           mode: intakeMode,
-          refinement_depth: refinementDepth === 'full' ? 'fast' : refinementDepth,
+          refinement_depth: 'fast',
           adr_policy: adrPolicy,
           sanitization_enabled: sanitizationEnabled,
           grill_enabled: false,
@@ -1192,27 +1143,19 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const stillViewing = activeSessionIdRef.current === refined.id
       upsertSessionInList(refined, stillViewing)
       if (stillViewing) {
-        setActiveStep(
-          refined.stage === 'published'
-            ? 6
-            : refined.dor_report?.overall_passed
-              ? 6
-              : refined.dor_report
-                ? 5
-                : 4,
-        )
+        setActiveStep(refined.stage === 'published' ? 3 : 2)
       }
       const storyCount = refined.draft?.stories.length ?? 0
       setSessionNotice(refined.id, {
         kind: 'info',
         message: refined.publish_result
-          ? `1-Shot Fast Refine published ${storyCount} story card(s) to GitHub.`
+          ? `Published ${storyCount} story card(s) to GitHub.`
           : refined.dor_report?.overall_passed
-            ? `1-Shot Fast Refine drafted ${storyCount} story card(s) and passed deterministic DoR (0 Frontier audit tokens). Ready to publish, or run an optional Cold Frontier DoR Audit.`
-            : `1-Shot Fast Refine drafted ${storyCount} story card(s). Review deterministic DoR findings in Stage 5.`,
+            ? `Drafted ${storyCount} human story card(s) — structural checks passed. Review and publish in 1 click.`
+            : `Drafted ${storyCount} story card(s). Review structural check notices below before publishing.`,
       })
     } catch (err) {
-      const msg = err instanceof Error ? err.message : '1-Shot Fast Refine failed'
+      const msg = err instanceof Error ? err.message : 'Quick Draft failed'
       if (targetSessionId) {
         if (activeSessionIdRef.current === targetSessionId && !sess?.draft) {
           setActiveStep(prevStep)
@@ -1232,60 +1175,6 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     }
   }
 
-  const handleToggleCollisionPin = async (prNumber: number) => {
-    if (!activeSession?.grounding) return
-    const targetSessionId = activeSession.id
-    const updatedCollisions = activeSession.grounding.open_pr_collisions.map((c) =>
-      c.pr_number === prNumber ? { ...c, pinned_dependency: !c.pinned_dependency } : c,
-    )
-    try {
-      const updated = await api.updateRefinementSession(targetSessionId, {
-        grounding: { ...activeSession.grounding, open_pr_collisions: updatedCollisions },
-      })
-      upsertSessionInList(updated, activeSessionIdRef.current === targetSessionId)
-    } catch (err) {
-      setSessionNotice(targetSessionId, {
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to update collision pin',
-      })
-    }
-  }
-
-  const handleRunClarify = async () => {
-    if (!activeSession) return
-    const targetSession = activeSession
-    const targetSessionId = targetSession.id
-    const prevStep = activeStep
-    clearSessionNotice(targetSessionId)
-    const stageToken = beginPendingStage(
-      targetSessionId,
-      3,
-      'clarifying',
-      targetSession.grill_enabled
-        ? 'Running Stage 3: Starting Grill Me interview (vibefab-grill-me)...'
-        : 'Running Stage 3: Identifying architectural forks & ADR gate...',
-    )
-    setActiveStep(3)
-    try {
-      const updated = await api.clarifyRefinementSession(targetSessionId, false)
-      const stillViewing = activeSessionIdRef.current === targetSessionId
-      upsertSessionInList(updated, stillViewing)
-      if (stillViewing) {
-        setActiveStep(3)
-      }
-    } catch (err) {
-      if (activeSessionIdRef.current === targetSessionId && !targetSession.refinement) {
-        setActiveStep(prevStep)
-      }
-      setSessionNotice(targetSessionId, {
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Clarification stage failed',
-      })
-    } finally {
-      endPendingStage(targetSessionId, stageToken)
-    }
-  }
-
   const handleAnswerGrill = async (finishEarly = false) => {
     if (!activeSession) return
     const targetSessionId = activeSession.id
@@ -1294,11 +1183,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      3,
+      1,
       'clarifying',
       finishEarly
-        ? 'Wrapping up Grill Me interview & locking decisions...'
-        : 'Recording decision & walking next branch of the design tree (vibefab-grill-me)...',
+        ? 'Wrapping up Grill Me Q&A & locking decisions...'
+        : 'Recording decision & preparing next Grill Me question...',
     )
     try {
       const updated = await api.answerRefinementGrill(
@@ -1313,14 +1202,14 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(updated, stillViewing)
       if (stillViewing) {
-        setActiveStep(3)
+        setActiveStep(1)
       }
       if (updated.refinement?.grill?.completed) {
         setSessionNotice(targetSessionId, {
           kind: 'info',
           message: finishEarly
-            ? `Wrapped up Grill Me with ${updated.refinement.grill.exchanges.length} locked decision(s). Review and slice when ready.`
-            : `Shared understanding reached after ${updated.refinement.grill.exchanges.length} question(s)! Confirm and slice into Stories.`,
+            ? `Wrapped up Grill Me with ${updated.refinement.grill.exchanges.length} locked decision(s). Click Draft Stories when ready.`
+            : `Alignment reached after ${updated.refinement.grill.exchanges.length} question(s). Click Draft Stories to generate your backlog.`,
         })
       }
     } catch (err) {
@@ -1340,9 +1229,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      3,
+      1,
       'clarifying',
-      'Probing follow-up angle with vibefab-grill-me...',
+      'Probing follow-up angle with Grill Me...',
     )
     try {
       const updated = await api.answerRefinementGrill(
@@ -1357,7 +1246,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       upsertSessionInList(updated, stillViewing)
       if (stillViewing) {
         setGrillFollowUpTopic('')
-        setActiveStep(3)
+        setActiveStep(1)
       }
     } catch (err) {
       setSessionNotice(targetSessionId, {
@@ -1381,11 +1270,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      4,
+      2,
       'slicing',
-      'Running Stage 4: Locking decisions & slicing into atomic Stories + DAG...',
+      'Drafting concise human Stories & dependency DAG...',
     )
-    setActiveStep(4)
+    setActiveStep(2)
     try {
       await api.submitRefinementDecisions(targetSessionId, {
         selections: selectionsSnapshot,
@@ -1397,11 +1286,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       const stillViewing = activeSessionIdRef.current === targetSessionId
       upsertSessionInList(sliced, stillViewing)
       if (stillViewing) {
-        setActiveStep(4)
+        setActiveStep(2)
       }
       setSessionNotice(targetSessionId, {
         kind: 'info',
-        message: `Sliced into ${sliced.draft?.stories.length ?? 0} atomic stories with acyclic DAG.`,
+        message: `Drafted ${sliced.draft?.stories.length ?? 0} human story card(s) with acyclic DAG.`,
       })
     } catch (err) {
       if (activeSessionIdRef.current === targetSessionId && !targetSession.draft) {
@@ -1409,7 +1298,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       }
       setSessionNotice(targetSessionId, {
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Story slicing failed',
+        message: err instanceof Error ? err.message : 'Story drafting failed',
       })
     } finally {
       endPendingStage(targetSessionId, stageToken)
@@ -1423,9 +1312,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      4,
+      2,
       `refine:${targetStoryKey}`,
-      `Refining ${targetStoryKey} (${action})...`,
+      `Updating ${targetStoryKey}...`,
     )
     try {
       const updated = await api.refineSessionStory(
@@ -1442,15 +1331,92 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       }
       setSessionNotice(targetSessionId, {
         kind: 'info',
-        message: `Updated ${targetStoryKey} via ${action}.`,
+        message: `Updated ${targetStoryKey}.`,
       })
     } catch (err) {
       setSessionNotice(targetSessionId, {
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Story refinement failed',
+        message: err instanceof Error ? err.message : 'Story update failed',
       })
     } finally {
       endPendingStage(targetSessionId, stageToken)
+    }
+  }
+
+  const handleStartEditStory = (story: DraftStory) => {
+    setEditingStoryKey(story.key)
+    setEditStoryTitle(story.title)
+    setEditStoryGoal(story.problem_goal)
+    setEditStoryContract(story.contract_spec)
+    setEditStoryAcs(story.acceptance_criteria.join('\n'))
+  }
+
+  const handleSaveStoryEdits = async () => {
+    if (!activeSession?.draft || !editingStoryKey) return
+    const targetSessionId = activeSession.id
+    const nextAcs = editStoryAcs
+      .split('\n')
+      .map((line) => line.replace(/^\s*[-*]\s*(\[[ xX]\]\s*)?/, '').trim())
+      .filter(Boolean)
+    const updatedStories = activeSession.draft.stories.map((st) =>
+      st.key === editingStoryKey
+        ? {
+            ...st,
+            title: editStoryTitle.trim() || st.title,
+            problem_goal: editStoryGoal.trim() || st.problem_goal,
+            contract_spec: editStoryContract.trim(),
+            acceptance_criteria: nextAcs.length > 0 ? nextAcs : st.acceptance_criteria,
+          }
+        : st,
+    )
+    try {
+      const updated = await api.updateRefinementSession(targetSessionId, {
+        draft: { ...activeSession.draft, stories: updatedStories },
+      })
+      upsertSessionInList(updated, activeSessionIdRef.current === targetSessionId)
+      setEditingStoryKey(null)
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message: `Saved edits to ${editingStoryKey}.`,
+      })
+    } catch (err) {
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to save story edits',
+      })
+    }
+  }
+
+  const handleRemoveStoryInline = async (storyKey: string) => {
+    if (!activeSession?.draft || activeSession.draft.stories.length <= 1) return
+    const targetSessionId = activeSession.id
+    const remaining = activeSession.draft.stories
+      .filter((st) => st.key !== storyKey)
+      .map((st) => ({
+        ...st,
+        depends_on_keys: st.depends_on_keys.filter((dk) => dk !== storyKey),
+      }))
+    try {
+      const updated = await api.updateRefinementSession(targetSessionId, {
+        draft: { ...activeSession.draft, stories: remaining },
+      })
+      const stillViewing = activeSessionIdRef.current === targetSessionId
+      upsertSessionInList(updated, stillViewing)
+      if (stillViewing) {
+        if (editingStoryKey === storyKey) setEditingStoryKey(null)
+        if (selectedStoryKey === storyKey && remaining.length > 0) {
+          setSelectedStoryKey(remaining[0].key)
+        }
+      }
+      setSessionNotice(targetSessionId, {
+        kind: 'info',
+        message: `Removed ${storyKey} from draft.`,
+      })
+    } catch (err) {
+      setSessionNotice(targetSessionId, {
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to remove story',
+      })
     }
   }
 
@@ -1474,104 +1440,35 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     } catch (err) {
       setSessionNotice(targetSessionId, {
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to save adversarial edge case',
+        message: err instanceof Error ? err.message : 'Failed to save edge case',
       })
     }
   }
 
+  // Optional legacy cold-context DoR audit (only exposed under Advanced when enable_legacy_dor_audit is true)
   const handleRunDorAudit = async () => {
     if (!activeSession) return
-    const targetSession = activeSession
-    const targetSessionId = targetSession.id
-    const prevStep = activeStep
+    const targetSessionId = activeSession.id
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      5,
+      2,
       'dor_audit',
-      'Running Stage 5: Deterministic checks + Cold-Context 10-Point DoR Auditor...',
+      'Running legacy Cold-Context DoR Audit...',
     )
-    setActiveStep(5)
     try {
       const updated = await api.dorAuditRefinementSession(targetSessionId, false)
-      const stillViewing = activeSessionIdRef.current === targetSessionId
-      upsertSessionInList(updated, stillViewing)
-      if (stillViewing) {
-        setActiveStep(5)
-        if (updated.dor_report) {
-          const allCells = updated.dor_report.stories.flatMap((s) =>
-            s.gates.map((g) => ({ storyKey: s.story_key, g })),
-          )
-          const firstIssue =
-            allCells.find((item) => item.g.status === 'fail') ??
-            allCells.find((item) => item.g.status === 'warn')
-          if (firstIssue) {
-            setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
-          }
-        }
-      }
-    } catch (err) {
-      if (
-        activeSessionIdRef.current === targetSessionId &&
-        !hasCompletedColdDorAudit(targetSession.dor_report)
-      ) {
-        setActiveStep(prevStep)
-      }
-      setSessionNotice(targetSessionId, {
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'DoR audit failed',
-      })
-    } finally {
-      endPendingStage(targetSessionId, stageToken)
-    }
-  }
-
-  const handleAutoFixDor = async () => {
-    if (!activeSession) return
-    const targetSession = activeSession
-    const targetSessionId = targetSession.id
-    const fixingOnlyWarnings =
-      (targetSession.dor_report?.failing_gate_count ?? 0) === 0 &&
-      (targetSession.dor_report?.warning_gate_count ?? 0) > 0
-    clearSessionNotice(targetSessionId)
-    const stageToken = beginPendingStage(
-      targetSessionId,
-      5,
-      'auto_fix_dor',
-      fixingOnlyWarnings
-        ? 'Auto-fixing DoR warnings & re-running cold auditor...'
-        : 'Auto-fixing failing DoR gates & re-running cold auditor...',
-    )
-    setActiveStep(5)
-    try {
-      const updated = await api.autoFixRefinementSession(targetSessionId, false)
-      const stillViewing = activeSessionIdRef.current === targetSessionId
-      upsertSessionInList(updated, stillViewing)
-      const remainingFails = updated.dor_report?.failing_gate_count ?? 0
-      const remainingWarns = updated.dor_report?.warning_gate_count ?? 0
-      if (stillViewing && updated.dor_report) {
-        const allCells = updated.dor_report.stories.flatMap((s) =>
-          s.gates.map((g) => ({ storyKey: s.story_key, g })),
-        )
-        const firstIssue =
-          allCells.find((item) => item.g.status === 'fail') ??
-          allCells.find((item) => item.g.status === 'warn')
-        if (firstIssue) {
-          setSelectedDorCell({ storyKey: firstIssue.storyKey, gateId: firstIssue.g.gate_id })
-        }
-      }
+      upsertSessionInList(updated, activeSessionIdRef.current === targetSessionId)
       setSessionNotice(targetSessionId, {
         kind: 'info',
         message: updated.dor_report?.overall_passed
-          ? remainingWarns > 0
-            ? `0 failing gates (${remainingWarns} non-blocking warning${remainingWarns === 1 ? '' : 's'} remaining) — ready to publish.`
-            : 'All 10 DoR gates passed cleanly across every story! Ready to publish.'
-          : `Auto-fix completed with ${remainingFails} failing gate${remainingFails === 1 ? '' : 's'} remaining; review findings below.`,
+          ? 'Legacy Cold DoR Audit passed.'
+          : `Legacy Cold DoR Audit flagged ${updated.dor_report?.failing_gate_count ?? 0} issue(s).`,
       })
     } catch (err) {
       setSessionNotice(targetSessionId, {
         kind: 'error',
-        message: err instanceof Error ? err.message : 'Auto-fix failed',
+        message: err instanceof Error ? err.message : 'DoR audit failed',
       })
     } finally {
       endPendingStage(targetSessionId, stageToken)
@@ -1587,11 +1484,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     clearSessionNotice(targetSessionId)
     const stageToken = beginPendingStage(
       targetSessionId,
-      6,
+      3,
       'publishing',
-      `Publishing Epic & Stories to ${targetSession.repo_full_name}...`,
+      `Publishing Stories to ${targetSession.repo_full_name}...`,
     )
-    setActiveStep(6)
+    setActiveStep(3)
     try {
       const res = await api.publishRefinementSession(targetSessionId, {
         queue_label: selectedQueueLabel,
@@ -1606,7 +1503,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       setSessionNotice(targetSessionId, {
         kind: 'info',
         message:
-          `Published ${res.publish_result.story_issues.length} stories` +
+          `Published ${res.publish_result.story_issues.length} story issue(s)` +
           (res.publish_result.epic_issue ? ` under Epic #${res.publish_result.epic_issue.number}` : '') +
           '!',
       })
@@ -1663,7 +1560,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     setHarvestingLessons(true)
     setLessonError(null)
     setLessonNotice(null)
-    setGlobalBusyLabel('Scanning recent runs with factory-lesson-harvester...')
+    setGlobalBusyLabel('Scanning recent runs for recurring lessons...')
     try {
       const res = await api.harvestRefinementLessons()
       setLessons(res.lessons)
@@ -1764,9 +1661,12 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     : creatingDraft
       ? {
           token: creatingDraft.token,
-          step: 2,
-          stageKey: 'grounding',
-          label: 'Running Stage 2: Live Repo Grounding & Collision Radar...',
+          step: activeStep,
+          stageKey: activeStep === 1 ? 'clarifying' : 'fast_refine',
+          label:
+            activeStep === 1
+              ? 'Grounding repo context & starting Guided Spec (Grill Me)...'
+              : 'Running Quick Draft (deterministic grounding → 1 Frontier call → checks)...',
           startedAt: creatingDraft.startedAt,
         }
       : null
@@ -1794,8 +1694,8 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     const items = liveActivitiesById?.[activeSessionId] ?? []
     if (!activeRunningStageKey) return items
     const expectedStages =
-      activeRunningStageKey === 'auto_fix_dor'
-        ? new Set(['auto_fix_dor', 'dor_audit'])
+      activeRunningStageKey === 'fast_refine'
+        ? new Set(['fast_refine', 'grounding', 'slicing', 'dor_audit'])
         : new Set([activeRunningStageKey])
     return items.filter((act) => !act.stage || expectedStages.has(act.stage))
   }, [activeSessionId, activeRunningStageKey, liveActivitiesById])
@@ -1824,6 +1724,24 @@ export const RefinementStudioView = memo(function RefinementStudioView({
 
   const dorFails = activeSession?.dor_report?.failing_gate_count ?? 0
   const dorWarns = activeSession?.dor_report?.warning_gate_count ?? 0
+  const healthIssues = useMemo(() => {
+    if (!activeSession?.dor_report) return []
+    const items: { storyKey: string; status: 'fail' | 'warn'; evidence: string; fixHint: string }[] = []
+    for (const sr of activeSession.dor_report.stories) {
+      for (const g of sr.gates) {
+        if (g.status === 'fail' || g.status === 'warn') {
+          items.push({
+            storyKey: sr.story_key,
+            status: g.status,
+            evidence: g.evidence,
+            fixHint: g.fix_hint,
+          })
+        }
+      }
+    }
+    return items
+  }, [activeSession?.dor_report])
+
   const selectedStory: DraftStory | null = useMemo(() => {
     if (!activeSession?.draft || activeSession.draft.stories.length === 0) return null
     return (
@@ -1832,7 +1750,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     )
   }, [activeSession?.draft, selectedStoryKey])
 
-  // Compute interactive SVG DAG layout for Stage 4
+  // Compute interactive SVG DAG layout for Step 2 (Review Draft)
   const dagLayout = useMemo(() => {
     const stories = activeSession?.draft?.stories ?? []
     const waves = new Map<number, DraftStory[]>()
@@ -1870,77 +1788,32 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       <div className="panel">
         <div className="panel-body" style={{ color: 'var(--text-muted)', display: 'flex', alignItems: 'center', gap: 8 }}>
           <Loader2 size={15} className="spin" />
-          <span>Loading Refinement Studio context for {activeRepo}...</span>
+          <span>Loading Backlog Intake for {activeRepo}...</span>
         </div>
       </div>
     )
   }
 
-  const isGrillMode = activeSession ? activeSession.grill_enabled : grillEnabled
-  const hasColdDorAudit = hasCompletedColdDorAudit(activeSession?.dor_report)
-  const hasDeterministicDor = Boolean(activeSession?.dor_report) && !hasColdDorAudit
-  const isAutoFixingDor = activeRunningStageKey === 'auto_fix_dor'
+  const isGuidedPath = refinementDepth === 'guided' || refinementDepth === 'full' || grillEnabled
   const isFastRefining = activeRunningStageKey === 'fast_refine'
-  const effectiveDepthPreview: 'fast' | 'full' =
-    refinementDepth === 'fast'
-      ? 'fast'
-      : refinementDepth === 'full'
-        ? 'full'
-        : intakeMode === 'bug' || intakeMode === 'security' || intakeMode === 'existing_issue'
-          ? 'fast'
-          : 'full'
-  const stagesForView = STAGES.map((st) =>
-    st.id === 3 && isGrillMode
-      ? { ...st, label: '3. Grill Me & ADR', skill: 'vibefab-grill-me' }
-      : st,
-  )
-
-  const activeStageMissingData =
-    (activeStep === 2 && !activeSession?.grounding) ||
-    (activeStep === 3 && !activeSession?.refinement) ||
-    (activeStep === 4 && !activeSession?.draft) ||
-    (activeStep === 5 && !activeSession?.dor_report)
-  const activeStageProgressCopy =
-    activeStep === 4 && isFastRefining
-      ? {
-          title: '1-Shot Fast Refine · Ground → Draft → Deterministic DoR',
-          subtitle:
-            'Running deterministic repo grounding (0 Frontier tokens), a single focused Frontier drafting pass, and deterministic 10-Point DoR validation.',
-          backLabel: '← View Stage 1 (Intake)',
-        }
-      : activeStep === 3 && isGrillMode
-        ? {
-            title: 'Stage 3 · Grill Me Design Interview & ADR Gate',
-            subtitle:
-              'Exploring the codebase and preparing the next high-leverage design-tree question via vibefab-grill-me.',
-            backLabel: '← View Stage 2 (Grounding)',
-          }
-        : activeStep === 5 && isAutoFixingDor
-          ? {
-              title: 'Stage 5 · Auto-Fixing DoR Gates & Re-Auditing',
-              subtitle:
-                'Repairing flagged DoR findings on drafted stories and re-running deterministic + cold-context 10-Point DoR auditing.',
-              backLabel: '← View Stage 4 (Stories)',
-            }
-          : STAGE_PROGRESS_COPY[activeStep]
   const showStageProgressView =
     runningStep === activeStep &&
-    Boolean(activeStageProgressCopy) &&
-    (activeStep === 5 || activeStep === 4 && isFastRefining || activeStageMissingData)
-  const activeStageMeta = stagesForView.find((s) => s.id === activeStep)
+    Boolean(STAGE_PROGRESS_COPY[activeStep]) &&
+    ((activeStep === 2 && (isFastRefining || !activeSession?.draft)) ||
+      (activeStep === 1 && !activeSession?.refinement) ||
+      activeStep === 3)
+  const activeStageProgressCopy = STAGE_PROGRESS_COPY[activeStep]
   const runningStageActivities = (() => {
     const stageKeys =
-      activeStep === 5
-        ? new Set(['dor_audit', 'auto_fix_dor'])
-        : activeStep === 4 && isFastRefining
-          ? new Set(['fast_refine', 'grounding', 'slicing', 'dor_audit'])
-          : new Set(activeStageMeta?.key ? [activeStageMeta.key] : [])
+      activeStep === 2
+        ? new Set(['fast_refine', 'grounding', 'slicing', 'dor_audit'])
+        : activeStep === 1
+          ? new Set(['grounding', 'clarifying'])
+          : new Set(['publish', 'publishing'])
     const filteredLive = activeLiveActivities.filter(
       (act) => !act.stage || stageKeys.size === 0 || stageKeys.has(act.stage),
     )
     if (filteredLive.length > 0) return filteredLive.slice(-6)
-    const serverRunningStep = runningStageToStepNumber(activeSession?.active_stage_running)
-    if (activeStep === 5 && serverRunningStep !== 5) return []
     const matched = (activeSession?.activities ?? []).filter((act) => stageKeys.has(act.stage))
     if (matched.length === 0) return []
     let startIdx = 0
@@ -1950,78 +1823,217 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         break
       }
     }
-    const slice = matched.slice(startIdx)
-    return (activeStep === 5 ? slice.filter((act) => act.kind !== 'check') : slice).slice(-6)
+    return matched.slice(startIdx).slice(-6)
   })()
 
   return (
     <div className="refine-root">
-      {/* Top Auto-Discovered Context Ribbon */}
+      {/* Compact Top Bar + Collapsed Advanced Disclosure */}
       <div className="refine-context-ribbon">
         <div className="refine-context-pills">
-          <span className="refine-context-label">Repo Context:</span>
-          <span className="refine-pill">
-            <span className={`refine-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
-            <span className="mono">
-              {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
-            </span>
-          </span>
-          <span className="refine-pill">
-            <span className={`refine-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
-            <span className="mono">
-              .vibefab.yml ({context?.detected_stack ?? 'generic'})
-            </span>
-          </span>
-          <span className="refine-pill">
-            <span className={`refine-dot ${context?.overlay_skill ? 'ok' : 'warn'}`} />
-            <span className="mono">
-              {context?.overlay_skill
-                ? `Overlay: ${context.overlay_skill.name}`
-                : 'No repo overlay (Core skills)'}
-            </span>
-          </span>
-          {!context?.overlay_skill && (
-            <button
-              type="button"
-              className="btn btn-sm"
-              onClick={() => void handleScaffoldOverlay(false)}
-              disabled={globalBusyLabel !== null}
-            >
-              <Wand2 size={12} />
-              <span>Scaffold Overlay</span>
-            </button>
-          )}
-        </div>
-
-        <div className="refine-context-actions">
+          <span className="refine-context-label">Backlog Intake</span>
           <span className="mono refine-meta-text">
-            {context?.default_branch}@{context?.base_sha || 'HEAD'} · {context?.open_pr_count ?? 0}{' '}
-            open PRs
+            {context?.default_branch ?? 'main'}@{context?.base_sha || 'HEAD'}
           </span>
           {activeSession && (
             <span className="mono refine-meta-text">
-              {(activeSession.total_usage.prompt_tokens + activeSession.total_usage.completion_tokens).toLocaleString()}{' '}
+              · {(activeSession.total_usage.prompt_tokens + activeSession.total_usage.completion_tokens).toLocaleString()}{' '}
               tok · ${activeSession.total_usage.estimated_cost_usd.toFixed(2)}
             </span>
           )}
+          {demoMode && <span className="demo-tag">Mock Frontier</span>}
+        </div>
+
+        <div className="refine-context-actions">
           <button
             type="button"
-            id="btn-refine-lessons"
-            className="btn btn-sm"
-            onClick={() => setLessonsOpen(true)}
+            id="btn-refine-advanced"
+            className={`btn btn-sm ${advancedOpen ? 'btn-primary' : 'btn-ghost'}`}
+            aria-expanded={advancedOpen}
+            onClick={() => setAdvancedOpen((prev) => !prev)}
           >
-            <BookOpen size={13} />
-            <span>Lessons</span>
+            <SlidersHorizontal size={13} />
+            <span>Advanced</span>
             {pendingLessonsCount > 0 && (
               <span className="refine-badge warn">{pendingLessonsCount}</span>
             )}
+            <ChevronDown
+              size={13}
+              style={{
+                transform: advancedOpen ? 'rotate(180deg)' : undefined,
+                transition: 'transform 120ms ease',
+              }}
+            />
           </button>
         </div>
       </div>
 
-      {/* 6-Stage Pipeline Stepper */}
-      <nav className="refine-stepper" aria-label="Refinement stages">
-        {stagesForView.map((st, idx) => {
+      {/* Collapsed-by-default Advanced Drawer */}
+      {advancedOpen && (
+        <div className="refine-advanced-panel panel">
+          <div className="panel-body refine-stage-body" style={{ padding: '12px 14px', gap: 12 }}>
+            <div className="refine-options-grid">
+              <div className="refine-field">
+                <label htmlFor="refine-provider">Frontier Provider</label>
+                <select
+                  id="refine-provider"
+                  className="refine-select mono"
+                  value={provider}
+                  onChange={(e) => {
+                    setProvider(e.target.value)
+                    const found = context?.providers.find((p) => p.name === e.target.value)
+                    if (found) {
+                      setModel(found.default_model)
+                      if (found.default_effort) setEffort(found.default_effort)
+                    }
+                  }}
+                >
+                  {(context?.providers ?? []).map((p) => (
+                    <option key={p.name} value={p.name}>
+                      {p.name} {p.available ? '✓' : '(unavailable)'}
+                    </option>
+                  ))}
+                </select>
+              </div>
+
+              <div className="refine-field">
+                <label htmlFor="refine-model">Model &amp; Effort</label>
+                <div style={{ display: 'flex', gap: 6 }}>
+                  <input
+                    id="refine-model"
+                    type="text"
+                    className="refine-input mono"
+                    placeholder="default"
+                    value={model}
+                    onChange={(e) => setModel(e.target.value)}
+                  />
+                  <select
+                    aria-label="Reasoning effort"
+                    className="refine-select mono"
+                    style={{ width: 96 }}
+                    value={effort}
+                    onChange={(e) => setEffort(e.target.value)}
+                  >
+                    <option value="low">low</option>
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                    <option value="max">max</option>
+                  </select>
+                </div>
+              </div>
+
+              <div className="refine-field">
+                <label htmlFor="refine-issue-num">Import Existing Issue # (Optional)</label>
+                <input
+                  id="refine-issue-num"
+                  type="number"
+                  className="refine-input mono"
+                  placeholder="e.g. 42"
+                  value={intakeIssueNum}
+                  onChange={(e) => {
+                    setIntakeIssueNum(e.target.value)
+                    if (e.target.value.trim()) {
+                      setIntakeMode('existing_issue')
+                    } else if (intakeMode === 'existing_issue') {
+                      setIntakeMode('idea')
+                    }
+                  }}
+                />
+              </div>
+            </div>
+
+            <div className="refine-context-pills" style={{ flexWrap: 'wrap', gap: 8 }}>
+              <span className="refine-pill">
+                <span className={`refine-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
+                <span className="mono">
+                  {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
+                </span>
+              </span>
+              <span className="refine-pill">
+                <span className={`refine-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
+                <span className="mono">
+                  .vibefab.yml ({context?.detected_stack ?? 'generic'})
+                </span>
+              </span>
+              <span className="refine-pill">
+                <span className={`refine-dot ${context?.overlay_skill ? 'ok' : 'muted'}`} />
+                <span className="mono">
+                  {context?.overlay_skill
+                    ? `Overlay: ${context.overlay_skill.name}`
+                    : 'Core skills'}
+                </span>
+              </span>
+              <label className="refine-checkbox-row" style={{ margin: 0 }}>
+                <input
+                  type="checkbox"
+                  checked={sanitizationEnabled}
+                  onChange={(e) => setSanitizationEnabled(e.target.checked)}
+                />
+                <span>Clean-Room Sanitization Scan</span>
+              </label>
+            </div>
+
+            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+              <button
+                type="button"
+                id="btn-refine-lessons"
+                className="btn btn-sm"
+                onClick={() => setLessonsOpen(true)}
+              >
+                <BookOpen size={13} />
+                <span>Lessons</span>
+                {pendingLessonsCount > 0 && (
+                  <span className="refine-badge warn">{pendingLessonsCount}</span>
+                )}
+              </button>
+              {!context?.overlay_skill && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => void handleScaffoldOverlay(false)}
+                  disabled={globalBusyLabel !== null}
+                >
+                  <Wand2 size={12} />
+                  <span>Scaffold Repo Overlay</span>
+                </button>
+              )}
+              {activeSession?.grounding && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setShowGroundingJson((prev) => !prev)}
+                >
+                  <Code2 size={12} />
+                  <span>{showGroundingJson ? 'Hide Grounding JSON' : 'Inspect Grounding JSON'}</span>
+                </button>
+              )}
+              {context?.enable_legacy_dor_audit && activeSession?.draft && (
+                <button
+                  type="button"
+                  id="btn-run-legacy-dor"
+                  className="btn btn-sm"
+                  disabled={isBusy}
+                  onClick={() => void handleRunDorAudit()}
+                >
+                  <ShieldCheck size={12} />
+                  <span>Run Legacy Cold DoR Audit</span>
+                </button>
+              )}
+            </div>
+
+            {showGroundingJson && activeSession?.grounding && (
+              <pre className="refine-code-block mono" style={{ maxHeight: 240, overflow: 'auto' }}>
+                {JSON.stringify(activeSession.grounding, null, 2)}
+              </pre>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* 3-Step Backlog Intake Stepper */}
+      <nav className="refine-stepper" aria-label="Backlog intake steps">
+        {STAGES.map((st, idx) => {
           const isCurrent = activeStep === st.id
           const isRunning = runningStep === st.id
           const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
@@ -2029,19 +2041,14 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           const isDone =
             (Boolean(activeSession) || runningStep !== null) &&
             !isRunning &&
-            (activeSession?.stage === 'published' ||
-              (st.id < highestReachedStep &&
-                !(st.id === 5 && !activeSession?.dor_report?.overall_passed)))
+            (activeSession?.stage === 'published' || st.id < highestReachedStep)
           const blockedByRunningStage = runningStep !== null && st.id > runningStep
           const canJump =
             !blockedByRunningStage &&
             (st.id === 1 ||
               isRunning ||
-              (st.id === 2 && Boolean(activeSession?.grounding)) ||
-              (st.id === 3 && Boolean(activeSession?.refinement)) ||
-              (st.id === 4 && Boolean(activeSession?.draft)) ||
-              (st.id === 5 && Boolean(activeSession?.dor_report || activeSession?.draft)) ||
-              (st.id === 6 && Boolean(activeSession?.draft)))
+              (st.id === 2 && Boolean(activeSession?.draft)) ||
+              (st.id === 3 && Boolean(activeSession?.draft)))
 
           return (
             <div key={st.id} className="refine-step-item">
@@ -2065,12 +2072,12 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 <span className="refine-step-copy">
                   <span className="refine-step-title">
                     {st.label}
-                    {st.id === 5 && !isRunning && activeSession?.dor_report && dorFails > 0 && (
-                      <span className="refine-badge error" title={`${dorFails} failing gate(s)`}>
+                    {st.id === 2 && !isRunning && activeSession?.dor_report && dorFails > 0 && (
+                      <span className="refine-badge error" title={`${dorFails} structural check issue(s)`}>
                         {dorFails}
                       </span>
                     )}
-                    {st.id === 5 &&
+                    {st.id === 2 &&
                       !isRunning &&
                       activeSession?.dor_report &&
                       dorFails === 0 &&
@@ -2080,7 +2087,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                         </span>
                       )}
                   </span>
-                  <span className="refine-step-skill mono">{st.skill}</span>
+                  <span className="refine-step-skill">{st.subtitle}</span>
                 </span>
               </button>
               {idx < STAGES.length - 1 && (
@@ -2213,13 +2220,13 @@ export const RefinementStudioView = memo(function RefinementStudioView({
         </div>
       )}
 
-      {/* Main Split Grid: Session Rail + Stage Workspace */}
+      {/* Main Split Grid: Session Rail + Step Workspace */}
       <div className="refine-grid">
         {/* Left Session Rail */}
         <aside className="refine-rail panel">
           <div className="panel-header" style={{ padding: '12px 14px' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              <span className="panel-title">Sessions ({sessions.length})</span>
+              <span className="panel-title">Drafts ({sessions.length})</span>
               {runningSessionCount > 0 && (
                 <span className="refine-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
                   {runningSessionCount} running
@@ -2239,7 +2246,8 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           <div className="refine-rail-list">
             {sessions.length === 0 ? (
               <div className="refine-empty-rail">
-                No saved sessions for this repo yet. Start an idea on the right!
+                No intake drafts for this repo yet. Describe a feature, bug, or audit finding on the
+                right!
               </div>
             ) : (
               sessions.map((sess) => {
@@ -2275,7 +2283,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                       <button
                         type="button"
                         className="refine-icon-btn"
-                        title={sessRunningStage ? 'Cancel running stage before deleting' : 'Delete session'}
+                        title={sessRunningStage ? 'Cancel running step before deleting' : 'Delete draft'}
                         disabled={Boolean(sessRunningStage)}
                         onClick={(e) => {
                           e.stopPropagation()
@@ -2292,12 +2300,12 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                           <span>{sessRunningStage}…</span>
                         </span>
                       ) : sessHasError ? (
-                        <span className="refine-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Stage failed'}>
+                        <span className="refine-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Failed'}>
                           <AlertTriangle size={10} />
                           <span>{sess.stage} · error</span>
                         </span>
                       ) : (
-                        <span>{sess.stage}</span>
+                        <span>{sess.stage === 'published' ? 'published' : sess.story_count > 0 ? 'draft ready' : sess.stage}</span>
                       )}
                       <span>
                         {sess.story_count > 0 ? `${sess.story_count} stories` : sess.mode}
@@ -2308,34 +2316,11 @@ export const RefinementStudioView = memo(function RefinementStudioView({
               })
             )}
           </div>
-
-          {/* 3-Layer Skill Composition Inspector */}
-          <div className="refine-skill-stack">
-            <div className="refine-stack-heading">Active 3-Layer Skill Stack</div>
-            <div className="refine-stack-layer">
-              <span className="refine-stack-k">Layer 1 · Core Skill</span>
-              <span className="mono refine-stack-v">
-                {activeStageMeta?.skill}
-              </span>
-            </div>
-            <div className="refine-stack-layer">
-              <span className="refine-stack-k">Layer 2 · Repo Agents &amp; Contract</span>
-              <span className="mono refine-stack-v">
-                {context?.agent_files[0] ?? 'Auto-detected'} + .vibefab.yml
-              </span>
-            </div>
-            <div className="refine-stack-layer">
-              <span className="refine-stack-k">Layer 3 · Repo Overlay</span>
-              <span className="mono refine-stack-v">
-                {context?.overlay_skill?.path ?? 'Not configured'}
-              </span>
-            </div>
-          </div>
         </aside>
 
-        {/* Right Active Stage Workspace */}
+        {/* Right Active Step Workspace */}
         <div className="refine-workspace">
-          {/* IN-PROGRESS STAGE VIEW (when advancing into a stage that is still running, or while Stage 5 is auditing) */}
+          {/* IN-PROGRESS VIEW */}
           {showStageProgressView && activeStageProgressCopy && (
             <section className="panel">
               <div className="panel-header">
@@ -2345,7 +2330,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 </div>
                 <span className="refine-pill running mono">
                   <Loader2 size={12} className="spin" />
-                  <span>{activeStep === 5 ? 'Auditing...' : 'Running'}</span>
+                  <span>Running</span>
                 </span>
               </div>
               <div className="panel-body refine-stage-body">
@@ -2354,13 +2339,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     <Loader2 size={18} className="spin" />
                     <div>
                       <div style={{ fontWeight: 600, fontSize: 13.5 }}>
-                        {effectiveBusyLabel ?? `Running Stage ${activeStep}...`}
+                        {effectiveBusyLabel ?? 'Working...'}
                       </div>
                       <div className="refine-muted mono" style={{ fontSize: 12, marginTop: 2 }}>
-                        {activeStep === 5 && isAutoFixingDor
-                          ? 'vibefab-story-slicer → vibefab-dor-auditor'
-                          : activeStageMeta?.skill}{' '}
-                        · {provider}/{model} ({effort}) ·{' '}
+                        {provider}/{model} ({effort}) ·{' '}
                         {activeSession?.repo_full_name ?? activeRepo}
                       </div>
                     </div>
@@ -2392,7 +2374,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                       className="btn"
                       onClick={() => void api.cancelRefinementSession(activeSession.id)}
                     >
-                      Cancel Stage
+                      Cancel
                     </button>
                   )}
                 </div>
@@ -2400,683 +2382,520 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             </section>
           )}
 
-          {/* STAGE 5 READY-TO-AUDIT (before any deterministic or cold-context audit) */}
-          {activeStep === 5 &&
-            !activeSession?.dor_report &&
-            runningStep !== 5 &&
-            activeSession?.draft && (
+          {/* STEP 1: DESCRIBE (2-Path Intake + Inline Guided Spec / Grill Me) */}
+          {activeStep === 1 && !showStageProgressView && (
+            <div className="refine-stage-body">
               <section className="panel">
                 <div className="panel-header">
                   <div>
-                    <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
+                    <h2 className="panel-title">1. Describe</h2>
                     <p className="refine-subtitle">
-                      Run deterministic checks and cold-context 10-Point DoR auditing across{' '}
-                      {activeSession.draft.stories.length} drafted story card(s).
+                      Turn a bug, audit finding, or feature idea into concise human-sized GitHub
+                      Stories. VibeFab&apos;s Planner &amp; Multi-Step Build handle internal code
+                      steps automatically.
                     </p>
                   </div>
-                  <span className="refine-pill mono">Pending Audit</span>
                 </div>
-                <div className="panel-body refine-stage-body">
-                  <div className="refine-subcard">
-                    <div className="refine-collision-head">
-                      <strong>Cold-Context 10-Point DoR Audit Not Run Yet</strong>
-                    </div>
-                    <p className="refine-muted" style={{ margin: 0, fontSize: 13 }}>
-                      The cold-context 10-Point DoR Auditor has not evaluated the current draft yet.
-                      Run the audit to verify all 10 gates.
-                    </p>
-                  </div>
-                  <div className="refine-footer-bar">
-                    <button type="button" className="btn" onClick={() => setActiveStep(4)}>
-                      ← Back to Story Workbench
-                    </button>
+                <div className="panel-body refine-form">
+                  {/* 2-Path Selector Cards */}
+                  <div className="refine-path-grid" role="radiogroup" aria-label="Intake workflow">
                     <button
                       type="button"
-                      id="btn-run-dor-stage5"
-                      className="btn btn-primary"
-                      disabled={isBusy}
-                      onClick={() => void handleRunDorAudit()}
+                      id="btn-path-quick-draft"
+                      role="radio"
+                      aria-checked={!isGuidedPath}
+                      className={`refine-path-card ${!isGuidedPath ? 'selected' : ''}`}
+                      onClick={() => {
+                        setRefinementDepth('fast')
+                        setGrillEnabled(false)
+                      }}
                     >
-                      <ShieldCheck size={14} />
-                      <span>Run Cold-Context 10-Point DoR Audit</span>
-                      <ArrowRight size={14} />
+                      <div className="refine-path-head">
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                          <Zap size={14} />
+                          <span>Quick Draft (1-Shot)</span>
+                        </span>
+                        <span className="refine-pill mono">Default</span>
+                      </div>
+                      <p className="refine-path-desc">
+                        Best for bugs, audit findings, and clear features. Deterministic repo
+                        grounding (0 tok) + 1 Frontier pass → ready to publish.
+                      </p>
                     </button>
+
+                    <button
+                      type="button"
+                      id="btn-path-guided-spec"
+                      role="radio"
+                      aria-checked={isGuidedPath}
+                      className={`refine-path-card ${isGuidedPath ? 'selected' : ''}`}
+                      onClick={() => {
+                        setRefinementDepth('guided')
+                        setGrillEnabled(true)
+                      }}
+                    >
+                      <div className="refine-path-head">
+                        <span style={{ display: 'flex', alignItems: 'center', gap: 6, fontWeight: 600 }}>
+                          <MessageSquare size={14} />
+                          <span>Guided Spec (Grill Me)</span>
+                        </span>
+                        <span className="refine-pill mono">Optional Q&amp;A</span>
+                      </div>
+                      <p className="refine-path-desc">
+                        Best for ambiguous features or brand-new specs. Settle 3–5 sharp design
+                        decisions (+ optional 1-page ADR) before drafting.
+                      </p>
+                    </button>
+                  </div>
+
+                  <div className="refine-mode-row">
+                    {INTAKE_MODES.map((m) => (
+                      <button
+                        key={m.value}
+                        type="button"
+                        className={`btn btn-sm ${intakeMode === m.value ? 'btn-primary' : ''}`}
+                        onClick={() => setIntakeMode(m.value)}
+                      >
+                        {m.label}
+                      </button>
+                    ))}
+                    {intakeMode === 'existing_issue' && intakeIssueNum && (
+                      <span className="refine-pill mono">Imported Issue #{intakeIssueNum}</span>
+                    )}
+                  </div>
+
+                  <div className="refine-field">
+                    <label htmlFor="refine-title">Title</label>
+                    <input
+                      id="refine-title"
+                      type="text"
+                      className="refine-input"
+                      placeholder="e.g. Google Drive Storage Driver or Fix OAuth token refresh retry"
+                      value={intakeTitle}
+                      onChange={(e) => setIntakeTitle(e.target.value)}
+                    />
+                  </div>
+
+                  <div className="refine-field">
+                    <label htmlFor="refine-body">Details, Constraints, or Context</label>
+                    <textarea
+                      id="refine-body"
+                      rows={5}
+                      className="refine-textarea"
+                      placeholder="Describe the goal, behavior, edge cases, or paste an audit finding / bug report..."
+                      value={intakeBody}
+                      onChange={(e) => setIntakeBody(e.target.value)}
+                    />
+                  </div>
+
+                  {isGuidedPath && (
+                    <div className="refine-field" style={{ maxWidth: 380 }}>
+                      <label htmlFor="refine-adr-policy">Optional 1-Page Spec / ADR</label>
+                      <select
+                        id="refine-adr-policy"
+                        className="refine-select"
+                        value={adrPolicy}
+                        onChange={(e) => setAdrPolicy(e.target.value as ADRPolicyMode)}
+                      >
+                        <option value="auto">Auto (Draft ADR only if cross-cutting)</option>
+                        <option value="adr_pr_first">Always Draft Spec / ADR First</option>
+                        <option value="inline_with_stories">Inline Decisions Only (No ADR)</option>
+                      </select>
+                    </div>
+                  )}
+
+                  <div className="refine-footer-bar">
+                    <span className="refine-hint">
+                      {!isGuidedPath ? (
+                        <>
+                          Deterministic grounding (<code>0</code> Frontier tokens) → 1 concise
+                          drafting call → Review &amp; Publish.
+                        </>
+                      ) : (
+                        <>
+                          Starts with deterministic repo grounding, then asks 3–5 sharp Grill Me
+                          questions right below.
+                        </>
+                      )}
+                    </span>
+                    <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+                      {!isGuidedPath ? (
+                        <button
+                          type="button"
+                          id="btn-fast-refine"
+                          className="btn btn-primary"
+                          disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                          onClick={() => void handleFastRefine(false)}
+                        >
+                          <Zap size={14} />
+                          <span>Draft Stories (1-Shot)</span>
+                          <ArrowRight size={14} />
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          id="btn-start-guided"
+                          className="btn btn-primary"
+                          disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
+                          onClick={() => void handleStartGuidedSpec()}
+                        >
+                          <Sparkles size={14} />
+                          <span>
+                            {activeSession?.refinement
+                              ? 'Restart Guided Spec'
+                              : 'Start Guided Spec (Grill Me)'}
+                          </span>
+                          <ArrowRight size={14} />
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               </section>
-            )}
 
-          {/* STAGE 1: IDEA INTAKE */}
-          {activeStep === 1 && (
-            <section className="panel">
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">Stage 1 · Idea Intake &amp; Frontier Settings</h2>
-                  <p className="refine-subtitle">
-                    Capture raw requirements, bug reports, security findings, or an existing GitHub
-                    issue to ground against live <code>origin/{context?.default_branch ?? 'main'}</code>.
-                  </p>
-                </div>
-                {demoMode && <span className="demo-tag">Mock Frontier Active</span>}
-              </div>
-              <div className="panel-body refine-form">
-                <div className="refine-mode-row">
-                  {INTAKE_MODES.map((m) => (
-                    <button
-                      key={m.value}
-                      type="button"
-                      className={`btn btn-sm ${intakeMode === m.value ? 'btn-primary' : ''}`}
-                      onClick={() => {
-                        setIntakeMode(m.value)
-                        setGrillEnabled(m.value === 'idea')
-                      }}
-                    >
-                      {m.label}
-                    </button>
-                  ))}
-                </div>
-
-                {intakeMode === 'existing_issue' && (
-                  <div className="refine-field">
-                    <label htmlFor="refine-issue-num">GitHub Issue Number</label>
-                    <input
-                      id="refine-issue-num"
-                      type="number"
-                      className="refine-input mono"
-                      placeholder="e.g. 42"
-                      value={intakeIssueNum}
-                      onChange={(e) => setIntakeIssueNum(e.target.value)}
-                    />
-                  </div>
-                )}
-
-                <div className="refine-field">
-                  <label htmlFor="refine-title">Initiative Title</label>
-                  <input
-                    id="refine-title"
-                    type="text"
-                    className="refine-input"
-                    placeholder="e.g. WKEK Epoch Rotation & Stale-Epoch Upload Recovery"
-                    value={intakeTitle}
-                    onChange={(e) => setIntakeTitle(e.target.value)}
-                  />
-                </div>
-
-                <div className="refine-field">
-                  <label htmlFor="refine-body">Raw Requirements, Context, or Security Advisory</label>
-                  <textarea
-                    id="refine-body"
-                    rows={5}
-                    className="refine-textarea"
-                    placeholder="Describe the goal, constraints, failure modes, or paste a bug report / architecture idea..."
-                    value={intakeBody}
-                    onChange={(e) => setIntakeBody(e.target.value)}
-                  />
-                </div>
-
-                <div className="refine-options-grid">
-                  <div className="refine-field">
-                    <label htmlFor="refine-provider">Frontier Provider</label>
-                    <select
-                      id="refine-provider"
-                      className="refine-select mono"
-                      value={provider}
-                      onChange={(e) => {
-                        setProvider(e.target.value)
-                        const found = context?.providers.find((p) => p.name === e.target.value)
-                        if (found) {
-                          setModel(found.default_model)
-                          if (found.default_effort) setEffort(found.default_effort)
-                        }
-                      }}
-                    >
-                      {(context?.providers ?? []).map((p) => (
-                        <option key={p.name} value={p.name}>
-                          {p.name} {p.available ? '✓' : '(unavailable)'}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="refine-field">
-                    <label htmlFor="refine-model">Model &amp; Effort</label>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <input
-                        id="refine-model"
-                        type="text"
-                        className="refine-input mono"
-                        placeholder="default"
-                        value={model}
-                        onChange={(e) => setModel(e.target.value)}
-                      />
-                      <select
-                        aria-label="Reasoning effort"
-                        className="refine-select mono"
-                        style={{ width: 96 }}
-                        value={effort}
-                        onChange={(e) => setEffort(e.target.value)}
-                      >
-                        <option value="low">low</option>
-                        <option value="medium">medium</option>
-                        <option value="high">high</option>
-                        <option value="xhigh">xhigh</option>
-                        <option value="max">max</option>
-                      </select>
-                    </div>
-                  </div>
-
-                  <div className="refine-field">
-                    <label htmlFor="refine-depth">Refinement Depth</label>
-                    <select
-                      id="refine-depth"
-                      className="refine-select"
-                      value={refinementDepth}
-                      onChange={(e) => setRefinementDepth(e.target.value as RefinementDepth)}
-                    >
-                      <option value="auto">
-                        Auto ({effectiveDepthPreview === 'fast' ? 'Fast 1-Shot' : 'Full 5-Stage'})
-                      </option>
-                      <option value="fast">Fast (1-Shot · Deterministic Ground + DoR)</option>
-                      <option value="full">Full (5-Stage Studio + Cold DoR)</option>
-                    </select>
-                  </div>
-
-                  <div className="refine-field">
-                    <label htmlFor="refine-adr-policy">ADR-First Gate Policy</label>
-                    <select
-                      id="refine-adr-policy"
-                      className="refine-select"
-                      value={adrPolicy}
-                      onChange={(e) => setAdrPolicy(e.target.value as ADRPolicyMode)}
-                    >
-                      <option value="auto">Auto (Trigger on cross-cutting / schema / trust)</option>
-                      <option value="adr_pr_first">Always Draft Design ADR First</option>
-                      <option value="inline_with_stories">Inline Decisions Only</option>
-                    </select>
-                  </div>
-                </div>
-
-                <label className="refine-checkbox-row">
-                  <input
-                    id="refine-grill-toggle"
-                    type="checkbox"
-                    checked={grillEnabled}
-                    onChange={(e) => setGrillEnabled(e.target.checked)}
-                  />
-                  <span>
-                    Leverage <code>{context?.grill_skill?.name ?? 'vibefab-grill-me'}</code>{' '}
-                    interview in Stage 3 — walk down the feature design tree one decision at a time
-                    until shared understanding is reached (default for New Feature / Epic)
-                  </span>
-                </label>
-
-                <label className="refine-checkbox-row">
-                  <input
-                    type="checkbox"
-                    checked={sanitizationEnabled}
-                    onChange={(e) => setSanitizationEnabled(e.target.checked)}
-                  />
-                  <span>Enable Clean-Room Sanitization Regex Scan (zero external repo / stale PR leaks)</span>
-                </label>
-
-                <div className="refine-footer-bar">
-                  <span className="refine-hint">
-                    {effectiveDepthPreview === 'fast' ? (
-                      <>
-                        Recommended: <strong>1-Shot Fast Refine</strong> — deterministic grounding
-                        (0 tok) → 1 Frontier call → deterministic DoR (0 tok).
-                      </>
-                    ) : (
-                      <>
-                        Next: <code>{context?.grounding_mode ?? 'deterministic'}</code> grounding
-                        inspects live <code>main</code> &amp; open PRs
-                        {grillEnabled ? (
-                          <>
-                            , then <code>vibefab-grill-me</code> interviews you branch-by-branch.
-                          </>
-                        ) : (
-                          ' before drafting.'
-                        )}
-                      </>
-                    )}
-                  </span>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      id="btn-fast-refine"
-                      className={`btn ${effectiveDepthPreview === 'fast' ? 'btn-primary' : ''}`}
-                      disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
-                      onClick={() => void handleFastRefine(false)}
-                      title="Deterministic repo grounding (0 tok) → 1 concise Frontier drafting pass → deterministic DoR (0 tok)"
-                    >
-                      <Zap size={14} />
-                      <span>Fast Refine (1-Shot)</span>
-                    </button>
-                    <button
-                      type="button"
-                      id="btn-start-grounding"
-                      className={`btn ${effectiveDepthPreview === 'full' ? 'btn-primary' : ''}`}
-                      disabled={isBusy || (!intakeTitle.trim() && !intakeIssueNum.trim())}
-                      onClick={() => void handleStartGrounding()}
-                    >
-                      <Sparkles size={14} />
-                      <span>Run Live Repo Grounding</span>
-                      <ArrowRight size={14} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* STAGE 2: LIVE REPO GROUNDING & COLLISION RADAR */}
-          {activeStep === 2 && activeSession?.grounding && (
-            <section className="panel">
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">Stage 2 · Live Repo Grounding &amp; Collision Radar</h2>
-                  <p className="refine-subtitle">{activeSession.grounding.summary}</p>
-                </div>
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                  <span className="refine-pill mono">
-                    {activeSession.grounding.grounding_mode === 'frontier'
-                      ? 'Frontier Scout'
-                      : activeSession.grounding.grounding_mode === 'local'
-                        ? 'Local LLM · 0 Frontier tok'
-                        : 'Deterministic · 0 Frontier tok'}
-                  </span>
-                  <span className="refine-pill">
-                    <span className="refine-dot ok" />
-                    <span className="mono">
-                      {activeSession.base_branch}@{activeSession.grounding.base_sha || 'HEAD'}
-                    </span>
-                  </span>
-                </div>
-              </div>
-              <div className="panel-body refine-stage-body">
-                <div className="refine-two-col">
-                  {/* Candidate Modules & Sequence Counters */}
-                  <div className="refine-subcard">
-                    <div className="refine-subcard-title">
-                      <FileCode2 size={14} />
-                      <span>Grounded Modules &amp; Sequence Counters</span>
-                    </div>
-                    <div className="refine-list">
-                      {activeSession.grounding.candidate_modules.map((m) => (
-                        <div key={m.path} className="refine-list-row">
-                          <div className="mono refine-path">{m.path}</div>
-                          <div className="refine-muted">{m.role || m.pattern_notes}</div>
+              {/* Inline Guided Spec (Grill Me Q&A or Decision Deck) */}
+              {activeSession?.refinement && (
+                <section className="panel">
+                  {activeSession.refinement.grill?.active ? (
+                    <>
+                      <div className="panel-header">
+                        <div>
+                          <h2 className="panel-title">Guided Spec · Grill Me Q&amp;A</h2>
+                          <p className="refine-subtitle">
+                            Lock the key product &amp; architecture decisions before drafting human
+                            Stories.
+                          </p>
                         </div>
-                      ))}
-                    </div>
-                    {activeSession.grounding.sequence_counters.length > 0 && (
-                      <div className="refine-seq-box">
-                        {activeSession.grounding.sequence_counters.map((sc) => (
-                          <div key={sc.name} className="refine-seq-row mono">
-                            <span>{sc.location || sc.name}</span>
-                            <span>
-                              max {sc.current_max} → next <strong>{sc.next_available}</strong>
+                        <span className="refine-pill mono">
+                          {activeSession.refinement.grill.completed
+                            ? `Aligned ✓ (${activeSession.refinement.grill.exchanges.length} settled)`
+                            : `Question #${activeSession.refinement.grill.turn_count}`}
+                        </span>
+                      </div>
+                      <div className="panel-body refine-stage-body">
+                        <div className="refine-grill-branches">
+                          {activeSession.refinement.grill.resolved_branches.map((branch) => (
+                            <span key={`res-${branch}`} className="refine-branch-chip resolved">
+                              <Check size={11} />
+                              <span>{branch}</span>
                             </span>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Open PR Collision Radar */}
-                  <div className="refine-subcard">
-                    <div className="refine-subcard-title">
-                      <GitPullRequest size={14} />
-                      <span>Open PR Collision Radar</span>
-                    </div>
-                    {activeSession.grounding.open_pr_collisions.length === 0 ? (
-                      <div className="refine-muted">No open PR collisions detected.</div>
-                    ) : (
-                      <div className="refine-list">
-                        {activeSession.grounding.open_pr_collisions.map((c) => (
-                          <div key={c.pr_number} className={`refine-collision-card sev-${c.severity}`}>
-                            <div className="refine-collision-head">
-                              <span className="mono" style={{ fontWeight: 600 }}>
-                                PR #{c.pr_number}
-                                {c.issue_number ? ` (#${c.issue_number})` : ''}
+                          ))}
+                          {!activeSession.refinement.grill.completed &&
+                            activeSession.refinement.grill.current_branch && (
+                              <span className="refine-branch-chip active">
+                                <MessageSquare size={11} />
+                                <span>{activeSession.refinement.grill.current_branch}</span>
                               </span>
-                              <span className={`refine-sev-pill sev-${c.severity}`}>
-                                {c.severity}
-                              </span>
-                            </div>
-                            <div className="mono refine-collision-paths">
-                              {c.overlapping_paths.join(' · ')}
-                            </div>
-                            <div className="refine-muted">{c.recommendation}</div>
-                            {c.severity !== 'clear' && c.issue_number && (
-                              <button
-                                type="button"
-                                className={`btn btn-sm ${c.pinned_dependency ? 'btn-primary' : ''}`}
-                                disabled={isBusy}
-                                onClick={() => void handleToggleCollisionPin(c.pr_number)}
-                              >
-                                {c.pinned_dependency
-                                  ? `Pinned: Depends on #${c.issue_number}`
-                                  : `Pin Depends on #${c.issue_number}`}
-                              </button>
                             )}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                </div>
-
-                <div className="refine-two-col">
-                  {/* Frozen Boundaries */}
-                  <div className="refine-subcard">
-                    <div className="refine-subcard-title">
-                      <Lock size={14} />
-                      <span>Cataloged Frozen Boundaries</span>
-                    </div>
-                    <div className="refine-chip-wrap">
-                      {activeSession.grounding.frozen_boundaries.map((fb) => (
-                        <span key={fb.path} className="refine-frozen-chip mono" title={fb.reason}>
-                          <ShieldAlert size={11} />
-                          {fb.path}
-                        </span>
-                      ))}
-                    </div>
-                  </div>
-
-                  {/* ADR Trigger & Verification Suite */}
-                  <div className="refine-subcard">
-                    <div className="refine-subcard-title">
-                      <Cpu size={14} />
-                      <span>ADR Gate &amp; Verification Suite</span>
-                    </div>
-                    <div className="refine-adr-callout">
-                      <strong>
-                        ADR Gate:{' '}
-                        {activeSession.grounding.adr_assessment.recommended
-                          ? 'Design ADR Recommended'
-                          : 'Inline Technical Decisions Sufficient'}
-                      </strong>
-                      <div className="refine-muted">
-                        {activeSession.grounding.adr_assessment.reasons.join(' · ') ||
-                          'Scoped to single subsystem.'}
-                      </div>
-                    </div>
-                    <div className="refine-cmd-box mono">
-                      {Object.entries(activeSession.grounding.verification_commands).map(([k, v]) => (
-                        <div key={k}>
-                          <span className="refine-muted">{k}:</span> {v}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-
-                <div className="refine-footer-bar">
-                  <button type="button" className="btn" onClick={() => setActiveStep(1)}>
-                    ← Back to Intake
-                  </button>
-                  <button
-                    type="button"
-                    id="btn-run-clarify"
-                    className="btn btn-primary"
-                    disabled={isBusy}
-                    onClick={() => void handleRunClarify()}
-                  >
-                    {activeSession.grill_enabled && <MessageSquare size={14} />}
-                    <span>
-                      {activeSession.grill_enabled
-                        ? 'Start Grill Me Interview'
-                        : 'Resolve Architectural Forks'}
-                    </span>
-                    <ArrowRight size={14} />
-                  </button>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* STAGE 3: GRILL ME INTERVIEW OR INTERACTIVE DECISION DECK & ADR GATE */}
-          {activeStep === 3 && activeSession?.refinement && (
-            <section className="panel">
-              {activeSession.refinement.grill?.active ? (
-                <>
-                  <div className="panel-header">
-                    <div>
-                      <h2 className="panel-title">
-                        Stage 3 · Grill Me Design Interview &amp; ADR Gate
-                      </h2>
-                      <p className="refine-subtitle">
-                        Walking down each branch of the feature design tree one decision at a time
-                        until shared understanding is reached.
-                      </p>
-                    </div>
-                    <span className="refine-pill mono">
-                      {activeSession.refinement.grill.completed
-                        ? `Aligned ✓ (${activeSession.refinement.grill.exchanges.length} settled)`
-                        : `Question #${activeSession.refinement.grill.turn_count} · ${activeSession.refinement.grill.skill_used}`}
-                    </span>
-                  </div>
-                  <div className="panel-body refine-stage-body">
-                    {/* Design Tree Branch Progress */}
-                    <div className="refine-grill-branches">
-                      {activeSession.refinement.grill.resolved_branches.map((branch) => (
-                        <span key={`res-${branch}`} className="refine-branch-chip resolved">
-                          <Check size={11} />
-                          <span>{branch}</span>
-                        </span>
-                      ))}
-                      {!activeSession.refinement.grill.completed &&
-                        activeSession.refinement.grill.current_branch && (
-                          <span className="refine-branch-chip active">
-                            <MessageSquare size={11} />
-                            <span>{activeSession.refinement.grill.current_branch}</span>
-                          </span>
-                        )}
-                      {activeSession.refinement.grill.remaining_branches.map((branch) => (
-                        <span key={`rem-${branch}`} className="refine-branch-chip open">
-                          <span>{branch}</span>
-                        </span>
-                      ))}
-                    </div>
-
-                    {/* Locked Q&A Transcript */}
-                    {activeSession.refinement.grill.exchanges.length > 0 && (
-                      <div className="refine-subcard">
-                        <div className="refine-subcard-title">
-                          <CheckCircle2 size={14} />
-                          <span>
-                            Locked Design Decisions ({activeSession.refinement.grill.exchanges.length})
-                          </span>
-                        </div>
-                        <div className="refine-grill-transcript">
-                          {activeSession.refinement.grill.exchanges.map((ex) => (
-                            <div key={`${ex.turn}-${ex.question.id}`} className="refine-grill-ex">
-                              <div className="refine-grill-ex-head">
-                                <span className="mono refine-muted">Q{ex.turn}</span>
-                                <span className="refine-pill mono">{ex.branch}</span>
-                                <strong style={{ fontSize: 12.5 }}>{ex.question.title}</strong>
-                              </div>
-                              <div className="refine-muted" style={{ fontSize: 12 }}>
-                                {ex.question.question}
-                              </div>
-                              <div className="refine-grill-ex-answer">
-                                <Check size={12} />
-                                <span>{ex.answer_summary}</span>
-                              </div>
-                            </div>
+                          {activeSession.refinement.grill.remaining_branches.map((branch) => (
+                            <span key={`rem-${branch}`} className="refine-branch-chip open">
+                              <span>{branch}</span>
+                            </span>
                           ))}
                         </div>
-                      </div>
-                    )}
 
-                    {/* Active Grill Me Question */}
-                    {!activeSession.refinement.grill.completed &&
-                      activeSession.refinement.grill.current_question && (
-                        <div className="refine-decision-card refine-grill-active-card">
-                          <div className="refine-decision-head">
-                            <strong>
-                              Question {activeSession.refinement.grill.turn_count} ·{' '}
-                              {activeSession.refinement.grill.current_question.title}
-                            </strong>
-                            <span className="refine-pill mono">
-                              {activeSession.refinement.grill.current_branch ||
-                                activeSession.refinement.grill.current_question.category}
-                            </span>
+                        {activeSession.refinement.grill.exchanges.length > 0 && (
+                          <div className="refine-subcard">
+                            <div className="refine-subcard-title">
+                              <CheckCircle2 size={14} />
+                              <span>
+                                Locked Decisions ({activeSession.refinement.grill.exchanges.length})
+                              </span>
+                            </div>
+                            <div className="refine-grill-transcript">
+                              {activeSession.refinement.grill.exchanges.map((ex) => (
+                                <div key={`${ex.turn}-${ex.question.id}`} className="refine-grill-ex">
+                                  <div className="refine-grill-ex-head">
+                                    <span className="mono refine-muted">Q{ex.turn}</span>
+                                    <span className="refine-pill mono">{ex.branch}</span>
+                                    <strong style={{ fontSize: 12.5 }}>{ex.question.title}</strong>
+                                  </div>
+                                  <div className="refine-grill-ex-answer">
+                                    <Check size={12} />
+                                    <span>{ex.answer_summary}</span>
+                                  </div>
+                                </div>
+                              ))}
+                            </div>
                           </div>
-                          {activeSession.refinement.grill.current_codebase_context && (
-                            <div className="refine-grill-codebase">
-                              <strong>Verified in codebase:</strong>{' '}
-                              {activeSession.refinement.grill.current_codebase_context}
+                        )}
+
+                        {!activeSession.refinement.grill.completed &&
+                          activeSession.refinement.grill.current_question && (
+                            <div className="refine-decision-card refine-grill-active-card">
+                              <div className="refine-decision-head">
+                                <strong>
+                                  Question {activeSession.refinement.grill.turn_count} ·{' '}
+                                  {activeSession.refinement.grill.current_question.title}
+                                </strong>
+                                <span className="refine-pill mono">
+                                  {activeSession.refinement.grill.current_branch ||
+                                    activeSession.refinement.grill.current_question.category}
+                                </span>
+                              </div>
+                              {activeSession.refinement.grill.current_codebase_context && (
+                                <div className="refine-grill-codebase">
+                                  <strong>Codebase note:</strong>{' '}
+                                  {activeSession.refinement.grill.current_codebase_context}
+                                </div>
+                              )}
+                              <p className="refine-decision-q">
+                                {activeSession.refinement.grill.current_question.question}
+                              </p>
+                              {activeSession.refinement.grill.current_question.why_it_matters && (
+                                <p className="refine-muted" style={{ margin: 0 }}>
+                                  <strong>Why it matters:</strong>{' '}
+                                  {activeSession.refinement.grill.current_question.why_it_matters}
+                                </p>
+                              )}
+                              <div className="refine-options-two">
+                                {activeSession.refinement.grill.current_question.options.map(
+                                  (opt) => {
+                                    const chosen = grillSelectedOption === opt.id
+                                    return (
+                                      <button
+                                        key={opt.id}
+                                        type="button"
+                                        disabled={isBusy}
+                                        className={`refine-option-btn ${chosen ? 'selected' : ''}`}
+                                        onClick={() =>
+                                          setGrillSelectedOption((prev) =>
+                                            prev === opt.id ? '' : opt.id,
+                                          )
+                                        }
+                                      >
+                                        <div className="refine-option-top">
+                                          <span>
+                                            {opt.recommended ? '★ (Recommended) ' : ''}
+                                            {opt.label}
+                                          </span>
+                                          {chosen && <Check size={14} />}
+                                        </div>
+                                        {opt.pros.length > 0 && (
+                                          <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
+                                        )}
+                                        {opt.cons.length > 0 && (
+                                          <div className="refine-cons">− {opt.cons.join(' · ')}</div>
+                                        )}
+                                      </button>
+                                    )
+                                  },
+                                )}
+                              </div>
+                              <textarea
+                                id="refine-grill-custom-answer"
+                                rows={2}
+                                className="refine-textarea"
+                                disabled={isBusy}
+                                placeholder="Optional: add nuance or write your own answer..."
+                                value={grillCustomAnswer}
+                                onChange={(e) => setGrillCustomAnswer(e.target.value)}
+                              />
+                              <div className="refine-footer-bar" style={{ marginTop: 4 }}>
+                                <button
+                                  type="button"
+                                  id="btn-grill-wrap-up"
+                                  className="btn"
+                                  disabled={isBusy}
+                                  onClick={() => void handleAnswerGrill(true)}
+                                >
+                                  <span>Wrap Up &amp; Lock Decisions</span>
+                                </button>
+                                <button
+                                  type="button"
+                                  id="btn-grill-next"
+                                  className="btn btn-primary"
+                                  disabled={
+                                    isBusy || (!grillSelectedOption && !grillCustomAnswer.trim())
+                                  }
+                                  onClick={() => void handleAnswerGrill(false)}
+                                >
+                                  <span>Answer &amp; Next Question</span>
+                                  <ArrowRight size={14} />
+                                </button>
+                              </div>
                             </div>
                           )}
-                          <p className="refine-decision-q">
-                            {activeSession.refinement.grill.current_question.question}
-                          </p>
-                          {activeSession.refinement.grill.current_question.why_it_matters && (
-                            <p className="refine-muted" style={{ margin: 0 }}>
-                              <strong>Why it matters:</strong>{' '}
-                              {activeSession.refinement.grill.current_question.why_it_matters}
-                            </p>
-                          )}
-                          <div className="refine-options-two">
-                            {activeSession.refinement.grill.current_question.options.map((opt) => {
-                              const chosen = grillSelectedOption === opt.id
-                              return (
-                                <button
-                                  key={opt.id}
-                                  type="button"
-                                  disabled={isBusy}
-                                  className={`refine-option-btn ${chosen ? 'selected' : ''}`}
-                                  onClick={() =>
-                                    setGrillSelectedOption((prev) => (prev === opt.id ? '' : opt.id))
-                                  }
-                                >
-                                  <div className="refine-option-top">
-                                    <span>
-                                      {opt.recommended ? '★ (Recommended) ' : ''}
-                                      {opt.label}
-                                    </span>
-                                    {chosen && <Check size={14} />}
-                                  </div>
-                                  {opt.pros.length > 0 && (
-                                    <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
+
+                        {activeSession.refinement.grill.completed && (
+                          <>
+                            <div className="refine-subcard refine-grill-summary-card">
+                              <div className="refine-subcard-title">
+                                <CheckCircle2 size={14} />
+                                <span>
+                                  Shared Understanding Summary
+                                  {activeSession.refinement.grill.wrapped_up_early
+                                    ? ' (Wrapped Up Early)'
+                                    : ''}
+                                </span>
+                              </div>
+                              <p className="refine-grill-summary-text">
+                                {activeSession.refinement.grill.shared_understanding_summary ||
+                                  'All key decisions settled and ready to draft Stories.'}
+                              </p>
+                              {activeSession.refinement.inline_technical_decisions.length > 0 && (
+                                <ul className="refine-bullet-list" style={{ marginTop: 6 }}>
+                                  {activeSession.refinement.inline_technical_decisions.map(
+                                    (inv) => (
+                                      <li key={inv}>{inv}</li>
+                                    ),
                                   )}
-                                  {opt.cons.length > 0 && (
-                                    <div className="refine-cons">− {opt.cons.join(' · ')}</div>
-                                  )}
-                                </button>
-                              )
-                            })}
-                          </div>
-                          <textarea
-                            id="refine-grill-custom-answer"
-                            rows={2}
-                            className="refine-textarea"
-                            disabled={isBusy}
-                            placeholder="Optional: add nuance, challenge an assumption, or write your own answer instead..."
-                            value={grillCustomAnswer}
-                            onChange={(e) => setGrillCustomAnswer(e.target.value)}
-                          />
-                          <div className="refine-footer-bar" style={{ marginTop: 4 }}>
-                            <button
-                              type="button"
-                              className="btn"
-                              disabled={isBusy}
-                              onClick={() => setActiveStep(2)}
-                            >
-                              ← Back to Grounding
-                            </button>
-                            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                              <button
-                                type="button"
-                                id="btn-grill-wrap-up"
-                                className="btn"
+                                </ul>
+                              )}
+                            </div>
+
+                            <div className="refine-inline-prompt">
+                              <input
+                                type="text"
+                                className="refine-input"
                                 disabled={isBusy}
-                                onClick={() => void handleAnswerGrill(true)}
-                              >
-                                <span>Wrap Up &amp; Lock Decisions</span>
-                              </button>
+                                placeholder="Optional: probe one more angle before drafting..."
+                                value={grillFollowUpTopic}
+                                onChange={(e) => setGrillFollowUpTopic(e.target.value)}
+                              />
                               <button
                                 type="button"
-                                id="btn-grill-next"
-                                className="btn btn-primary"
-                                disabled={
-                                  isBusy || (!grillSelectedOption && !grillCustomAnswer.trim())
-                                }
-                                onClick={() => void handleAnswerGrill(false)}
+                                className="btn btn-sm"
+                                disabled={isBusy || !grillFollowUpTopic.trim()}
+                                onClick={() => void handleGrillFollowUp()}
                               >
-                                <span>Answer &amp; Next Question</span>
+                                <MessageSquare size={12} />
+                                <span>Ask Follow-Up</span>
+                              </button>
+                            </div>
+
+                            {activeSession.refinement.adr_proposal.required && (
+                              <div className="refine-subcard">
+                                <div className="refine-collision-head">
+                                  <div>
+                                    <div className="refine-subcard-title">
+                                      <AlertTriangle size={14} />
+                                      <span>Optional 1-Page Spec / ADR</span>
+                                    </div>
+                                    <div className="mono refine-muted">
+                                      {activeSession.refinement.adr_proposal.path}
+                                    </div>
+                                  </div>
+                                  <div style={{ display: 'flex', gap: 6 }}>
+                                    <button
+                                      type="button"
+                                      className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
+                                      onClick={() => setAdrMode('adr_pr_first')}
+                                    >
+                                      Spec/ADR PR First
+                                    </button>
+                                    <button
+                                      type="button"
+                                      className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
+                                      onClick={() => setAdrMode('inline_with_stories')}
+                                    >
+                                      Inline With Stories
+                                    </button>
+                                  </div>
+                                </div>
+                                <textarea
+                                  rows={6}
+                                  className="refine-textarea mono"
+                                  value={adrMarkdown}
+                                  onChange={(e) => setAdrMarkdown(e.target.value)}
+                                />
+                              </div>
+                            )}
+
+                            <div className="refine-footer-bar">
+                              <span className="refine-hint">
+                                Drafts concise human-sized Stories with deterministic checks.
+                              </span>
+                              <button
+                                type="button"
+                                id="btn-lock-and-slice"
+                                className="btn btn-primary"
+                                disabled={isBusy}
+                                onClick={() => void handleLockDecisionsAndSlice()}
+                              >
+                                <Layers size={14} />
+                                <span>Draft Stories</span>
                                 <ArrowRight size={14} />
                               </button>
                             </div>
-                          </div>
-                        </div>
-                      )}
-
-                    {/* Shared Understanding Confirmed View */}
-                    {activeSession.refinement.grill.completed && (
-                      <>
-                        <div className="refine-subcard refine-grill-summary-card">
-                          <div className="refine-subcard-title">
-                            <CheckCircle2 size={14} />
-                            <span>
-                              Shared Understanding Summary
-                              {activeSession.refinement.grill.wrapped_up_early
-                                ? ' (Wrapped Up Early)'
-                                : ''}
-                            </span>
-                          </div>
-                          <p className="refine-grill-summary-text">
-                            {activeSession.refinement.grill.shared_understanding_summary ||
-                              'All design-tree branches settled and ready for Story slicing.'}
+                          </>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="panel-header">
+                        <div>
+                          <h2 className="panel-title">Guided Spec · Decisions</h2>
+                          <p className="refine-subtitle">
+                            Confirm the open decisions below, then draft your human Stories.
                           </p>
-                          {activeSession.refinement.inline_technical_decisions.length > 0 && (
-                            <div style={{ marginTop: 8 }}>
-                              <div
-                                className="refine-muted"
-                                style={{ fontWeight: 600, fontSize: 12, marginBottom: 4 }}
-                              >
-                                Settled Technical Invariants:
-                              </div>
-                              <ul className="refine-bullet-list">
-                                {activeSession.refinement.inline_technical_decisions.map((inv) => (
-                                  <li key={inv}>{inv}</li>
-                                ))}
-                              </ul>
+                        </div>
+                        <span className="refine-pill mono">
+                          {activeSession.refinement.decision_cards.length} Decision(s)
+                        </span>
+                      </div>
+                      <div className="panel-body refine-stage-body">
+                        {activeSession.refinement.decision_cards.map((card, idx) => (
+                          <div key={card.id} className="refine-decision-card">
+                            <div className="refine-decision-head">
+                              <strong>
+                                {idx + 1}. {card.title}
+                              </strong>
+                              <span className="refine-pill mono">{card.category}</span>
                             </div>
-                          )}
-                        </div>
+                            <p className="refine-decision-q">{card.question}</p>
+                            <div className="refine-options-two">
+                              {card.options.map((opt) => {
+                                const chosen = decisionSelections[card.id] === opt.id
+                                return (
+                                  <button
+                                    key={opt.id}
+                                    type="button"
+                                    className={`refine-option-btn ${chosen ? 'selected' : ''}`}
+                                    onClick={() =>
+                                      setDecisionSelections((prev) => ({
+                                        ...prev,
+                                        [card.id]: opt.id,
+                                      }))
+                                    }
+                                  >
+                                    <div className="refine-option-top">
+                                      <span>
+                                        {opt.recommended ? '★ ' : ''}
+                                        {opt.label}
+                                      </span>
+                                      {chosen && <Check size={14} />}
+                                    </div>
+                                    {opt.pros.length > 0 && (
+                                      <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
+                                    )}
+                                    {opt.cons.length > 0 && (
+                                      <div className="refine-cons">− {opt.cons.join(' · ')}</div>
+                                    )}
+                                  </button>
+                                )
+                              })}
+                            </div>
+                            <input
+                              type="text"
+                              className="refine-input"
+                              placeholder="Optional custom note..."
+                              value={customAnswers[card.id] ?? ''}
+                              onChange={(e) =>
+                                setCustomAnswers((prev) => ({ ...prev, [card.id]: e.target.value }))
+                              }
+                            />
+                          </div>
+                        ))}
 
-                        {/* Optional Follow-Up Probe before slicing */}
-                        <div className="refine-inline-prompt">
-                          <input
-                            type="text"
-                            className="refine-input"
-                            disabled={isBusy}
-                            placeholder="Want to probe another edge case or requirement before slicing?"
-                            value={grillFollowUpTopic}
-                            onChange={(e) => setGrillFollowUpTopic(e.target.value)}
-                          />
-                          <button
-                            type="button"
-                            className="btn btn-sm"
-                            disabled={isBusy || !grillFollowUpTopic.trim()}
-                            onClick={() => void handleGrillFollowUp()}
-                          >
-                            <MessageSquare size={12} />
-                            <span>Grill Follow-Up</span>
-                          </button>
-                        </div>
-
-                        {/* ADR Gate Editor */}
                         {activeSession.refinement.adr_proposal.required && (
                           <div className="refine-subcard">
                             <div className="refine-collision-head">
                               <div>
                                 <div className="refine-subcard-title">
                                   <AlertTriangle size={14} />
-                                  <span>Design-Only ADR Gate Triggered</span>
+                                  <span>Optional 1-Page Spec / ADR</span>
                                 </div>
                                 <div className="mono refine-muted">
                                   {activeSession.refinement.adr_proposal.path}
@@ -3088,14 +2907,14 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                                   className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
                                   onClick={() => setAdrMode('adr_pr_first')}
                                 >
-                                  Design-Only ADR PR First
+                                  Spec/ADR PR First
                                 </button>
                                 <button
                                   type="button"
                                   className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
                                   onClick={() => setAdrMode('inline_with_stories')}
                                 >
-                                  Draft ADR + Stories Together
+                                  Inline With Stories
                                 </button>
                               </div>
                             </div>
@@ -3109,9 +2928,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                         )}
 
                         <div className="refine-footer-bar">
-                          <button type="button" className="btn" onClick={() => setActiveStep(2)}>
-                            ← Back to Grounding
-                          </button>
+                          <span className="refine-hint">
+                            Drafts concise human-sized Stories with deterministic checks.
+                          </span>
                           <button
                             type="button"
                             id="btn-lock-and-slice"
@@ -3120,159 +2939,89 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                             onClick={() => void handleLockDecisionsAndSlice()}
                           >
                             <Layers size={14} />
-                            <span>Confirm Shared Understanding &amp; Slice Stories</span>
+                            <span>Draft Stories</span>
                             <ArrowRight size={14} />
                           </button>
                         </div>
-                      </>
-                    )}
-                  </div>
-                </>
-              ) : (
-                <>
-                  <div className="panel-header">
-                    <div>
-                      <h2 className="panel-title">Stage 3 · Interactive Decision Deck &amp; ADR Gate</h2>
-                      <p className="refine-subtitle">
-                        Lock every design fork before slicing so autonomous workers spend tokens
-                        engineering, not guessing.
-                      </p>
-                    </div>
-                    <span className="refine-pill mono">
-                      {activeSession.refinement.decision_cards.length} Decision Card(s)
-                    </span>
-                  </div>
-                  <div className="panel-body refine-stage-body">
-                    {activeSession.refinement.decision_cards.map((card, idx) => (
-                      <div key={card.id} className="refine-decision-card">
-                        <div className="refine-decision-head">
-                          <strong>
-                            {idx + 1}. {card.title}
-                          </strong>
-                          <span className="refine-pill mono">{card.category}</span>
-                        </div>
-                        <p className="refine-decision-q">{card.question}</p>
-                        {card.why_it_matters && (
-                          <p className="refine-muted">
-                            <strong>Why it matters:</strong> {card.why_it_matters}
-                          </p>
-                        )}
-                        <div className="refine-options-two">
-                          {card.options.map((opt) => {
-                            const chosen = decisionSelections[card.id] === opt.id
-                            return (
-                              <button
-                                key={opt.id}
-                                type="button"
-                                className={`refine-option-btn ${chosen ? 'selected' : ''}`}
-                                onClick={() =>
-                                  setDecisionSelections((prev) => ({ ...prev, [card.id]: opt.id }))
-                                }
-                              >
-                                <div className="refine-option-top">
-                                  <span>
-                                    {opt.recommended ? '★ ' : ''}
-                                    {opt.label}
-                                  </span>
-                                  {chosen && <Check size={14} />}
-                                </div>
-                                {opt.pros.length > 0 && (
-                                  <div className="refine-pros">+ {opt.pros.join(' · ')}</div>
-                                )}
-                                {opt.cons.length > 0 && (
-                                  <div className="refine-cons">− {opt.cons.join(' · ')}</div>
-                                )}
-                              </button>
-                            )
-                          })}
-                        </div>
-                        <input
-                          type="text"
-                          className="refine-input"
-                          placeholder="Optional custom note / override for this decision..."
-                          value={customAnswers[card.id] ?? ''}
-                          onChange={(e) =>
-                            setCustomAnswers((prev) => ({ ...prev, [card.id]: e.target.value }))
-                          }
-                        />
                       </div>
-                    ))}
-
-                    {/* ADR Gate Editor */}
-                    {activeSession.refinement.adr_proposal.required && (
-                      <div className="refine-subcard">
-                        <div className="refine-collision-head">
-                          <div>
-                            <div className="refine-subcard-title">
-                              <AlertTriangle size={14} />
-                              <span>Design-Only ADR Gate Triggered</span>
-                            </div>
-                            <div className="mono refine-muted">
-                              {activeSession.refinement.adr_proposal.path}
-                            </div>
-                          </div>
-                          <div style={{ display: 'flex', gap: 6 }}>
-                            <button
-                              type="button"
-                              className={`btn btn-sm ${adrMode === 'adr_pr_first' ? 'btn-primary' : ''}`}
-                              onClick={() => setAdrMode('adr_pr_first')}
-                            >
-                              Design-Only ADR PR First
-                            </button>
-                            <button
-                              type="button"
-                              className={`btn btn-sm ${adrMode === 'inline_with_stories' ? 'btn-primary' : ''}`}
-                              onClick={() => setAdrMode('inline_with_stories')}
-                            >
-                              Draft ADR + Stories Together
-                            </button>
-                          </div>
-                        </div>
-                        <textarea
-                          rows={6}
-                          className="refine-textarea mono"
-                          value={adrMarkdown}
-                          onChange={(e) => setAdrMarkdown(e.target.value)}
-                        />
-                      </div>
-                    )}
-
-                    <div className="refine-footer-bar">
-                      <button type="button" className="btn" onClick={() => setActiveStep(2)}>
-                        ← Back to Grounding
-                      </button>
-                      <button
-                        type="button"
-                        id="btn-lock-and-slice"
-                        className="btn btn-primary"
-                        disabled={isBusy}
-                        onClick={() => void handleLockDecisionsAndSlice()}
-                      >
-                        <Layers size={14} />
-                        <span>Lock Decisions &amp; Slice Stories</span>
-                        <ArrowRight size={14} />
-                      </button>
-                    </div>
-                  </div>
-                </>
+                    </>
+                  )}
+                </section>
               )}
-            </section>
+            </div>
           )}
 
-          {/* STAGE 4: STORY WORKBENCH & LIVE SVG DAG */}
-          {activeStep === 4 && activeSession?.draft && (
+          {/* STEP 2: REVIEW DRAFT (Stories + Dependency DAG + Deterministic Health Badge + Inline Edit) */}
+          {activeStep === 2 && !showStageProgressView && activeSession?.draft && (
             <div className="refine-stage-body">
+              {/* Compact Deterministic Health Strip */}
+              <div className="refine-health-strip panel">
+                <div className="panel-body" style={{ padding: '10px 14px', display: 'flex', flexDirection: 'column', gap: 8 }}>
+                  <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                      {dorFails > 0 ? (
+                        <span className="refine-pill error mono">
+                          <AlertTriangle size={12} />
+                          <span>{dorFails} Check Failure(s)</span>
+                        </span>
+                      ) : dorWarns > 0 ? (
+                        <span className="refine-pill warn mono">
+                          <CheckCircle2 size={12} />
+                          <span>Ready · {dorWarns} Note(s)</span>
+                        </span>
+                      ) : (
+                        <span className="refine-pill ok mono">
+                          <CheckCircle2 size={12} />
+                          <span>Structural Checks Passed</span>
+                        </span>
+                      )}
+                      <span className="refine-muted" style={{ fontSize: 12.5 }}>
+                        {activeSession.draft.stories.length}{' '}
+                        {activeSession.draft.stories.length === 1 ? 'Story' : 'Stories'} · Acyclic
+                        DAG · Non-empty ACs · 0 Frontier audit tokens
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      id="btn-goto-publish"
+                      className="btn btn-sm btn-primary"
+                      disabled={isBusy}
+                      onClick={() => setActiveStep(3)}
+                    >
+                      <span>Continue to Publish</span>
+                      <ArrowRight size={13} />
+                    </button>
+                  </div>
+
+                  {healthIssues.length > 0 && (
+                    <div className="refine-health-issues">
+                      {healthIssues.map((item, idx) => (
+                        <div key={`${item.storyKey}-${idx}`} className="refine-health-issue-row">
+                          <span className={`refine-sev-pill st-${item.status}`}>{item.status}</span>
+                          <span className="mono" style={{ fontWeight: 600 }}>
+                            {item.storyKey}
+                          </span>
+                          <span>{item.evidence}</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Dependency Graph Preview */}
               <section className="panel">
                 <div className="panel-header">
                   <div>
-                    <h2 className="panel-title">Stage 4 · Story Workbench &amp; Live Dependency DAG</h2>
+                    <h2 className="panel-title">2. Review Draft · {activeSession.draft.epic.title}</h2>
                     <p className="refine-subtitle">
-                      {activeSession.draft.epic.title} — Click any node to inspect or surgically
-                      refine its canonical card.
+                      Click any story node below to inspect, edit inline, remove, or adjust before
+                      publishing.
                     </p>
                   </div>
                   <span className="refine-pill mono">
-                    {activeSession.draft.stories.length} Stories · Acyclic DAG ✓
+                    {activeSession.draft.stories.length}{' '}
+                    {activeSession.draft.stories.length === 1 ? 'Story' : 'Stories'}
                   </span>
                 </div>
                 <div className="panel-body">
@@ -3352,7 +3101,10 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                           <g
                             key={st.key}
                             className="refine-dag-node"
-                            onClick={() => setSelectedStoryKey(st.key)}
+                            onClick={() => {
+                              setSelectedStoryKey(st.key)
+                              setEditingStoryKey(null)
+                            }}
                           >
                             <rect
                               x={pos.x}
@@ -3407,6 +3159,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 </div>
               </section>
 
+              {/* Selected Story Inspector & Inline Editor */}
               {selectedStory && (
                 <section className="panel">
                   <div className="panel-header">
@@ -3417,197 +3170,273 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                         {selectedStory.estimated_scope && (
                           <span className="refine-pill mono">{selectedStory.estimated_scope}</span>
                         )}
-                        {selectedStory.merge_effort && (
-                          <span className="refine-pill mono">
-                            Merge: {selectedStory.merge_effort}
-                          </span>
-                        )}
                       </div>
                       <h3 className="panel-title">{selectedStory.title}</h3>
                     </div>
-                    <div style={{ display: 'flex', gap: 6 }}>
-                      <button
-                        type="button"
-                        className={`btn btn-sm ${storyViewMode === 'structured' ? 'btn-primary' : ''}`}
-                        onClick={() => setStoryViewMode('structured')}
-                      >
-                        Structured
-                      </button>
-                      <button
-                        type="button"
-                        className={`btn btn-sm ${storyViewMode === 'markdown' ? 'btn-primary' : ''}`}
-                        onClick={() => setStoryViewMode('markdown')}
-                      >
-                        <Code2 size={13} />
-                        <span>GitHub Markdown</span>
-                      </button>
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      {editingStoryKey === selectedStory.key ? (
+                        <>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-primary"
+                            disabled={isBusy}
+                            onClick={() => void handleSaveStoryEdits()}
+                          >
+                            <Check size={12} />
+                            <span>Save</span>
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => setEditingStoryKey(null)}
+                          >
+                            Cancel
+                          </button>
+                        </>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            id="btn-edit-story-inline"
+                            className="btn btn-sm"
+                            disabled={isBusy}
+                            onClick={() => handleStartEditStory(selectedStory)}
+                          >
+                            <Pencil size={12} />
+                            <span>Edit</span>
+                          </button>
+                          {activeSession.draft.stories.length > 1 && (
+                            <button
+                              type="button"
+                              id="btn-remove-story-inline"
+                              className="btn btn-sm btn-ghost"
+                              disabled={isBusy}
+                              title="Remove story from draft"
+                              onClick={() => void handleRemoveStoryInline(selectedStory.key)}
+                            >
+                              <Trash2 size={12} />
+                              <span>Remove</span>
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${storyViewMode === 'structured' ? 'btn-primary' : ''}`}
+                            onClick={() => setStoryViewMode('structured')}
+                          >
+                            Structured
+                          </button>
+                          <button
+                            type="button"
+                            className={`btn btn-sm ${storyViewMode === 'markdown' ? 'btn-primary' : ''}`}
+                            onClick={() => setStoryViewMode('markdown')}
+                          >
+                            <Code2 size={13} />
+                            <span>Markdown</span>
+                          </button>
+                        </>
+                      )}
                     </div>
                   </div>
                   <div className="panel-body refine-stage-body">
-                    {/* Surgical Per-Story AI Actions */}
-                    <div className="refine-action-strip">
-                      <span className="refine-muted" style={{ fontWeight: 600 }}>
-                        Surgical AI Actions:
-                      </span>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={isBusy}
-                        onClick={() => void handleSurgicalRefine('tighten_edge_cases')}
-                      >
-                        <ShieldCheck size={12} />
-                        <span>Tighten Edge Cases</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={isBusy}
-                        onClick={() => void handleSurgicalRefine('split')}
-                      >
-                        <Scissors size={12} />
-                        <span>Split Story</span>
-                      </button>
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        disabled={isBusy}
-                        onClick={() => void handleSurgicalRefine('check_collisions')}
-                      >
-                        <Zap size={12} />
-                        <span>Check PR Collisions</span>
-                      </button>
-                      <div className="refine-inline-prompt">
-                        <input
-                          type="text"
-                          className="refine-input"
-                          placeholder="Custom refine instruction..."
-                          value={customRefinePrompt}
-                          onChange={(e) => setCustomRefinePrompt(e.target.value)}
-                        />
-                        <button
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={isBusy || !customRefinePrompt.trim()}
-                          onClick={() => void handleSurgicalRefine('custom', customRefinePrompt)}
-                        >
-                          Apply
-                        </button>
+                    {editingStoryKey === selectedStory.key ? (
+                      <div className="refine-form">
+                        <div className="refine-field">
+                          <label htmlFor="edit-story-title">Story Title</label>
+                          <input
+                            id="edit-story-title"
+                            type="text"
+                            className="refine-input"
+                            value={editStoryTitle}
+                            onChange={(e) => setEditStoryTitle(e.target.value)}
+                          />
+                        </div>
+                        <div className="refine-field">
+                          <label htmlFor="edit-story-goal">Goal</label>
+                          <textarea
+                            id="edit-story-goal"
+                            rows={2}
+                            className="refine-textarea"
+                            value={editStoryGoal}
+                            onChange={(e) => setEditStoryGoal(e.target.value)}
+                          />
+                        </div>
+                        <div className="refine-field">
+                          <label htmlFor="edit-story-contract">Behavioral / Wire Contract</label>
+                          <textarea
+                            id="edit-story-contract"
+                            rows={3}
+                            className="refine-textarea mono"
+                            value={editStoryContract}
+                            onChange={(e) => setEditStoryContract(e.target.value)}
+                          />
+                        </div>
+                        <div className="refine-field">
+                          <label htmlFor="edit-story-acs">Acceptance Criteria (one per line)</label>
+                          <textarea
+                            id="edit-story-acs"
+                            rows={4}
+                            className="refine-textarea"
+                            value={editStoryAcs}
+                            onChange={(e) => setEditStoryAcs(e.target.value)}
+                          />
+                        </div>
                       </div>
-                    </div>
-
-                    {storyViewMode === 'markdown' ? (
-                      <pre className="refine-code-block mono">
-                        {renderStoryPreviewMarkdown(selectedStory, activeSession.draft.epic.title)}
-                      </pre>
                     ) : (
-                      <div className="refine-two-col">
-                        <div className="refine-stage-body">
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title">Problem / Goal</div>
-                            <p style={{ margin: 0, fontSize: 13 }}>{selectedStory.problem_goal}</p>
-                          </div>
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title">Target Modules</div>
-                            <div className="refine-chip-wrap">
-                              {selectedStory.target_modules.map((m) => (
-                                <span key={m} className="refine-pill mono">
-                                  {m}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title">Schema / API / Wire Contract</div>
-                            <p className="mono" style={{ margin: 0, fontSize: 12 }}>
-                              {selectedStory.contract_spec}
-                            </p>
-                          </div>
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title">
-                              Concurrency, State &amp; Security Invariants
-                            </div>
-                            <ul className="refine-ul">
-                              {selectedStory.invariants.map((inv, i) => (
-                                <li key={i}>{inv}</li>
-                              ))}
-                            </ul>
+                      <>
+                        {/* Lightweight AI Adjustment Strip */}
+                        <div className="refine-action-strip">
+                          <div className="refine-inline-prompt" style={{ flex: 1 }}>
+                            <input
+                              type="text"
+                              className="refine-input"
+                              placeholder="Ask AI to adjust this story (e.g. tighten scope, add OAuth retry AC)..."
+                              value={customRefinePrompt}
+                              onChange={(e) => setCustomRefinePrompt(e.target.value)}
+                            />
+                            <button
+                              type="button"
+                              className="btn btn-sm"
+                              disabled={isBusy || !customRefinePrompt.trim()}
+                              onClick={() => void handleSurgicalRefine('custom', customRefinePrompt)}
+                            >
+                              <Sparkles size={12} />
+                              <span>Adjust</span>
+                            </button>
                           </div>
                         </div>
 
-                        <div className="refine-stage-body">
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title" style={{ color: 'var(--tone-crimson-fg)' }}>
-                              <Lock size={13} />
-                              <span>Non-Goals &amp; Frozen Boundaries</span>
+                        {storyViewMode === 'markdown' ? (
+                          <pre className="refine-code-block mono">
+                            {renderStoryPreviewMarkdown(
+                              selectedStory,
+                              activeSession.draft.epic.title,
+                            )}
+                          </pre>
+                        ) : (
+                          <div className="refine-two-col">
+                            <div className="refine-stage-body">
+                              <div className="refine-subcard">
+                                <div className="refine-subcard-title">Goal</div>
+                                <p style={{ margin: 0, fontSize: 13 }}>
+                                  {selectedStory.problem_goal}
+                                </p>
+                              </div>
+                              <div className="refine-subcard">
+                                <div className="refine-subcard-title">Target Modules</div>
+                                <div className="refine-chip-wrap">
+                                  {selectedStory.target_modules.map((m) => (
+                                    <span key={m} className="refine-pill mono">
+                                      {m}
+                                    </span>
+                                  ))}
+                                </div>
+                              </div>
+                              <div className="refine-subcard">
+                                <div className="refine-subcard-title">
+                                  Behavioral / Wire Contract
+                                </div>
+                                <p className="mono" style={{ margin: 0, fontSize: 12 }}>
+                                  {selectedStory.contract_spec}
+                                </p>
+                              </div>
+                              <div className="refine-subcard">
+                                <div className="refine-subcard-title">Key Invariants</div>
+                                <ul className="refine-ul">
+                                  {selectedStory.invariants.map((inv, i) => (
+                                    <li key={i}>{inv}</li>
+                                  ))}
+                                </ul>
+                              </div>
                             </div>
-                            <div className="refine-muted" style={{ fontSize: 12 }}>
-                              Out of scope: {selectedStory.non_goals.join(' · ') || 'None specified'}
-                            </div>
-                            <div className="refine-chip-wrap">
-                              {selectedStory.frozen_boundaries.map((fb) => (
-                                <span key={fb} className="refine-frozen-chip mono">
-                                  <ShieldAlert size={11} />
-                                  {fb}
-                                </span>
-                              ))}
-                            </div>
-                          </div>
 
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title" style={{ color: 'var(--tone-amber-fg)' }}>
-                              Adversarial Edge Cases ({selectedStory.adversarial_edge_cases.length})
-                            </div>
-                            <ul className="refine-ul">
-                              {selectedStory.adversarial_edge_cases.map((c, i) => (
-                                <li key={i}>{c}</li>
-                              ))}
-                            </ul>
-                            <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                              <input
-                                type="text"
-                                className="refine-input"
-                                placeholder="Add negative / adversarial edge case..."
-                                value={newEdgeCaseText}
-                                onChange={(e) => setNewEdgeCaseText(e.target.value)}
-                              />
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                disabled={isBusy || !newEdgeCaseText.trim()}
-                                onClick={() => void handleAddEdgeCaseInline()}
-                              >
-                                Add
-                              </button>
-                            </div>
-                          </div>
+                            <div className="refine-stage-body">
+                              <div className="refine-subcard">
+                                <div
+                                  className="refine-subcard-title"
+                                  style={{ color: 'var(--tone-emerald-fg)' }}
+                                >
+                                  Acceptance Criteria &amp; Verification
+                                </div>
+                                <ul className="refine-ul">
+                                  {selectedStory.acceptance_criteria.map((ac, i) => (
+                                    <li key={i}>{ac}</li>
+                                  ))}
+                                </ul>
+                              </div>
 
-                          <div className="refine-subcard">
-                            <div className="refine-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
-                              Acceptance Criteria &amp; Verification
+                              <div className="refine-subcard">
+                                <div
+                                  className="refine-subcard-title"
+                                  style={{ color: 'var(--tone-amber-fg)' }}
+                                >
+                                  Edge Cases ({selectedStory.adversarial_edge_cases.length})
+                                </div>
+                                <ul className="refine-ul">
+                                  {selectedStory.adversarial_edge_cases.map((c, i) => (
+                                    <li key={i}>{c}</li>
+                                  ))}
+                                </ul>
+                                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                  <input
+                                    type="text"
+                                    className="refine-input"
+                                    placeholder="Add edge case..."
+                                    value={newEdgeCaseText}
+                                    onChange={(e) => setNewEdgeCaseText(e.target.value)}
+                                  />
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    disabled={isBusy || !newEdgeCaseText.trim()}
+                                    onClick={() => void handleAddEdgeCaseInline()}
+                                  >
+                                    Add
+                                  </button>
+                                </div>
+                              </div>
+
+                              {(selectedStory.non_goals.length > 0 ||
+                                selectedStory.frozen_boundaries.length > 0) && (
+                                <div className="refine-subcard">
+                                  <div
+                                    className="refine-subcard-title"
+                                    style={{ color: 'var(--tone-crimson-fg)' }}
+                                  >
+                                    <Lock size={13} />
+                                    <span>Non-Goals &amp; Frozen Boundaries</span>
+                                  </div>
+                                  {selectedStory.non_goals.length > 0 && (
+                                    <div className="refine-muted" style={{ fontSize: 12 }}>
+                                      Out of scope: {selectedStory.non_goals.join(' · ')}
+                                    </div>
+                                  )}
+                                  <div className="refine-chip-wrap">
+                                    {selectedStory.frozen_boundaries.map((fb) => (
+                                      <span key={fb} className="refine-frozen-chip mono">
+                                        <ShieldAlert size={11} />
+                                        {fb}
+                                      </span>
+                                    ))}
+                                  </div>
+                                </div>
+                              )}
                             </div>
-                            <ul className="refine-ul">
-                              {selectedStory.acceptance_criteria.map((ac, i) => (
-                                <li key={i}>{ac}</li>
-                              ))}
-                            </ul>
                           </div>
-                        </div>
-                      </div>
+                        )}
+                      </>
                     )}
 
                     <div className="refine-footer-bar">
-                      <button type="button" className="btn" onClick={() => setActiveStep(3)}>
-                        ← Back to Decisions
+                      <button type="button" className="btn" onClick={() => setActiveStep(1)}>
+                        ← Back to Describe
                       </button>
                       <button
                         type="button"
-                        id="btn-run-dor"
                         className="btn btn-primary"
                         disabled={isBusy}
-                        onClick={() => void handleRunDorAudit()}
+                        onClick={() => setActiveStep(3)}
                       >
-                        <ShieldCheck size={14} />
-                        <span>Run Cold-Context 10-Point DoR Audit</span>
+                        <span>Continue to Publish</span>
                         <ArrowRight size={14} />
                       </button>
                     </div>
@@ -3617,201 +3446,15 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             </div>
           )}
 
-          {/* STAGE 5: 10-POINT DEFINITION-OF-READY MATRIX */}
-          {activeStep === 5 && runningStep !== 5 && activeSession?.dor_report && (
+          {/* STEP 3: PUBLISH */}
+          {activeStep === 3 && !showStageProgressView && activeSession?.draft && (
             <section className="panel">
               <div className="panel-header">
                 <div>
-                  <h2 className="panel-title">Stage 5 · 10-Point Definition-of-Ready (DoR) Gate</h2>
+                  <h2 className="panel-title">3. Publish to GitHub</h2>
                   <p className="refine-subtitle">
-                    {hasDeterministicDor ? (
-                      <>
-                        Deterministic 10-Point DoR validation (0 Frontier tokens). Ready to publish,
-                        or optionally run a Cold Frontier DoR Audit for a deep second opinion.
-                      </>
-                    ) : (
-                      <>
-                        Hybrid gate: deterministic validator + cold-context{' '}
-                        <code>{activeSession.dor_report.auditor_model || 'vibefab-dor-auditor'}</code>.
-                      </>
-                    )}
-                  </p>
-                </div>
-                {dorFails > 0 ? (
-                  <button
-                    type="button"
-                    id="btn-auto-fix-dor"
-                    className="btn btn-primary"
-                    disabled={isBusy}
-                    onClick={() => void handleAutoFixDor()}
-                  >
-                    <Wand2 size={14} />
-                    <span>Auto-Fix {dorFails} Failing Gate(s)</span>
-                  </button>
-                ) : dorWarns > 0 ? (
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <span className="refine-pill warn mono">
-                      <AlertTriangle size={13} />
-                      <span>
-                        {hasDeterministicDor ? 'Deterministic Ready' : 'Ready'} ({dorWarns} Warning
-                        {dorWarns === 1 ? '' : 's'})
-                      </span>
-                    </span>
-                    <button
-                      type="button"
-                      id="btn-auto-fix-dor"
-                      className="btn btn-sm"
-                      disabled={isBusy}
-                      onClick={() => void handleAutoFixDor()}
-                    >
-                      <Wand2 size={13} />
-                      <span>Auto-Fix Warnings</span>
-                    </button>
-                  </div>
-                ) : (
-                  <span className="refine-pill ok mono">
-                    <CheckCircle2 size={13} />
-                    <span>
-                      {hasDeterministicDor
-                        ? 'Deterministic DoR Passed · 0 Frontier tok'
-                        : '10/10 All Stories Ready'}
-                    </span>
-                  </span>
-                )}
-              </div>
-
-              <div className="panel-body refine-stage-body">
-                {/* Sanitization Status */}
-                <div className="refine-sanitize-strip">
-                  <span>
-                    <strong>Clean-Room Sanitization:</strong>{' '}
-                    {activeSession.dor_report.sanitization.passed
-                      ? '0 leaked repo or stale PR references detected.'
-                      : `${activeSession.dor_report.sanitization.findings.length} forbidden pattern match(es) detected.`}
-                  </span>
-                  <span
-                    className={`mono ${activeSession.dor_report.sanitization.passed ? 'tone-ok' : 'tone-err'}`}
-                  >
-                    {activeSession.dor_report.sanitization.passed ? 'PASS' : 'FAIL'}
-                  </span>
-                </div>
-
-                {/* Stories x 10 Gates Matrix */}
-                <div className="refine-matrix-wrap">
-                  <table className="refine-matrix">
-                    <thead>
-                      <tr>
-                        <th>Story</th>
-                        {DOR_GATES.map((g) => (
-                          <th key={g.id} title={g.title}>
-                            <div className="mono">{g.id}</div>
-                            <div className="refine-th-sub">{g.short}</div>
-                          </th>
-                        ))}
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeSession.dor_report.stories.map((sr) => (
-                        <tr key={sr.story_key}>
-                          <td className="mono" style={{ fontWeight: 600 }}>
-                            {sr.story_key}
-                          </td>
-                          {DOR_GATES.map((g) => {
-                            const cell = sr.gates.find((x) => x.gate_id === g.id)
-                            const st = cell?.status ?? 'pass'
-                            const isSel =
-                              selectedDorCell.storyKey === sr.story_key &&
-                              selectedDorCell.gateId === g.id
-                            return (
-                              <td key={g.id} style={{ textAlign: 'center' }}>
-                                <button
-                                  type="button"
-                                  className={`refine-dor-cell st-${st} ${isSel ? 'selected' : ''}`}
-                                  onClick={() =>
-                                    setSelectedDorCell({ storyKey: sr.story_key, gateId: g.id })
-                                  }
-                                >
-                                  {st === 'pass' ? '✓' : st === 'warn' ? '!' : '✕'}
-                                </button>
-                              </td>
-                            )
-                          })}
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-
-                {/* Selected Gate Evidence Panel */}
-                {(() => {
-                  const sRep =
-                    activeSession.dor_report.stories.find(
-                      (x) => x.story_key === selectedDorCell.storyKey,
-                    ) ?? activeSession.dor_report.stories[0]
-                  const gRep = sRep?.gates.find((x) => x.gate_id === selectedDorCell.gateId)
-                  const gDef = DOR_GATES.find((x) => x.id === selectedDorCell.gateId)
-                  if (!sRep || !gRep || !gDef) return null
-                  return (
-                    <div className="refine-subcard">
-                      <div className="refine-collision-head">
-                        <strong>
-                          {sRep.story_key} · {gDef.title}
-                        </strong>
-                        <span className={`refine-sev-pill st-${gRep.status}`}>{gRep.status}</span>
-                      </div>
-                      <p style={{ margin: 0, fontSize: 13 }}>{gRep.evidence}</p>
-                      {gRep.fix_hint && (
-                        <p className="refine-muted" style={{ margin: 0, fontSize: 12 }}>
-                          <strong>Fix Hint:</strong> {gRep.fix_hint}
-                        </p>
-                      )}
-                    </div>
-                  )
-                })()}
-
-                <div className="refine-footer-bar">
-                  <button type="button" className="btn" onClick={() => setActiveStep(4)}>
-                    ← Back to Story Workbench
-                  </button>
-                  <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                    <button
-                      type="button"
-                      id="btn-run-cold-dor-optional"
-                      className="btn"
-                      disabled={isBusy}
-                      onClick={() => void handleRunDorAudit()}
-                    >
-                      {hasDeterministicDor ? <ShieldCheck size={13} /> : <RefreshCw size={13} />}
-                      <span>
-                        {hasDeterministicDor ? 'Run Cold Frontier DoR Audit' : 'Re-Audit'}
-                      </span>
-                    </button>
-                    <button
-                      type="button"
-                      id="btn-goto-publish"
-                      className="btn btn-primary"
-                      disabled={isBusy}
-                      onClick={() => setActiveStep(6)}
-                    >
-                      <span>Proceed to GitHub Publish</span>
-                      <ArrowRight size={14} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* STAGE 6: ATOMIC GITHUB PUBLISH & HANDOFF */}
-          {activeStep === 6 && activeSession?.draft && (
-            <section className="panel">
-              <div className="panel-header">
-                <div>
-                  <h2 className="panel-title">Stage 6 · Atomic GitHub Publish &amp; Factory Handoff</h2>
-                  <p className="refine-subtitle">
-                    Creates the Epic and Stories in topological order, wires real{' '}
-                    <code>depends_on: [#N]</code> + native Sub-issues, and queues work for
-                    VibeFab.
+                    Creates Stories in dependency order with wired <code>depends_on: [#N]</code>{' '}
+                    links and queues them for VibeFab.
                   </p>
                 </div>
                 {activeSession.publish_result && (
@@ -3826,37 +3469,13 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 {dorFails > 0 && !activeSession.publish_result && (
                   <div className="alert-banner urgent">
                     <span>
-                      <strong>DoR Gate Blocked:</strong> {dorFails} failing gate(s) prevent
-                      publishing directly to <code>status:ready</code>. Auto-fix in Stage 5 or park
-                      in <code>status:backlog</code>.
+                      <strong>Structural Check Failed:</strong> {dorFails} issue(s) block publishing
+                      directly to <code>status:ready</code>. Edit the story in Step 2 or park in{' '}
+                      <code>status:backlog</code>.
                     </span>
-                    <button type="button" className="btn btn-sm" onClick={() => setActiveStep(5)}>
-                      Back to Stage 5
+                    <button type="button" className="btn btn-sm" onClick={() => setActiveStep(2)}>
+                      Back to Review Draft
                     </button>
-                  </div>
-                )}
-
-                {hasDeterministicDor && dorFails === 0 && !activeSession.publish_result && (
-                  <div className="refine-subcard">
-                    <div className="refine-collision-head">
-                      <div>
-                        <strong>Deterministic DoR Passed (0 Frontier Audit Tokens)</strong>
-                        <div className="refine-muted">
-                          All structural, dependency, path, boundary, and sanitization checks passed.
-                          You can publish directly or optionally request a Cold Frontier DoR Audit.
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        id="btn-stage6-cold-dor-optional"
-                        className="btn btn-sm"
-                        disabled={isBusy}
-                        onClick={() => void handleRunDorAudit()}
-                      >
-                        <ShieldCheck size={13} />
-                        <span>Run Cold Frontier DoR Audit</span>
-                      </button>
-                    </div>
                   </div>
                 )}
 
@@ -3865,9 +3484,9 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     <div className="refine-subcard">
                       <div className="refine-collision-head">
                         <div>
-                          <strong>Initial Factory Queue Label</strong>
+                          <strong>Initial Queue Label</strong>
                           <div className="refine-muted">
-                            <code>status:ready</code> makes Wave 1 immediately eligible for{' '}
+                            <code>status:ready</code> queues Wave 1 immediately for{' '}
                             <code>vibefab daemon</code>.
                           </div>
                         </div>
@@ -3894,7 +3513,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                       <div className="refine-subcard">
                         <div className="refine-subcard-title">
                           <GitBranch size={14} />
-                          <span>Ordered Topological Mutation Plan (Dry-Run Preview)</span>
+                          <span>Publish Preview (Dry Run)</span>
                         </div>
                         <ol className="refine-mutation-list mono">
                           {dryRunPlan.mutations.map((m) => (
@@ -3908,22 +3527,27 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     )}
 
                     <div className="refine-footer-bar">
-                      <button type="button" className="btn" onClick={() => setActiveStep(5)}>
-                        ← Back to DoR Matrix
+                      <button type="button" className="btn" onClick={() => setActiveStep(2)}>
+                        ← Back to Review Draft
                       </button>
                       <button
                         type="button"
                         id="btn-publish-github"
                         className="btn btn-primary"
-                        disabled={
-                          isBusy || (dorFails > 0 && queueLabel === 'status:ready')
-                        }
+                        disabled={isBusy || (dorFails > 0 && queueLabel === 'status:ready')}
                         onClick={() => void handlePublish()}
                       >
                         <Send size={14} />
                         <span>
-                          Publish {activeSession.draft.stories.length + (activeSession.draft.epic.create_epic ? 1 : 0)}{' '}
-                          Issues to GitHub
+                          Publish{' '}
+                          {activeSession.draft.stories.length +
+                            (activeSession.draft.epic.create_epic ? 1 : 0)}{' '}
+                          {activeSession.draft.stories.length +
+                            (activeSession.draft.epic.create_epic ? 1 : 0) ===
+                          1
+                            ? 'Issue'
+                            : 'Issues'}{' '}
+                          to GitHub
                         </span>
                       </button>
                     </div>
@@ -3931,13 +3555,16 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                 ) : (
                   <div className="refine-stage-body">
                     <div className="refine-subcard">
-                      <div className="refine-subcard-title" style={{ color: 'var(--tone-emerald-fg)' }}>
+                      <div
+                        className="refine-subcard-title"
+                        style={{ color: 'var(--tone-emerald-fg)' }}
+                      >
                         <CheckCircle2 size={15} />
                         <span>Published to {activeSession.repo_full_name}</span>
                       </div>
                       {activeSession.publish_result.adr_pr_url && (
                         <div className="mono" style={{ fontSize: 12 }}>
-                          Design ADR PR:{' '}
+                          Spec / ADR PR:{' '}
                           <a
                             href={activeSession.publish_result.adr_pr_url}
                             target="_blank"
@@ -3992,7 +3619,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                     <div className="refine-footer-bar">
                       <button type="button" className="btn" onClick={handleNewDraft}>
                         <Plus size={13} />
-                        <span>Refine Another Idea</span>
+                        <span>Draft Another Story</span>
                       </button>
                       <button type="button" className="btn btn-primary" onClick={onNavigateBoard}>
                         <span>Open Board</span>
@@ -4297,7 +3924,7 @@ export const RefinementStudioView = memo(function RefinementStudioView({
             <div className="modal-header">
               <div style={{ minWidth: 0 }}>
                 <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <FileCode2 size={17} />
+                  <Code2 size={17} />
                   <h2 id="scaffold-modal-title" className="panel-title">
                     Starter Repo Refinement Overlay
                   </h2>
