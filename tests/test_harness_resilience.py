@@ -802,3 +802,152 @@ def test_extract_rework_context_pulls_plain_english_merge_gate_summary() -> None
     assert "folder.name accepts path separators" in summary
     assert "<!-- vibefab-uat -->" not in detail
     assert "workspace_manifest.rs:346" in detail
+
+
+def test_build_parent_story_context_frames_boundaries_and_sibling_map() -> None:
+    """Sub-tasks receive a compact parent User Story context with sibling status & boundary rules."""
+    from vibefab.rescope.executor import build_parent_story_context
+
+    gh = InMemoryGitHubControlPlane("sandbox/veil")
+    parent = gh.create_issue(
+        title="[User Story] End-to-End Zero-Knowledge Privacy",
+        body="## Acceptance Criteria\n- [ ] All blobs sealed client-side\n- [ ] Blind storage server",
+        labels=[StatusLabel.TRACKING.value, "priority:P0"],
+    )
+    sub1 = gh.create_issue(
+        title="[Story] Zero-Knowledge Blob Sealing",
+        body=f"<!-- vibefab-meta\nsplit_from: #{parent.number}\n-->\nSeal blobs.",
+        labels=[StatusLabel.DONE.value],
+    )
+    gh.close_issue(sub1.number)
+    sub2 = gh.create_issue(
+        title="[Story] Blind Storage Backend",
+        body=f"<!-- vibefab-meta\nsplit_from: #{parent.number}\n-->\nStore ciphertext only.",
+        labels=[StatusLabel.READY.value],
+    )
+    sub3 = gh.create_issue(
+        title="[Story] Client Trust Pin Stores",
+        body=f"<!-- vibefab-meta\nsplit_from: #{parent.number}\n-->\nPin trust keys.",
+        labels=[StatusLabel.READY.value],
+    )
+    standalone = gh.create_issue(
+        title="[User Story] Standalone feature",
+        body="No parent.",
+        labels=[StatusLabel.READY.value],
+    )
+
+    assert build_parent_story_context(gh, standalone) == ""
+
+    ctx = build_parent_story_context(gh, sub2)
+    assert f"#{parent.number}" in ctx
+    assert "End-to-End Zero-Knowledge Privacy" in ctx
+    assert "Do NOT Implement Sibling Tasks" in ctx
+    assert "Do NOT reject this PR for parent acceptance criteria owned by upcoming sibling tasks" in ctx
+    assert f"`#{sub1.number}` [done]" in ctx
+    assert f"`#{sub2.number}` [**THIS PR**]" in ctx
+    assert f"`#{sub3.number}` [upcoming]" in ctx
+
+
+def test_parent_story_context_flows_into_plan_build_accept_and_merge(
+    factory_config: FactoryConfig,
+) -> None:
+    """When running a split_from sub-task, Plan, Build, Accept, and Merge all receive parent context."""
+    from vibefab.config import ExternalUATConfig
+    from vibefab.uat import MockExternalUATProvider
+    from vibefab.uat.base import ExternalUATRequest
+    from vibefab.uat.models import ExternalUATVerdict
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.external_uat = ExternalUATConfig(
+        enabled=True,
+        run_inline=True,
+        auto_merge=True,
+        provider="mock",
+    )
+    factory_config.router.enabled = False
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    parent = gh.create_issue(
+        title="[User Story] Calculator Precision Suite",
+        body="## Acceptance Criteria\n- [ ] Exact integer arithmetic\n- [ ] Audit logging",
+        labels=[StatusLabel.TRACKING.value, "priority:P1"],
+    )
+    sub1 = gh.create_issue(
+        title="[Story] Add multiply helper",
+        body=f"<!-- vibefab-meta\nsplit_from: #{parent.number}\n-->\nAdd multiply to `calculator.py`.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+    gh.create_issue(
+        title="[Story] Add audit logging",
+        body=f"<!-- vibefab-meta\nsplit_from: #{parent.number}\n-->\nLog arithmetic ops.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    seen_prompts: dict[str, str] = {}
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        user_msg = str(messages[1].get("content") or "") if len(messages) > 1 else ""
+        seen_prompts.setdefault(role.value, user_msg)
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add multiply",
+                    "acceptance_criteria": ["multiply works"],
+                    "out_of_scope": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Update calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            if len(messages) == 2:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="parent_ctx_write",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response({"summary": "added multiply", "files_changed": ["calculator.py"]})
+        if role in {RoleName.CODE_REVIEW, RoleName.SECURITY_REVIEW}:
+            return json_response({"decision": "approve", "summary": "ok", "findings": []})
+        return json_response(
+            {"decision": "accept", "summary": "ok", "criteria_results": [], "feedback": ""}
+        )
+
+    merge_prompts: list[str] = []
+
+    def uat_handler(req: ExternalUATRequest) -> ExternalUATVerdict:
+        merge_prompts.append(req.prompt)
+        return ExternalUATVerdict(decision="approve", summary="Aligned with parent story")
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+        uat_provider=MockExternalUATProvider(handler=uat_handler),
+    )
+    summary = orch.run_issue(sub1.number)
+    assert summary.final_status == StatusLabel.DONE
+    for stage_key in ("plan", "build", "accept"):
+        assert "Parent User Story Context" in seen_prompts[stage_key], f"Missing in {stage_key}"
+        assert "Calculator Precision Suite" in seen_prompts[stage_key], f"Missing parent title in {stage_key}"
+    assert merge_prompts and "Parent User Story Context" in merge_prompts[0]
+    assert "Calculator Precision Suite" in merge_prompts[0]

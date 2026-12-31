@@ -345,6 +345,7 @@ def build_uat_prompt(
     skip_test_rerun_when_verified: bool = False,
     verified_head_sha: str = "",
     sandbox_services: list[str] | None = None,
+    parent_story_context: str = "",
     max_diff_chars: int = 24_000,
 ) -> str:
     """Assemble the complete UAT prompt with skill activation and strict JSON contract."""
@@ -454,6 +455,9 @@ def build_uat_prompt(
             ]
         )
     )
+
+    if parent_story_context.strip():
+        sections.append(parent_story_context.strip())
 
     if skip_rerun_active and qa_command_evidence:
         ev_lines = ["## Verified Deterministic Test Evidence (Already Passed on PR HEAD)"]

@@ -107,7 +107,7 @@ export function normalizeStageKey(stage: string): string {
   ) {
     return 'publish'
   }
-  if (stage === 'merge' || stage === 'external_uat') return 'merge'
+  if (stage === 'merge' || stage === 'external_uat' || stage === 'parent_accept') return 'merge'
   return stage
 }
 
@@ -233,6 +233,7 @@ export function formatRoleName(role: string): string {
     accept: 'Accept',
     publish: 'Publish',
     merge: 'Merge',
+    parent_accept: 'Parent story check',
     rescoper: 'Task breakdown',
     rescope: 'Task breakdown',
     refinement: 'Intake',
@@ -556,6 +557,10 @@ export function buildActiveRunBriefing(activeRun: ActiveRunState): PlainRunBrief
     tone = 'teal'
   } else if (stage === 'publish' || stage === 'publish_pr') {
     headline = `Pushing the updated branch and syncing ${prTag} on GitHub.`
+    tone = 'teal'
+  } else if (stage === 'parent_accept') {
+    headline =
+      'Verifying the parent user story end-to-end across all completed tasks before closing it.'
     tone = 'teal'
   } else if (stage === 'merge' || stage === 'external_uat') {
     if (rd?.pre_merge?.consolidated_adversarial_security) {

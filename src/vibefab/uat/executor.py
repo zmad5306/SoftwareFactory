@@ -571,6 +571,7 @@ def execute_external_uat(
     adversarial_security_reasons: list[str] | None = None,
     verified_head_sha: str = "",
     sandbox_services: list[str] | None = None,
+    parent_story_context: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
@@ -660,6 +661,7 @@ def execute_external_uat(
         skip_test_rerun_when_verified=skip_test_rerun,
         verified_head_sha=verified_head_sha,
         sandbox_services=sandbox_services,
+        parent_story_context=parent_story_context,
     )
     request = ExternalUATRequest(
         repo_name=config.target_repo,

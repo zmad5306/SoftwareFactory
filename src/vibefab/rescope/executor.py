@@ -108,6 +108,163 @@ def _count_prior_parent_acceptance_rounds(parent: GitHubIssue) -> int:
     )
 
 
+def build_parent_story_context(
+    github: GitHubControlPlane,
+    issue: GitHubIssue,
+    *,
+    max_body_chars: int = 2400,
+) -> str:
+    """Build a compact, strictly boundary-framed parent User Story block for sub-task PRs.
+
+    Returns an empty string when `issue` is not linked to a parent via `split_from`.
+    Adds zero extra LLM calls — gives Plan, Build, Accept, and Merge enough context to align
+    types, schemas, and seams with the parent User Story without triggering scope creep or
+    false rejections for sibling tasks.
+    """
+    parent_num = parse_split_from(issue)
+    if parent_num is None or parent_num == issue.number:
+        return ""
+
+    try:
+        parent = github.get_issue(parent_num)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not load parent story #%d for #%d: %s", parent_num, issue.number, exc)
+        return ""
+
+    siblings: list[GitHubIssue] = []
+    try:
+        all_issues = github.list_issues(state="all")
+        issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
+        sub_nums = extract_tracked_sub_issues(parent, all_issues)
+        siblings = [issues_by_num[n] for n in sub_nums if n in issues_by_num]
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not list sibling tasks for parent #%d: %s", parent_num, exc)
+
+    parent_body = (parent.body or "").strip()
+    if len(parent_body) > max_body_chars:
+        parent_body = parent_body[:max_body_chars].rstrip() + "\n...(truncated)"
+
+    lines = [
+        "## Parent User Story Context (Alignment Only — Do NOT Implement Sibling Tasks)",
+        f"This task (`#{issue.number}`) is one implementation slice of parent User Story "
+        f"**`#{parent.number}` — {parent.title}**.",
+        "",
+        "**Boundary Rules (Strict):**",
+        "- **For Plan / Build:** Ensure your types, APIs, schemas, error handling, and module seams "
+        "align with the parent User Story so sibling tasks connect cleanly. **Do NOT implement work "
+        "that belongs to other sibling tasks below.**",
+        "- **For Accept / Merge:** Verify this PR fits cleanly into the parent User Story's contracts "
+        "and does not contradict parent requirements. **Do NOT reject this PR for parent acceptance "
+        "criteria owned by upcoming sibling tasks** — a separate end-of-story Parent Acceptance "
+        "check runs once all sibling tasks have merged.",
+    ]
+
+    if siblings:
+        lines.extend(["", "### Sibling Task Map"])
+        for sub in siblings:
+            if sub.number == issue.number:
+                tag = "**THIS PR**"
+            elif sub.state == "closed" or sub.has_label(StatusLabel.DONE.value):
+                tag = "done"
+            else:
+                tag = "upcoming"
+            lines.append(f"- `#{sub.number}` [{tag}] — {sub.title}")
+
+    if parent_body:
+        lines.extend(["", f"### Parent User Story #{parent.number} Body", parent_body])
+
+    return "\n".join(lines).strip()
+
+
+def _refresh_worktree_to_default_branch(
+    worktree_path: Path,
+    default_branch: str,
+) -> str | None:
+    """Best-effort refresh of `worktree_path` onto `origin/<default_branch>` for parent audit.
+
+    Returns the previous `HEAD` SHA/ref to restore in `finally`, or `None` if no switch occurred.
+    """
+    import subprocess
+
+    branch = (default_branch or "main").strip() or "main"
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        if status.returncode != 0 or (status.stdout or "").strip():
+            return None
+        prev = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
+        prev_ref = (prev.stdout or "").strip()
+        if prev.returncode != 0 or not prev_ref:
+            return None
+        if prev_ref == "HEAD":
+            sha = subprocess.run(
+                ["git", "rev-parse", "HEAD"],
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=10,
+            )
+            prev_ref = (sha.stdout or "").strip()
+            if sha.returncode != 0 or not prev_ref:
+                return None
+
+        fetch = subprocess.run(
+            ["git", "fetch", "origin", branch],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=30,
+        )
+        if fetch.returncode != 0:
+            return None
+        co = subprocess.run(
+            ["git", "checkout", "--detach", f"origin/{branch}"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if co.returncode != 0:
+            return None
+        return prev_ref
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _restore_worktree_ref(worktree_path: Path, prev_ref: str | None) -> None:
+    """Restore worktree back to `prev_ref` after read-only parent acceptance audit."""
+    if not prev_ref:
+        return
+    import contextlib
+    import subprocess
+
+    with contextlib.suppress(Exception):
+        subprocess.run(
+            ["git", "checkout", prev_ref],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+
+
 def build_parent_acceptance_prompt(
     *,
     repo_name: str,
@@ -343,6 +500,7 @@ def maybe_complete_tracking_parent(
         )
 
         registry = frontier_registry or default_frontier_registry
+        prev_ref = _refresh_worktree_to_default_branch(worktree_path, config.default_branch)
         try:
             if frontier_provider_override is not None:
                 provider = frontier_provider_override
@@ -374,6 +532,7 @@ def maybe_complete_tracking_parent(
                     {
                         "type": "parent_acceptance_started",
                         "parent_issue": parent.number,
+                        "parent_title": parent.title,
                         "completed_issue": completed_issue.number,
                         "provider": provider.name,
                         "model": request.model,
@@ -384,6 +543,18 @@ def maybe_complete_tracking_parent(
             result = provider.run_turn(request, on_event=on_event)
             verdict = ParentAcceptanceVerdict.model_validate(result.payload)
             model_label = f"{result.provider}/{result.model} ({result.effort})"
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": "parent_acceptance_completed",
+                        "parent_issue": parent.number,
+                        "parent_title": parent.title,
+                        "decision": verdict.decision,
+                        "summary": verdict.summary,
+                        "gaps_count": len(verdict.gaps),
+                        "model": model_label,
+                    }
+                )
             if audit is not None and run_id:
                 audit.record_role_event(
                     run_id=run_id,
@@ -411,6 +582,18 @@ def maybe_complete_tracking_parent(
             # Fail closed: never rubber-stamp a tracking parent when verification fails.
             err_msg = f"Frontier parent-acceptance verification failed for #{parent.number}: {exc}"
             logger.error(err_msg)
+            if on_event is not None:
+                on_event(
+                    {
+                        "type": "parent_acceptance_completed",
+                        "parent_issue": parent.number,
+                        "parent_title": parent.title,
+                        "decision": "error",
+                        "summary": str(exc)[:240],
+                        "gaps_count": 0,
+                        "model": model_label,
+                    }
+                )
             github.add_issue_comment(
                 parent.number,
                 "\n".join(
@@ -428,6 +611,8 @@ def maybe_complete_tracking_parent(
             )
             github.set_status_label(parent.number, StatusLabel.NEEDS_HUMAN)
             return []
+        finally:
+            _restore_worktree_ref(worktree_path, prev_ref)
 
         if verdict.decision == "needs_followup":
             next_round = prior_rounds + 1
