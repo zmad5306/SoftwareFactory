@@ -535,12 +535,13 @@ def build_frontier_plan_prompt(
         "inner loop (e.g. `cargo test -p veil-server auth_routes` or `pytest tests/test_router.py -q`), "
         "or `\"\"` if no scoped subset applies.\n"
         "4. **Multi-Step Seam Decomposition (`build_steps`):**\n"
-        "   - For small stories (~<=400 LOC, 1-3 files) or targeted rework passes, leave `build_steps` empty (`[]`).\n"
-        "   - For larger cohesive human stories (~400-2,000 LOC), decompose into **2-6 sequential seam-aligned "
-        "`build_steps`** (~150-400 LOC each, <=6 files per step), ordered from foundational types/helpers -> "
-        "core logic -> wiring & conformance/integration tests. Each step executes in a **fresh local context** "
-        "on the same branch, MUST leave the workspace compiling and passing its `targeted_test_command`, and "
-        "every step file MUST appear in top-level `files_to_modify`.\n"
+        "   - Leave `build_steps` empty (`[]`) ONLY for truly small, single-concern changes (1-3 small files, ~<=300 LOC total).\n"
+        "   - **MANDATORY:** Whenever an issue (including `[Fix]` issues and PR reworks) touches **4+ files**, OR spans "
+        "multiple concerns across large existing files (e.g., 1,000+ line HTTP router + OpenAPI schema + integration tests), "
+        "you **MUST** decompose it into **2-6 sequential seam-aligned `build_steps`** (~1-4 files, ~150-400 LOC per step), "
+        "ordered from foundational schema/types/helpers -> core logic/backends -> HTTP/wiring & conformance/integration tests. "
+        "Each step executes in a **fresh local context** on the same branch, MUST leave the workspace compiling and passing "
+        "its `targeted_test_command`, and every step file MUST appear in top-level `files_to_modify`.\n"
         "5. Tag `risk_surfaces` accurately (e.g. `security`, `crypto`, `auth`, `keystore`, `protocol`, "
         "`session`, `concurrency`, `ui`).\n"
         "6. Return `decision: \"blocked\"` ONLY if internal repository modules/symbols assumed by the issue "
@@ -1034,6 +1035,13 @@ def run_developer(
             return False
         return workspace.get_diff(handle, against_base=True) == before_rework_diff
 
+    def _initial_build_has_zero_file_changes() -> bool:
+        if is_rework_pass:
+            return False
+        if toolbox.file_mutation_count > 0:
+            return False
+        return len(workspace.get_changed_files(handle)) == 0
+
     _manifest_only_basenames = {
         "Cargo.toml",
         "Cargo.lock",
@@ -1052,14 +1060,14 @@ def run_developer(
         nonlocal verify_attempts, last_failure_fingerprint, same_failure_streak
         nonlocal manifest_only_nudges, no_edit_rework_nudges
         budget.check()
-        # Guard against rework passes that try to finish without modifying any files
-        # (e.g., after exhausting reads or assuming the previous diff is already fine).
-        if _rework_has_zero_file_changes() and no_edit_rework_nudges < 1:
+        # Guard against rework OR initial Build passes that try to finish without modifying any files
+        # (e.g., after exhausting reads — passing untouched `main` through to Test/Review wastes a cycle).
+        if (_rework_has_zero_file_changes() or _initial_build_has_zero_file_changes()) and no_edit_rework_nudges < 1:
             no_edit_rework_nudges += 1
             return (
-                "[No Changes Applied] This is a rework pass responding to review/verification "
-                "feedback, but you have not modified any files yet. Apply the requested fixes "
-                "using `edit_file` or `write_file` and verify them before finishing."
+                "[No Changes Applied] You have not modified or created any files yet. "
+                "Apply the planned implementation using `edit_file` or `write_file` and verify "
+                "it compiles and passes tests before finishing."
             )
         # Guard against initial Build runs that only edited dependency manifests/lockfiles
         # (e.g., adding crates to Cargo.toml) without writing any implementation or tests.
@@ -1131,11 +1139,17 @@ def run_developer(
         completion_gate=_completion_gate,
     )
 
-    # Never pass a rework Build through to Test/Review if it made zero file modifications.
+    # Never pass a rework OR initial Build through to Test/Review if it made zero file modifications.
     if _rework_has_zero_file_changes():
         last_verified_passed = False
         latest_failures = [
             "Rework Build pass made zero file modifications; skipping Test/Review on unchanged code."
+        ]
+    elif _initial_build_has_zero_file_changes():
+        last_verified_passed = False
+        latest_failures = [
+            "Initial Build pass made zero file modifications (worktree unchanged vs. base branch); "
+            "retrying in a fresh context with prior reconnaissance notes instead of sending 0 edits to Test/Review."
         ]
     elif last_verified_mutation is None or last_verified_mutation != toolbox.mutation_count:
         # Always verify the final workspace state deterministically so local_checks_passed is ground truth.

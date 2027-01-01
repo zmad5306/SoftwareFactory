@@ -1674,9 +1674,10 @@ class CostBudgetTracker:
             self._max_tokens_per_second = step_tps
         return step_tps
 
-    def record(self, delta: TokenUsage) -> None:
+    def record(self, delta: TokenUsage, *, enforce: bool = True) -> None:
         self.usage = self.usage.add(delta)
-        self.check()
+        if enforce:
+            self.check()
 
     def check(self) -> None:
         max_wall = self.guardrails.max_wall_time_seconds
