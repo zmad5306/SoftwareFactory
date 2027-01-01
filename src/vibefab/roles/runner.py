@@ -952,11 +952,7 @@ def run_developer(
     )
     has_upstream_review_feedback = "## Previous Unresolved Feedback" in feedback_stripped
     has_merge_conflicts = bool(conflict_info is not None and conflict_info.has_conflicts)
-    has_existing_edits_for_repair = (
-        bool(workspace.get_diff(handle, against_base=False).strip())
-        if active_build_step is not None
-        else bool(workspace.get_changed_files(handle))
-    )
+    has_existing_edits_for_repair = bool(workspace.get_changed_files(handle))
     is_surgical_fix_mode = (
         is_continuation
         and is_verification_failure_feedback
@@ -1097,8 +1093,12 @@ def run_developer(
         if dev_retry_cycle == 0:
             return workspace.get_diff(handle, against_base=True) == before_step_diff
         # On a fresh-context retry of a build step, allow verification if an earlier attempt
-        # of this same step already left uncommitted edits on top of the previous checkpoint.
-        return not workspace.get_diff(handle, against_base=False).strip()
+        # of this same step already left edits (uncommitted or committed as `wip(retry):`).
+        if workspace.get_diff(handle, against_base=False).strip():
+            return False
+        recent_head = workspace.get_recent_commits(handle, limit=1).strip()
+        head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
+        return not head_subject.startswith("wip(retry):")
 
     def _initial_build_has_zero_file_changes() -> bool:
         if is_rework_pass or active_build_step is not None:

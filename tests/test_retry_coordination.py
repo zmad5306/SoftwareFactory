@@ -321,7 +321,27 @@ def test_surgical_prompt_and_git_regression_rollback_on_retry(
     assert seen_prompts[1].index("## Active Failure to Fix") < seen_prompts[1].index("## Existing Worktree State")
     # Attempt 3 got [Regression Reverted] AND successfully applied `edit_file` against the restored baseline!
     assert "[Regression Reverted]" in seen_prompts[2]
+    assert "known-good commit" in seen_prompts[2]
     assert "## Architect Plan" not in seen_prompts[2]
+
+    # Verify Publish squashed all intermediate `wip(retry):` state commits into 1 clean `feat:` commit!
+    assert factory_config.repo_clone_url is not None
+    final_log = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            factory_config.repo_clone_url,
+            "log",
+            "--format=%s",
+            f"main..refs/heads/{summary.branch_name}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    final_subjects = [s.strip() for s in final_log.stdout.splitlines() if s.strip()]
+    assert len(final_subjects) == 1
+    assert final_subjects[0].startswith("feat: implement #1")
 
 
 def test_push_checkpoints_to_remote_and_squash_force_with_lease_on_publish(
