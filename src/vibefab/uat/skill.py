@@ -322,6 +322,7 @@ def resolve_uat_settings(
         require_skill=factory_uat.require_skill,
         timeout_seconds=timeout_seconds,
         max_uat_rounds=factory_uat.max_uat_rounds,
+        convergence_bonus_rounds=factory_uat.convergence_bonus_rounds,
         on_provider_error=factory_uat.on_provider_error,
         sources=sources,
     )

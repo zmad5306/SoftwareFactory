@@ -393,6 +393,9 @@ class ExternalUATConfig(BaseModel):
     require_skill: bool = False
     timeout_seconds: int = 900
     max_uat_rounds: int = 3
+    # Extra Merge rework rounds automatically granted when findings strictly shrink
+    # round-over-round (e.g. 7 -> 5 -> 1), capped strictly by this safety ceiling.
+    convergence_bonus_rounds: int = Field(default=3, ge=0, le=10)
     on_provider_error: Literal[
         "leave_ready_for_merge", "leave_ready_for_uat", "needs_human"
     ] = "leave_ready_for_merge"
