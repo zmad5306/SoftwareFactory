@@ -283,3 +283,111 @@ def test_analyze_factory_health_detects_systemic_bugs_and_waste() -> None:
     )
     assert healthy.status == "healthy"
     assert healthy.alerts == []
+
+
+def test_factory_health_dismiss_clears_old_alerts_and_retriggers_on_new_runs(
+    tmp_path: Path,
+) -> None:
+    """Dismissing a Factory Health alert suppresses older runs up to the cutoff, persists across
+    restarts, and automatically re-triggers if a newer run hits the same failure."""
+    from fastapi.testclient import TestClient
+
+    from vibefab.audit import AuditStore
+    from vibefab.config import FactoryConfig
+    from vibefab.github_client import InMemoryGitHubControlPlane
+    from vibefab.ui.runtime import FactoryRuntimeManager
+    from vibefab.ui.server import create_app
+
+    old_bug = RunSummary(
+        run_id="r-old-bug",
+        target_repo="org/repo",
+        issue_number=39,
+        issue_title="Pin store",
+        branch_name="b",
+        is_rework=False,
+        final_status=StatusLabel.NEEDS_HUMAN,
+        reason="[Factory Bug] failed to parse structured JSON",
+        usage=TokenUsage(prompt_tokens=10_000, completion_tokens=500),
+        finished_at="2027-01-01T15:11:20+00:00",
+    )
+    old_merge_cap = RunSummary(
+        run_id="r-old-cap",
+        target_repo="org/repo",
+        issue_number=39,
+        issue_title="Pin store",
+        branch_name="b",
+        is_rework=True,
+        final_status=StatusLabel.NEEDS_HUMAN,
+        reason="Exceeded max external UAT rework rounds (3).",
+        usage=TokenUsage(prompt_tokens=10_000, completion_tokens=500),
+        finished_at="2027-01-01T19:04:30+00:00",
+    )
+    new_bug = RunSummary(
+        run_id="r-new-bug",
+        target_repo="org/repo",
+        issue_number=66,
+        issue_title="CLI harden",
+        branch_name="b2",
+        is_rework=False,
+        final_status=StatusLabel.NEEDS_HUMAN,
+        reason="[Factory Bug] SAFETY_ERROR: command outside worktree",
+        usage=TokenUsage(prompt_tokens=10_000, completion_tokens=500),
+        finished_at="2027-01-01T21:00:00+00:00",
+    )
+
+    # Dismissing only suspected_factory_bug clears it while leaving merge_round_exhaustion
+    rep1 = analyze_factory_health(
+        [old_merge_cap, old_bug],
+        dismissed_before={"suspected_factory_bug": "2027-01-01T19:30:00+00:00"},
+    )
+    assert {a.id for a in rep1.alerts} == {"merge_round_exhaustion", "needs_human_streak"}
+
+    # Dismissing "all" clears every existing alert
+    rep_all = analyze_factory_health(
+        [old_merge_cap, old_bug],
+        dismissed_before={"all": "2027-01-01T19:30:00+00:00"},
+    )
+    assert rep_all.status == "healthy"
+    assert rep_all.alerts == []
+
+    # A new run after the cutoff automatically re-triggers suspected_factory_bug
+    rep_new = analyze_factory_health(
+        [new_bug, old_merge_cap, old_bug],
+        dismissed_before={"all": "2027-01-01T19:30:00+00:00"},
+    )
+    assert rep_new.status == "critical"
+    assert [a.id for a in rep_new.alerts] == ["suspected_factory_bug"]
+    assert rep_new.alerts[0].run_ids == ["r-new-bug"]
+
+    # End-to-end API + ui_settings persistence across restart
+    cfg = FactoryConfig(target_repo="org/repo", state_dir=tmp_path / ".state")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    audit.start_run(
+        run_id=old_bug.run_id,
+        issue_number=old_bug.issue_number,
+        issue_title=old_bug.issue_title,
+        branch_name=old_bug.branch_name,
+        is_rework=old_bug.is_rework,
+        target_repo=old_bug.target_repo,
+    )
+    audit.finish_run(old_bug)
+    gh = InMemoryGitHubControlPlane("org/repo")
+
+    rt1 = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=False)
+    try:
+        client = TestClient(create_app(rt1))
+        assert len(client.get("/api/overview").json()["factory_health"]["alerts"]) == 1
+        resp = client.post("/api/factory-health/dismiss", json={"alert_id": "suspected_factory_bug"})
+        assert resp.status_code == 200
+        assert resp.json()["factory_health"]["status"] == "healthy"
+        assert resp.json()["factory_health"]["alerts"] == []
+    finally:
+        rt1.close()
+
+    # Reload runtime from disk -> dismissal persists!
+    rt2 = FactoryRuntimeManager(config=cfg, github=gh, audit=audit, demo_mode=False)
+    try:
+        client2 = TestClient(create_app(rt2))
+        assert client2.get("/api/overview").json()["factory_health"]["alerts"] == []
+    finally:
+        rt2.close()

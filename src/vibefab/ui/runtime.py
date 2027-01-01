@@ -537,6 +537,7 @@ class FactoryRuntimeManager:
         self._app_store = GitHubAppCredentialsStore(config.state_dir)
         self._repos_dir: Path | None = config.repos_dir
         self._custom_repos: list[dict[str, Any]] = []
+        self._health_dismissals: dict[str, dict[str, str]] = {}
 
         if not demo_mode:
             saved = self._settings_store.load()
@@ -545,6 +546,15 @@ class FactoryRuntimeManager:
                 self.config.repos_dir = self._repos_dir
             if saved.get("custom_repos"):
                 self._custom_repos = list(saved["custom_repos"])
+            saved_dismissals = saved.get("factory_health_dismissals")
+            if isinstance(saved_dismissals, dict):
+                for rk, mapping in saved_dismissals.items():
+                    if isinstance(rk, str) and isinstance(mapping, dict):
+                        self._health_dismissals[rk.lower()] = {
+                            str(ak): str(ts)
+                            for ak, ts in mapping.items()
+                            if isinstance(ak, str) and isinstance(ts, str) and ts.strip()
+                        }
             if saved.get("active_repo") and github is None:
                 restored_repo = str(saved["active_repo"])
                 self.config.target_repo = restored_repo
@@ -2596,8 +2606,13 @@ class FactoryRuntimeManager:
         from vibefab.factory_health import analyze_factory_health
 
         try:
+            repo_key = (self.config.target_repo or "").strip().lower()
             recent_runs = self.audit.list_runs(limit=20, target_repo=self.config.target_repo)
-            return analyze_factory_health(recent_runs, window=20).model_dump()
+            return analyze_factory_health(
+                recent_runs,
+                window=20,
+                dismissed_before=self._health_dismissals.get(repo_key),
+            ).model_dump()
         except Exception as exc:  # noqa: BLE001
             logger.debug("Factory health analysis failed: %s", exc)
             return {
@@ -2606,6 +2621,32 @@ class FactoryRuntimeManager:
                 "analyzed_runs": 0,
                 "alerts": [],
             }
+
+    def dismiss_factory_health_alerts(self, alert_id: str | None = None) -> dict[str, Any]:
+        """Dismiss one Factory Health alert (or `"all"`) up to the current timestamp."""
+        key = (alert_id or "all").strip() or "all"
+        now_iso = datetime.now(UTC).isoformat()
+        with self._lock:
+            repo_key = (self.config.target_repo or "").strip().lower()
+            recent_runs = self.audit.list_runs(limit=20, target_repo=self.config.target_repo)
+            latest_run_ts = max(
+                ((r.finished_at or "").strip() for r in recent_runs if (r.finished_at or "").strip()),
+                default="",
+            )
+            cutoff = max(now_iso, latest_run_ts)
+            per_repo = self._health_dismissals.setdefault(repo_key, {})
+            per_repo[key] = cutoff
+            self._save_ui_settings_unlocked()
+            health = self._compute_factory_health_unlocked()
+        self.broadcast(
+            {
+                "type": "factory_health_updated",
+                "target_repo": self.config.target_repo,
+                "factory_health": health,
+                "timestamp": now_iso,
+            }
+        )
+        return {"dismissed": key, "cutoff": cutoff, "factory_health": health}
 
     def get_overview(self) -> dict[str, Any]:
         from vibefab.uat.executor import default_uat_registry
@@ -3713,6 +3754,9 @@ class FactoryRuntimeManager:
                 "active_profile": self.config.active_profile,
                 "custom_repos": list(self._custom_repos),
                 "notifications": self.config.notifications.model_dump(mode="json"),
+                "factory_health_dismissals": {
+                    rk: dict(mapping) for rk, mapping in self._health_dismissals.items()
+                },
             }
         )
 

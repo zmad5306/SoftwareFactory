@@ -52,12 +52,43 @@ def _run_uncached_tokens(run: RunSummary) -> int:
     return max(0, int(u.prompt_tokens) - int(u.cached_tokens)) + int(u.completion_tokens)
 
 
+def _effective_dismiss_cutoff(
+    alert_id: str,
+    dismissed_before: dict[str, str] | None,
+) -> str:
+    if not dismissed_before:
+        return ""
+    cutoffs = [
+        str(v).strip()
+        for k in ("all", alert_id)
+        if (v := dismissed_before.get(k))
+    ]
+    return max(cutoffs) if cutoffs else ""
+
+
+def _filter_undismissed(
+    runs: list[RunSummary],
+    alert_id: str,
+    dismissed_before: dict[str, str] | None,
+) -> list[RunSummary]:
+    cutoff = _effective_dismiss_cutoff(alert_id, dismissed_before)
+    if not cutoff:
+        return runs
+    return [r for r in runs if (r.finished_at or "").strip() > cutoff]
+
+
 def analyze_factory_health(
     runs: list[RunSummary],
     *,
     window: int = 20,
+    dismissed_before: dict[str, str] | None = None,
 ) -> FactoryHealthReport:
-    """Scan the most recent `window` completed runs for systemic factory bugs & waste patterns."""
+    """Scan the most recent `window` completed runs for systemic factory bugs & waste patterns.
+
+    When `dismissed_before` maps an alert ID (or `"all"`) to a UTC ISO timestamp, runs finished
+    at or before that timestamp are excluded for that alert so resolved alerts stay cleared while
+    any future recurrence automatically re-triggers.
+    """
     completed = [r for r in runs if (r.finished_at or "").strip()][:window]
     if not completed:
         return FactoryHealthReport(
@@ -69,17 +100,19 @@ def analyze_factory_health(
 
     alerts: list[FactoryHealthAlert] = []
 
-    def _collect(predicate: Any) -> list[RunSummary]:
-        return [r for r in completed if predicate(r)]
+    def _collect(alert_id: str, predicate: Any) -> list[RunSummary]:
+        eligible = _filter_undismissed(completed, alert_id, dismissed_before)
+        return [r for r in eligible if predicate(r)]
 
     # 1. Suspected factory / harness bugs (sandbox safety, toolchain, JSON parse, runtime tracebacks)
     harness_hits = _collect(
+        "suspected_factory_bug",
         lambda r: bool(
             _SAFETY_RE.search(r.reason or "")
             or _TOOLCHAIN_RE.search(r.reason or "")
             or _JSON_FAIL_RE.search(r.reason or "")
             or _TRACEBACK_RE.search(r.reason or "")
-        )
+        ),
     )
     if harness_hits:
         issues = sorted({r.issue_number for r in harness_hits})
@@ -104,7 +137,10 @@ def analyze_factory_health(
         )
 
     # 2. Repeated Merge round cap exhaustion
-    merge_cap_hits = _collect(lambda r: bool(_MERGE_CAP_RE.search(r.reason or "")))
+    merge_cap_hits = _collect(
+        "merge_round_exhaustion",
+        lambda r: bool(_MERGE_CAP_RE.search(r.reason or "")),
+    )
     if merge_cap_hits:
         issues = sorted({r.issue_number for r in merge_cap_hits})
         alerts.append(
@@ -128,7 +164,10 @@ def analyze_factory_health(
         )
 
     # 3. Zero-edit rework loops
-    zero_edit_hits = _collect(lambda r: bool(_ZERO_EDIT_RE.search(r.reason or "")))
+    zero_edit_hits = _collect(
+        "zero_edit_rework",
+        lambda r: bool(_ZERO_EDIT_RE.search(r.reason or "")),
+    )
     if zero_edit_hits:
         issues = sorted({r.issue_number for r in zero_edit_hits})
         alerts.append(
@@ -151,7 +190,7 @@ def analyze_factory_health(
         )
 
     # 4. High Needs-Human streak (>= 2 of last 5 completed runs)
-    recent_five = completed[:5]
+    recent_five = _filter_undismissed(completed[:5], "needs_human_streak", dismissed_before)
     needs_human_recent = [r for r in recent_five if r.final_status == StatusLabel.NEEDS_HUMAN]
     if len(needs_human_recent) >= 2:
         issues = sorted({r.issue_number for r in needs_human_recent})
@@ -177,7 +216,8 @@ def analyze_factory_health(
 
     # 5. Heavy token burn without merging (> 1,000,000 uncached tokens on a non-merged run)
     heavy_waste = _collect(
-        lambda r: r.final_status != StatusLabel.DONE and _run_uncached_tokens(r) >= 1_000_000
+        "high_token_burn_no_merge",
+        lambda r: r.final_status != StatusLabel.DONE and _run_uncached_tokens(r) >= 1_000_000,
     )
     if heavy_waste:
         issues = sorted({r.issue_number for r in heavy_waste})
@@ -202,7 +242,10 @@ def analyze_factory_health(
         )
 
     # 6. Provider / API instability (>= 2 recent provider errors)
-    provider_hits = _collect(lambda r: bool(_PROVIDER_ERR_RE.search(r.reason or "")))
+    provider_hits = _collect(
+        "provider_instability",
+        lambda r: bool(_PROVIDER_ERR_RE.search(r.reason or "")),
+    )
     if len(provider_hits) >= 2:
         issues = sorted({r.issue_number for r in provider_hits})
         alerts.append(

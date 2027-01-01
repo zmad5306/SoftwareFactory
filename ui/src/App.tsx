@@ -847,6 +847,12 @@ export function App() {
         return
       }
 
+      if (type === 'factory_health_updated' && ev.factory_health) {
+        const updatedHealth = ev.factory_health as OverviewPayload['factory_health']
+        setOverview((prev) => (prev ? { ...prev, factory_health: updatedHealth } : prev))
+        return
+      }
+
       if (type === 'github_auth_updated' && ev.github_auth) {
         const auth = ev.github_auth as GitHubAuthStatus
         setOverview((prev) => (prev ? { ...prev, github_auth: auth } : prev))
@@ -1879,6 +1885,9 @@ export function App() {
                 onOpenRefinementSession={handleOpenRefinementSession}
                 onSelectIssue={selectIssue}
                 onInspectRun={handleInspectRun}
+                onFactoryHealthUpdated={(health) =>
+                  setOverview((prev) => (prev ? { ...prev, factory_health: health } : prev))
+                }
                 reconnectEpoch={reconnectEpoch}
               />
             )}

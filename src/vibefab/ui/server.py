@@ -1181,6 +1181,14 @@ def create_app(
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
 
+    @app.post("/api/factory-health/dismiss")
+    def api_dismiss_factory_health(
+        body: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        raw_id = body.get("alert_id") if isinstance(body, dict) else None
+        alert_id = str(raw_id).strip() if isinstance(raw_id, str) and raw_id.strip() else None
+        return runtime.dismiss_factory_health_alerts(alert_id=alert_id)
+
     # ------------------------------------------------------------------
     # Local Plain-English UI Summaries
     # ------------------------------------------------------------------
