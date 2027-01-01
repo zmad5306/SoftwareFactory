@@ -151,8 +151,8 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   const [connectedOnly, setConnectedOnly] = useState(() => board.edges.length > 0)
   const [phaseFilter, setPhaseFilter] = useState<string>('ALL')
   const [dockTab, setDockTab] = useState<DagDockTab | null>(null)
-  const [zoom, setZoom] = useState(0.75)
-  const [pan, setPan] = useState({ x: 12, y: 12 })
+  const [vpSize, setVpSize] = useState({ width: 960, height: 560 })
+  const [view, setView] = useState({ x: 12, y: 12, zoom: 0.75 })
   const viewportRef = useRef<HTMLDivElement | null>(null)
   const blockerIssues = useMemo(
     () =>
@@ -169,7 +169,14 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
     null,
   )
-  const pinchRef = useRef<{ startDist: number; origZoom: number } | null>(null)
+  const pinchRef = useRef<{
+    startDist: number
+    origZoom: number
+    origX: number
+    origY: number
+    anchorX: number
+    anchorY: number
+  } | null>(null)
 
   const phaseLabels = useMemo(() => {
     const phases = new Set<string>()
@@ -222,20 +229,67 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   const fitToViewport = useCallback(() => {
     const el = viewportRef.current
     if (!el) return
-    const vw = el.clientWidth || 860
+    const vw = el.clientWidth || 960
     const vh = el.clientHeight || 560
+    setVpSize((prev) => (prev.width === vw && prev.height === vh ? prev : { width: vw, height: vh }))
     const scaleX = (vw - 24) / Math.max(1, layout.width)
     const scaleY = (vh - 24) / Math.max(1, layout.height)
-    const nextZoom = Number(Math.max(0.2, Math.min(1.0, Math.min(scaleX, scaleY))).toFixed(2))
+    const nextZoom = Number(Math.max(0.25, Math.min(1.0, Math.min(scaleX, scaleY))).toFixed(3))
     const offsetX = Math.max(12, Math.round((vw - layout.width * nextZoom) / 2))
     const offsetY = Math.max(12, Math.round((vh - layout.height * nextZoom) / 2))
-    setZoom(nextZoom)
-    setPan({ x: offsetX, y: offsetY })
+    setView({ x: offsetX, y: offsetY, zoom: nextZoom })
   }, [layout.width, layout.height])
+
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el || typeof ResizeObserver === 'undefined') return
+    const ro = new ResizeObserver((entries) => {
+      const rect = entries[0]?.contentRect
+      if (!rect || rect.width <= 0 || rect.height <= 0) return
+      const w = Math.round(rect.width)
+      const h = Math.round(rect.height)
+      setVpSize((prev) => (prev.width === w && prev.height === h ? prev : { width: w, height: h }))
+    })
+    ro.observe(el)
+    return () => ro.disconnect()
+  }, [])
 
   useEffect(() => {
     fitToViewport()
   }, [fitToViewport])
+
+  const zoomAtPoint = useCallback((factor: number, anchorX: number, anchorY: number) => {
+    setView((prev) => {
+      const nextZoom = Number(Math.max(0.25, Math.min(2.0, prev.zoom * factor)).toFixed(3))
+      if (nextZoom === prev.zoom) return prev
+      const ratio = nextZoom / prev.zoom
+      return {
+        zoom: nextZoom,
+        x: anchorX - (anchorX - prev.x) * ratio,
+        y: anchorY - (anchorY - prev.y) * ratio,
+      }
+    })
+  }, [])
+
+  // Non-passive wheel listener so Safari/Chrome prevent page scrolling and zoom smoothly toward cursor
+  useEffect(() => {
+    const el = viewportRef.current
+    if (!el) return
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault()
+      const rect = el.getBoundingClientRect()
+      const anchorX = e.clientX - rect.left
+      const anchorY = e.clientY - rect.top
+      const rawDelta =
+        e.deltaMode === 1 ? e.deltaY * 24 : e.deltaMode === 2 ? e.deltaY * 240 : e.deltaY
+      const clamped = Math.max(-120, Math.min(120, rawDelta))
+      const sensitivity = e.ctrlKey ? 0.008 : 0.0022
+      const factor = Math.exp(-clamped * sensitivity)
+      zoomAtPoint(factor, anchorX, anchorY)
+    }
+    el.addEventListener('wheel', onWheel, { passive: false })
+    return () => el.removeEventListener('wheel', onWheel)
+  }, [zoomAtPoint])
 
   const selectedIssue = selectedNum !== null ? issuesByNum.get(selectedNum) || null : null
 
@@ -254,37 +308,37 @@ export const DependencyGraphView = memo(function DependencyGraphView({
     dragRef.current = {
       startX: e.clientX,
       startY: e.clientY,
-      origX: pan.x,
-      origY: pan.y,
+      origX: view.x,
+      origY: view.y,
     }
   }
 
   const handleMouseMove = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!dragRef.current) return
-    setPan({
-      x: dragRef.current.origX + (e.clientX - dragRef.current.startX),
-      y: dragRef.current.origY + (e.clientY - dragRef.current.startY),
-    })
+    const nextX = dragRef.current.origX + (e.clientX - dragRef.current.startX)
+    const nextY = dragRef.current.origY + (e.clientY - dragRef.current.startY)
+    setView((prev) => ({ ...prev, x: nextX, y: nextY }))
   }
 
   const handleMouseUp = () => {
     dragRef.current = null
   }
 
-  const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    const delta = e.deltaY < 0 ? 0.08 : -0.08
-    setZoom((z) => Number(Math.max(0.2, Math.min(1.6, z + delta)).toFixed(2)))
-  }
-
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2) {
       dragRef.current = null
+      const rect = viewportRef.current?.getBoundingClientRect()
       const dx = e.touches[0].clientX - e.touches[1].clientX
       const dy = e.touches[0].clientY - e.touches[1].clientY
+      const midX = (e.touches[0].clientX + e.touches[1].clientX) / 2 - (rect?.left ?? 0)
+      const midY = (e.touches[0].clientY + e.touches[1].clientY) / 2 - (rect?.top ?? 0)
       pinchRef.current = {
         startDist: Math.hypot(dx, dy) || 1,
-        origZoom: zoom,
+        origZoom: view.zoom,
+        origX: view.x,
+        origY: view.y,
+        anchorX: midX,
+        anchorY: midY,
       }
       return
     }
@@ -294,8 +348,8 @@ export const DependencyGraphView = memo(function DependencyGraphView({
       dragRef.current = {
         startX: touch.clientX,
         startY: touch.clientY,
-        origX: pan.x,
-        origY: pan.y,
+        origX: view.x,
+        origY: view.y,
       }
     }
   }
@@ -307,17 +361,22 @@ export const DependencyGraphView = memo(function DependencyGraphView({
       const dist = Math.hypot(dx, dy)
       const ratio = dist / pinchRef.current.startDist
       const nextZoom = Number(
-        Math.max(0.2, Math.min(1.6, pinchRef.current.origZoom * ratio)).toFixed(2),
+        Math.max(0.25, Math.min(2.0, pinchRef.current.origZoom * ratio)).toFixed(3),
       )
-      setZoom(nextZoom)
+      const scaleRatio = nextZoom / pinchRef.current.origZoom
+      const { anchorX, anchorY, origX, origY } = pinchRef.current
+      setView({
+        zoom: nextZoom,
+        x: anchorX - (anchorX - origX) * scaleRatio,
+        y: anchorY - (anchorY - origY) * scaleRatio,
+      })
       return
     }
     if (e.touches.length === 1 && dragRef.current) {
       const touch = e.touches[0]
-      setPan({
-        x: dragRef.current.origX + (touch.clientX - dragRef.current.startX),
-        y: dragRef.current.origY + (touch.clientY - dragRef.current.startY),
-      })
+      const nextX = dragRef.current.origX + (touch.clientX - dragRef.current.startX)
+      const nextY = dragRef.current.origY + (touch.clientY - dragRef.current.startY)
+      setView((prev) => ({ ...prev, x: nextX, y: nextY }))
     }
   }
 
@@ -329,6 +388,11 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   const resetView = () => {
     fitToViewport()
   }
+
+  const vbX = -view.x / view.zoom
+  const vbY = -view.y / view.zoom
+  const vbW = Math.max(1, vpSize.width / view.zoom)
+  const vbH = Math.max(1, vpSize.height / view.zoom)
 
   const toneStroke = (tone: string): string => {
     const map: Record<string, string> = {
@@ -373,18 +437,18 @@ export const DependencyGraphView = memo(function DependencyGraphView({
               <button
                 type="button"
                 className="btn btn-sm btn-icon"
-                onClick={() => setZoom((z) => Math.max(0.2, Number((z - 0.1).toFixed(2))))}
+                onClick={() => zoomAtPoint(1 / 1.2, vpSize.width / 2, vpSize.height / 2)}
                 title="Zoom out"
               >
                 <ZoomOut size={14} />
               </button>
               <span className="mono" style={{ fontSize: 11.5, minWidth: 38, textAlign: 'center' }}>
-                {Math.round(zoom * 100)}%
+                {Math.round(view.zoom * 100)}%
               </span>
               <button
                 type="button"
                 className="btn btn-sm btn-icon"
-                onClick={() => setZoom((z) => Math.min(1.6, Number((z + 0.1).toFixed(2))))}
+                onClick={() => zoomAtPoint(1.2, vpSize.width / 2, vpSize.height / 2)}
                 title="Zoom in"
               >
                 <ZoomIn size={14} />
@@ -475,7 +539,6 @@ export const DependencyGraphView = memo(function DependencyGraphView({
           onMouseMove={handleMouseMove}
           onMouseUp={handleMouseUp}
           onMouseLeave={handleMouseUp}
-          onWheel={handleWheel}
           onTouchStart={handleTouchStart}
           onTouchMove={handleTouchMove}
           onTouchEnd={handleTouchEnd}
@@ -484,6 +547,8 @@ export const DependencyGraphView = memo(function DependencyGraphView({
           <svg
             width="100%"
             height="100%"
+            viewBox={`${vbX} ${vbY} ${vbW} ${vbH}`}
+            preserveAspectRatio="none"
             style={{ display: 'block' }}
             role="img"
             aria-label="Issue dependency directed acyclic graph"
@@ -513,7 +578,9 @@ export const DependencyGraphView = memo(function DependencyGraphView({
               </marker>
             </defs>
 
-            <g transform={`translate(${pan.x}, ${pan.y}) scale(${zoom})`}>
+            {/* Full-viewport opaque canvas backdrop prevents Safari SVG compositing ghost trails during zoom */}
+            <rect x={vbX} y={vbY} width={vbW} height={vbH} fill="var(--bg-canvas)" />
+
               {/* Edges */}
               {board.edges.map((edge) => {
                 const src = nodePosMap.get(edge.from)
@@ -577,7 +644,7 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                     key={issue.number}
                     data-dag-node={issue.number}
                     transform={`translate(${x}, ${y})`}
-                    style={{ cursor: 'pointer', transition: 'opacity 0.15s ease' }}
+                    style={{ cursor: 'pointer' }}
                     opacity={opacity}
                     onClick={() => {
                       setSelectedNum(issue.number)
@@ -656,7 +723,6 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                   </g>
                 )
               })}
-            </g>
           </svg>
         </div>
       </div>

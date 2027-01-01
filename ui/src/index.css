@@ -1751,6 +1751,8 @@ body {
   position: relative;
   height: 580px;
   overflow: hidden;
+  overscroll-behavior: contain;
+  touch-action: none;
   background: var(--bg-canvas);
   cursor: grab;
   user-select: none;
