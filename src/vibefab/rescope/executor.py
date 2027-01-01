@@ -283,6 +283,58 @@ def _restore_worktree_ref(worktree_path: Path, prev_ref: str | None) -> None:
         )
 
 
+def _load_parent_accept_skill(
+    repo_path: Path,
+    *,
+    target_config: TargetRepoConfig | None = None,
+) -> tuple[str, str]:
+    """Load optional repo-specific Parent Acceptance skill (`vibefab-parent-accept`), falling back
+    to `vibefab-accept` when present. Returns `(relative_path, body_text)`."""
+    from vibefab.skills import (
+        PHASE_SKILL_CONTRACTS,
+        _parse_frontmatter,
+        _resolve_explicit_phase_path,
+        normalize_phase_key,
+    )
+
+    configured: dict[str, str] = {}
+    if target_config is not None:
+        for raw_k, raw_v in target_config.skills.phases.items():
+            configured[normalize_phase_key(raw_k)] = raw_v.strip()
+    if configured.get("parent_accept", "").lower() in {"disabled", "off", "none", "false"}:
+        return "", ""
+    for phase_key in ("parent_accept", "accept"):
+        contract = PHASE_SKILL_CONTRACTS.get(phase_key)
+        if contract is None:
+            continue
+        spec = configured.get(phase_key, "")
+        if spec.lower() in {"disabled", "off", "none", "false"}:
+            continue
+        candidate: Path | None = None
+        if spec:
+            candidate = _resolve_explicit_phase_path(repo_path, spec)
+        if candidate is None:
+            for rel in contract.convention_paths:
+                p = repo_path / rel
+                if p.is_file():
+                    candidate = p
+                    break
+        if candidate is not None and candidate.is_file():
+            try:
+                raw = candidate.read_text(encoding="utf-8", errors="replace")
+                _fm, body, _errs = _parse_frontmatter(raw)
+                text = (body or raw).strip()
+                if text:
+                    try:
+                        rel_display = candidate.resolve().relative_to(repo_path.resolve()).as_posix()
+                    except ValueError:
+                        rel_display = candidate.name
+                    return rel_display, text[: contract.max_chars]
+            except OSError:
+                continue
+    return "", ""
+
+
 def build_parent_acceptance_prompt(
     *,
     repo_name: str,
@@ -290,6 +342,10 @@ def build_parent_acceptance_prompt(
     sub_issues: list[GitHubIssue],
     completed_issue: GitHubIssue,
     prior_rounds: int = 0,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
+    parent_accept_skill_path: str = "",
+    parent_accept_skill_body: str = "",
 ) -> str:
     """Build the read-only Frontier verification prompt checking a `status:tracking` parent story."""
     lines = [
@@ -302,26 +358,54 @@ def build_parent_acceptance_prompt(
         "## Hard Rules",
         "- **Read-only inspection ONLY:** Do NOT modify files, run `git commit`/`git push`, or run `gh`.",
         "- Verify **every Acceptance Criterion** in the PO's parent story below is genuinely implemented "
-        "and covered by real automated tests in the codebase (no stubs, mocks echoing wrong protocols, "
+        "and covered by real automated tests in the codebase (no stubs, mock-only shortcuts, "
         "or silently dropped criteria).",
         "- Verify **cross-sub-issue integration & wiring**: confirm the sub-issues connect cleanly "
-        "end-to-end with zero orphaned traits, unused SQL migrations, unmounted routes, or missing "
-        "InMemory/Postgres conformance parity.",
+        "end-to-end with zero orphaned interfaces, dead code paths, unwired modules/endpoints, or "
+        "unexercised integration boundaries.",
+        "- **Stay strictly within the PO Parent Story & repository rules:** Do NOT invent new features, "
+        "stylistic nits, or requirements outside the Parent Story's Acceptance Criteria and the "
+        "repository's documented invariants below.",
         "- Return `decision: \"approve\"` ONLY if every parent Acceptance Criterion and cross-sub-issue "
         "integration check passes.",
         "- If real gaps remain, return `decision: \"needs_followup\"` with **1 to 2** concrete, "
         "cohesive follow-up remediation `gaps` (each actionable as a standalone follow-up sub-issue).",
-        "",
-        f"## Original PO Parent Story #{parent.number}: {parent.title}",
-        f"- **Labels:** {', '.join(parent.labels) or '(none)'}",
-        f"- **Verification Round:** {prior_rounds + 1}",
-        f"- **Final Completed Sub-Issue:** #{completed_issue.number} ({completed_issue.title})",
-        "",
-        "### PO Parent Story Body (Authoritative)",
-        parent.body or "(empty)",
-        "",
-        "## Completed Linked Sub-Issues",
     ]
+
+    if repo_instructions.strip():
+        src_label = repo_instructions_source.strip() or "AGENTS.md"
+        lines.extend(
+            [
+                "",
+                f"## Repository Agent Instructions (`{src_label}`)",
+                repo_instructions.strip(),
+            ]
+        )
+
+    if parent_accept_skill_body.strip():
+        skill_label = parent_accept_skill_path.strip() or "vibefab-parent-accept"
+        lines.extend(
+            [
+                "",
+                f"## Repository User-Story Acceptance Rules (`{skill_label}`)",
+                parent_accept_skill_body.strip(),
+            ]
+        )
+
+    lines.extend(
+        [
+            "",
+            f"## Original PO Parent Story #{parent.number}: {parent.title}",
+            f"- **Labels:** {', '.join(parent.labels) or '(none)'}",
+            f"- **Verification Round:** {prior_rounds + 1}",
+            f"- **Final Completed Sub-Issue:** #{completed_issue.number} ({completed_issue.title})",
+            "",
+            "### PO Parent Story Body (Authoritative)",
+            parent.body or "(empty)",
+            "",
+            "## Completed Linked Sub-Issues",
+        ]
+    )
     for sub in sub_issues:
         summary_snippet = (sub.body or "").strip().splitlines()
         preview = " ".join(ln.strip() for ln in summary_snippet[:6] if ln.strip())[:240]
@@ -594,12 +678,25 @@ def _maybe_complete_tracking_parent_locked(
                 provider_opts = config.rescope.provider_options(provider_name)
                 provider = registry.create(provider_name, options=provider_opts)
 
+            from vibefab.config import load_repo_agent_instructions
+
+            repo_instructions_source, repo_instructions = load_repo_agent_instructions(
+                worktree_path
+            )
+            parent_skill_path, parent_skill_body = _load_parent_accept_skill(
+                worktree_path,
+                target_config=target_config,
+            )
             prompt = build_parent_acceptance_prompt(
                 repo_name=config.target_repo,
                 parent=parent,
                 sub_issues=sub_issue_objs,
                 completed_issue=completed_issue,
                 prior_rounds=prior_rounds,
+                repo_instructions_source=repo_instructions_source,
+                repo_instructions=repo_instructions,
+                parent_accept_skill_path=parent_skill_path,
+                parent_accept_skill_body=parent_skill_body,
             )
             request = FrontierTurnRequest(
                 prompt=prompt,
@@ -626,6 +723,8 @@ def _maybe_complete_tracking_parent_locked(
                         "model": request.model,
                         "effort": request.effort,
                         "tier": tier,
+                        "skill_path": parent_skill_path,
+                        "repo_instructions_source": repo_instructions_source,
                     }
                 )
             result = provider.run_turn(request, on_event=on_event)

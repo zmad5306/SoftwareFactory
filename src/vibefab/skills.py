@@ -74,6 +74,13 @@ _SYSTEM_AUDIT_CONVENTION_PATHS: tuple[str, ...] = (
     ".agents/skills/system-audit/SKILL.md",
     ".factory/skills/system-audit/SKILL.md",
 )
+_PARENT_ACCEPT_CONVENTION_PATHS: tuple[str, ...] = (
+    ".agents/skills/vibefab-parent-accept/SKILL.md",
+    ".vibefab/skills/parent-accept/SKILL.md",
+    ".agents/skills/factory-parent-accept/SKILL.md",
+    ".agents/skills/parent-accept/SKILL.md",
+    ".factory/skills/parent-accept/SKILL.md",
+)
 _PHASE_ALIASES: dict[str, str] = {
     "spec": "spec",
     "product_owner": "spec",
@@ -104,6 +111,11 @@ _PHASE_ALIASES: dict[str, str] = {
     "system-audit": "system_audit",
     "holistic_audit": "system_audit",
     "system_auditor": "system_audit",
+    "parent_accept": "parent_accept",
+    "parent-accept": "parent_accept",
+    "parent_acceptance": "parent_accept",
+    "user_story_accept": "parent_accept",
+    "user-story-accept": "parent_accept",
 }
 
 
@@ -310,6 +322,26 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
             "Security & Verification Hygiene",
         ),
         convention_paths=_SYSTEM_AUDIT_CONVENTION_PATHS,
+    ),
+    "parent_accept": PhaseSkillContract(
+        phase="parent_accept",
+        role=None,
+        canonical_skill_name="vibefab-parent-accept",
+        slug="parent-accept",
+        requirement="optional",
+        read_only=True,
+        max_chars=8000,
+        summary=(
+            "Optional repo-specific final User Story (Parent Acceptance) review overlay defining "
+            "end-to-end integration checks, architectural invariants, and follow-up scope discipline "
+            "when all child stories of a parent User Story have merged."
+        ),
+        expected_sections=(
+            "User Story Acceptance Bar",
+            "End-to-End Integration Checks",
+            "Scope & Follow-Up Discipline",
+        ),
+        convention_paths=_PARENT_ACCEPT_CONVENTION_PATHS,
     ),
 }
 
@@ -618,7 +650,7 @@ def _validate_skill_file(
 
     declared_phase = _extract_declared_phase(fm)
     if declared_phase is None:
-        if contract.phase in {"merge", "system_audit"}:
+        if contract.phase in {"merge", "system_audit", "parent_accept"}:
             warnings.append(
                 f"Missing `vibefab_phase: {contract.phase}` in frontmatter (accepted for legacy {contract.phase} skill)."
             )
@@ -634,7 +666,7 @@ def _validate_skill_file(
     raw_version = fm.get("contract_version")
     version_str = str(raw_version).strip() if raw_version is not None else ""
     if not version_str:
-        if contract.phase in {"merge", "system_audit"}:
+        if contract.phase in {"merge", "system_audit", "parent_accept"}:
             version_str = SKILL_CONTRACT_VERSION
             warnings.append(
                 f"Missing `contract_version: \"{SKILL_CONTRACT_VERSION}\"` (defaulted for legacy {contract.phase} skill)."
@@ -728,11 +760,12 @@ def validate_repo_skills(
             reason = "Core pipeline phase"
         elif contract.requirement == "optional":
             required = False
-            reason = (
-                "Optional holistic whole-repo audit overlay (system_audit)"
-                if phase_key == "system_audit"
-                else "Optional phase overlay"
-            )
+            if phase_key == "system_audit":
+                reason = "Optional holistic whole-repo audit overlay (system_audit)"
+            elif phase_key == "parent_accept":
+                reason = "Optional final User Story (Parent Acceptance) review overlay (parent_accept)"
+            else:
+                reason = "Optional phase overlay"
         elif phase_key == "security_review":
             required = has_security and not explicitly_disabled
             reason = (
@@ -1172,6 +1205,24 @@ def _build_scaffold_body(
             f"{invariants_md}\n\n"
             "## Evidence Standards\n"
             "- Reject if any required verification step was skipped or any criterion lacks concrete evidence.\n"
+        )
+    if contract.phase == "parent_accept":
+        return (
+            f"# {stack.title()} Repository — Final User Story (Parent Acceptance) Skill\n\n"
+            f"{agent_note}\n\n"
+            "## User Story Acceptance Bar\n"
+            "- Verify every Acceptance Criterion in the parent User Story is genuinely satisfied across "
+            "the merged child PRs with real automated tests (zero production stubs or silently skipped checks).\n"
+            f"{invariants_md}\n\n"
+            "## End-to-End Integration Checks\n"
+            "- Verify cross-story wiring end-to-end (no orphaned interfaces, unwired endpoints/commands, "
+            "dead modules, or broken parity across configured backends/suites):\n"
+            f"- Shared conformance suites: {conformance_md}\n"
+            f"- High-risk security boundaries: {adversarial_md}\n\n"
+            "## Scope & Follow-Up Discipline\n"
+            "- Stay strictly within the parent User Story's Acceptance Criteria and this repository's documented invariants.\n"
+            "- Do NOT file follow-up issues for stylistic preferences, future enhancements, or out-of-scope features.\n"
+            "- When real gaps remain, file 1-2 cohesive, actionable remediation gaps pointing to exact files and tests.\n"
         )
     if contract.phase == "system_audit":
         return (

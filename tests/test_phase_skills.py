@@ -642,3 +642,81 @@ def test_onboarding_resolves_standard_tier_by_default_and_respects_overrides(
     assert pinned_m == "pinned-deep"
     assert pinned_e == "high"
 
+
+def test_parent_accept_optional_skill_and_repo_rules_injection(tmp_path: Path) -> None:
+    """Parent Acceptance supports optional `vibefab-parent-accept` (falling back to `vibefab-accept`)
+    and injects `AGENTS.md` + language-generic scope discipline into the Frontier prompt."""
+    from vibefab.models import GitHubIssue
+    from vibefab.rescope.executor import _load_parent_accept_skill, build_parent_acceptance_prompt
+
+    assert "parent_accept" in PHASE_SKILL_CONTRACTS
+    assert PHASE_SKILL_CONTRACTS["parent_accept"].requirement == "optional"
+    assert PHASE_SKILL_CONTRACTS["parent_accept"].read_only is True
+
+    # 1. Empty repo returns ("", "") without error
+    assert _load_parent_accept_skill(tmp_path) == ("", "")
+
+    # 2. Falls back to vibefab-accept when vibefab-parent-accept is absent
+    accept_file = tmp_path / ".agents" / "skills" / "vibefab-accept" / "SKILL.md"
+    accept_file.parent.mkdir(parents=True, exist_ok=True)
+    accept_file.write_text(
+        "---\nname: vibefab-accept\nvibefab_phase: accept\ncontract_version: \"1.0\"\n---\n"
+        "# Accept Fallback Rules\nCheck every AC.\n",
+        encoding="utf-8",
+    )
+    rel_fb, body_fb = _load_parent_accept_skill(tmp_path)
+    assert rel_fb == ".agents/skills/vibefab-accept/SKILL.md"
+    assert "Accept Fallback Rules" in body_fb
+
+    # 3. Dedicated vibefab-parent-accept takes precedence over vibefab-accept
+    pa_file = tmp_path / ".agents" / "skills" / "vibefab-parent-accept" / "SKILL.md"
+    pa_file.parent.mkdir(parents=True, exist_ok=True)
+    pa_file.write_text(
+        "---\nname: vibefab-parent-accept\nvibefab_phase: parent_accept\ncontract_version: \"1.0\"\n---\n"
+        "# User Story Acceptance Rules\n- Verify end-to-end zero-knowledge flow.\n",
+        encoding="utf-8",
+    )
+    rel_pa, body_pa = _load_parent_accept_skill(tmp_path)
+    assert rel_pa == ".agents/skills/vibefab-parent-accept/SKILL.md"
+    assert "zero-knowledge flow" in body_pa
+
+    # 4. Prompt injects AGENTS.md + skill body and stays language-generic
+    parent = GitHubIssue(number=15, title="End-to-End Privacy", body="AC1: Encrypted end to end.")
+    sub = GitHubIssue(number=39, title="Client Gate", body="Verifies before decrypt.", state="closed")
+    prompt = build_parent_acceptance_prompt(
+        repo_name="owner/demo",
+        parent=parent,
+        sub_issues=[sub],
+        completed_issue=sub,
+        repo_instructions_source="AGENTS.md",
+        repo_instructions="- Never leak secrets to logs.",
+        parent_accept_skill_path=rel_pa,
+        parent_accept_skill_body=body_pa,
+    )
+    assert "## Repository Agent Instructions (`AGENTS.md`)" in prompt
+    assert "Never leak secrets to logs." in prompt
+    assert "## Repository User-Story Acceptance Rules (`.agents/skills/vibefab-parent-accept/SKILL.md`)" in prompt
+    assert "zero-knowledge flow" in prompt
+    assert "Stay strictly within the PO Parent Story & repository rules" in prompt
+    assert "InMemory/Postgres" not in prompt
+    assert "orphaned traits" not in prompt
+
+    # 5. Explicit .vibefab.yml skills.phases override + disabled toggle
+    from vibefab.config import TargetRepoConfig, TargetRepoSkillsConfig
+
+    custom_skill = tmp_path / "docs" / "custom-parent-accept.md"
+    custom_skill.parent.mkdir(parents=True, exist_ok=True)
+    custom_skill.write_text("# Custom PO Sign-off\nVerify CLI and server parity.\n", encoding="utf-8")
+    custom_cfg = TargetRepoConfig(
+        skills=TargetRepoSkillsConfig(phases={"parent-accept": "docs/custom-parent-accept.md"})
+    )
+    rel_custom, body_custom = _load_parent_accept_skill(tmp_path, target_config=custom_cfg)
+    assert rel_custom == "docs/custom-parent-accept.md"
+    assert "Verify CLI and server parity." in body_custom
+
+    disabled_cfg = TargetRepoConfig(
+        skills=TargetRepoSkillsConfig(phases={"parent_accept": "disabled"})
+    )
+    assert _load_parent_accept_skill(tmp_path, target_config=disabled_cfg) == ("", "")
+
+
