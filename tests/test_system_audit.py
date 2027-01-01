@@ -833,3 +833,82 @@ def test_auto_remediate_deduplication_batching_cap_and_e2e_queue_loop(tmp_path: 
     finally:
         runtime.close()
 
+
+def test_send_findings_to_refinement_skips_already_remediated_and_omits_epic_placeholder(
+    tmp_path: Path,
+) -> None:
+    """Manual send_findings_to_refinement must never duplicate findings already claimed/published
+    by auto-remediation, and create_epic=False published stories must never emit `#<epic>`."""
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    cfg = FactoryConfig(
+        target_repo="acme/core",
+        state_dir=tmp_path / ".factory-state",
+        system_audit=SystemAuditConfig(
+            enabled=True,
+            provider="mock",
+            model="mock-frontier",
+            auto_remediate_enabled=True,
+            auto_remediate_severities=["critical", "high"],
+            auto_remediate_max_issues_per_audit=6,
+        ),
+    )
+    cfg.refinement.provider = "mock"
+    cfg.refinement.model = "mock-frontier"
+    audit_store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    ref_store = RefinementStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane(repo="acme/core")
+    ref_engine = RefinementEngine(
+        config=cfg,
+        store=ref_store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo_dir,
+        audit_store=audit_store,
+        demo_mode=True,
+    )
+    sys_engine = SystemAuditEngine(
+        config=cfg,
+        audit_store=audit_store,
+        repo_path_resolver=lambda _r: repo_dir,
+        registry=_make_mock_audit_registry(),
+        refinement_engine=ref_engine,
+        github_provider=lambda: gh,
+    )
+
+    report = sys_engine.run_audit(trigger="manual", repo_path=repo_dir)
+    assert report.auto_remediation is not None
+    assert len(report.auto_remediation.published_issue_numbers) >= 1
+
+    # Published stories with create_epic=False must NEVER contain literal `#<epic>` placeholder
+    for issue_num in report.auto_remediation.published_issue_numbers:
+        body = gh.get_issue(issue_num).body
+        assert "#<epic>" not in body
+
+    by_id_before = {f.id: f for f in report.findings}
+    orig_high_session = by_id_before["FIND-001"].refinement_session_id
+    assert orig_high_session is not None
+
+    # Sending ALL findings (including already auto-remediated FIND-001 & FIND-002 + open FIND-003)
+    # must ONLY create a session for the uncovered finding (FIND-003), never duplicating FIND-001/002!
+    session_remaining, updated = sys_engine.send_findings_to_refinement(
+        report.audit_id,
+        finding_ids=["FIND-001", "FIND-002", "FIND-003"],
+        refinement_engine=ref_engine,
+    )
+    assert "FIND-003" in session_remaining.raw_input
+    assert "FIND-001" not in session_remaining.raw_input
+    assert "FIND-002" not in session_remaining.raw_input
+    by_id_after = {f.id: f for f in updated.findings}
+    assert by_id_after["FIND-001"].refinement_session_id == orig_high_session
+    assert by_id_after["FIND-003"].refinement_session_id == session_remaining.id
+
+    # Sending again when all requested findings are already linked/published raises cleanly
+    import pytest
+
+    with pytest.raises(ValueError, match="already queued or linked"):
+        sys_engine.send_findings_to_refinement(
+            report.audit_id,
+            finding_ids="all_high_critical",
+            refinement_engine=ref_engine,
+        )
+
