@@ -1074,6 +1074,31 @@ class AuditStore:
                 ).fetchall()
         return [self._row_to_run_summary(row) for row in rows]
 
+    def list_runs_since(
+        self,
+        *,
+        since_iso: str | None = None,
+        limit: int = 2000,
+        target_repo: str | None = None,
+    ) -> list[RunSummary]:
+        """List runs ordered newest-first with optional target_repo and started_at lower bound."""
+        clauses: list[str] = []
+        params: list[Any] = []
+        if target_repo:
+            clauses.append("lower(target_repo) = lower(?)")
+            params.append(target_repo)
+        if since_iso:
+            clauses.append("started_at >= ?")
+            params.append(since_iso)
+        where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+        params.append(max(1, min(limit, 5000)))
+        with self._connect() as conn:
+            rows = conn.execute(
+                f"SELECT * FROM runs {where_sql} ORDER BY started_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return [self._row_to_run_summary(row) for row in rows]
+
     def get_run(self, run_id: str) -> RunSummary | None:
         with self._connect() as conn:
             row = conn.execute(
@@ -1154,17 +1179,20 @@ class AuditStore:
         if not unique_ids:
             return {}
         grouped: dict[str, list[dict[str, Any]]] = {rid: [] for rid in unique_ids}
-        placeholders = ",".join("?" for _ in unique_ids)
+        chunk_size = 400
         with self._connect() as conn:
-            rows = conn.execute(
-                f"SELECT * FROM role_events WHERE run_id IN ({placeholders}) ORDER BY id ASC",
-                unique_ids,
-            ).fetchall()
-        for row in rows:
-            rec = dict(row)
-            rid = str(rec.get("run_id") or "")
-            if rid in grouped:
-                grouped[rid].append(rec)
+            for idx in range(0, len(unique_ids), chunk_size):
+                chunk = unique_ids[idx : idx + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"SELECT * FROM role_events WHERE run_id IN ({placeholders}) ORDER BY id ASC",
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    rec = dict(row)
+                    rid = str(rec.get("run_id") or "")
+                    if rid in grouped:
+                        grouped[rid].append(rec)
         return grouped
 
     def get_run_provenance(self, run_id: str) -> dict[str, Any]:

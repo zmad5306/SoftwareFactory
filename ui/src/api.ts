@@ -1,6 +1,7 @@
 import type {
   BoardPayload,
   DaemonState,
+  DashboardPayload,
   GitHubAuthStatus,
   GitHubRepoEntry,
   RefinementContextPayload,
@@ -60,6 +61,22 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getOverview: () => requestJson<OverviewPayload>('/api/overview'),
+  getDashboard: (opts?: {
+    scope?: 'repo' | 'all'
+    days?: number
+    benchmark?: string
+    frontierEfficiency?: number
+  }) => {
+    const params = new URLSearchParams()
+    if (opts?.scope) params.set('scope', opts.scope)
+    if (opts?.days !== undefined) params.set('days', String(opts.days))
+    if (opts?.benchmark) params.set('benchmark', opts.benchmark)
+    if (opts?.frontierEfficiency !== undefined) {
+      params.set('frontier_efficiency', String(opts.frontierEfficiency))
+    }
+    const qs = params.toString()
+    return requestJson<DashboardPayload>(`/api/dashboard${qs ? `?${qs}` : ''}`)
+  },
   getSystemStats: (refresh = false) =>
     requestJson<SystemStatsSnapshot>(`/api/system/stats${refresh ? '?refresh=true' : ''}`),
   selectProfile: (profile: string) =>

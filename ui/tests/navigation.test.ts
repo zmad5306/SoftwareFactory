@@ -97,11 +97,17 @@ class FakeBrowserHistory implements HistoryLike, LocationLike, PopStateTargetLik
 }
 
 test('parseRouteFromLocation and formatRouteUrl round-trip canonical routes', () => {
-  assert.deepEqual(parseRouteFromLocation('/', ''), normalizeRoute({ view: 'board' }))
-  assert.equal(formatRouteUrl(normalizeRoute({ view: 'board' })), '/')
+  assert.deepEqual(parseRouteFromLocation('/', ''), normalizeRoute({ view: 'dashboard' }))
+  assert.equal(formatRouteUrl(normalizeRoute({ view: 'dashboard' })), '/')
+
+  assert.deepEqual(
+    parseRouteFromLocation('/dashboard/', '?issue=42'),
+    normalizeRoute({ view: 'dashboard', issue: 42 }),
+  )
+  assert.equal(formatRouteUrl(normalizeRoute({ view: 'dashboard', issue: 42 })), '/?issue=42')
 
   assert.deepEqual(parseRouteFromLocation('/board/', '?issue=42'), normalizeRoute({ view: 'board', issue: 42 }))
-  assert.equal(formatRouteUrl(normalizeRoute({ view: 'board', issue: 42 })), '/?issue=42')
+  assert.equal(formatRouteUrl(normalizeRoute({ view: 'board', issue: 42 })), '/board?issue=42')
 
   assert.deepEqual(parseRouteFromLocation('/dependencies', ''), normalizeRoute({ view: 'dag' }))
   assert.equal(formatRouteUrl(normalizeRoute({ view: 'dag' })), '/dag')
@@ -125,7 +131,7 @@ test('parseRouteFromLocation and formatRouteUrl round-trip canonical routes', ()
   assert.deepEqual(parseRouteFromLocation('/', '?view=monitor'), normalizeRoute({ view: 'monitor' }))
   assert.deepEqual(
     parseRouteFromLocation('/unknown', '?issue=-5&run=abc&event=3'),
-    normalizeRoute({ view: 'board' }),
+    normalizeRoute({ view: 'dashboard' }),
   )
   // event without run is stripped
   assert.deepEqual(
@@ -151,7 +157,7 @@ test('browser Back and Forward restore previous views, issues, and runs without 
   assert.equal(browser.url, '/')
   assert.equal(browser.entries.length, 1)
 
-  // Board -> Issue #42 -> Issue #17 -> Run History (atomic close of issue drawer)
+  // Dashboard -> Issue #42 -> Issue #17 -> Run History (atomic close of issue drawer)
   nav.navigate({ issue: 42 })
   assert.equal(browser.url, '/?issue=42')
 
@@ -173,10 +179,10 @@ test('browser Back and Forward restore previous views, issues, and runs without 
   assert.equal(browser.entries.length, 4)
   assert.equal(nav.getIndex(), 3)
 
-  // Browser Back: history -> issue #17 -> issue #42 -> board
+  // Browser Back: history -> issue #17 -> issue #42 -> dashboard
   browser.back()
   assert.equal(browser.url, '/?issue=17')
-  assert.equal(nav.getRoute().view, 'board')
+  assert.equal(nav.getRoute().view, 'dashboard')
   assert.equal(nav.getRoute().issue, 17)
   assert.equal(nav.getIndex(), 2)
 
@@ -187,7 +193,7 @@ test('browser Back and Forward restore previous views, issues, and runs without 
 
   browser.back()
   assert.equal(browser.url, '/')
-  assert.equal(nav.getRoute().view, 'board')
+  assert.equal(nav.getRoute().view, 'dashboard')
   assert.equal(nav.getRoute().issue, null)
   assert.equal(nav.getIndex(), 0)
 
@@ -252,9 +258,9 @@ test('modals close on browser Back, pop cleanly on closeModal, and replace when 
   assert.equal(nav.getRoute().modal, null)
   assert.equal(nav.getIndex(), 1)
 
-  // Next single browser Back immediately leaves Audit back to Board!
+  // Next single browser Back immediately leaves Audit back to Dashboard!
   browser.back()
-  assert.equal(nav.getRoute().view, 'board')
+  assert.equal(nav.getRoute().view, 'dashboard')
   assert.equal(nav.getIndex(), 0)
 
   // Navigate to Audit -> open Notifications -> click "View #9" (replaces ephemeral modal entry)
@@ -264,7 +270,7 @@ test('modals close on browser Back, pop cleanly on closeModal, and replace when 
     { view: 'board', issue: 9, modal: null },
     { replace: nav.isEphemeralModal() },
   )
-  assert.equal(browser.url, '/?issue=9')
+  assert.equal(browser.url, '/board?issue=9')
   assert.equal(nav.getRoute().modal, null)
   assert.equal(nav.getIndex(), 2)
 
@@ -305,7 +311,7 @@ test('syncInitial strips OAuth callback query params and preserves modal safely 
   unsub()
 })
 
-test('handleBack steps back through in-app history and exits cleanly at root board', () => {
+test('handleBack steps back through in-app history and exits cleanly at root dashboard', () => {
   const browser = new FakeBrowserHistory('/audit')
   const initial = parseRouteFromLocation(browser.pathname, browser.search)
   const nav = createHistoryNavigator(initial, {
@@ -328,13 +334,13 @@ test('handleBack steps back through in-app history and exits cleanly at root boa
   assert.equal(nav.getIndex(), 0)
   assert.equal(browser.backCalls, 1)
 
-  // At idx=0 on /audit, handleBack falls back to board via replaceState (never leaves app)
+  // At idx=0 on /audit, handleBack falls back to dashboard via replaceState (never leaves app)
   assert.equal(nav.handleBack(), true)
-  assert.equal(nav.getRoute().view, 'board')
+  assert.equal(nav.getRoute().view, 'dashboard')
   assert.equal(browser.url, '/')
   assert.equal(browser.backCalls, 1)
 
-  // At idx=0 on board with no overlays, handleBack returns false so Android exits cleanly
+  // At idx=0 on dashboard with no overlays, handleBack returns false so Android exits cleanly
   assert.equal(nav.handleBack(), false)
 
   unsub()

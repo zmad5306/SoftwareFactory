@@ -3,6 +3,7 @@ import {
   GitFork,
   History,
   KanbanSquare,
+  LayoutDashboard,
   ShieldCheck,
   Sparkles,
   X,
@@ -18,6 +19,7 @@ import {
 import { api, type EventSubscription, subscribeEvents } from './api'
 import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
+import { DashboardView } from './components/DashboardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
 import { GitHubAppModal } from './components/GitHubAppModal'
 import { RefinementStudioView } from './components/RefinementStudioView'
@@ -177,6 +179,7 @@ export function App() {
   const selectedProfileRef = useRef<string>('local')
   const daemonRunningRef = useRef<boolean>(false)
   const [banner, setBanner] = useState<BannerState | null>(initialCallback.banner)
+  const [dashboardRefreshTick, setDashboardRefreshTick] = useState(0)
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     const saved = window.localStorage.getItem('sf-theme')
     return saved === 'dark' ? 'dark' : 'light'
@@ -394,6 +397,7 @@ export function App() {
         setRuns(runsRes.runs)
         setProvenanceSummary(runsRes.provenance_summary ?? null)
         setThroughputSummary(runsRes.throughput_summary ?? null)
+        setDashboardRefreshTick((tick) => tick + 1)
         ok = true
       } catch (err) {
         if (!opts?.silent) {
@@ -1306,6 +1310,8 @@ export function App() {
   }, [loadSkillsStatus, openModal])
 
   const handleOpenAudit = useCallback(() => navigateToView('audit'), [navigateToView])
+  const handleOpenBoard = useCallback(() => navigateToView('board'), [navigateToView])
+  const handleOpenHistory = useCallback(() => navigateToView('history'), [navigateToView])
   const handleOpenMonitor = useCallback(() => navigateToView('monitor'), [navigateToView])
   const handleOpenServerTelemetry = useCallback(() => {
     navigateToView('monitor')
@@ -1453,6 +1459,16 @@ export function App() {
       <nav className="subnav" aria-label="Dashboard views">
         <div className="nav-tabs">
           <button
+            id="nav-tab-dashboard"
+            type="button"
+            className={`nav-tab ${view === 'dashboard' ? 'active' : ''}`}
+            onClick={() => navigateToView('dashboard')}
+          >
+            <LayoutDashboard size={15} />
+            <span>Dashboard</span>
+          </button>
+
+          <button
             id="nav-tab-refine"
             type="button"
             className={`nav-tab ${view === 'refine' ? 'active' : ''}`}
@@ -1594,6 +1610,23 @@ export function App() {
           </div>
         ) : (
           <>
+            {view === 'dashboard' && (
+              <DashboardView
+                overview={overview}
+                board={board}
+                runtime={runtime}
+                activeRepo={overview.target_repo}
+                refreshToken={dashboardRefreshTick + reconnectEpoch}
+                onSelectIssue={selectIssue}
+                onInspectRun={handleInspectRun}
+                onNavigateBoard={handleOpenBoard}
+                onNavigateMonitor={handleOpenMonitor}
+                onNavigateHistory={handleOpenHistory}
+                onRunNext={handleRunNext}
+                busyAction={busyAction}
+              />
+            )}
+
             {view === 'refine' && (
               <RefinementStudioView
                 activeRepo={overview.target_repo}
