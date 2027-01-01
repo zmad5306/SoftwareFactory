@@ -33,7 +33,7 @@ import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
 import { HumanText } from './components/HumanText'
-import { formatStatusLabel } from './format'
+import { buildIterationSummary, formatStatusLabel } from './format'
 import {
   createHistoryNavigator,
   parseRouteFromLocation,
@@ -1374,8 +1374,9 @@ export function App() {
   const activeParentStory = useMemo(() => {
     if (activeRunIssueNumber == null || !board) return null
     const activeCard = board.issues.find((i) => i.number === activeRunIssueNumber)
-    if (!activeCard || activeCard.split_from == null) return null
-    const parent = board.issues.find((i) => i.number === activeCard.split_from)
+    const parentNum = activeCard?.split_from ?? runtime?.active_run?.split_from ?? null
+    if (parentNum == null) return null
+    const parent = board.issues.find((i) => i.number === parentNum)
     if (!parent) return null
     return {
       number: parent.number,
@@ -1383,7 +1384,21 @@ export function App() {
       done: parent.sub_issue_progress?.done,
       total: parent.sub_issue_progress?.total,
     }
-  }, [activeRunIssueNumber, board])
+  }, [activeRunIssueNumber, board, runtime?.active_run?.split_from])
+
+  const activeRunSummary = useMemo(() => {
+    const active = runtime?.active_run
+    if (!active) return null
+    const activeCard = board?.issues.find((i) => i.number === active.issue_number) ?? null
+    const priorRuns = runs.filter(
+      (r) => r.issue_number === active.issue_number && r.run_id !== active.run_id,
+    ).length
+    return buildIterationSummary(active, {
+      splitFrom: activeCard?.split_from ?? activeParentStory?.number ?? null,
+      isParentAcceptanceFollowup: activeCard?.is_parent_acceptance_followup,
+      priorRunCount: priorRuns,
+    }).sentence
+  }, [runtime?.active_run, board, runs, activeParentStory?.number])
 
   const runningRefineCount = useMemo(() => {
     const targetRepo = overview?.target_repo
@@ -1418,6 +1433,7 @@ export function App() {
         activeRunTitle={runtime?.active_run?.issue_title ?? null}
         activeRunParentIssueNumber={activeParentStory?.number ?? null}
         activeRunParentTitle={activeParentStory?.title ?? null}
+        activeRunSummary={activeRunSummary}
         skillsStatus={skillsStatus}
         connected={connected}
         selectedProfile={selectedProfile}

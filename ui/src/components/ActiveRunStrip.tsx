@@ -2,6 +2,7 @@ import { ArrowRight, Check, GitBranch, Loader2, RotateCcw, Sparkles, X } from 'l
 import { memo, useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
+  buildIterationSummary,
   formatTokens,
   formatUsd,
   resolvePipelineStageStates,
@@ -75,6 +76,10 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
       (prov && (prov.frontier_calls > 0 || prov.used_fallback_unblock)),
   )
 
+  const iterationSummary = buildIterationSummary(activeRun, {
+    splitFrom: parentStory?.number ?? null,
+  })
+
   return (
     <div
       className={`active-strip ${isFallbackActive ? 'is-fallback' : ''}`}
@@ -99,6 +104,25 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
         )}
         <span className="badge badge-cobalt mono">#{activeRun.issue_number}</span>
         <span className="active-strip-title">{activeRun.issue_title}</span>
+        <span
+          className={`badge badge-${iterationSummary.tone}`}
+          title={iterationSummary.sentence}
+        >
+          {iterationSummary.badge}
+        </span>
+        <span
+          style={{
+            fontSize: 12,
+            color: 'var(--text-secondary)',
+            maxWidth: 420,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+          title={iterationSummary.sentence}
+        >
+          {iterationSummary.sentence}
+        </span>
         {isFallbackActive && (
           <span
             className="badge badge-amber"

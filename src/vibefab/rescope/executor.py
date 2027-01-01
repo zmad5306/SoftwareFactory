@@ -56,6 +56,10 @@ _SUB_ISSUES_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 _SPLIT_FROM_INT_RE = re.compile(r"#?(\d+)")
+_PARENT_ACCEPT_FOLLOWUP_RE = re.compile(
+    r"follow-up\s+integration/acceptance\s+fix\s+for\s+parent\s+story\s+#\d+",
+    re.IGNORECASE,
+)
 
 
 def parse_split_from(issue: GitHubIssue) -> int | None:
@@ -71,6 +75,19 @@ def parse_split_from(issue: GitHubIssue) -> int | None:
         return None
     val = int(m.group(1))
     return val if val > 0 else None
+
+
+def is_parent_acceptance_followup(issue: GitHubIssue) -> bool:
+    """Return True if `issue` is a follow-up sub-issue filed by final parent story Frontier checks."""
+    meta = parse_issue_metadata(issue)
+    raw = meta.extra.get("parent_acceptance_followup")
+    if isinstance(raw, bool):
+        if raw:
+            return True
+    elif isinstance(raw, str) and raw.strip().lower() in {"true", "yes", "1"}:
+        return True
+    return bool(_PARENT_ACCEPT_FOLLOWUP_RE.search(issue.body or ""))
+
 
 
 def extract_tracked_sub_issues(

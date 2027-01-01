@@ -46,7 +46,11 @@ from vibefab.notifications import NotificationService
 from vibefab.refinement.engine import RefinementEngine
 from vibefab.refinement.store import RefinementStore
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
-from vibefab.rescope.executor import execute_rescope
+from vibefab.rescope.executor import (
+    execute_rescope,
+    is_parent_acceptance_followup,
+    parse_split_from,
+)
 from vibefab.router import evaluate_pre_merge_route
 from vibefab.safety import CostBudgetTracker
 from vibefab.scheduler import (
@@ -281,6 +285,19 @@ class FactoryOrchestrator:
             f"{uuid.uuid4().hex[:6]}"
         )
 
+        split_from = parse_split_from(issue)
+        parent_followup = is_parent_acceptance_followup(issue)
+        try:
+            prior_run_count = len(
+                self.audit.list_runs_for_issue_chronological(
+                    issue.number,
+                    limit=50,
+                    target_repo=self.config.target_repo,
+                )
+            )
+        except Exception:  # noqa: BLE001
+            prior_run_count = 0
+
         self._emit(
             "workspace_prep",
             run_id=run_id,
@@ -288,6 +305,10 @@ class FactoryOrchestrator:
             issue_title=issue.title,
             branch_name=branch_name,
             is_rework=is_rework,
+            existing_pr_number=(existing_pr.number if existing_pr is not None else None),
+            split_from=split_from,
+            is_parent_acceptance_followup=parent_followup,
+            prior_run_count=prior_run_count,
             profile=self.config.active_profile,
             max_rework_cycles=self.config.guardrails.max_rework_cycles,
             max_stagnant_cycles=self.config.guardrails.max_stagnant_cycles,
@@ -554,6 +575,8 @@ class FactoryOrchestrator:
             branch_name=pr.head_branch,
             target_repo=self.config.target_repo,
         )
+        split_from = parse_split_from(issue)
+        parent_followup = is_parent_acceptance_followup(issue)
         self._emit(
             "run_started",
             run_id=run_id,
@@ -561,6 +584,10 @@ class FactoryOrchestrator:
             issue_number=issue.number,
             issue_title=issue.title,
             is_rework=False,
+            is_standalone_uat=True,
+            existing_pr_number=pr.number,
+            split_from=split_from,
+            is_parent_acceptance_followup=parent_followup,
             branch_name=pr.head_branch,
             profile=self.config.active_profile,
             max_rework_cycles=self.config.guardrails.max_rework_cycles,
@@ -574,6 +601,10 @@ class FactoryOrchestrator:
             issue_title=issue.title,
             branch_name=pr.head_branch,
             is_rework=False,
+            is_standalone_uat=True,
+            existing_pr_number=pr.number,
+            split_from=split_from,
+            is_parent_acceptance_followup=parent_followup,
             phase="preparing_worktree",
             message=f"Checking out PR #{pr.number} branch ({pr.head_branch}) for external UAT...",
         )
