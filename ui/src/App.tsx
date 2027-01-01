@@ -24,6 +24,7 @@ import { DependencyGraphView } from './components/DependencyGraphView'
 import { GitHubAppModal } from './components/GitHubAppModal'
 import { RefinementStudioView } from './components/RefinementStudioView'
 import { IssueDrawer } from './components/IssueDrawer'
+import { LimitsPopover } from './components/LimitsPopover'
 import { LiveMonitorView } from './components/LiveMonitorView'
 import { NotificationsModal } from './components/NotificationsModal'
 import { RepoManagerModal } from './components/RepoManagerModal'
@@ -32,7 +33,7 @@ import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
-import { formatStatusLabel, formatTokens } from './format'
+import { formatStatusLabel } from './format'
 import {
   createHistoryNavigator,
   parseRouteFromLocation,
@@ -1546,19 +1547,7 @@ export function App() {
 
         <div className="subnav-meta">
           <CompactServerStatsStrip stats={systemStats} onOpenMonitor={handleOpenServerTelemetry} />
-          {overview && (
-            <span className="mono subnav-limits-text">
-              Limits:{' '}
-              {overview.guardrails.max_rework_cycles > 0
-                ? `${overview.guardrails.max_rework_cycles} rework`
-                : `max ${overview.guardrails.max_stagnant_cycles ?? 3} stalled retries`}
-              {(overview.guardrails.max_wall_time_seconds ?? 0) > 0
-                ? ` · ${Math.round((overview.guardrails.max_wall_time_seconds ?? 0) / 60)}m`
-                : ''}{' '}
-              · {formatTokens(overview.guardrails.max_tokens_per_issue)} tok · $
-              {overview.guardrails.max_cost_usd_per_issue.toFixed(2)}
-            </span>
-          )}
+          {overview && <LimitsPopover guardrails={overview.guardrails} />}
         </div>
       </nav>
 
