@@ -286,6 +286,47 @@ def test_prune_orphaned_worktrees_preserves_wip_checkpoint_branches_by_default(
     assert not runner._branch_exists("refs/heads/factory/issue-10-wip-checkpoint")
 
 
+def test_prune_orphaned_worktrees_preserves_multi_step_build_checkpoints(
+    tmp_path: Path,
+    disposable_repo: tuple[Path, Path],
+) -> None:
+    """Service restart GC must preserve `wip(step-...)` + `VibeFab-Build-Step:` branches so multi-step builds resume."""
+    origin, _ = disposable_repo
+    workspaces_dir = tmp_path / "workspaces"
+    runner = GitWorktreeRunner(
+        clone_url=str(origin),
+        workspaces_dir=workspaces_dir,
+        repo_slug="sandbox/calculator",
+    )
+
+    step_handle = runner.prepare_issue_workspace(
+        issue_number=47,
+        branch_name="vibefab/issue-47-multi-step",
+        base_branch="main",
+    )
+    (step_handle.worktree_path / "step1.py").write_text("STEP1 = True\n", encoding="utf-8")
+    assert runner.commit_all(
+        step_handle,
+        "wip(step-1/3): Scaffold crate\n\nVibeFab-Build-Step: step-1",
+    )
+
+    # Simulate an abrupt service restart: startup GC removes the worktree dir,
+    # but MUST keep the branch with its step-1 checkpoint intact.
+    res = prune_orphaned_worktrees(workspaces_dir)
+    assert not step_handle.worktree_path.exists()
+    assert "vibefab/issue-47-multi-step" in res.preserved_wip_branches
+    assert runner._branch_exists("refs/heads/vibefab/issue-47-multi-step")
+
+    # Next fresh run (even with is_rework=False) resumes with step1.py intact!
+    resumed = runner.prepare_issue_workspace(
+        issue_number=47,
+        branch_name="vibefab/issue-47-multi-step",
+        base_branch="main",
+        is_rework=False,
+    )
+    assert (resumed.worktree_path / "step1.py").read_text(encoding="utf-8") == "STEP1 = True\n"
+
+
 def test_commit_all_and_diff_skip_ephemeral_build_artifacts_without_gitignore(
     tmp_path: Path,
     disposable_repo: tuple[Path, Path],

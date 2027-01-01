@@ -145,7 +145,9 @@ def compute_plan_input_fingerprint(
         "base_branch_sha": (base_branch_sha or "").strip(),
         "target_config": {
             "stack": target_config.stack,
-            "commands": target_config.commands.model_dump(),
+            "commands": {
+                k: v for k, v in target_config.commands.model_dump().items() if str(v).strip()
+            },
             "protected_paths": sorted(target_config.protected_paths),
             "adversarial_security_paths": sorted(target_config.adversarial_security_paths),
             "conformance_suites": sorted(target_config.conformance_suites),

@@ -847,8 +847,16 @@ class GitWorktreeRunner:
             self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
             # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs,
             # unless explicitly preserved (e.g. WIP checkpoint saved before escalation).
+            has_step_checkpoints = bool(
+                handle.branch_name
+                and handle.branch_name not in {"main", "master", handle.base_branch}
+                and self._has_resumable_step_checkpoints(
+                    handle.branch_name, f"origin/{handle.base_branch}"
+                )
+            )
             if (
                 not handle.preserve_branch
+                and not has_step_checkpoints
                 and handle.branch_name
                 and handle.branch_name
                 not in {
@@ -862,7 +870,7 @@ class GitWorktreeRunner:
                     cwd=self.base_clone_path,
                     check=False,
                 )
-            elif handle.preserve_branch and handle.branch_name:
+            elif (handle.preserve_branch or has_step_checkpoints) and handle.branch_name:
                 logger.info(
                     "Preserved local WIP branch '%s' for recovery/rework after worktree removal",
                     handle.branch_name,
@@ -961,7 +969,7 @@ def prune_orphaned_worktrees(
                 [
                     "git",
                     "for-each-ref",
-                    "--format=%(refname:short)\t%(subject)",
+                    "--format=%(refname:short)\t%(subject)\t%(trailers:key=VibeFab-Build-Step,valueonly,separator=,)",
                     "refs/heads/vibefab/",
                     "refs/heads/factory/",
                 ],
@@ -974,12 +982,18 @@ def prune_orphaned_worktrees(
             for raw_line in branch_proc.stdout.splitlines():
                 if not raw_line.strip():
                     continue
-                branch, _, subject = raw_line.partition("\t")
-                branch = branch.strip()
-                subject = subject.strip()
+                parts = raw_line.split("\t")
+                branch = parts[0].strip() if len(parts) >= 1 else ""
+                subject = parts[1].strip() if len(parts) >= 2 else ""
+                step_trailer = parts[2].strip() if len(parts) >= 3 else ""
                 if not branch or branch in in_use or branch in {"main", "master"}:
                     continue
-                if keep_wip_branches and subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX):
+                is_wip_or_step = (
+                    subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
+                    or subject.startswith("wip(step-")
+                    or bool(step_trailer)
+                )
+                if keep_wip_branches and is_wip_or_step:
                     result.preserved_wip_branches.append(branch)
                     continue
                 del_proc = subprocess.run(

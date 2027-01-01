@@ -781,7 +781,7 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
     )
     assert plan_dec.route == "frontier_plan"
     assert plan_dec.frontier_tier == "fast"
-    assert any("frontier_plan_min_estimated_loc" in r for r in plan_dec.reasons)
+    assert any("threshold for frontier planning" in r.lower() for r in plan_dec.reasons)
 
     # B. evaluate_plan_route: 6+ file path hints -> frontier_plan (`fast`)
     many_hints_issue = GitHubIssue(
@@ -800,7 +800,7 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
     )
     assert hints_dec.route == "frontier_plan"
     assert hints_dec.frontier_tier == "fast"
-    assert any("local_max_files" in r for r in hints_dec.reasons)
+    assert any("local planning limit" in r.lower() for r in hints_dec.reasons)
 
     # C. evaluate_plan_route: large story touching adversarial_security_paths -> frontier_plan (`standard`)
     adv_large_issue = GitHubIssue(
