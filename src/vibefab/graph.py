@@ -2028,6 +2028,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     rework_cycle=rework_cycles,
                     previous_review=prev_review_for_role,
                     existing_pr=ctx.existing_pr,
+                    target_config=ctx.target_config,
                 )
                 _record_role_step(
                     ctx,
@@ -2269,6 +2270,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 rework_cycle=state.get("rework_cycles", 0),
                 previous_uat=previous_uat,
                 parent_story_context=ctx.parent_story_context,
+                target_config=ctx.target_config,
             )
             _record_role_step(
                 ctx,

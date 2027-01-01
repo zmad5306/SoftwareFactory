@@ -1488,6 +1488,100 @@ def _format_review_diff_block(
     )
 
 
+def _format_sandbox_environment_block(
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig | None = None,
+) -> tuple[dict[str, Any] | None, str]:
+    """Summarize active sandbox backend, sidecar services, and injected env var NAMES (never values).
+
+    Gives Review and Accept ground-truth visibility that e.g. `postgres` + `DATABASE_URL` were
+    live inside the sandbox container when deterministic `Test` commands ran.
+    """
+    services = list(handle.sandbox_services or [])
+    configured_services = (
+        dict(target_config.sandbox.services or {})
+        if target_config is not None and target_config.sandbox is not None
+        else {}
+    )
+    if not services and configured_services and handle.sandbox_backend in {"docker", "podman"}:
+        services = list(configured_services.keys())
+    if not services and not handle.sandbox_backend:
+        return None, ""
+
+    service_entries: list[dict[str, Any]] = []
+    injected_env_names: list[str] = []
+    for svc_name in services:
+        svc_cfg = configured_services.get(svc_name)
+        env_keys = sorted(str(k) for k in (svc_cfg.expose_env.keys() if svc_cfg else ()))
+        for k in env_keys:
+            if k not in injected_env_names:
+                injected_env_names.append(k)
+        entry: dict[str, Any] = {"name": svc_name}
+        if svc_cfg is not None and svc_cfg.image:
+            entry["image"] = svc_cfg.image
+        if env_keys:
+            entry["injected_env_vars"] = env_keys
+        service_entries.append(entry)
+
+    payload: dict[str, Any] = {
+        "backend": handle.sandbox_backend or "host",
+        "active_services": service_entries,
+        "injected_env_vars": injected_env_names,
+    }
+    if not services:
+        return payload, ""
+
+    lines = [
+        f"Sandbox Backend: `{handle.sandbox_backend or 'container'}`",
+        "Active Sidecar Services (running and health-checked before Build/Test commands executed):",
+    ]
+    for entry in service_entries:
+        img = f" (`{entry['image']}`)" if entry.get("image") else ""
+        envs = (
+            " — injected env vars: " + ", ".join(f"`{k}`" for k in entry["injected_env_vars"])
+            if entry.get("injected_env_vars")
+            else ""
+        )
+        lines.append(f"- `{entry['name']}`{img}{envs}")
+    lines.append(
+        "All deterministic Test commands above executed inside this sandbox container with these "
+        "sidecar services reachable and these environment variables automatically injected."
+    )
+    return payload, "\n".join(lines)
+
+
+def _compact_command_output_summary(stdout: str, max_chars: int = 1200) -> str:
+    """Extract a compact test-runner summary from command stdout for Accept evidence."""
+    text = (stdout or "").strip()
+    if not text:
+        return ""
+    summary_lines = [
+        line.strip()
+        for line in text.splitlines()
+        if any(
+            marker in line.lower()
+            for marker in (
+                "running ",
+                "test result:",
+                "passed",
+                "failed",
+                "ok.",
+                "error",
+                "conformance",
+                "audit-unsafe",
+            )
+        )
+    ]
+    if summary_lines:
+        joined = "\n".join(summary_lines)
+        if len(joined) > max_chars:
+            return "...\n" + joined[-max_chars:]
+        return joined
+    if len(text) > max_chars:
+        return "...\n" + text[-max_chars:]
+    return text
+
+
 def run_specialist_reviewer(
     role: RoleName,
     gateway: LLMGateway,
@@ -1507,6 +1601,7 @@ def run_specialist_reviewer(
     rework_cycle: int = 0,
     previous_review: CodeReviewOutput | None = None,
     existing_pr: PullRequestInfo | None = None,
+    target_config: TargetRepoConfig | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer).
 
@@ -1608,6 +1703,7 @@ def run_specialist_reviewer(
             "the inline diff preview) and output your CodeReviewOutput JSON."
         )
     )
+    _, sandbox_env_block = _format_sandbox_environment_block(handle, target_config)
     user_prompt = (
         f"# Independent Specialist Review ({role.value}) for Issue #{issue.number}: {issue.title}\n"
         + (f"Trigger Reason: {trigger_reason}\n" if trigger_reason else "")
@@ -1616,6 +1712,11 @@ def run_specialist_reviewer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         + write_scope_block
+        + (
+            f"## Active Sandbox Services & Injected Environment\n{sandbox_env_block}\n\n"
+            if sandbox_env_block
+            else ""
+        )
         + prior_review_block
         + external_feedback_block
         + f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
@@ -1930,6 +2031,7 @@ def run_internal_uat(
     rework_cycle: int = 0,
     previous_uat: InternalUATOutput | None = None,
     parent_story_context: str = "",
+    target_config: TargetRepoConfig | None = None,
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -1940,15 +2042,28 @@ def run_internal_uat(
     )
     changed_files_block, diff_block = _format_review_diff_block(workspace, handle)
     ac_list = po_output.acceptance_criteria if po_output is not None else []
+    sandbox_env_payload, sandbox_env_block = _format_sandbox_environment_block(
+        handle, target_config
+    )
     qa_compact: dict[str, Any] = {
         "decision": qa_output.decision,
         "summary": qa_output.summary,
         "notes": qa_output.notes,
+        **(
+            {"sandbox_environment": sandbox_env_payload}
+            if sandbox_env_payload is not None
+            else {}
+        ),
         "commands": [
             {
                 "name": ev.name,
                 "command": ev.command,
                 "exit_code": ev.exit_code,
+                **(
+                    {"output_summary": _compact_command_output_summary(ev.stdout)}
+                    if ev.stdout.strip()
+                    else {}
+                ),
                 **({"hygiene_warnings": ev.hygiene_warnings} if ev.hygiene_warnings else {}),
                 **({"slow_tests": ev.slow_tests} if ev.slow_tests else {}),
             }
@@ -1993,6 +2108,11 @@ def run_internal_uat(
         + ("\n".join(f"- {c}" for c in ac_list) or "(evaluate directly against issue body)")
         + f"\n\n## Specialist Review Summary\n{json.dumps(review_bundle.model_dump(), indent=2)}\n\n"
         f"## QA Evidence\n{json.dumps(qa_compact, indent=2)}\n\n"
+        + (
+            f"## Active Sandbox Services & Injected Environment\n{sandbox_env_block}\n\n"
+            if sandbox_env_block
+            else ""
+        )
         + (
             f"## Verification Hygiene Alerts\n{hygiene_block}\n\n"
             if hygiene_block

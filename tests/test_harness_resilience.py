@@ -1292,6 +1292,73 @@ def test_local_specialist_reviewer_receives_plan_write_scope_boundary(
     assert "SAFETY_ERROR" in review_prompts[0]
 
 
+def test_accept_and_review_receive_active_sandbox_sidecars_and_test_summary_without_secrets(
+    tmp_path: Path,
+) -> None:
+    """Accept and Review must see active sandbox sidecars, injected env var NAMES (never secret
+    values), and compact QA stdout summaries so Accept never falsely rejects sidecar tests."""
+    from vibefab.config import SandboxServiceConfig, TargetRepoConfig, TargetRepoSandboxConfig
+    from vibefab.roles.runner import (
+        _compact_command_output_summary,
+        _format_sandbox_environment_block,
+    )
+    from vibefab.workspace.base import WorkspaceHandle
+
+    handle = WorkspaceHandle(
+        issue_number=47,
+        worktree_path=tmp_path,
+        branch_name="vibefab/issue-47",
+        base_branch="main",
+        sandbox_backend="docker",
+        sandbox_services=["postgres", "minio"],
+    )
+    target_cfg = TargetRepoConfig(
+        sandbox=TargetRepoSandboxConfig(
+            backend="docker",
+            services={
+                "postgres": SandboxServiceConfig(
+                    image="postgres:16-alpine",
+                    expose_env={
+                        "DATABASE_URL": "postgres://veil:supersecretpg@postgres:5432/veil_test"
+                    },
+                ),
+                "minio": SandboxServiceConfig(
+                    image="cgr.dev/chainguard/minio:latest-dev",
+                    expose_env={
+                        "VEIL_S3_ENDPOINT": "http://minio:9000",
+                        "AWS_SECRET_ACCESS_KEY": "supersecretminio",
+                    },
+                ),
+            },
+        )
+    )
+
+    payload, text = _format_sandbox_environment_block(handle, target_cfg)
+    assert payload is not None
+    assert payload["backend"] == "docker"
+    assert payload["injected_env_vars"] == [
+        "DATABASE_URL",
+        "AWS_SECRET_ACCESS_KEY",
+        "VEIL_S3_ENDPOINT",
+    ]
+    assert "`postgres`" in text
+    assert "`postgres:16-alpine`" in text
+    assert "`DATABASE_URL`" in text
+    assert "`minio`" in text
+    # Strictly keys only — NEVER expose secret values!
+    assert "supersecretpg" not in text
+    assert "supersecretminio" not in text
+    assert "supersecretpg" not in str(payload)
+    assert "supersecretminio" not in str(payload)
+
+    summary = _compact_command_output_summary(
+        "compiling...\nrunning 8 tests\ntest conf_postgres_cas ... ok\n"
+        "test result: ok. 8 passed; 0 failed; 0 ignored; finished in 0.41s\n"
+    )
+    assert "running 8 tests" in summary
+    assert "test result: ok. 8 passed" in summary
+
+
 def test_target_repo_commands_resolve_format_command_language_generic() -> None:
     """Explicit `commands.format` wins; otherwise check-only formatters in `lint` infer safely."""
     from vibefab.config import TargetRepoCommands
