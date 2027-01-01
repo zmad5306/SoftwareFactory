@@ -1242,6 +1242,99 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             </div>
           </div>
 
+          {/* Factory Health & Bug Watch Panel (only shown when systemic warnings or suspected factory bugs exist) */}
+          {overview.factory_health && overview.factory_health.alerts.length > 0 && (
+            <div className="panel" id="factory-health-panel">
+              <div className="panel-header">
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <ShieldAlert
+                    size={15}
+                    color={
+                      overview.factory_health.status === 'critical'
+                        ? 'var(--tone-crimson-fg)'
+                        : 'var(--tone-amber-fg)'
+                    }
+                  />
+                  <h2 className="panel-title">Factory health &amp; bug watch</h2>
+                  <span
+                    className={`badge badge-${
+                      overview.factory_health.status === 'critical' ? 'crimson' : 'amber'
+                    }`}
+                  >
+                    {overview.factory_health.alerts.length}{' '}
+                    {overview.factory_health.alerts.length === 1 ? 'alert' : 'alerts'}
+                  </span>
+                </div>
+                <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                  Last {overview.factory_health.analyzed_runs} runs
+                </span>
+              </div>
+              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+                {overview.factory_health.alerts.map((alert) => {
+                  const catLabel =
+                    alert.category === 'factory_bug'
+                      ? 'Factory bug'
+                      : alert.category === 'efficiency'
+                        ? 'Efficiency'
+                        : 'Infra'
+                  return (
+                    <div
+                      key={alert.id}
+                      className={`plain-status-brief tone-${
+                        alert.severity === 'critical' ? 'crimson' : 'amber'
+                      }`}
+                      style={{ marginBottom: 0 }}
+                    >
+                      <div className="plain-status-brief-head">
+                        <span
+                          className={`badge badge-${
+                            alert.category === 'factory_bug' ? 'crimson' : 'amber'
+                          }`}
+                        >
+                          {catLabel}
+                        </span>
+                        <strong>{alert.title}</strong>
+                      </div>
+                      <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
+                      <p className="plain-status-brief-next">
+                        <span>Suggested fix:</span> {alert.suggested_fix}
+                      </p>
+                      {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                          {alert.affected_issues.map((num) =>
+                            onSelectIssue ? (
+                              <button
+                                key={`fh-iss-${num}`}
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => onSelectIssue(num)}
+                              >
+                                <span className="mono">#{num}</span>
+                              </button>
+                            ) : (
+                              <span key={`fh-iss-${num}`} className="badge badge-slate mono">
+                                #{num}
+                              </span>
+                            ),
+                          )}
+                          {alert.run_ids[0] && (
+                            <button
+                              type="button"
+                              className="btn btn-sm btn-ghost"
+                              onClick={() => onInspectRun(alert.run_ids[0])}
+                            >
+                              Inspect latest run
+                            </button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+
           {/* Live Server & GPU Telemetry Panel */}
           <ServerStatsPanel
             stats={systemStats}

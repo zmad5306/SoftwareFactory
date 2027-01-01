@@ -43,6 +43,7 @@ from vibefab.models import (
 )
 from vibefab.plan_cache import (
     compute_plan_input_fingerprint,
+    invalidate_cached_plan,
     load_cached_plan,
     resolve_base_branch_sha,
     save_cached_plan,
@@ -75,6 +76,11 @@ from vibefab.safety import (
     EnvironmentToolchainError,
     compute_diff_fingerprint,
     compute_failure_fingerprint,
+)
+from vibefab.self_heal import (
+    SELF_HEAL_COMMENT_MARKER,
+    assess_failure_for_self_heal,
+    format_needs_human_summary,
 )
 from vibefab.skills import RepoSkillValidationReport, ResolvedPhaseSkill
 from vibefab.uat.base import ExternalUATProvider, UATProviderRegistry
@@ -315,6 +321,7 @@ class FactoryGraphState(TypedDict, total=False):
     fallback_attempts: int
     trigger_fallback_unblock: bool
     fallback_reason: str
+    self_heal_recovery_active: bool
     blocked_reason: str
     missing_prerequisites: list[str]
     escalation_reason: str
@@ -2775,8 +2782,110 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "blocked",
         }
 
+    def _count_prior_self_heals(
+        issue_obj: GitHubIssue,
+        pr_obj: PullRequestInfo | None = None,
+    ) -> int:
+        count = 0
+        seen: set[int] = set()
+        for c in issue_obj.comments:
+            if c.id in seen:
+                continue
+            seen.add(c.id)
+            if SELF_HEAL_COMMENT_MARKER in (c.body or ""):
+                count += 1
+        if pr_obj is not None:
+            for c in pr_obj.comments:
+                if c.id in seen:
+                    continue
+                seen.add(c.id)
+                if SELF_HEAL_COMMENT_MARKER in (c.body or ""):
+                    count += 1
+        return count
+
     def node_mark_needs_human(state: FactoryGraphState) -> FactoryGraphState:
-        reason = state.get("escalation_reason", "Escalated to human triage.")
+        raw_reason = state.get("escalation_reason", "Escalated to human triage.")
+        stage_name = state.get("current_stage", "needs_human")
+        self_heal_cfg = ctx.config.self_heal
+
+        if self_heal_cfg.enabled:
+            prior_heals = _count_prior_self_heals(ctx.issue, ctx.existing_pr)
+            frontier_builds_today = ctx.audit.count_frontier_build_escapes_since(
+                hours=24,
+                target_repo=ctx.config.target_repo,
+            )
+            assessment = assess_failure_for_self_heal(
+                reason=raw_reason,
+                stage=stage_name,
+                is_rework=bool(state.get("is_rework", False)),
+                has_existing_pr=ctx.existing_pr is not None or state.get("pr_number") is not None,
+                prior_self_heals=prior_heals,
+                max_self_heals=self_heal_cfg.max_heals_per_issue,
+                frontier_builds_today=frontier_builds_today,
+                max_frontier_builds_per_day=ctx.config.router.max_frontier_builds_per_day,
+                fallback_enabled=ctx.config.fallback.enabled,
+                allow_frontier_assist_recovery=self_heal_cfg.allow_frontier_assist_recovery,
+                auto_invalidate_plan_cache=self_heal_cfg.auto_invalidate_plan_cache,
+            )
+            _emit_event(
+                ctx,
+                "self_heal_assessed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                bucket=assessment.bucket,
+                heal_action=assessment.heal_action,
+                suspected_factory_bug=assessment.suspected_factory_bug,
+                factory_bug_signature=assessment.factory_bug_signature,
+                diagnosis=assessment.plain_english_diagnosis,
+                action=assessment.plain_english_action,
+                prior_self_heals=prior_heals,
+                max_self_heals=self_heal_cfg.max_heals_per_issue,
+            )
+            if assessment.heal_action in {"retry_requeue", "invalidate_plan_and_requeue"}:
+                if assessment.heal_action == "invalidate_plan_and_requeue":
+                    invalidate_cached_plan(
+                        ctx.config.plan_cache_dir,
+                        target_repo=ctx.config.target_repo,
+                        issue_number=ctx.issue.number,
+                    )
+                requeue_status = (
+                    StatusLabel.CHANGES_REQUESTED
+                    if (ctx.existing_pr is not None or state.get("pr_number") is not None)
+                    else StatusLabel.READY
+                )
+                ctx.github.add_issue_comment(
+                    ctx.issue.number,
+                    "\n".join(
+                        [
+                            SELF_HEAL_COMMENT_MARKER,
+                            "### VibeFab Self-Heal — Automatic Recovery Queued",
+                            f"- **Diagnosis:** {assessment.plain_english_diagnosis}",
+                            f"- **Action:** {assessment.plain_english_action}",
+                            f"- **Attempt:** {prior_heals + 1}/{self_heal_cfg.max_heals_per_issue}",
+                        ]
+                    ),
+                )
+                ctx.github.set_status_label(ctx.issue.number, requeue_status)
+                _update_issue_status(
+                    ctx,
+                    run_id=state["run_id"],
+                    stage=stage_name,
+                    status=requeue_status,
+                    rework_cycles=state.get("rework_cycles", 0),
+                    detail=f"Self-heal ({assessment.bucket}): {assessment.plain_english_action}",
+                )
+                return {
+                    "final_status": requeue_status.value,
+                    "current_stage": stage_name,
+                    "escalation_reason": (
+                        f"Self-healing ({assessment.bucket}): {assessment.plain_english_action}"
+                    ),
+                }
+            short_reason, formatted_detail = format_needs_human_summary(assessment, raw_reason)
+        else:
+            short_reason = raw_reason
+            formatted_detail = f"**Escalation Diagnostic:**\n{raw_reason}"
+
         wip_notes: list[str] = []
 
         # Always persist any worktree diff to the audit artifact store so Run History
@@ -2811,7 +2920,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to checkpoint WIP commit on escalation: %s", exc)
 
-        detail = f"**Escalation Diagnostic:**\n{reason}"
+        detail = formatted_detail
         if wip_notes:
             detail += "\n\n" + "\n".join(f"- {note}" for note in wip_notes)
 
@@ -2819,7 +2928,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         _update_issue_status(
             ctx,
             run_id=state["run_id"],
-            stage=state.get("current_stage", "needs_human"),
+            stage=stage_name,
             status=StatusLabel.NEEDS_HUMAN,
             rework_cycles=state.get("rework_cycles", 0),
             detail=detail,
@@ -2827,6 +2936,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         return {
             "final_status": StatusLabel.NEEDS_HUMAN.value,
             "current_stage": "needs_human",
+            "escalation_reason": short_reason,
         }
 
     def node_merge(state: FactoryGraphState) -> FactoryGraphState:
@@ -3012,6 +3122,14 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 verified_head_sha=verified_head_sha,
                 sandbox_services=sandbox_services,
                 parent_story_context=ctx.parent_story_context,
+                extra_merge_rounds=(
+                    1
+                    if (
+                        state.get("self_heal_recovery_active")
+                        and ctx.config.self_heal.allow_extra_merge_recovery_round
+                    )
+                    else 0
+                ),
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
 
@@ -3046,6 +3164,71 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 total_usage=ctx.budget.usage.model_dump(),
                 summary=outcome.reason,
             )
+
+        if (
+            outcome.final_status == StatusLabel.NEEDS_HUMAN
+            and ctx.config.self_heal.enabled
+            and not state.get("self_heal_recovery_active")
+        ):
+            prior_heals = _count_prior_self_heals(fresh_issue, pr)
+            frontier_builds_today = ctx.audit.count_frontier_build_escapes_since(
+                hours=24,
+                target_repo=ctx.config.target_repo,
+            )
+            assessment = assess_failure_for_self_heal(
+                reason=outcome.reason,
+                stage="merge",
+                is_rework=True,
+                has_existing_pr=True,
+                prior_self_heals=prior_heals,
+                max_self_heals=ctx.config.self_heal.max_heals_per_issue,
+                frontier_builds_today=frontier_builds_today,
+                max_frontier_builds_per_day=ctx.config.router.max_frontier_builds_per_day,
+                fallback_enabled=ctx.config.fallback.enabled,
+                allow_frontier_assist_recovery=ctx.config.self_heal.allow_frontier_assist_recovery,
+                auto_invalidate_plan_cache=ctx.config.self_heal.auto_invalidate_plan_cache,
+            )
+            _emit_event(
+                ctx,
+                "self_heal_assessed",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                bucket=assessment.bucket,
+                heal_action=assessment.heal_action,
+                suspected_factory_bug=assessment.suspected_factory_bug,
+                factory_bug_signature=assessment.factory_bug_signature,
+                diagnosis=assessment.plain_english_diagnosis,
+                action=assessment.plain_english_action,
+                prior_self_heals=prior_heals,
+                max_self_heals=ctx.config.self_heal.max_heals_per_issue,
+            )
+            if assessment.heal_action == "frontier_assist_recovery":
+                logger.info(
+                    "=== Self-Heal Recovery (issue #%d): handing final Merge findings to Frontier assist ===",
+                    ctx.issue.number,
+                )
+                ctx.github.add_issue_comment(
+                    ctx.issue.number,
+                    "\n".join(
+                        [
+                            SELF_HEAL_COMMENT_MARKER,
+                            "### VibeFab Self-Heal — Bounded Frontier Assist Recovery",
+                            f"- **Diagnosis:** {assessment.plain_english_diagnosis}",
+                            f"- **Action:** {assessment.plain_english_action}",
+                            f"- **Attempt:** {prior_heals + 1}/{ctx.config.self_heal.max_heals_per_issue}",
+                        ]
+                    ),
+                )
+                ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
+                return {
+                    "step_counter": step,
+                    "current_stage": "merge",
+                    "trigger_fallback_unblock": True,
+                    "self_heal_recovery_active": True,
+                    "fallback_reason": assessment.plain_english_action,
+                    "rework_feedback": outcome.reason,
+                    "pre_merge_route": pre_merge.model_dump(),
+                }
 
         _update_issue_status(
             ctx,
@@ -3276,6 +3459,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             return "merge"
         return END
 
+    def route_after_merge(state: FactoryGraphState) -> str:
+        if state.get("trigger_fallback_unblock"):
+            return "fallback_unblock"
+        return END
+
     graph.add_conditional_edges(START, route_entry, ["spec", "plan"])
     graph.add_conditional_edges(
         "spec", route_after_spec, ["plan", "rescope", "mark_blocked", "mark_needs_human"]
@@ -3314,7 +3502,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_conditional_edges(
         "publish", route_after_publish, ["merge", "mark_needs_human", END]
     )
-    graph.add_edge("merge", END)
+    graph.add_conditional_edges(
+        "merge", route_after_merge, ["fallback_unblock", END]
+    )
     graph.add_edge("rescope", END)
     graph.add_edge("mark_blocked", END)
     graph.add_edge("mark_needs_human", END)

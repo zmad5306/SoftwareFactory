@@ -572,6 +572,7 @@ def execute_external_uat(
     verified_head_sha: str = "",
     sandbox_services: list[str] | None = None,
     parent_story_context: str = "",
+    extra_merge_rounds: int = 0,
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
@@ -881,7 +882,12 @@ def execute_external_uat(
     # decision == "request_changes"
     prior_rejections = count_prior_uat_rejections(issue, pr)
     next_round = prior_rejections + 1
-    exceeded_rounds = settings.max_uat_rounds > 0 and next_round > settings.max_uat_rounds
+    effective_max_rounds = (
+        settings.max_uat_rounds + max(0, int(extra_merge_rounds))
+        if settings.max_uat_rounds > 0
+        else 0
+    )
+    exceeded_rounds = effective_max_rounds > 0 and next_round > effective_max_rounds
     escalated_reason = (
         f"Exceeded max external UAT rework rounds ({settings.max_uat_rounds})"
         if exceeded_rounds

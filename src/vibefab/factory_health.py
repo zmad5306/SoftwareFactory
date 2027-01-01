@@ -1,0 +1,239 @@
+"""Zero-token systemic Factory Health & Bug Watch analyzer over recent AuditStore runs.
+
+Designed for active VibeFab development: automatically detects recurring harness bugs,
+wasted rework loops, sandbox/toolchain failures, and token-burn patterns across recent runs
+so the operator does not have to dig through raw logs to spot factory-level defects.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, Field
+
+from vibefab.models import RunSummary, StatusLabel
+
+
+class FactoryHealthAlert(BaseModel):
+    """Actionable systemic factory alert surfaced in the UI."""
+
+    id: str
+    severity: Literal["warning", "critical"]
+    category: Literal["factory_bug", "efficiency", "infra"]
+    title: str
+    plain_english_summary: str
+    suggested_fix: str
+    occurrences: int = 1
+    affected_issues: list[int] = Field(default_factory=list)
+    run_ids: list[str] = Field(default_factory=list)
+
+
+class FactoryHealthReport(BaseModel):
+    """Overall 0-token health snapshot of recent factory runs."""
+
+    status: Literal["healthy", "warning", "critical"] = "healthy"
+    summary: str = "Factory is running cleanly with no systemic issues detected."
+    analyzed_runs: int = 0
+    alerts: list[FactoryHealthAlert] = Field(default_factory=list)
+
+
+_SAFETY_RE = re.compile(r"SAFETY_ERROR:|outside (?:the )?(?:worktree|workspace)", re.I)
+_TOOLCHAIN_RE = re.compile(r"Environment toolchain preflight failed|not found on PATH", re.I)
+_JSON_FAIL_RE = re.compile(r"(?:failed to parse .* json|json[_ ]repair|validation error for |did not match schema)", re.I)
+_TRACEBACK_RE = re.compile(r"(?:Traceback \(most recent call last\)|AttributeError:|TypeError:|KeyError:|\[Factory Bug\])", re.I)
+_ZERO_EDIT_RE = re.compile(r"zero file modifications|made zero edits", re.I)
+_MERGE_CAP_RE = re.compile(r"Exceeded max external UAT rework rounds", re.I)
+_PROVIDER_ERR_RE = re.compile(r"(?:Merge gate provider .* failed|Frontier .* failed|Fallback unblock .* failed|429|rate[ _-]?limit)", re.I)
+
+
+def _run_uncached_tokens(run: RunSummary) -> int:
+    u = run.usage
+    return max(0, int(u.prompt_tokens) - int(u.cached_tokens)) + int(u.completion_tokens)
+
+
+def analyze_factory_health(
+    runs: list[RunSummary],
+    *,
+    window: int = 20,
+) -> FactoryHealthReport:
+    """Scan the most recent `window` completed runs for systemic factory bugs & waste patterns."""
+    completed = [r for r in runs if (r.finished_at or "").strip()][:window]
+    if not completed:
+        return FactoryHealthReport(
+            status="healthy",
+            summary="No completed runs yet.",
+            analyzed_runs=0,
+            alerts=[],
+        )
+
+    alerts: list[FactoryHealthAlert] = []
+
+    def _collect(predicate: Any) -> list[RunSummary]:
+        return [r for r in completed if predicate(r)]
+
+    # 1. Suspected factory / harness bugs (sandbox safety, toolchain, JSON parse, runtime tracebacks)
+    harness_hits = _collect(
+        lambda r: bool(
+            _SAFETY_RE.search(r.reason or "")
+            or _TOOLCHAIN_RE.search(r.reason or "")
+            or _JSON_FAIL_RE.search(r.reason or "")
+            or _TRACEBACK_RE.search(r.reason or "")
+        )
+    )
+    if harness_hits:
+        issues = sorted({r.issue_number for r in harness_hits})
+        alerts.append(
+            FactoryHealthAlert(
+                id="suspected_factory_bug",
+                severity="critical",
+                category="factory_bug",
+                title=f"Suspected factory bug ({len(harness_hits)} recent run{'s' if len(harness_hits) != 1 else ''})",
+                plain_english_summary=(
+                    f"{len(harness_hits)} recent run(s) failed due to an internal harness, sandbox, "
+                    "toolchain, or structured-output error rather than a product bug."
+                ),
+                suggested_fix=(
+                    "Inspect the flagged run reason(s) and fix the VibeFab harness before re-running "
+                    "more issues."
+                ),
+                occurrences=len(harness_hits),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in harness_hits[:5]],
+            )
+        )
+
+    # 2. Repeated Merge round cap exhaustion
+    merge_cap_hits = _collect(lambda r: bool(_MERGE_CAP_RE.search(r.reason or "")))
+    if merge_cap_hits:
+        issues = sorted({r.issue_number for r in merge_cap_hits})
+        alerts.append(
+            FactoryHealthAlert(
+                id="merge_round_exhaustion",
+                severity="warning" if len(merge_cap_hits) == 1 else "critical",
+                category="efficiency",
+                title=f"Merge gate round limit hit ({len(merge_cap_hits)}x)",
+                plain_english_summary=(
+                    f"Issue(s) {', '.join(f'#{n}' for n in issues)} ran out of Merge gate rework rounds "
+                    "and stopped in Needs human."
+                ),
+                suggested_fix=(
+                    "Check whether local builds are missing a compiler/platform check or enable "
+                    "Frontier assist escalation after 2 Merge rejections."
+                ),
+                occurrences=len(merge_cap_hits),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in merge_cap_hits[:5]],
+            )
+        )
+
+    # 3. Zero-edit rework loops
+    zero_edit_hits = _collect(lambda r: bool(_ZERO_EDIT_RE.search(r.reason or "")))
+    if zero_edit_hits:
+        issues = sorted({r.issue_number for r in zero_edit_hits})
+        alerts.append(
+            FactoryHealthAlert(
+                id="zero_edit_rework",
+                severity="warning",
+                category="factory_bug",
+                title=f"Zero-edit build loop ({len(zero_edit_hits)}x)",
+                plain_english_summary=(
+                    f"{len(zero_edit_hits)} run(s) exited Build without changing any files — usually "
+                    "caused by context compaction or an overly tight plan allowlist."
+                ),
+                suggested_fix=(
+                    "Check the Build transcript for read-only looping or allowlist rejections."
+                ),
+                occurrences=len(zero_edit_hits),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in zero_edit_hits[:5]],
+            )
+        )
+
+    # 4. High Needs-Human streak (>= 2 of last 5 completed runs)
+    recent_five = completed[:5]
+    needs_human_recent = [r for r in recent_five if r.final_status == StatusLabel.NEEDS_HUMAN]
+    if len(needs_human_recent) >= 2:
+        issues = sorted({r.issue_number for r in needs_human_recent})
+        alerts.append(
+            FactoryHealthAlert(
+                id="needs_human_streak",
+                severity="critical" if len(needs_human_recent) >= 3 else "warning",
+                category="factory_bug",
+                title=f"{len(needs_human_recent)} of last {len(recent_five)} runs hit Needs human",
+                plain_english_summary=(
+                    "Multiple recent runs are stalling instead of merging cleanly — this usually "
+                    "points to a factory routing, prompt, or environment issue."
+                ),
+                suggested_fix=(
+                    "Review the common failure pattern across these runs before letting the queue "
+                    "burn more tokens."
+                ),
+                occurrences=len(needs_human_recent),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in needs_human_recent],
+            )
+        )
+
+    # 5. Heavy token burn without merging (> 1,000,000 uncached tokens on a non-merged run)
+    heavy_waste = _collect(
+        lambda r: r.final_status != StatusLabel.DONE and _run_uncached_tokens(r) >= 1_000_000
+    )
+    if heavy_waste:
+        issues = sorted({r.issue_number for r in heavy_waste})
+        max_tok = max(_run_uncached_tokens(r) for r in heavy_waste)
+        alerts.append(
+            FactoryHealthAlert(
+                id="high_token_burn_no_merge",
+                severity="warning",
+                category="efficiency",
+                title=f"High token burn without merge ({len(heavy_waste)} run{'s' if len(heavy_waste) != 1 else ''})",
+                plain_english_summary=(
+                    f"{len(heavy_waste)} run(s) spent up to {max_tok / 1_000_000:.2f}M uncached tokens "
+                    "without merging."
+                ),
+                suggested_fix=(
+                    "Check for redundant rework stages, oversized stories, or repeated local retries."
+                ),
+                occurrences=len(heavy_waste),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in heavy_waste[:5]],
+            )
+        )
+
+    # 6. Provider / API instability (>= 2 recent provider errors)
+    provider_hits = _collect(lambda r: bool(_PROVIDER_ERR_RE.search(r.reason or "")))
+    if len(provider_hits) >= 2:
+        issues = sorted({r.issue_number for r in provider_hits})
+        alerts.append(
+            FactoryHealthAlert(
+                id="provider_instability",
+                severity="warning",
+                category="infra",
+                title=f"Repeated provider or API errors ({len(provider_hits)}x)",
+                plain_english_summary=(
+                    f"{len(provider_hits)} recent runs hit a Frontier CLI, local LLM, or rate-limit error."
+                ),
+                suggested_fix="Check local Ollama/vLLM health and Frontier CLI authentication/quota.",
+                occurrences=len(provider_hits),
+                affected_issues=issues,
+                run_ids=[r.run_id for r in provider_hits[:5]],
+            )
+        )
+
+    if any(a.severity == "critical" for a in alerts):
+        status: Literal["healthy", "warning", "critical"] = "critical"
+        summary = f"{len(alerts)} factory health issue(s) need attention."
+    elif alerts:
+        status = "warning"
+        summary = f"{len(alerts)} factory health warning(s) detected across recent runs."
+    else:
+        status = "healthy"
+        summary = f"Last {len(completed)} run(s) show no systemic factory bugs."
+
+    return FactoryHealthReport(
+        status=status,
+        summary=summary,
+        analyzed_runs=len(completed),
+        alerts=alerts,
+    )

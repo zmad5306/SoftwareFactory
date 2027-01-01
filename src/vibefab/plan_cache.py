@@ -226,3 +226,21 @@ def save_cached_plan(
     )
     os.replace(tmp_path, path)
     return path
+
+
+def invalidate_cached_plan(
+    cache_dir: Path,
+    *,
+    target_repo: str,
+    issue_number: int,
+) -> bool:
+    """Remove any persisted Plan cache entry for `(target_repo, issue_number)`."""
+    path = plan_cache_path(cache_dir, target_repo, issue_number)
+    if not path.exists():
+        return False
+    try:
+        path.unlink()
+        return True
+    except OSError as exc:
+        logger.debug("Could not delete cached plan %s: %s", path, exc)
+        return False

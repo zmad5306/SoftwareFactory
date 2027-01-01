@@ -234,6 +234,7 @@ export function formatRoleName(role: string): string {
     publish: 'Publish',
     merge: 'Merge',
     parent_accept: 'Parent story check',
+    self_heal: 'Self-heal',
     rescoper: 'Task breakdown',
     rescope: 'Task breakdown',
     refinement: 'Intake',
