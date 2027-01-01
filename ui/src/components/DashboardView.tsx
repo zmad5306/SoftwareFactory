@@ -608,8 +608,12 @@ export const DashboardView = memo(function DashboardView({
                 <button
                   type="button"
                   className={`badge badge-${overview.factory_health?.status === 'critical' ? 'crimson' : 'amber'} dash-clickable-badge`}
-                  onClick={onNavigateMonitor}
-                  title="Systemic factory health alerts detected in recent runs"
+                  onClick={() =>
+                    document
+                      .getElementById('factory-health-panel')
+                      ?.scrollIntoView({ behavior: 'smooth', block: 'start' })
+                  }
+                  title="Jump to systemic factory health alerts below"
                 >
                   <ShieldAlert size={11} />
                   {healthAlerts.length} Factory Health {healthAlerts.length === 1 ? 'alert' : 'alerts'}
@@ -637,13 +641,18 @@ export const DashboardView = memo(function DashboardView({
           <div className="dash-queue-card">
             <div className="dash-queue-head">
               <span className="dash-queue-title">Live Factory Queue</span>
-              <span className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'}`}>
+              <button
+                type="button"
+                className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
+                onClick={onNavigateMonitor}
+                title="Open Live monitor"
+              >
                 {runtime.worker_state === 'running'
                   ? 'Running'
                   : runtime.daemon.running
                     ? 'Auto-run on'
                     : 'Idle'}
-              </span>
+              </button>
             </div>
             <div className="dash-queue-grid">
               <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
@@ -682,6 +691,92 @@ export const DashboardView = memo(function DashboardView({
                 Run next
               </button>
             </div>
+          </div>
+        </section>
+      )}
+
+      {/* Factory Health & Bug Watch (systemic cross-run alerts) */}
+      {overview.factory_health && healthAlerts.length > 0 && (
+        <section className="panel" id="factory-health-panel" aria-label="Factory health and bug watch">
+          <div className="panel-header">
+            <div className="dash-panel-title-wrap">
+              <ShieldAlert
+                size={15}
+                color={
+                  overview.factory_health.status === 'critical'
+                    ? 'var(--tone-crimson-fg)'
+                    : 'var(--tone-amber-fg)'
+                }
+              />
+              <h3>Factory health &amp; bug watch</h3>
+              <span
+                className={`badge badge-${
+                  overview.factory_health.status === 'critical' ? 'crimson' : 'amber'
+                }`}
+              >
+                {healthAlerts.length} {healthAlerts.length === 1 ? 'alert' : 'alerts'}
+              </span>
+            </div>
+            <span className="mono dash-panel-meta">
+              Last {overview.factory_health.analyzed_runs} runs
+            </span>
+          </div>
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {healthAlerts.map((alert) => {
+              const catLabel =
+                alert.category === 'factory_bug'
+                  ? 'Factory bug'
+                  : alert.category === 'efficiency'
+                    ? 'Efficiency'
+                    : 'Infra'
+              return (
+                <div
+                  key={alert.id}
+                  className={`plain-status-brief tone-${
+                    alert.severity === 'critical' ? 'crimson' : 'amber'
+                  }`}
+                  style={{ marginBottom: 0 }}
+                >
+                  <div className="plain-status-brief-head">
+                    <span
+                      className={`badge badge-${
+                        alert.category === 'factory_bug' ? 'crimson' : 'amber'
+                      }`}
+                    >
+                      {catLabel}
+                    </span>
+                    <strong>{alert.title}</strong>
+                  </div>
+                  <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
+                  <p className="plain-status-brief-next">
+                    <span>Suggested fix:</span> {alert.suggested_fix}
+                  </p>
+                  {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                      {alert.affected_issues.map((num) => (
+                        <button
+                          key={`fh-iss-${num}`}
+                          type="button"
+                          className="btn btn-sm"
+                          onClick={() => onSelectIssue(num)}
+                        >
+                          <span className="mono">#{num}</span>
+                        </button>
+                      ))}
+                      {alert.run_ids[0] && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onInspectRun(alert.run_ids[0])}
+                        >
+                          Inspect latest run
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
           </div>
         </section>
       )}

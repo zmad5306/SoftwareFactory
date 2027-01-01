@@ -1,4 +1,5 @@
 import {
+  ChevronRight,
   Cpu,
   Fan,
   Gauge,
@@ -7,9 +8,10 @@ import {
   RefreshCw,
   Server,
   Thermometer,
+  X,
   Zap,
 } from 'lucide-react'
-import { memo } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { formatTimeShort } from '../format'
 import type { GpuStats, SystemStatsSnapshot } from '../types'
 
@@ -271,6 +273,8 @@ interface ServerStatsPanelProps {
   connected: boolean
   onRefresh?: () => void
   refreshing?: boolean
+  panelId?: string
+  onClose?: () => void
 }
 
 export function ServerStatsPanel({
@@ -278,16 +282,30 @@ export function ServerStatsPanel({
   connected,
   onRefresh,
   refreshing = false,
+  panelId = 'server-telemetry-panel',
+  onClose,
 }: ServerStatsPanelProps) {
   if (!stats) {
     return (
-      <div className="panel" id="server-telemetry-panel">
+      <div className="panel" id={panelId}>
         <div className="panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Server size={15} />
             <h2 className="panel-title">Server telemetry</h2>
           </div>
-          <span className="badge badge-slate">Waiting for metrics…</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className="badge badge-slate">Waiting for metrics…</span>
+            {onClose && (
+              <button
+                type="button"
+                className="btn btn-sm btn-icon btn-ghost"
+                onClick={onClose}
+                aria-label="Close server telemetry details"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
         </div>
         <div className="panel-body" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
           Collecting host CPU, memory, thermal, and GPU readings…
@@ -306,7 +324,7 @@ export function ServerStatsPanel({
     : `${stats.cpu.logical_cores} cores`
 
   return (
-    <div className="panel" id="server-telemetry-panel" aria-label="Server telemetry">
+    <div className="panel" id={panelId} aria-label="Server telemetry">
       <div className="panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           <Server size={15} />
@@ -346,6 +364,17 @@ export function ServerStatsPanel({
               aria-label="Refresh server telemetry"
             >
               <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              className="btn btn-sm btn-icon btn-ghost"
+              onClick={onClose}
+              title="Close details"
+              aria-label="Close server telemetry details"
+            >
+              <X size={14} />
             </button>
           )}
         </div>
@@ -526,6 +555,269 @@ export function ServerStatsPanel({
     </div>
   )
 }
+
+function MiniRadialGauge({
+  percent,
+  tone,
+  label,
+}: {
+  percent: number | null | undefined
+  tone: 'emerald' | 'cobalt' | 'amber' | 'crimson'
+  label: string
+}) {
+  const clamped =
+    percent != null && Number.isFinite(percent) ? Math.max(0, Math.min(100, percent)) : 0
+  const r = 15.5
+  const c = 2 * Math.PI * r
+  const offset = c * (1 - clamped / 100)
+
+  return (
+    <div className="sys-mini-ring" aria-hidden="true" title={`${label}: ${percent != null ? `${percent.toFixed(0)}%` : 'N/A'}`}>
+      <svg viewBox="0 0 38 38" className="sys-mini-ring-svg">
+        <circle cx="19" cy="19" r={r} className="sys-mini-ring-track" />
+        <circle
+          cx="19"
+          cy="19"
+          r={r}
+          className={`sys-mini-ring-fill tone-${tone}`}
+          strokeDasharray={c}
+          strokeDashoffset={offset}
+          transform="rotate(-90 19 19)"
+        />
+      </svg>
+      <span className="sys-mini-ring-val mono">
+        {percent != null && Number.isFinite(percent) ? `${Math.round(percent)}%` : '—'}
+      </span>
+    </div>
+  )
+}
+
+function shortGpuLabel(gpu: GpuStats): string {
+  const cleaned = gpu.name
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/^AMD\s+Radeon\s+/i, '')
+    .trim()
+  return cleaned.length > 20 ? `${cleaned.slice(0, 19)}…` : cleaned
+}
+
+export const ServerTelemetryGaugeBar = memo(function ServerTelemetryGaugeBar({
+  stats,
+  connected,
+  onRefresh,
+  refreshing = false,
+}: Omit<ServerStatsPanelProps, 'panelId' | 'onClose'>) {
+  const [detailsOpen, setDetailsOpen] = useState(false)
+
+  useEffect(() => {
+    if (!detailsOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setDetailsOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [detailsOpen])
+
+  if (!stats) {
+    return (
+      <div className="panel sys-gauge-bar-panel" id="server-telemetry-panel">
+        <div className="sys-gauge-bar-loading">
+          <Server size={14} color="var(--text-muted)" />
+          <span style={{ fontWeight: 600, fontSize: 12.5 }}>Host telemetry</span>
+          <span style={{ color: 'var(--text-muted)', fontSize: 12 }}>
+            Collecting CPU, memory, disk, and GPU readings…
+          </span>
+        </div>
+      </div>
+    )
+  }
+
+  const cpuPct = stats.cpu.usage_percent
+  const memPct = stats.memory.usage_percent
+  const diskPct = stats.disk.usage_percent
+  const cpuTemp = stats.cpu.temperature_c
+
+  return (
+    <>
+      <div
+        className="panel sys-gauge-bar-panel"
+        id="server-telemetry-panel"
+        aria-label="Server telemetry gauges"
+      >
+        <div className="sys-gauge-bar-inner">
+          <div className="sys-gauge-bar-items">
+            {/* CPU Gauge */}
+            <button
+              type="button"
+              className="sys-mini-gauge-btn"
+              onClick={() => setDetailsOpen(true)}
+              title="Click for full CPU, memory, disk & GPU telemetry"
+            >
+              <MiniRadialGauge percent={cpuPct} tone={usageTone(cpuPct)} label="CPU" />
+              <div className="sys-mini-gauge-meta">
+                <div className="sys-mini-gauge-head">
+                  <Cpu size={12} color="var(--tone-cobalt-fg)" />
+                  <span className="sys-mini-gauge-title">CPU</span>
+                  {cpuTemp != null && (
+                    <span className={`sys-mini-temp mono tone-${tempTone(cpuTemp)}`}>
+                      {Math.round(cpuTemp)}°C
+                    </span>
+                  )}
+                </div>
+                <div className="sys-mini-gauge-sub mono">
+                  {stats.cpu.physical_cores
+                    ? `${stats.cpu.physical_cores}c/${stats.cpu.logical_cores}t`
+                    : `${stats.cpu.logical_cores}c`}
+                  {stats.cpu.frequency_mhz != null
+                    ? ` · ${(stats.cpu.frequency_mhz / 1000).toFixed(1)}GHz`
+                    : ''}
+                </div>
+              </div>
+            </button>
+
+            {/* Memory Gauge */}
+            <button
+              type="button"
+              className="sys-mini-gauge-btn"
+              onClick={() => setDetailsOpen(true)}
+              title="Click for full host memory & swap details"
+            >
+              <MiniRadialGauge percent={memPct} tone={usageTone(memPct)} label="Memory" />
+              <div className="sys-mini-gauge-meta">
+                <div className="sys-mini-gauge-head">
+                  <MemoryStick size={12} color="var(--tone-teal-fg)" />
+                  <span className="sys-mini-gauge-title">RAM</span>
+                </div>
+                <div className="sys-mini-gauge-sub mono">
+                  {formatBytesGiB(stats.memory.used_bytes, true)}/
+                  {formatBytesGiB(stats.memory.total_bytes, true)}
+                </div>
+              </div>
+            </button>
+
+            {/* Disk Gauge */}
+            <button
+              type="button"
+              className="sys-mini-gauge-btn"
+              onClick={() => setDetailsOpen(true)}
+              title={`Disk ${stats.disk.path} — click for details`}
+            >
+              <MiniRadialGauge percent={diskPct} tone={usageTone(diskPct)} label="Disk" />
+              <div className="sys-mini-gauge-meta">
+                <div className="sys-mini-gauge-head">
+                  <HardDrive size={12} color="var(--tone-slate-fg)" />
+                  <span className="sys-mini-gauge-title">Disk</span>
+                </div>
+                <div className="sys-mini-gauge-sub mono">
+                  {formatBytesGiB(stats.disk.free_bytes, true)} free
+                </div>
+              </div>
+            </button>
+
+            {/* GPU Gauges */}
+            {stats.gpus.map((gpu) => {
+              const vramPct =
+                gpu.memory_used_mb != null && gpu.memory_total_mb
+                  ? (gpu.memory_used_mb / gpu.memory_total_mb) * 100
+                  : null
+              const ringPct = gpu.utilization_percent ?? vramPct
+              return (
+                <button
+                  key={gpu.id}
+                  type="button"
+                  className="sys-mini-gauge-btn is-gpu"
+                  onClick={() => setDetailsOpen(true)}
+                  title={`${gpu.name} — click for full GPU telemetry`}
+                >
+                  <MiniRadialGauge
+                    percent={ringPct}
+                    tone={usageTone(ringPct)}
+                    label={gpu.name}
+                  />
+                  <div className="sys-mini-gauge-meta">
+                    <div className="sys-mini-gauge-head">
+                      <Gauge size={12} color="var(--tone-emerald-fg)" />
+                      <span className="sys-mini-gauge-title" title={gpu.name}>
+                        {stats.gpus.length > 1 ? `GPU ${gpu.index}` : shortGpuLabel(gpu)}
+                      </span>
+                      {gpu.temperature_c != null && (
+                        <span
+                          className={`sys-mini-temp mono tone-${tempTone(
+                            gpu.temperature_c,
+                            gpu.temperature_sensor,
+                          )}`}
+                        >
+                          {Math.round(gpu.temperature_c)}°C
+                        </span>
+                      )}
+                    </div>
+                    <div className="sys-mini-gauge-sub mono">
+                      {gpu.memory_used_mb != null && gpu.memory_total_mb != null
+                        ? `${formatMbGiB(gpu.memory_used_mb, true)}/${formatMbGiB(gpu.memory_total_mb, true)}`
+                        : 'GPU'}
+                      {gpu.power_draw_w != null ? ` · ${Math.round(gpu.power_draw_w)}W` : ''}
+                    </div>
+                  </div>
+                </button>
+              )
+            })}
+          </div>
+
+          <div className="sys-gauge-bar-actions">
+            <span
+              className={`badge badge-${stats.simulated ? 'amber' : connected ? 'emerald' : 'slate'} mono`}
+              title={
+                stats.simulated
+                  ? 'Simulated telemetry in demo mode'
+                  : `${stats.hostname} · sampled ${formatTimeShort(stats.collected_at)}`
+              }
+            >
+              {!stats.simulated && connected && <span className="sys-live-dot" />}
+              {stats.simulated ? 'Demo' : stats.hostname}
+            </span>
+            <button
+              id="btn-server-telemetry-details"
+              type="button"
+              className="btn btn-sm"
+              onClick={() => setDetailsOpen(true)}
+              aria-haspopup="dialog"
+              aria-expanded={detailsOpen}
+            >
+              <span>Details</span>
+              <ChevronRight size={13} />
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {detailsOpen && (
+        <div
+          className="modal-backdrop sys-telemetry-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Server telemetry details"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDetailsOpen(false)
+          }}
+        >
+          <div className="sys-telemetry-popover-card">
+            <ServerStatsPanel
+              stats={stats}
+              connected={connected}
+              onRefresh={onRefresh}
+              refreshing={refreshing}
+              panelId="server-telemetry-modal-panel"
+              onClose={() => setDetailsOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+    </>
+  )
+})
 
 interface CompactServerStatsStripProps {
   stats: SystemStatsSnapshot | null

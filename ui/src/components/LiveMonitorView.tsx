@@ -14,6 +14,7 @@ import {
   Sparkles,
   Terminal,
   Wrench,
+  X,
   XCircle,
 } from 'lucide-react'
 import { memo, useEffect, useRef, useState } from 'react'
@@ -30,12 +31,14 @@ import {
   formatTokens,
   formatTps,
   formatUsd,
+  normalizeStageKey,
   resolvePipelineStageStates,
   statusTone,
   totalTokens,
   uncachedTokens,
 } from '../format'
 import type {
+  ActiveStageRecord,
   BoardPayload,
   OverviewPayload,
   RunSummary,
@@ -44,7 +47,7 @@ import type {
 } from '../types'
 import { IssueLifecycleModal } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
-import { ServerStatsPanel } from './ServerStatsPanel'
+import { ServerTelemetryGaugeBar } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
@@ -114,17 +117,14 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   onSelectIssue,
 }: LiveMonitorViewProps) {
   const [autoScroll, setAutoScroll] = useState(true)
-  const [logsExpanded, setLogsExpanded] = useState(false)
+  const [streamDrawerTab, setStreamDrawerTab] = useState<'activity' | 'logs' | null>(null)
+  const [selectedStageKey, setSelectedStageKey] = useState<string | null>(null)
   const [briefingExpanded, setBriefingExpanded] = useState(false)
   const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
   const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
   const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
-
-  const scrollToSection = (id: string) => {
-    document.getElementById(id)?.scrollIntoView({ behavior: 'smooth', block: 'start' })
-  }
 
   const activeRun = runtime.active_run
   const isBusy = runtime.worker_state === 'running'
@@ -151,10 +151,26 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   }, [activeRun, isBusy])
 
   useEffect(() => {
-    if (autoScroll && logRef.current) {
+    if (streamDrawerTab === 'logs' && autoScroll && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight
     }
-  }, [runtime.recent_logs.length, autoScroll])
+  }, [runtime.recent_logs.length, autoScroll, streamDrawerTab])
+
+  useEffect(() => {
+    if (!streamDrawerTab && !selectedStageKey) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key !== 'Escape') return
+      if (streamDrawerTab) {
+        e.stopPropagation()
+        setStreamDrawerTab(null)
+      } else if (selectedStageKey) {
+        e.stopPropagation()
+        setSelectedStageKey(null)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [streamDrawerTab, selectedStageKey])
 
   const activeUsage = activeRun ? activeRun.usage : runtime.last_run?.usage
   const activeTokens = uncachedTokens(activeUsage)
@@ -232,7 +248,23 @@ export const LiveMonitorView = memo(function LiveMonitorView({
       ? monitoredParentStory.sub_issues.findIndex((s) => s.number === monitoredIssueNumber) + 1
       : 0
 
-  const healthAlerts = overview.factory_health?.alerts ?? []
+  const stageRecordsByKey = new Map<string, ActiveStageRecord[]>()
+  for (const rec of activeRun?.stages ?? []) {
+    const key = normalizeStageKey(rec.stage || rec.role)
+    const list = stageRecordsByKey.get(key)
+    if (list) list.push(rec)
+    else stageRecordsByKey.set(key, [rec])
+  }
+  const selectedStageRecords = selectedStageKey
+    ? stageRecordsByKey.get(selectedStageKey) ?? []
+    : []
+  const selectedStageMeta = selectedStageKey
+    ? PIPELINE_STAGES.find((s) => s.key === selectedStageKey) ?? null
+    : null
+
+  const previewActivities = recentActivities.slice(0, 4)
+  const previewLogs = runtime.recent_logs.slice(-4)
+
   const hasProvenance = Boolean(
     liveProvenance &&
       (liveProvenance.local_calls > 0 ||
@@ -408,22 +440,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
           </div>
 
           <div className="monitor-run-meta">
-            {healthAlerts.length > 0 && overview.factory_health && (
-              <button
-                type="button"
-                className={`badge badge-${
-                  overview.factory_health.status === 'critical' ? 'crimson' : 'amber'
-                } monitor-alert-jump`}
-                onClick={() => scrollToSection('factory-health-panel')}
-                title="Jump to Factory health & bug watch details below"
-              >
-                <ShieldAlert size={11} />
-                <span>
-                  {healthAlerts.length} health {healthAlerts.length === 1 ? 'alert' : 'alerts'}
-                </span>
-              </button>
-            )}
-
             {activeRun ? (
               <>
                 {hasPriorHistory && monitoredIssueNumber != null && (
@@ -436,7 +452,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   >
                     <History size={13} />
                     <span>
-                      Issue History
+                      History
                       {priorRunsForMonitored.length > 0
                         ? ` (${priorRunsForMonitored.length + 1})`
                         : ''}
@@ -475,7 +491,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   {heartbeatLabel}
                 </span>
                 <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                  Total {formatSecs(totalRunSecs)}
+                  {formatSecs(totalRunSecs)}
                 </span>
               </>
             ) : runtime.last_run ? (
@@ -489,7 +505,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
                   >
                     <History size={13} />
-                    <span>Issue History</span>
+                    <span>History</span>
                   </button>
                 )}
                 <RouterBadge
@@ -525,6 +541,38 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 </button>
               </>
             ) : null}
+
+            <span className="monitor-header-sep" aria-hidden="true" />
+
+            <button
+              id="btn-open-activity-drawer"
+              type="button"
+              className={`btn btn-sm ${streamDrawerTab === 'activity' ? 'btn-primary' : ''}`}
+              onClick={() =>
+                setStreamDrawerTab((prev) => (prev === 'activity' ? null : 'activity'))
+              }
+              title="Open live activity stream drawer"
+            >
+              <Activity size={13} />
+              <span>Activity</span>
+              {recentActivities.length > 0 && (
+                <span className="tab-count">{recentActivities.length}</span>
+              )}
+            </button>
+
+            <button
+              id="btn-open-logs-drawer"
+              type="button"
+              className={`btn btn-sm ${streamDrawerTab === 'logs' ? 'btn-primary' : ''}`}
+              onClick={() => setStreamDrawerTab((prev) => (prev === 'logs' ? null : 'logs'))}
+              title="Open live logs drawer"
+            >
+              <Terminal size={13} />
+              <span>Logs</span>
+              {runtime.recent_logs.length > 0 && (
+                <span className="tab-count">{runtime.recent_logs.length}</span>
+              )}
+            </button>
           </div>
         </div>
 
@@ -541,62 +589,138 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             />
           )}
 
-          {/* Compact Visual Pipeline Stage Stepper */}
-          <div
-            className="stage-stepper is-compact"
-            style={{ ['--stage-count' as string]: PIPELINE_STAGES.length }}
-          >
-            {PIPELINE_STAGES.map((stage, idx) => {
-              const resolved = stageStates[stage.key]
-              const status = resolved?.status ?? 'pending'
-              const lastDecision = resolved?.lastDecision
-              const isBuildFallback = stage.key === 'build' && isFallbackActive
-              const nodeClass = isBuildFallback
-                ? 'fallback'
-                : status === 'active'
-                  ? 'active'
-                  : status === 'failed'
-                    ? 'rejected'
-                    : status === 'done'
-                      ? 'done'
-                      : ''
+          {/* Compact Visual Pipeline Stage Stepper (completed stages clickable for drill-down) */}
+          <div className="monitor-stepper-wrap">
+            <div
+              className="stage-stepper is-compact"
+              style={{ ['--stage-count' as string]: PIPELINE_STAGES.length }}
+            >
+              {PIPELINE_STAGES.map((stage, idx) => {
+                const resolved = stageStates[stage.key]
+                const status = resolved?.status ?? 'pending'
+                const lastDecision = resolved?.lastDecision
+                const isBuildFallback = stage.key === 'build' && isFallbackActive
+                const stageRecords = stageRecordsByKey.get(stage.key) ?? []
+                const hasDetails = stageRecords.length > 0
+                const isSelected = selectedStageKey === stage.key && hasDetails
+                const nodeClass = isBuildFallback
+                  ? 'fallback'
+                  : status === 'active'
+                    ? 'active'
+                    : status === 'failed'
+                      ? 'rejected'
+                      : status === 'done'
+                        ? 'done'
+                        : ''
 
-              return (
-                <div
-                  key={stage.key}
-                  className={`stage-node ${nodeClass}`}
-                  title={
-                    isBuildFallback
-                      ? 'Frontier assist — stepping in to finish the build'
-                      : stage.label
-                  }
-                >
-                  <span className="stage-node-index">
-                    {String(idx + 1).padStart(2, '0')}
-                  </span>
-                  <span className="stage-node-name">
-                    {isBuildFallback ? 'Assist' : stage.short}
-                  </span>
-                  <span className="stage-node-status">
-                    {isBuildFallback
-                      ? formatSecs(stageSecs)
-                      : status === 'active'
-                        ? maxSteps > 0
-                          ? `step ${stepNum}/${maxSteps}`
-                          : formatSecs(stageSecs)
-                        : status === 'skipped'
-                          ? 'skipped'
-                          : status === 'stale'
-                            ? 're-run'
-                            : lastDecision
-                              ? formatStageDecision(lastDecision)
-                              : status === 'done'
-                                ? 'done'
-                                : 'pending'}
-                  </span>
+                const content = (
+                  <>
+                    <span className="stage-node-index">
+                      {String(idx + 1).padStart(2, '0')}
+                    </span>
+                    <span className="stage-node-name">
+                      {isBuildFallback ? 'Assist' : stage.short}
+                    </span>
+                    <span className="stage-node-status">
+                      {isBuildFallback
+                        ? formatSecs(stageSecs)
+                        : status === 'active'
+                          ? maxSteps > 0
+                            ? `step ${stepNum}/${maxSteps}`
+                            : formatSecs(stageSecs)
+                          : status === 'skipped'
+                            ? 'skipped'
+                            : status === 'stale'
+                              ? 're-run'
+                              : lastDecision
+                                ? formatStageDecision(lastDecision)
+                                : status === 'done'
+                                  ? 'done'
+                                  : 'pending'}
+                    </span>
+                  </>
+                )
+
+                if (hasDetails) {
+                  return (
+                    <button
+                      key={stage.key}
+                      type="button"
+                      className={`stage-node is-interactive ${nodeClass} ${isSelected ? 'is-selected' : ''}`}
+                      onClick={() =>
+                        setSelectedStageKey((prev) => (prev === stage.key ? null : stage.key))
+                      }
+                      aria-expanded={isSelected}
+                      title={`${stage.label} — click to inspect ${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}`}
+                    >
+                      {content}
+                    </button>
+                  )
+                }
+
+                return (
+                  <div
+                    key={stage.key}
+                    className={`stage-node ${nodeClass}`}
+                    title={
+                      isBuildFallback
+                        ? 'Frontier assist — stepping in to finish the build'
+                        : stage.label
+                    }
+                  >
+                    {content}
+                  </div>
+                )
+              })}
+            </div>
+
+            {selectedStageMeta && selectedStageRecords.length > 0 && (
+              <div className="monitor-stage-popover" role="region" aria-label={`${selectedStageMeta.short} stage details`}>
+                <div className="monitor-stage-popover-head">
+                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+                    <strong style={{ fontSize: 13 }}>{selectedStageMeta.label}</strong>
+                    <span className="badge badge-slate mono">
+                      {selectedStageRecords.length}{' '}
+                      {selectedStageRecords.length === 1 ? 'entry' : 'entries'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-icon btn-ghost"
+                    onClick={() => setSelectedStageKey(null)}
+                    aria-label="Close stage details"
+                  >
+                    <X size={13} />
+                  </button>
                 </div>
-              )
-            })}
+                <div className="monitor-stage-popover-list">
+                  {[...selectedStageRecords].reverse().map((rec, i) => (
+                    <div key={`${rec.timestamp}-${i}`} className="monitor-stage-record">
+                      <div className="monitor-stage-record-head">
+                        <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                          {formatRoleName(rec.role)}
+                        </span>
+                        <span className={`badge badge-${statusTone(rec.decision)}`}>
+                          {formatStageDecision(rec.decision)}
+                        </span>
+                        {rec.model && (
+                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                            {rec.model}
+                          </span>
+                        )}
+                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}>
+                          {formatTokens(uncachedTokens(rec.usage))} tok · {formatUsd(rec.usage.estimated_cost_usd)} ·{' '}
+                          {formatTimeShort(rec.timestamp)}
+                        </span>
+                      </div>
+                      {rec.summary && (
+                        <p className="monitor-stage-record-summary">{rec.summary}</p>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
 
           {hasHeroMain ? (
@@ -1191,21 +1315,64 @@ export const LiveMonitorView = memo(function LiveMonitorView({
         </div>
       </div>
 
-      {/* Above the fold: Live Activity Stream (structured, newest first) */}
-      {recentActivities.length > 0 && (
-        <div className="panel monitor-activity-panel">
-          <div className="panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Activity size={15} color="var(--tone-cobalt-fg)" />
-              <h2 className="panel-title">Live activity</h2>
-              <span className="tab-count">{recentActivities.length}</span>
-            </div>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Newest first</span>
+      {/* Compact Server & GPU Telemetry Gauge Bar (click any gauge or Details for full overlay) */}
+      <ServerTelemetryGaugeBar
+        stats={systemStats}
+        connected={connected}
+        onRefresh={onRefreshSystemStats}
+        refreshing={refreshingSystemStats}
+      />
+
+      {/* Compact Live Pulse (latest 4 activity items or log lines, click to open side drawer) */}
+      <div className="panel monitor-pulse-panel">
+        <div className="panel-header monitor-pulse-header">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {previewActivities.length > 0 ? (
+              <>
+                <Activity size={14} color="var(--tone-cobalt-fg)" />
+                <h2 className="panel-title">Recent activity</h2>
+                <span className="tab-count">{recentActivities.length}</span>
+              </>
+            ) : (
+              <>
+                <Terminal size={14} />
+                <h2 className="panel-title">Recent logs</h2>
+                <span className="tab-count">{runtime.recent_logs.length}</span>
+              </>
+            )}
           </div>
-          <div className="panel-body" style={{ padding: 12 }}>
-            <div className="activity-feed monitor-activity-feed" id="live-activity-feed">
-              {recentActivities.map((item, idx) => (
-                <div key={idx} className="activity-row">
+          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+            {recentActivities.length > 0 && (
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setStreamDrawerTab('activity')}
+              >
+                <span>All activity ({recentActivities.length})</span>
+                <ChevronRight size={13} />
+              </button>
+            )}
+            <button
+              type="button"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setStreamDrawerTab('logs')}
+            >
+              <span>Logs ({runtime.recent_logs.length})</span>
+              <ChevronRight size={13} />
+            </button>
+          </div>
+        </div>
+        <div className="panel-body monitor-pulse-body">
+          {previewActivities.length > 0 ? (
+            <div className="monitor-pulse-list">
+              {previewActivities.map((item, idx) => (
+                <button
+                  key={idx}
+                  type="button"
+                  className="activity-row is-clickable"
+                  onClick={() => setStreamDrawerTab('activity')}
+                  title="Open full activity stream"
+                >
                   <div className="activity-left">
                     <span className="mono activity-time">
                       {formatTimeShort(item.timestamp)}
@@ -1253,188 +1420,178 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       <span>{item.elapsed_seconds.toFixed(1)}s</span>
                     )}
                   </div>
-                </div>
+                </button>
               ))}
             </div>
-          </div>
-        </div>
-      )}
-
-      {/* Below the fold: Verbose logs, systemic health details, and host/GPU hardware telemetry */}
-      <div className="monitor-section-divider" aria-label="Diagnostics and verbose output">
-        <span className="monitor-section-label">Diagnostics &amp; verbose output</span>
-        <div className="monitor-section-jumps">
-          <button
-            type="button"
-            className="monitor-jump-pill"
-            onClick={() => scrollToSection('live-logs-panel')}
-          >
-            Logs ({runtime.recent_logs.length})
-          </button>
-          {healthAlerts.length > 0 && (
+          ) : previewLogs.length > 0 ? (
             <button
               type="button"
-              className="monitor-jump-pill is-alert"
-              onClick={() => scrollToSection('factory-health-panel')}
+              className="monitor-pulse-logs"
+              onClick={() => setStreamDrawerTab('logs')}
+              title="Open full logs drawer"
             >
-              Health alerts ({healthAlerts.length})
-            </button>
-          )}
-          <button
-            type="button"
-            className="monitor-jump-pill"
-            onClick={() => scrollToSection('server-telemetry-panel')}
-          >
-            Server telemetry
-          </button>
-        </div>
-      </div>
-
-      {/* Live Log Stream Panel */}
-      <div className="panel" id="live-logs-panel">
-        <div className="panel-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Terminal size={15} />
-            <h2 className="panel-title">Logs</h2>
-            <span className="tab-count">{runtime.recent_logs.length}</span>
-          </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <label className="checkbox-row" style={{ fontSize: 12 }}>
-              <input
-                type="checkbox"
-                checked={autoScroll}
-                onChange={(e) => setAutoScroll(e.target.checked)}
-              />
-              <span>Auto-scroll</span>
-            </label>
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setLogsExpanded((v) => !v)}
-              aria-expanded={logsExpanded}
-            >
-              {logsExpanded ? 'Compact height' : 'Expand height'}
-            </button>
-          </div>
-        </div>
-        <div className="panel-body" style={{ padding: 12 }}>
-          <div className={`log-terminal ${logsExpanded ? 'is-expanded' : ''}`} ref={logRef}>
-            {runtime.recent_logs.length === 0 ? (
-              <div style={{ color: '#7b8498' }}>
-                No logs yet. Select Run next or start an issue to see live output.
-              </div>
-            ) : (
-              runtime.recent_logs.map((entry, idx) => (
+              {previewLogs.map((entry, idx) => (
                 <div key={idx} className="log-line">
                   <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
                   <span className={`log-level ${entry.level}`}>{entry.level}</span>
                   <span className="log-msg">{entry.message}</span>
                 </div>
-              ))
-            )}
-          </div>
+              ))}
+            </button>
+          ) : (
+            <div className="monitor-pulse-empty">
+              No live activity or logs yet. Use <strong>Run next</strong> in the top bar or launch an
+              issue from the Board.
+            </div>
+          )}
         </div>
       </div>
 
-      {/* Factory Health & Bug Watch Panel (only shown when systemic warnings or suspected factory bugs exist) */}
-      {overview.factory_health && healthAlerts.length > 0 && (
-        <div className="panel" id="factory-health-panel">
-          <div className="panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <ShieldAlert
-                size={15}
-                color={
-                  overview.factory_health.status === 'critical'
-                    ? 'var(--tone-crimson-fg)'
-                    : 'var(--tone-amber-fg)'
-                }
-              />
-              <h2 className="panel-title">Factory health &amp; bug watch</h2>
-              <span
-                className={`badge badge-${
-                  overview.factory_health.status === 'critical' ? 'crimson' : 'amber'
-                }`}
-              >
-                {healthAlerts.length} {healthAlerts.length === 1 ? 'alert' : 'alerts'}
-              </span>
-            </div>
-            <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              Last {overview.factory_health.analyzed_runs} runs
-            </span>
-          </div>
-          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {healthAlerts.map((alert) => {
-              const catLabel =
-                alert.category === 'factory_bug'
-                  ? 'Factory bug'
-                  : alert.category === 'efficiency'
-                    ? 'Efficiency'
-                    : 'Infra'
-              return (
-                <div
-                  key={alert.id}
-                  className={`plain-status-brief tone-${
-                    alert.severity === 'critical' ? 'crimson' : 'amber'
-                  }`}
-                  style={{ marginBottom: 0 }}
+      {/* Right-Side Slide-Over Drawer for full Activity & Logs streams */}
+      {streamDrawerTab && (
+        <div
+          className="drawer-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Live activity and logs"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setStreamDrawerTab(null)
+          }}
+        >
+          <div className="drawer-panel monitor-stream-drawer">
+            <div className="drawer-header monitor-stream-drawer-header">
+              <div className="monitor-stream-tabs" role="tablist" aria-label="Live stream views">
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={streamDrawerTab === 'activity'}
+                  className={`btn btn-sm ${streamDrawerTab === 'activity' ? 'btn-primary' : ''}`}
+                  onClick={() => setStreamDrawerTab('activity')}
                 >
-                  <div className="plain-status-brief-head">
-                    <span
-                      className={`badge badge-${
-                        alert.category === 'factory_bug' ? 'crimson' : 'amber'
-                      }`}
-                    >
-                      {catLabel}
-                    </span>
-                    <strong>{alert.title}</strong>
+                  <Activity size={13} />
+                  <span>Activity</span>
+                  <span className="tab-count">{recentActivities.length}</span>
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={streamDrawerTab === 'logs'}
+                  className={`btn btn-sm ${streamDrawerTab === 'logs' ? 'btn-primary' : ''}`}
+                  onClick={() => setStreamDrawerTab('logs')}
+                >
+                  <Terminal size={13} />
+                  <span>Logs</span>
+                  <span className="tab-count">{runtime.recent_logs.length}</span>
+                </button>
+              </div>
+
+              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+                {streamDrawerTab === 'logs' && (
+                  <label className="checkbox-row" style={{ fontSize: 12 }}>
+                    <input
+                      type="checkbox"
+                      checked={autoScroll}
+                      onChange={(e) => setAutoScroll(e.target.checked)}
+                    />
+                    <span>Auto-scroll</span>
+                  </label>
+                )}
+                {streamDrawerTab === 'activity' && (
+                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Newest first</span>
+                )}
+                <button
+                  type="button"
+                  className="btn btn-sm btn-icon btn-ghost"
+                  onClick={() => setStreamDrawerTab(null)}
+                  aria-label="Close live stream drawer"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            </div>
+
+            <div className="drawer-body monitor-stream-drawer-body">
+              {streamDrawerTab === 'activity' ? (
+                recentActivities.length === 0 ? (
+                  <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                    No activity recorded for the active run yet.
                   </div>
-                  <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
-                  <p className="plain-status-brief-next">
-                    <span>Suggested fix:</span> {alert.suggested_fix}
-                  </p>
-                  {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                      {alert.affected_issues.map((num) =>
-                        onSelectIssue ? (
-                          <button
-                            key={`fh-iss-${num}`}
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => onSelectIssue(num)}
-                          >
-                            <span className="mono">#{num}</span>
-                          </button>
-                        ) : (
-                          <span key={`fh-iss-${num}`} className="badge badge-slate mono">
-                            #{num}
+                ) : (
+                  <div className="activity-feed monitor-drawer-activity" id="live-activity-feed">
+                    {recentActivities.map((item, idx) => (
+                      <div key={idx} className="activity-row">
+                        <div className="activity-left">
+                          <span className="mono activity-time">
+                            {formatTimeShort(item.timestamp)}
                           </span>
-                        ),
-                      )}
-                      {alert.run_ids[0] && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => onInspectRun(alert.run_ids[0])}
-                        >
-                          Inspect latest run
-                        </button>
-                      )}
+                          <span
+                            className={`badge badge-${
+                              item.status === 'error'
+                                ? 'crimson'
+                                : item.kind === 'frontier' || item.status === 'warn'
+                                  ? 'amber'
+                                  : item.kind === 'tool'
+                                    ? 'slate'
+                                    : item.kind === 'qa' || item.kind === 'check'
+                                      ? 'teal'
+                                      : 'emerald'
+                            }`}
+                          >
+                            {item.kind === 'llm'
+                              ? 'model'
+                              : item.kind === 'tool'
+                                ? 'tool'
+                                : item.kind}
+                          </span>
+                          <span className="activity-role">{formatRoleName(item.role)}</span>
+                          <span className="mono activity-label" title={item.label}>
+                            {item.label}
+                          </span>
+                          {item.detail && (
+                            <span className="activity-detail" title={item.detail}>
+                              {item.detail}
+                            </span>
+                          )}
+                        </div>
+                        <div className="mono activity-right">
+                          {typeof item.tokens_per_second === 'number' &&
+                            item.tokens_per_second > 0 && (
+                              <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
+                                {formatTps(item.tokens_per_second)} t/s
+                              </span>
+                            )}
+                          {typeof item.tokens === 'number' && item.tokens > 0 && (
+                            <span>+{formatTokens(item.tokens)} tok</span>
+                          )}
+                          {typeof item.elapsed_seconds === 'number' && (
+                            <span>{item.elapsed_seconds.toFixed(1)}s</span>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )
+              ) : (
+                <div className="log-terminal monitor-drawer-logs" ref={logRef}>
+                  {runtime.recent_logs.length === 0 ? (
+                    <div style={{ color: '#7b8498' }}>
+                      No logs yet. Select Run next or start an issue to see live output.
                     </div>
+                  ) : (
+                    runtime.recent_logs.map((entry, idx) => (
+                      <div key={idx} className="log-line">
+                        <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
+                        <span className={`log-level ${entry.level}`}>{entry.level}</span>
+                        <span className="log-msg">{entry.message}</span>
+                      </div>
+                    ))
                   )}
                 </div>
-              )
-            })}
+              )}
+            </div>
           </div>
         </div>
       )}
-
-      {/* Live Server & GPU Telemetry Panel */}
-      <ServerStatsPanel
-        stats={systemStats}
-        connected={connected}
-        onRefresh={onRefreshSystemStats}
-        refreshing={refreshingSystemStats}
-      />
     </section>
   )
 })
