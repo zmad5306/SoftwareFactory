@@ -1169,30 +1169,6 @@ export function App() {
     }
   }, [])
 
-  const handleStartDaemon = useCallback(async (intervalSeconds: number) => {
-    setBusyAction(true)
-    setBanner(null)
-    try {
-      await api.startDaemon(intervalSeconds, selectedProfileRef.current)
-    } catch (err) {
-      setBanner({
-        kind: 'error',
-        message: err instanceof Error ? err.message : 'Failed to start daemon',
-      })
-    } finally {
-      setBusyAction(false)
-    }
-  }, [])
-
-  const handleStopDaemon = useCallback(async () => {
-    setBusyAction(true)
-    try {
-      await api.stopDaemon()
-    } finally {
-      setBusyAction(false)
-    }
-  }, [])
-
   const handleDemoMergePr = useCallback(
     async (issueNumber: number) => {
       setBusyAction(true)
@@ -1679,11 +1655,6 @@ export function App() {
                 connected={connected}
                 refreshingSystemStats={refreshingSystemStats}
                 onRefreshSystemStats={handleRefreshSystemStats}
-                selectedProfile={selectedProfile}
-                onRunNext={handleRunNext}
-                onRunIssue={handleRunIssue}
-                onStartDaemon={handleStartDaemon}
-                onStopDaemon={handleStopDaemon}
                 onInspectRun={handleInspectRun}
                 onSelectIssue={selectIssue}
               />

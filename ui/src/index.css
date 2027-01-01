@@ -1774,7 +1774,7 @@ body {
 /* Live Pipeline Monitor */
 .monitor-grid {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 340px;
+  grid-template-columns: minmax(0, 1fr);
   gap: 16px;
   align-items: start;
 }
@@ -2682,7 +2682,6 @@ body {
     grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .dag-layout,
-  .monitor-grid,
   .history-layout {
     grid-template-columns: 1fr;
   }

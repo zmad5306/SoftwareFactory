@@ -9,12 +9,9 @@ import {
   GitBranch,
   History,
   Loader2,
-  Play,
-  Radio,
   RotateCcw,
   ShieldAlert,
   Sparkles,
-  Square,
   Terminal,
   Wrench,
   XCircle,
@@ -33,8 +30,6 @@ import {
   formatTokens,
   formatTps,
   formatUsd,
-  isIssueBacklog,
-  isIssueUnready,
   resolvePipelineStageStates,
   statusTone,
   totalTokens,
@@ -62,11 +57,6 @@ interface LiveMonitorViewProps {
   connected: boolean
   refreshingSystemStats?: boolean
   onRefreshSystemStats?: () => void
-  selectedProfile: string
-  onRunNext: () => void
-  onRunIssue: (issueNumber: number, forceRework: boolean) => void
-  onStartDaemon: (intervalSeconds: number) => void
-  onStopDaemon: () => void
   onInspectRun: (runId: string, eventId?: number | null) => void
   onSelectIssue?: (issueNumber: number) => void
 }
@@ -120,28 +110,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   connected,
   refreshingSystemStats = false,
   onRefreshSystemStats,
-  selectedProfile,
-  onRunNext,
-  onRunIssue,
-  onStartDaemon,
-  onStopDaemon,
   onInspectRun,
   onSelectIssue,
 }: LiveMonitorViewProps) {
-  const openIssues = board.issues.filter((i) => i.state === 'open')
-  const runnableOpenIssues = openIssues.filter(
-    (i) => i.bucket !== 'untracked' && !isIssueUnready(i.status_label, i.labels),
-  )
-  const [targetIssue, setTargetIssue] = useState<number>(
-    () => board.queue_order[0] ?? runnableOpenIssues[0]?.number ?? openIssues[0]?.number ?? 0,
-  )
-  const selectedTarget = openIssues.find((i) => i.number === targetIssue) ?? null
-  const selectedTargetUnready = selectedTarget
-    ? selectedTarget.bucket === 'untracked' ||
-      isIssueUnready(selectedTarget.status_label, selectedTarget.labels)
-    : false
-  const [forceRework, setForceRework] = useState(false)
-  const [pollInterval, setPollInterval] = useState<number>(overview.poll_interval_seconds)
   const [autoScroll, setAutoScroll] = useState(true)
   const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
   const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
@@ -267,7 +238,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
       </div>
 
       <div className="monitor-grid">
-        {/* Left: Pipeline stepper, active status, budget gauges, activity feed, logs */}
+        {/* Pipeline stepper, active status, budget gauges, activity feed, server telemetry, logs */}
         <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
           <div className="panel">
             <div
@@ -1379,238 +1350,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             </div>
           </div>
         </div>
-
-        {/* Right: Run and daemon controls */}
-        <aside style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Start a run</h2>
-              <span className="badge badge-slate mono">{selectedProfile}</span>
-            </div>
-            <div className="panel-body">
-              {overview.roles && Object.keys(overview.roles).length > 0 && (() => {
-                const uniqueModels = Array.from(
-                  new Set(Object.values(overview.roles).map((r) => r.model).filter(Boolean)),
-                )
-                return (
-                  <div
-                    className="mono"
-                    style={{
-                      fontSize: 11.5,
-                      color: 'var(--text-secondary)',
-                      background: 'var(--bg-subtle)',
-                      border: '1px solid var(--border-subtle)',
-                      borderRadius: 'var(--radius-sm)',
-                      padding: '7px 9px',
-                      marginBottom: 12,
-                      display: 'flex',
-                      flexDirection: 'column',
-                      gap: 3,
-                    }}
-                  >
-                    {uniqueModels.length === 1 ? (
-                      <div style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                        <span style={{ color: 'var(--text-muted)' }}>Model </span>
-                        {uniqueModels[0]}
-                      </div>
-                    ) : (
-                      Object.entries(overview.roles).map(([roleKey, roleCfg]) => (
-                        <div
-                          key={roleKey}
-                          style={{
-                            display: 'flex',
-                            justifyContent: 'space-between',
-                            gap: 8,
-                          }}
-                        >
-                          <span style={{ color: 'var(--text-muted)' }}>{formatRoleName(roleKey)}</span>
-                          <span
-                            style={{
-                              overflow: 'hidden',
-                              textOverflow: 'ellipsis',
-                              whiteSpace: 'nowrap',
-                              maxWidth: 180,
-                            }}
-                            title={roleCfg.model}
-                          >
-                            {roleCfg.model}
-                          </span>
-                        </div>
-                      ))
-                    )}
-                  </div>
-                )
-              })()}
-
-              <button
-                id="monitor-btn-run-next"
-                type="button"
-                className="btn btn-primary"
-                style={{ width: '100%', marginBottom: 14 }}
-                disabled={isBusy || board.totals.eligible_count === 0}
-                onClick={onRunNext}
-              >
-                <Play size={14} />
-                <span>
-                  Run next
-                  {board.queue_order[0] ? ` (#${board.queue_order[0]})` : ''}
-                </span>
-              </button>
-
-              <div
-                style={{
-                  borderTop: '1px solid var(--border-subtle)',
-                  paddingTop: 14,
-                }}
-              >
-                <div className="form-field">
-                  <label className="form-label" htmlFor="monitor-issue-select">
-                    Specific issue
-                  </label>
-                  <select
-                    id="monitor-issue-select"
-                    className="select"
-                    value={targetIssue}
-                    onChange={(e) => setTargetIssue(Number(e.target.value))}
-                  >
-                    {openIssues.map((i) => {
-                      const unready =
-                        i.bucket === 'untracked' || isIssueUnready(i.status_label, i.labels)
-                      const suffix = unready
-                        ? isIssueBacklog(i.status_label, i.labels)
-                          ? ' (Backlog)'
-                          : ' (Untracked)'
-                        : ''
-                      return (
-                        <option key={i.number} value={i.number}>
-                          #{i.number} [{i.priority}] {i.title.slice(0, 38)}
-                          {suffix}
-                        </option>
-                      )
-                    })}
-                  </select>
-                </div>
-
-                {selectedTargetUnready ? (
-                  <div
-                    style={{
-                      fontSize: 12,
-                      color: 'var(--text-muted)',
-                      lineHeight: 1.4,
-                      marginBottom: 8,
-                    }}
-                  >
-                    This issue is not ready yet. Open it on the Issue Board and click{' '}
-                    <strong>Mark ready</strong> to set <code className="mono">status:ready</code>.
-                  </div>
-                ) : (
-                  <div className="form-field">
-                    <label className="checkbox-row">
-                      <input
-                        type="checkbox"
-                        checked={forceRework}
-                        onChange={(e) => setForceRework(e.target.checked)}
-                      />
-                      <span>Re-plan from scratch</span>
-                    </label>
-                  </div>
-                )}
-
-                <button
-                  id="monitor-btn-run-specific"
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%' }}
-                  disabled={isBusy || !targetIssue || selectedTargetUnready}
-                  title={
-                    selectedTargetUnready
-                      ? 'Mark this issue as status:ready from the Issue Board before running'
-                      : undefined
-                  }
-                  onClick={() => onRunIssue(targetIssue, forceRework)}
-                >
-                  <Play size={14} />
-                  <span>Run #{targetIssue || '—'}</span>
-                </button>
-              </div>
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-header">
-              <h2 className="panel-title">Polling daemon</h2>
-              <span
-                className={`badge badge-${runtime.daemon.running ? 'emerald' : 'slate'}`}
-              >
-                {runtime.daemon.running ? 'Running' : 'Stopped'}
-              </span>
-            </div>
-            <div className="panel-body">
-              <div className="form-field">
-                <label className="form-label" htmlFor="daemon-interval-input">
-                  Poll interval (seconds)
-                </label>
-                <input
-                  id="daemon-interval-input"
-                  type="number"
-                  min={2}
-                  max={600}
-                  className="input mono"
-                  value={pollInterval}
-                  disabled={runtime.daemon.running}
-                  onChange={(e) => setPollInterval(Math.max(2, Number(e.target.value) || 10))}
-                />
-              </div>
-
-              {runtime.daemon.running ? (
-                <button
-                  type="button"
-                  className="btn btn-danger"
-                  style={{ width: '100%' }}
-                  onClick={onStopDaemon}
-                >
-                  <Square size={13} />
-                  <span>Stop daemon</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="btn"
-                  style={{ width: '100%' }}
-                  onClick={() => onStartDaemon(pollInterval)}
-                >
-                  <Radio size={14} />
-                  <span>Start daemon</span>
-                </button>
-              )}
-
-              <div
-                style={{
-                  marginTop: 14,
-                  paddingTop: 12,
-                  borderTop: '1px solid var(--border-subtle)',
-                  display: 'grid',
-                  gridTemplateColumns: '1fr 1fr',
-                  gap: 8,
-                  fontSize: 12,
-                }}
-              >
-                <div>
-                  <div style={{ color: 'var(--text-muted)' }}>Polls</div>
-                  <div className="mono" style={{ fontWeight: 600 }}>
-                    {runtime.daemon.polls}
-                  </div>
-                </div>
-                <div>
-                  <div style={{ color: 'var(--text-muted)' }}>Completed</div>
-                  <div className="mono" style={{ fontWeight: 600 }}>
-                    {runtime.daemon.completed_runs}
-                  </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </aside>
       </div>
     </section>
   )
