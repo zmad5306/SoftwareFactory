@@ -128,7 +128,7 @@ def test_build_iteration_summary_covers_initial_rework_and_followup_scenarios() 
             "rework_events": [],
         }
     )
-    assert initial == "Initial pass for issue #42 — implementing the changes locally."
+    assert initial == "Implementing changes locally."
 
     followup = build_iteration_summary(
         {
@@ -141,10 +141,45 @@ def test_build_iteration_summary_covers_initial_rework_and_followup_scenarios() 
             "rework_events": [],
         }
     )
-    assert (
-        followup
-        == "Initial pass for new issue #58 (from final Frontier story checks on #40) — implementing the changes locally."
+    assert followup == "Follow-up from story #40 — implementing changes locally."
+
+    lint_retry = build_iteration_summary(
+        {
+            "run_id": "issue-39-1",
+            "issue_number": 39,
+            "split_from": 15,
+            "is_rework": False,
+            "current_stage": "build",
+            "rework_events": [
+                {
+                    "is_dev_retry": True,
+                    "rejecting_gate": "build_verification",
+                    "summary": "lint failed (exit 101) — error: unused import: `Signer`",
+                    "feedback": "Command `cargo clippy` failed (exit 101)",
+                }
+            ],
+        }
     )
+    assert lint_retry == "Fixing failed lint checks."
+
+    post_lint_review = build_iteration_summary(
+        {
+            "run_id": "issue-39-1",
+            "issue_number": 39,
+            "split_from": 15,
+            "is_rework": False,
+            "current_stage": "review",
+            "rework_events": [
+                {
+                    "is_dev_retry": True,
+                    "rejecting_gate": "build_verification",
+                    "summary": "lint failed (exit 101) — error: unused import: `Signer`",
+                    "feedback": "Command `cargo clippy` failed (exit 101)",
+                }
+            ],
+        }
+    )
+    assert post_lint_review == "Reviewing changes."
 
     failed_tests = build_iteration_summary(
         {
@@ -161,7 +196,7 @@ def test_build_iteration_summary_covers_initial_rework_and_followup_scenarios() 
             ],
         }
     )
-    assert failed_tests == "Reworking issue #42 because the automated tests failed (pytest failed (exit 1))."
+    assert failed_tests == "Fixing failed tests."
 
     failed_ac = build_iteration_summary(
         {
@@ -178,10 +213,7 @@ def test_build_iteration_summary_covers_initial_rework_and_followup_scenarios() 
             ],
         }
     )
-    assert (
-        failed_ac
-        == "Reworking issue #42 because it didn't meet acceptance criteria (Retry backoff missing for HTTP 429)."
-    )
+    assert failed_ac == "Addressing acceptance feedback."
 
     pr_rework = build_iteration_summary(
         {
@@ -195,10 +227,7 @@ def test_build_iteration_summary_covers_initial_rework_and_followup_scenarios() 
             "rework_events": [],
         }
     )
-    assert (
-        pr_rework
-        == "Reworking issue #42 (PR #91) because final Merge gate requested changes on PR #91: Handle empty token state cleanly."
-    )
+    assert pr_rework == "Addressing Merge gate feedback on PR #91."
 
 
 def test_runtime_updates_iteration_summary_across_live_pipeline_events(tmp_path: Path) -> None:
@@ -223,8 +252,8 @@ def test_runtime_updates_iteration_summary_across_live_pipeline_events(tmp_path:
     state1 = runtime.get_runtime_state()
     assert state1["active_run"] is not None
     assert (
-        "new issue #58 (from final Frontier story checks on #40)"
-        in state1["active_run"]["iteration_summary"]
+        state1["active_run"]["iteration_summary"]
+        == "Follow-up from story #40 — setting up workspace."
     )
 
     runtime.handle_pipeline_event(
@@ -246,10 +275,7 @@ def test_runtime_updates_iteration_summary_across_live_pipeline_events(tmp_path:
     )
     state2 = runtime.get_runtime_state()
     assert state2["active_run"] is not None
-    assert (
-        state2["active_run"]["iteration_summary"]
-        == "Reworking new issue #58 (from final Frontier story checks on #40) because the automated tests failed (pytest failed (exit 1))."
-    )
+    assert state2["active_run"]["iteration_summary"] == "Fixing failed tests."
 
     runtime.handle_pipeline_event(
         {
@@ -263,10 +289,7 @@ def test_runtime_updates_iteration_summary_across_live_pipeline_events(tmp_path:
     )
     state3 = runtime.get_runtime_state()
     assert state3["active_run"] is not None
-    assert (
-        state3["active_run"]["iteration_summary"]
-        == "Running final Frontier story checks on parent story #40 after completing #58."
-    )
+    assert state3["active_run"]["iteration_summary"] == "Running final story checks on #40."
 
 
 def test_board_payload_exposes_is_parent_acceptance_followup(tmp_path: Path) -> None:

@@ -30,15 +30,15 @@ function makeActiveRun(overrides: Partial<ActiveRunState> = {}): ActiveRunState 
   }
 }
 
-test('initial pass for a standard issue describes the pass and active stage', () => {
+test('initial pass for a standard issue describes the active stage concisely', () => {
   const res = buildIterationSummary(makeActiveRun({ current_stage: 'build' }))
   assert.equal(res.badge, 'Initial pass')
   assert.equal(res.tone, 'cobalt')
   assert.equal(res.hasReworkDetail, false)
-  assert.equal(res.sentence, 'Initial pass for issue #42 — implementing the changes locally.')
+  assert.equal(res.sentence, 'Implementing changes locally.')
 })
 
-test('initial pass for a sub-task split from a parent story references the parent', () => {
+test('initial pass for a sub-task stays concise without repeating issue or parent header metadata', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       issue_number: 51,
@@ -48,13 +48,10 @@ test('initial pass for a sub-task split from a parent story references the paren
     }),
   )
   assert.equal(res.badge, 'Initial pass')
-  assert.equal(
-    res.sentence,
-    'Initial pass for issue #51 (sub-task split from story #40) — designing the implementation plan with Frontier.',
-  )
+  assert.equal(res.sentence, 'Planning with Frontier.')
 })
 
-test('initial pass for a new follow-up issue from final Frontier story checks explains its origin', () => {
+test('initial pass for a follow-up issue from final story checks notes its origin concisely', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       issue_number: 58,
@@ -65,13 +62,60 @@ test('initial pass for a new follow-up issue from final Frontier story checks ex
   )
   assert.equal(res.badge, 'Story follow-up')
   assert.equal(res.tone, 'teal')
-  assert.equal(
-    res.sentence,
-    'Initial pass for new issue #58 (from final Frontier story checks on #40) — implementing the changes locally.',
-  )
+  assert.equal(res.sentence, 'Follow-up from story #40 — implementing changes locally.')
 })
 
-test('in-run rework after Test failure explains that automated tests failed', () => {
+test('in-run build retry for failed lint checks is concise without raw compiler output', () => {
+  const res = buildIterationSummary(
+    makeActiveRun({
+      issue_number: 39,
+      split_from: 15,
+      current_stage: 'build',
+      rework_events: [
+        {
+          rework_cycles: 0,
+          dev_retry_cycles: 1,
+          is_dev_retry: true,
+          rejecting_gate: 'build_verification',
+          summary: 'lint failed (exit 101) — error: unused import: `Signer`',
+          feedback: 'Command `cargo clippy` failed (exit 101)',
+          timestamp: '2027-01-01T15:05:00Z',
+        },
+      ],
+    }),
+  )
+  assert.equal(res.badge, 'Build retry · Lint')
+  assert.equal(res.tone, 'amber')
+  assert.equal(res.hasReworkDetail, true)
+  assert.equal(res.sentence, 'Fixing failed lint checks.')
+})
+
+test('resolved build lint retry does not carry over once the run moves on to Review', () => {
+  const res = buildIterationSummary(
+    makeActiveRun({
+      issue_number: 39,
+      split_from: 15,
+      current_stage: 'review',
+      rework_events: [
+        {
+          rework_cycles: 0,
+          dev_retry_cycles: 1,
+          is_dev_retry: true,
+          rejecting_gate: 'build_verification',
+          summary: 'lint failed (exit 101) — error: unused import: `Signer`',
+          feedback: 'Command `cargo clippy` failed (exit 101)',
+          timestamp: '2027-01-01T15:05:00Z',
+        },
+      ],
+    }),
+  )
+  assert.equal(res.badge, 'Initial pass')
+  assert.equal(res.tone, 'cobalt')
+  assert.equal(res.hasReworkDetail, false)
+  assert.equal(res.sentence, 'Reviewing changes.')
+})
+
+test('in-run rework after Test failure states it is fixing failed tests', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       current_stage: 'build',
@@ -90,13 +134,10 @@ test('in-run rework after Test failure explains that automated tests failed', ()
   assert.equal(res.badge, 'Rework · Tests')
   assert.equal(res.tone, 'amber')
   assert.equal(res.hasReworkDetail, true)
-  assert.equal(
-    res.sentence,
-    'Reworking issue #42 because the automated tests failed (pytest failed (exit 1) — AssertionError in test_oauth_refresh).',
-  )
+  assert.equal(res.sentence, 'Fixing failed tests.')
 })
 
-test('in-run rework after Accept rejection explains acceptance criteria were not met', () => {
+test('in-run rework after Accept rejection states it is addressing acceptance feedback', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       current_stage: 'build',
@@ -113,13 +154,10 @@ test('in-run rework after Accept rejection explains acceptance criteria were not
     }),
   )
   assert.equal(res.badge, 'Rework · Acceptance')
-  assert.equal(
-    res.sentence,
-    "Reworking issue #42 because it didn't meet acceptance criteria (Missing retry backoff when upstream returns 429).",
-  )
+  assert.equal(res.sentence, 'Addressing acceptance feedback.')
 })
 
-test('reworking a follow-up issue from final Frontier story checks combines origin and gate reason', () => {
+test('re-running tests after code review rework explains concisely', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       issue_number: 58,
@@ -139,13 +177,10 @@ test('reworking a follow-up issue from final Frontier story checks combines orig
     }),
   )
   assert.equal(res.badge, 'Rework · Review')
-  assert.equal(
-    res.sentence,
-    'Re-running tests for new issue #58 (from final Frontier story checks on #40) after reworking because code review requested changes (Guard null vault pointer before dereference).',
-  )
+  assert.equal(res.sentence, 'Re-running tests after review fixes.')
 })
 
-test('PR rework from final Merge gate explains Merge gate changes requested and summary', () => {
+test('PR rework from final Merge gate explains concisely without duplicating PR details', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       is_rework: true,
@@ -158,13 +193,10 @@ test('PR rework from final Merge gate explains Merge gate changes requested and 
   assert.equal(res.badge, 'Rework · Merge gate')
   assert.equal(res.tone, 'amber')
   assert.equal(res.hasReworkDetail, true)
-  assert.equal(
-    res.sentence,
-    'Reworking issue #42 (PR #91) because final Merge gate requested changes on PR #91: Handle empty token state in refresh flow.',
-  )
+  assert.equal(res.sentence, 'Addressing Merge gate feedback on PR #91.')
 })
 
-test('PR rework from CI failure explains GitHub CI checks failed', () => {
+test('PR rework from CI failure states it is fixing failed CI checks', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       is_rework: true,
@@ -175,10 +207,10 @@ test('PR rework from CI failure explains GitHub CI checks failed', () => {
     }),
   )
   assert.equal(res.badge, 'Rework · CI')
-  assert.match(res.sentence, /GitHub CI checks failed on PR #91/)
+  assert.equal(res.sentence, 'Fixing failed CI checks on PR #91.')
 })
 
-test('Frontier assist explains why it stepped in', () => {
+test('Frontier assist states concisely what it is fixing', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       current_stage: 'fallback_unblock',
@@ -196,13 +228,10 @@ test('Frontier assist explains why it stepped in', () => {
     }),
   )
   assert.equal(res.badge, 'Frontier assist')
-  assert.equal(
-    res.sentence,
-    'Frontier assist stepped in on issue #42 because local lint checks failed (ruff failed (exit 1)).',
-  )
+  assert.equal(res.sentence, 'Frontier assist fixing failed lint checks.')
 })
 
-test('parent story final Frontier checks stage names the parent story', () => {
+test('parent story final story checks stage names the parent story concisely', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       issue_number: 58,
@@ -213,13 +242,10 @@ test('parent story final Frontier checks stage names the parent story', () => {
   )
   assert.equal(res.badge, 'Story checks')
   assert.equal(res.tone, 'teal')
-  assert.equal(
-    res.sentence,
-    'Running final Frontier story checks on parent story #40 after completing #58.',
-  )
+  assert.equal(res.sentence, 'Running final story checks on #40.')
 })
 
-test('standalone Merge gate run explains it is running final Merge gate checks', () => {
+test('standalone Merge gate run states it is running Merge gate checks', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       run_id: 'uat-42-20270101T151000Z-def456',
@@ -229,10 +255,10 @@ test('standalone Merge gate run explains it is running final Merge gate checks',
     }),
   )
   assert.equal(res.badge, 'Merge gate')
-  assert.equal(res.sentence, 'Running final Merge gate checks on PR #91 for issue #42.')
+  assert.equal(res.sentence, 'Running Merge gate checks on PR #91.')
 })
 
-test('retry pass after prior stopped runs indicates attempt number', () => {
+test('retry pass after prior stopped runs indicates attempt number concisely', () => {
   const res = buildIterationSummary(
     makeActiveRun({
       prior_run_count: 1,
@@ -241,5 +267,5 @@ test('retry pass after prior stopped runs indicates attempt number', () => {
   )
   assert.equal(res.badge, 'Retry pass')
   assert.equal(res.tone, 'amber')
-  assert.equal(res.sentence, 'Retrying issue #42 (run #2) — checking requirements and scope.')
+  assert.equal(res.sentence, 'Attempt #2 — checking requirements.')
 })
