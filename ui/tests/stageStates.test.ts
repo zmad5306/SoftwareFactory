@@ -270,3 +270,40 @@ test('preserves skipped steps on completed lastRun summary', () => {
   assert.equal(states.publish.status, 'done')
   assert.equal(states.merge.status, 'done')
 })
+
+test('retained completed tab never leaves Merge active after Done or Changes requested', () => {
+  const runAtMerge = makeActiveRun({
+    current_stage: 'merge',
+    is_rework: true,
+    stages: [
+      makeStage('plan', 'proceed'),
+      makeStage('build', 'completed'),
+      makeStage('test', 'pass'),
+      makeStage('publish', 'published'),
+    ],
+  })
+
+  // Still running -> merge is active
+  assert.equal(resolvePipelineStageStates(runAtMerge).merge.status, 'active')
+
+  // Completed with status:done -> merge transitions to done/merged
+  const doneStates = resolvePipelineStageStates(runAtMerge, null, {
+    summary: makeRunSummary({ final_status: 'status:done' }),
+  })
+  assert.equal(doneStates.merge.status, 'done')
+  assert.equal(doneStates.merge.lastDecision, 'merged')
+
+  // Completed with status:changes-requested -> merge transitions to failed/request_changes
+  const changesStates = resolvePipelineStageStates(runAtMerge, null, {
+    summary: makeRunSummary({ final_status: 'status:changes-requested' }),
+  })
+  assert.equal(changesStates.merge.status, 'failed')
+  assert.equal(changesStates.merge.lastDecision, 'request_changes')
+
+  // Completed with error -> merge transitions to failed/error
+  const errStates = resolvePipelineStageStates(runAtMerge, null, {
+    error: 'Provider timed out',
+  })
+  assert.equal(errStates.merge.status, 'failed')
+  assert.equal(errStates.merge.lastDecision, 'error')
+})
