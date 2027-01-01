@@ -8,6 +8,7 @@ import {
   Play,
   ShieldCheck,
   Sparkles,
+  Wand2,
   X,
 } from 'lucide-react'
 import { useEffect, useRef, useState } from 'react'
@@ -33,11 +34,18 @@ interface IssueDrawerProps {
   activeRunId?: string | null
   onOpenRunInMonitor?: (runId: string) => void
   externalUatDefaults?: ExternalUATOverview
+  blockResolverDefaults?: {
+    enabled: boolean
+    provider: string
+    model: string
+    effort: string
+  }
   onClose: () => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
   onMarkReady?: (issueNumber: number) => Promise<IssueDetail | null>
   onRunUat: (issueNumber: number) => void
+  onResolveBlock?: (issueNumber: number) => void
   onDemoMergePr: (issueNumber: number) => void
   onInspectRun: (runId: string, eventId?: number | null) => void
   onRefineIssue?: (issueNumber: number) => void
@@ -51,11 +59,13 @@ export function IssueDrawer({
   activeRunId = null,
   onOpenRunInMonitor,
   externalUatDefaults,
+  blockResolverDefaults,
   onClose,
   onSelectIssue,
   onRunIssue,
   onMarkReady,
   onRunUat,
+  onResolveBlock,
   onDemoMergePr,
   onInspectRun,
   onRefineIssue,
@@ -482,6 +492,14 @@ export function IssueDrawer({
           const isBacklog = isIssueBacklog(detail.status_label, detail.labels)
           const isUnready =
             detail.state === 'open' && isIssueUnready(detail.status_label, detail.labels)
+          const isBlockedOrNeedsHuman =
+            detail.state === 'open' &&
+            (detail.status_label === 'status:blocked' ||
+              detail.status_label === 'status:needs-human')
+          const canResolveBlock =
+            isBlockedOrNeedsHuman &&
+            Boolean(onResolveBlock) &&
+            (blockResolverDefaults?.enabled ?? true)
           return (
             <>
               {isUnready && (
@@ -590,6 +608,28 @@ export function IssueDrawer({
                       <span>Open in Live monitor</span>
                     </button>
                   )}
+                  {canResolveBlock && onResolveBlock && (
+                    <button
+                      id="drawer-btn-resolve-block"
+                      type="button"
+                      className="btn btn-primary"
+                      disabled={workerBusy || Boolean(activeRunId)}
+                      title={`Diagnose and automatically fix this block with Frontier (${
+                        blockResolverDefaults?.provider || externalUatDefaults?.provider || 'antigravity'
+                      } / ${
+                        blockResolverDefaults?.model || externalUatDefaults?.model || 'gemini-4-neon'
+                      }, effort=${
+                        blockResolverDefaults?.effort || externalUatDefaults?.effort || 'high'
+                      })`}
+                      onClick={() => {
+                        onResolveBlock(detail.number)
+                        onClose()
+                      }}
+                    >
+                      <Wand2 size={14} />
+                      <span>Resolve with Frontier</span>
+                    </button>
+                  )}
                   {detail.state === 'open' && detail.existing_pr && (
                     <button
                       id="drawer-btn-run-uat"
@@ -633,7 +673,7 @@ export function IssueDrawer({
                     <button
                       id="drawer-btn-run-issue"
                       type="button"
-                      className="btn btn-primary"
+                      className={canResolveBlock ? 'btn' : 'btn btn-primary'}
                       disabled={workerBusy || Boolean(activeRunId) || isUnready || markingReady}
                       title={
                         activeRunId

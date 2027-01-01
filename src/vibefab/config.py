@@ -346,6 +346,41 @@ class SelfHealConfig(BaseModel):
     auto_invalidate_plan_cache: bool = True
 
 
+class BlockResolverConfig(BaseModel):
+    """Configuration for Frontier-powered diagnosis and automated resolution of blocked / needs-human issues."""
+
+    enabled: bool = True
+    provider: str = DEFAULT_UAT_PROVIDER
+    model: str = DEFAULT_UAT_MODEL
+    effort: str = DEFAULT_UAT_EFFORT
+    # Optional daemon auto-resolution for `status:blocked` / `status:needs-human` issues (off by default).
+    run_in_daemon: bool = False
+    # Hard per-issue cap for daemon auto-resolution attempts (tracked via durable marker comment).
+    max_attempts_per_issue: int = Field(default=1, ge=1, le=5)
+    # Bounded 24-hour cap on daemon auto-resolutions (0 = unlimited).
+    max_daily_resolutions: int = Field(default=5, ge=0, le=100)
+    timeout_seconds: int = Field(default=900, ge=60, le=3600)
+    max_prerequisite_issues: int = Field(default=3, ge=0, le=8)
+    allow_code_fix: bool = True
+    allow_protected_paths: bool = False
+    allow_issue_updates: bool = True
+    allow_create_prerequisites: bool = True
+    allow_close_already_done: bool = True
+    providers: dict[str, dict[str, Any]] = Field(default_factory=_default_uat_providers)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _default_model_for_provider(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        return _apply_provider_default_model(dict(value))
+
+    def provider_options(self, provider_name: str) -> dict[str, Any]:
+        """Return provider-specific config merged with built-in defaults if applicable."""
+        return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
+
+
+
 def _default_adversarial_risk_surfaces() -> list[str]:
     return ["crypto", "auth", "keystore", "protocol", "session", "concurrency"]
 
@@ -1609,6 +1644,7 @@ class FactoryConfig(BaseModel):
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
     self_heal: SelfHealConfig = Field(default_factory=SelfHealConfig)
+    block_resolver: BlockResolverConfig = Field(default_factory=BlockResolverConfig)
     adversarial_security: AdversarialSecurityConfig = Field(
         default_factory=AdversarialSecurityConfig
     )

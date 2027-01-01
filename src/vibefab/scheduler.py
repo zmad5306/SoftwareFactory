@@ -64,7 +64,7 @@ def extract_story_lineage(
     return parent_story, parent_epic
 
 
-WorkCandidateKind = Literal["rework", "merge", "rescope", "ready"]
+WorkCandidateKind = Literal["rework", "merge", "rescope", "ready", "resolve_block"]
 
 
 class ScheduledCandidate(BaseModel):
@@ -386,6 +386,8 @@ def select_next_work_items(
     max_items: int = 1,
     include_merge: bool = False,
     include_rescope: bool = False,
+    include_block_resolver: bool = False,
+    eligible_resolve_block_issues: Collection[int] | None = None,
     allow_local_llm: bool = True,
     allow_non_gpu: bool = True,
     max_local_llm_items: int | None = None,
@@ -398,6 +400,7 @@ def select_next_work_items(
     2. `merge` (`status:ready-for-merge` with open PR, when `include_merge=True`) — non-GPU
     3. `rescope` (`status:needs-rescope`, when `include_rescope=True`) — non-GPU
     4. `ready` (`status:ready` with all dependencies closed) — requires local LLM
+    5. `resolve_block` (`status:blocked` / `status:needs-human`, when `include_block_resolver=True`) — non-GPU
 
     Within each bucket, story-affinity ordering moves active and partially completed
     user stories forward first before spilling over to the next unblocked story.
@@ -522,5 +525,22 @@ def select_next_work_items(
         local_count += 1
         if cand.parent_story is not None:
             dynamic_active_stories.add(cand.parent_story)
+
+    # 5. Frontier Block Resolver (status:blocked then status:needs-human) — non-GPU / Frontier
+    if include_block_resolver:
+        allowed_set = (
+            {int(n) for n in eligible_resolve_block_issues}
+            if eligible_resolve_block_issues is not None
+            else None
+        )
+        for issue_num in [*snapshot.blocked, *snapshot.needs_human]:
+            if not _can_take_non_gpu():
+                break
+            if issue_num in seen_issues:
+                continue
+            if allowed_set is not None and issue_num not in allowed_set:
+                continue
+            seen_issues.add(issue_num)
+            selected.append(_make_candidate("resolve_block", issue_num, None, False))
 
     return selected

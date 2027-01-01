@@ -39,6 +39,7 @@ _NON_GPU_STAGES = frozenset(
         "publish",
         "merge",
         "rescope",
+        "block_resolver",
         "parent_accept",
         "fallback_unblock",
         "done",

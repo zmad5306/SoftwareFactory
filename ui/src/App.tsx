@@ -1314,6 +1314,28 @@ export function App() {
     [navigateToView],
   )
 
+  const handleResolveBlock = useCallback(
+    async (issueNumber: number) => {
+      setBusyAction(true)
+      setBanner(null)
+      try {
+        await api.resolveBlock(issueNumber)
+        navigateToView('monitor')
+      } catch (err) {
+        setBanner({
+          kind: 'error',
+          message:
+            err instanceof Error
+              ? err.message
+              : `Failed to start Frontier block resolver for #${issueNumber}`,
+        })
+      } finally {
+        setBusyAction(false)
+      }
+    },
+    [navigateToView],
+  )
+
   const handleToggleDaemon = useCallback(async () => {
     setBusyAction(true)
     setBanner(null)
@@ -1901,6 +1923,8 @@ export function App() {
                 onOpenRunInMonitor={handleOpenRunInMonitor}
                 onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
+                onResolveBlock={handleResolveBlock}
+                blockResolverEnabled={overview.block_resolver?.enabled ?? true}
                 onDemoMergePr={handleDemoMergePr}
               />
             )}
@@ -1964,11 +1988,13 @@ export function App() {
           activeRunId={activeRunsByIssue[selectedIssue] ?? null}
           onOpenRunInMonitor={handleOpenRunInMonitor}
           externalUatDefaults={overview.external_uat}
+          blockResolverDefaults={overview.block_resolver}
           onClose={() => selectIssue(null)}
           onSelectIssue={(num) => selectIssue(num)}
           onRunIssue={handleRunIssue}
           onMarkReady={handleMarkIssueReady}
           onRunUat={handleRunUat}
+          onResolveBlock={handleResolveBlock}
           onDemoMergePr={handleDemoMergePr}
           onInspectRun={handleInspectRun}
           onRefineIssue={(issueNum) => {

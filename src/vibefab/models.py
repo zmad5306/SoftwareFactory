@@ -95,6 +95,7 @@ class RoleName(StrEnum):
     ACCEPT = "accept"
     MERGE = "merge"
     RESCOPER = "rescoper"
+    BLOCK_RESOLVER = "block_resolver"
     SUMMARIZER = "summarizer"
 
     # Legacy enum aliases pointing to canonical phase keys.
@@ -134,6 +135,8 @@ LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
     "internal_uat": RoleName.ACCEPT,
     "external_uat": RoleName.MERGE,
     "rescope": RoleName.RESCOPER,
+    "resolve_block": RoleName.BLOCK_RESOLVER,
+    "block_resolve": RoleName.BLOCK_RESOLVER,
     "ui_summarizer": RoleName.SUMMARIZER,
 }
 

@@ -47,6 +47,14 @@ class RunUATRequest(BaseModel):
     auto_merge: bool | None = None
 
 
+class ResolveBlockRequest(BaseModel):
+    issue_number: int
+    provider: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    force: bool = True
+
+
 class DaemonStartRequest(BaseModel):
     interval_seconds: int | None = None
     profile: str | None = None
@@ -454,6 +462,23 @@ def create_app(
                 skill=body.skill,
                 auto_merge=body.auto_merge,
             )
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/actions/resolve-block")
+    def api_resolve_block(body: ResolveBlockRequest) -> dict[str, Any]:
+        try:
+            return runtime.start_run_resolve_block(
+                issue_number=body.issue_number,
+                provider=body.provider,
+                model=body.model,
+                effort=body.effort,
+                force=body.force,
+            )
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         except RuntimeError as exc:

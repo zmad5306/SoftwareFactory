@@ -321,6 +321,8 @@ export function formatRoleName(role: string): string {
     self_heal: 'Self-heal',
     rescoper: 'Task breakdown',
     rescope: 'Task breakdown',
+    block_resolver: 'Block resolver',
+    resolve_block: 'Block resolver',
     refinement: 'Intake',
     rework_router: 'Retry routing',
     ready_for_merge: 'Ready to merge',
@@ -352,6 +354,7 @@ export function formatFrontierPurposeSummary(
   const entries: [string, number][] = [
     ['plan', byPurpose.plan ?? 0],
     ['assist', byPurpose.fallback_unblock ?? 0],
+    ['resolve', byPurpose.block_resolver ?? 0],
     ['security', byPurpose.adversarial_security ?? 0],
     ['merge', byPurpose.merge ?? 0],
     ['breakdown', byPurpose.rescope ?? 0],

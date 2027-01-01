@@ -6,6 +6,7 @@ import {
   GitPullRequest,
   Play,
   Search,
+  Wand2,
 } from 'lucide-react'
 import { memo, useMemo, useState } from 'react'
 import { formatTokens, formatTps, formatUsd, isIssueBacklog, isIssueUnready } from '../format'
@@ -20,6 +21,8 @@ interface BoardViewProps {
   onOpenRunInMonitor?: (runId: string) => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
+  onResolveBlock?: (issueNumber: number) => void
+  blockResolverEnabled?: boolean
   onDemoMergePr: (issueNumber: number) => void
 }
 
@@ -31,6 +34,8 @@ export const BoardView = memo(function BoardView({
   onOpenRunInMonitor,
   onSelectIssue,
   onRunIssue,
+  onResolveBlock,
+  blockResolverEnabled = true,
   onDemoMergePr,
 }: BoardViewProps) {
   const [query, setQuery] = useState('')
@@ -348,26 +353,44 @@ export const BoardView = memo(function BoardView({
                 <span>Live</span>
               </button>
             ) : (
-              canRun &&
-              issue.bucket !== 'ready_for_merge' && (
-                <button
-                  id={`btn-run-issue-${issue.number}`}
-                  type="button"
-                  className="btn btn-sm"
-                  disabled={workerBusy || Boolean(activeRunsByIssue?.[issue.number])}
-                  onClick={() => onRunIssue(issue.number, isRework)}
-                  title={
-                    isRework
-                      ? 'Run rework starting at Plan'
-                      : isWaiting
-                        ? 'Run this issue now despite open dependencies'
-                        : 'Run this issue'
-                  }
-                >
-                  <Play size={11} />
-                  <span>{isRework ? 'Rework' : 'Run'}</span>
-                </button>
-              )
+              <>
+                {blockResolverEnabled &&
+                  onResolveBlock &&
+                  issue.state === 'open' &&
+                  (issue.bucket === 'blocked' || issue.bucket === 'needs_human') && (
+                    <button
+                      id={`btn-resolve-block-${issue.number}`}
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      disabled={workerBusy || Boolean(activeRunsByIssue?.[issue.number])}
+                      onClick={() => onResolveBlock(issue.number)}
+                      title="Use the Frontier model to diagnose this block and automate fixing it"
+                    >
+                      <Wand2 size={11} />
+                      <span>Resolve</span>
+                    </button>
+                  )}
+                {canRun &&
+                  issue.bucket !== 'ready_for_merge' && (
+                    <button
+                      id={`btn-run-issue-${issue.number}`}
+                      type="button"
+                      className="btn btn-sm"
+                      disabled={workerBusy || Boolean(activeRunsByIssue?.[issue.number])}
+                      onClick={() => onRunIssue(issue.number, isRework)}
+                      title={
+                        isRework
+                          ? 'Run rework starting at Plan'
+                          : isWaiting
+                            ? 'Run this issue now despite open dependencies'
+                            : 'Run this issue'
+                      }
+                    >
+                      <Play size={11} />
+                      <span>{isRework ? 'Rework' : 'Run'}</span>
+                    </button>
+                  )}
+              </>
             )}
           </div>
         </div>

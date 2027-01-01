@@ -15,6 +15,11 @@ from pathlib import Path
 from typing import Any
 
 from vibefab.audit import AuditStore
+from vibefab.block_resolver import (
+    count_prior_block_resolutions,
+    execute_block_resolution,
+    is_issue_blocked_or_needs_human,
+)
 from vibefab.config import (
     FactoryConfig,
     ParallelExecutionConfig,
@@ -40,6 +45,8 @@ from vibefab.integrity import run_diff_integrity_guards
 from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
 from vibefab.llm import LiteLLMGateway, LLMGateway
 from vibefab.models import (
+    GitHubIssue,
+    PullRequestInfo,
     RoleName,
     RunRouterDecisions,
     RunSummary,
@@ -119,6 +126,7 @@ class FactoryOrchestrator:
         frontier_registry: FrontierProviderRegistry | None = None,
         adversarial_security_provider: FrontierProvider | None = None,
         plan_provider: FrontierProvider | None = None,
+        block_resolver_provider: FrontierProvider | None = None,
         auth: GitHubAuthProvider | None = None,
         notifications: NotificationService | None = None,
         system_audit_registry: FrontierProviderRegistry | None = None,
@@ -175,6 +183,7 @@ class FactoryOrchestrator:
         self.frontier_registry = frontier_registry
         self.adversarial_security_provider = adversarial_security_provider
         self.plan_provider = plan_provider
+        self.block_resolver_provider = block_resolver_provider
         self.notifications = notifications or NotificationService(
             audit=self.audit,
             config_provider=lambda: self.config.notifications,
@@ -1148,6 +1157,266 @@ class FactoryOrchestrator:
             )
         return None
 
+    def eligible_block_resolver_issues(
+        self,
+        issues: list[GitHubIssue],
+        open_prs: list[PullRequestInfo] | None = None,
+    ) -> list[int]:
+        """Return blocked/needs-human issue numbers eligible for bounded daemon auto-resolution."""
+        br_cfg = self.config.block_resolver
+        if not br_cfg.enabled:
+            return []
+        if br_cfg.max_daily_resolutions > 0:
+            used_today = self.audit.count_block_resolutions_since(
+                hours=24,
+                target_repo=self.config.target_repo,
+            )
+            if used_today >= br_cfg.max_daily_resolutions:
+                return []
+
+        prs = open_prs or []
+        from vibefab.github_client import _pr_matches_issue
+
+        pr_by_issue: dict[int, PullRequestInfo] = {}
+        for iss in issues:
+            if not is_issue_blocked_or_needs_human(iss):
+                continue
+            for pr in prs:
+                if _pr_matches_issue(pr, iss.number):
+                    pr_by_issue[iss.number] = pr
+                    break
+
+        eligible: list[int] = []
+        for iss in issues:
+            if not is_issue_blocked_or_needs_human(iss):
+                continue
+            prior = count_prior_block_resolutions(iss, pr_by_issue.get(iss.number))
+            if prior < br_cfg.max_attempts_per_issue:
+                eligible.append(iss.number)
+        return eligible
+
+    def run_block_resolver(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        force: bool = True,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RunSummary:
+        """Run Frontier-powered diagnosis and automated block resolution on a GitHub issue."""
+        started_at = datetime.now(UTC).isoformat()
+        br_cfg = self.config.block_resolver
+        if not br_cfg.enabled:
+            raise ValueError("Block resolver is disabled in configuration (`block_resolver.enabled=false`).")
+
+        issue = self.github.get_issue(issue_number)
+        if issue.is_pull_request:
+            raise ValueError(f"#{issue_number} is a pull request, not an issue.")
+        if issue.state != "open":
+            raise ValueError(f"Issue #{issue_number} is {issue.state} and cannot be resolved.")
+
+        all_issues = self.github.list_issues(state="all")
+        existing_pr = self.github.find_open_pr_for_issue(issue.number)
+
+        if not force:
+            if not is_issue_blocked_or_needs_human(issue):
+                raise ValueError(
+                    f"Issue #{issue.number} is neither status:blocked nor status:needs-human "
+                    "(pass force=True to resolve anyway)."
+                )
+            prior = count_prior_block_resolutions(issue, existing_pr)
+            if prior >= br_cfg.max_attempts_per_issue:
+                raise ValueError(
+                    f"Issue #{issue.number} already reached max_attempts_per_issue "
+                    f"({prior}/{br_cfg.max_attempts_per_issue})."
+                )
+            if br_cfg.max_daily_resolutions > 0:
+                used_today = self.audit.count_block_resolutions_since(
+                    hours=24,
+                    target_repo=self.config.target_repo,
+                )
+                if used_today >= br_cfg.max_daily_resolutions:
+                    raise ValueError(
+                        f"Daily block resolver cap reached ({used_today}/{br_cfg.max_daily_resolutions})."
+                    )
+
+        branch_name = (
+            existing_pr.head_branch
+            if existing_pr is not None
+            else branch_name_for_issue(issue.number, issue.title)
+        )
+        eff_run_id = run_id or (
+            f"resolve-{issue.number}-"
+            f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+            f"{uuid.uuid4().hex[:6]}"
+        )
+        self.audit.start_run(
+            run_id=eff_run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            is_rework=existing_pr is not None,
+            branch_name=branch_name,
+            target_repo=self.config.target_repo,
+        )
+        self._emit(
+            "run_started",
+            run_id=eff_run_id,
+            issue_number=issue.number,
+            issue_title=issue.title,
+            branch_name=branch_name,
+            stage="block_resolver",
+        )
+        handle: WorkspaceHandle | None = None
+        active_workspace: WorkspaceRunner = self.workspace
+        finished_recorded = False
+        try:
+            handle = self.workspace.prepare_issue_workspace(
+                issue_number=issue.number,
+                branch_name=branch_name,
+                base_branch=self.config.default_branch,
+                is_rework=True,
+            )
+            target_config = TargetRepoConfig.load_or_detect(
+                handle.worktree_path,
+                override_path=self.config.target_repo_config_override,
+            )
+            active_workspace, _ = self._resolve_workspace_for_run(
+                handle,
+                target_config,
+                run_id=eff_run_id,
+            )
+            outcome = execute_block_resolution(
+                config=self.config,
+                target_config=target_config,
+                github=self.github,
+                workspace=active_workspace,
+                handle=handle,
+                audit=self.audit,
+                issue=issue,
+                all_issues=all_issues,
+                existing_pr=existing_pr,
+                run_id=eff_run_id,
+                registry=self.frontier_registry,
+                provider_override=self.block_resolver_provider,
+                cli_provider=provider,
+                cli_model=model,
+                cli_effort=effort,
+                on_event=self.on_event,
+                cancel_event=cancel_event,
+            )
+            usage = outcome.turn_result.usage if outcome.turn_result is not None else TokenUsage()
+            self.github.upsert_status_comment(
+                issue.number,
+                render_status_comment(
+                    run_id=eff_run_id,
+                    stage="block_resolver",
+                    status=outcome.final_status,
+                    branch_name=branch_name,
+                    rework_cycles=0,
+                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                    pr_url=outcome.pr_url or "",
+                    detail=outcome.reason,
+                ),
+            )
+            summary = RunSummary(
+                run_id=eff_run_id,
+                target_repo=self.config.target_repo,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=existing_pr is not None,
+                final_status=outcome.final_status,
+                branch_name=branch_name,
+                pr_number=outcome.pr_number,
+                pr_url=outcome.pr_url or "",
+                rework_cycles=0,
+                usage=usage,
+                reason=outcome.reason,
+                started_at=started_at,
+                finished_at=datetime.now(UTC).isoformat(),
+            )
+            self.audit.finish_run(summary)
+            finished_recorded = True
+            self._emit("run_finished", run_id=eff_run_id, summary=summary.model_dump())
+            self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
+            return summary
+        except Exception as exc:
+            if not finished_recorded:
+                err_summary = RunSummary(
+                    run_id=eff_run_id,
+                    target_repo=self.config.target_repo,
+                    issue_number=issue.number,
+                    issue_title=issue.title,
+                    is_rework=existing_pr is not None,
+                    final_status=StatusLabel.NEEDS_HUMAN,
+                    branch_name=branch_name,
+                    pr_number=existing_pr.number if existing_pr is not None else None,
+                    pr_url=existing_pr.html_url if existing_pr is not None else "",
+                    rework_cycles=0,
+                    usage=TokenUsage(),
+                    reason=f"Block resolver failed before completion: {exc}",
+                    started_at=started_at,
+                    finished_at=datetime.now(UTC).isoformat(),
+                )
+                try:
+                    self.audit.finish_run(err_summary)
+                except Exception as finish_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to record failed block resolver run %s: %s",
+                        eff_run_id,
+                        finish_exc,
+                    )
+                self._emit("run_finished", run_id=eff_run_id, summary=err_summary.model_dump())
+            raise
+        finally:
+            if handle is not None:
+                if not self.keep_worktree:
+                    try:
+                        active_workspace.cleanup_workspace(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to clean up block resolver worktree %s: %s",
+                            handle.worktree_path,
+                            exc,
+                        )
+                elif isinstance(active_workspace, DockerWorkspaceRunner):
+                    try:
+                        active_workspace.stop_container(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to stop block resolver sandbox container for issue #%d: %s",
+                            issue.number,
+                            exc,
+                        )
+
+    def run_next_block_resolver(
+        self,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        force: bool = False,
+    ) -> RunSummary | None:
+        """Find the first blocked/needs-human issue and run Frontier block resolution."""
+        issues = self.github.list_issues(state="all")
+        open_prs = self.github.list_open_prs()
+        snapshot = build_queue_snapshot(issues, open_prs=open_prs)
+        ordered = [*snapshot.blocked, *snapshot.needs_human]
+        if not force:
+            eligible = set(self.eligible_block_resolver_issues(issues, open_prs))
+            ordered = [n for n in ordered if n in eligible]
+        for issue_num in ordered:
+            return self.run_block_resolver(
+                issue_num,
+                provider=provider,
+                model=model,
+                effort=effort,
+                force=force,
+            )
+        return None
+
     def _execute_candidate(
         self,
         candidate: ScheduledCandidate,
@@ -1165,10 +1434,17 @@ class FactoryOrchestrator:
             return self.run_uat(candidate.issue_number)
         if candidate.kind == "rescope":
             return self.run_rescope(candidate.issue_number)
+        if candidate.kind == "resolve_block":
+            return self.run_block_resolver(
+                candidate.issue_number,
+                force=False,
+                run_id=run_id,
+                cancel_event=cancel_event,
+            )
         raise ValueError(f"Unsupported candidate kind: {candidate.kind}")
 
     def run_next(self) -> RunSummary | None:
-        """Select the highest-priority eligible work item (rework > Merge gate > rescope > ready)."""
+        """Select the highest-priority eligible work item (rework > Merge gate > rescope > ready > resolve_block)."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
         parallel_cfg = self._parallel_config()
@@ -1183,6 +1459,16 @@ class FactoryOrchestrator:
             getattr(self.config.rescope, "enabled", False)
             and getattr(self.config.rescope, "run_in_daemon", False)
         )
+        br_cfg = getattr(self.config, "block_resolver", None)
+        include_block_resolver = bool(
+            getattr(br_cfg, "enabled", False)
+            and getattr(br_cfg, "run_in_daemon", False)
+        )
+        eligible_resolve = (
+            self.eligible_block_resolver_issues(issues, open_prs)
+            if include_block_resolver
+            else None
+        )
         candidates = select_next_work_items(
             issues,
             open_prs=open_prs,
@@ -1190,6 +1476,8 @@ class FactoryOrchestrator:
             max_items=1,
             include_merge=include_merge,
             include_rescope=include_rescope,
+            include_block_resolver=include_block_resolver,
+            eligible_resolve_block_issues=eligible_resolve,
             story_affinity=parallel_cfg.story_affinity_enabled,
         )
         if not candidates:
@@ -1382,11 +1670,18 @@ class FactoryOrchestrator:
                         "Failed to auto-trigger holistic system audit: %s", audit_exc
                     )
                 if (
-                    summary.run_id.startswith("uat-")
-                    and summary.final_status == StatusLabel.READY_FOR_MERGE
-                ) or (
-                    summary.run_id.startswith("rescope-")
-                    and summary.final_status == StatusLabel.NEEDS_RESCOPE
+                    (
+                        summary.run_id.startswith("uat-")
+                        and summary.final_status == StatusLabel.READY_FOR_MERGE
+                    )
+                    or (
+                        summary.run_id.startswith("rescope-")
+                        and summary.final_status == StatusLabel.NEEDS_RESCOPE
+                    )
+                    or (
+                        summary.run_id.startswith("resolve-")
+                        and summary.final_status in {StatusLabel.NEEDS_HUMAN, StatusLabel.BLOCKED}
+                    )
                 ):
                     deferred_until_mono[summary.issue_number] = (
                         time.monotonic() + float(self.config.poll_interval_seconds)
@@ -1400,6 +1695,11 @@ class FactoryOrchestrator:
         include_rescope = bool(
             getattr(self.config.rescope, "enabled", False)
             and getattr(self.config.rescope, "run_in_daemon", False)
+        )
+        br_cfg = getattr(self.config, "block_resolver", None)
+        include_block_resolver = bool(
+            getattr(br_cfg, "enabled", False)
+            and getattr(br_cfg, "run_in_daemon", False)
         )
 
         try:
@@ -1432,6 +1732,11 @@ class FactoryOrchestrator:
                             excluded = self.get_in_flight_issues() | set(
                                 deferred_until_mono.keys()
                             )
+                            eligible_resolve = (
+                                self.eligible_block_resolver_issues(issues, open_prs)
+                                if include_block_resolver
+                                else None
+                            )
                             candidates = select_next_work_items(
                                 issues,
                                 open_prs=open_prs,
@@ -1439,6 +1744,8 @@ class FactoryOrchestrator:
                                 max_items=decision.available_slots,
                                 include_merge=include_merge,
                                 include_rescope=include_rescope,
+                                include_block_resolver=include_block_resolver,
+                                eligible_resolve_block_issues=eligible_resolve,
                                 allow_local_llm=decision.admit_local,
                                 allow_non_gpu=decision.admit_non_gpu,
                                 max_local_llm_items=decision.available_local_slots,
@@ -1450,7 +1757,15 @@ class FactoryOrchestrator:
                                 prefix = (
                                     "uat"
                                     if cand.kind == "merge"
-                                    else ("rescope" if cand.kind == "rescope" else "issue")
+                                    else (
+                                        "rescope"
+                                        if cand.kind == "rescope"
+                                        else (
+                                            "resolve"
+                                            if cand.kind == "resolve_block"
+                                            else "issue"
+                                        )
+                                    )
                                 )
                                 pre_run_id = (
                                     f"{prefix}-{cand.issue_number}-"
@@ -1466,7 +1781,11 @@ class FactoryOrchestrator:
                                         else (
                                             "rescope"
                                             if cand.kind == "rescope"
-                                            else "workspace_prep"
+                                            else (
+                                                "block_resolver"
+                                                if cand.kind == "resolve_block"
+                                                else "workspace_prep"
+                                            )
                                         )
                                     ),
                                     active_tier=(
