@@ -975,6 +975,12 @@ def run_bounded_tool_loop(
                     total_in_step=len(response.tool_calls),
                 )
                 tool_t0 = time.monotonic()
+                hard_block_recon = (
+                    can_edit_files
+                    and last_file_mutation_count == 0
+                    and steps_since_file_edit >= 16
+                    and tc.name not in {"write_file", "edit_file", "delete_file"}
+                )
                 if hard_block_duplicate:
                     logger.warning(
                         "[%s] blocking repeated duplicate tool call: %s", role.value, tc.name
@@ -984,6 +990,20 @@ def run_bounded_tool_loop(
                         "ran this exact command/call multiple times. Do NOT repeat it again — "
                         "either edit the file directly, try a fundamentally different command, "
                         "or finalize your structured JSON output."
+                    )
+                elif hard_block_recon:
+                    logger.warning(
+                        "[%s] reconnaissance cap reached (%d steps with 0 edits); blocking non-edit tool %s",
+                        role.value,
+                        steps_since_file_edit,
+                        tc.name,
+                    )
+                    tool_result = (
+                        f"ERROR [RECONNAISSANCE CAP]: You have spent {steps_since_file_edit} "
+                        "consecutive tool steps inspecting without making a single file edit. "
+                        "Read-only inspection and shell exploration are paused until you apply "
+                        "your first concrete `edit_file` or `write_file` change using the context "
+                        "you already gathered. All tools unlock automatically after your first edit."
                     )
                 else:
                     tool_result = toolbox.execute(tc.name, tc.arguments)

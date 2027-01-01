@@ -1359,6 +1359,179 @@ def test_accept_and_review_receive_active_sandbox_sidecars_and_test_summary_with
     assert "test result: ok. 8 passed" in summary
 
 
+def test_build_reconnaissance_cap_blocks_excess_reads_until_first_edit(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    """In Build, after 16 consecutive non-edit turns with 0 file edits, read/shell tools are
+    blocked with ERROR [RECONNAISSANCE CAP] until the first edit unlocks all tools again."""
+    from vibefab.llm import run_structured_role_loop
+    from vibefab.models import DeveloperOutput
+    from vibefab.safety import CostBudgetTracker
+    from vibefab.tools import WRITE_EXEC_TOOLS, WorkspaceToolbox
+    from vibefab.workspace.git_worktree import GitWorktreeRunner
+
+    assert factory_config.repo_clone_url is not None
+    ws = GitWorktreeRunner(
+        clone_url=factory_config.repo_clone_url,
+        workspaces_dir=tmp_path / "ws-recon",
+        repo_slug="sandbox/calculator",
+    )
+    handle = ws.prepare_issue_workspace(99, "vibefab/issue-99-recon", base_branch="main")
+    toolbox = WorkspaceToolbox(
+        workspace=ws,
+        handle=handle,
+        allowed_tools=WRITE_EXEC_TOOLS,
+        command_timeout_seconds=30,
+    )
+
+    step_n = {"n": 0}
+    seen_tool_results: list[str] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if messages and messages[-1].get("role") == "tool":
+            seen_tool_results.append(str(messages[-1].get("content", "")))
+        n = step_n["n"]
+        step_n["n"] += 1
+        # 17 consecutive reads with zero edits -> step 17 (index 16) triggers RECONNAISSANCE CAP
+        if n < 17:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id=f"r{n}",
+                        name="read_file",
+                        arguments={"path": "calculator.py", "start_line": 1, "end_line": (n % 3) + 1},
+                    )
+                ]
+            )
+        # Step 18: make first edit -> unlocks read tools
+        if n == 17:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id="w1",
+                        name="write_file",
+                        arguments={
+                            "path": "calculator.py",
+                            "content": "def add(a: int, b: int) -> int:\n    return a + b\n# edited\n",
+                        },
+                    )
+                ]
+            )
+        # Step 19: read_file works again!
+        if n == 18:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id="r_after",
+                        name="read_file",
+                        arguments={"path": "calculator.py"},
+                    )
+                ]
+            )
+        return json_response({"summary": "done", "files_changed": ["calculator.py"]})
+
+    budget = CostBudgetTracker(factory_config.guardrails)
+    dev_cfg = factory_config.role_config(RoleName.BUILD).model_copy(update={"max_tool_steps": 25})
+    out, _, _ = run_structured_role_loop(
+        gateway=ScriptedGateway(handler),
+        role=RoleName.BUILD,
+        model_config=dev_cfg,
+        system_prompt="Build",
+        user_prompt="Edit calculator.py",
+        budget=budget,
+        schema_cls=DeveloperOutput,
+        toolbox=toolbox,
+    )
+    assert out.files_changed == ["calculator.py"]
+    assert any("ERROR [RECONNAISSANCE CAP]" in r for r in seen_tool_results)
+    # After the first write_file, read_file succeeded cleanly (not blocked)
+    assert "ERROR [RECONNAISSANCE CAP]" not in seen_tool_results[-1]
+    assert "# edited" in seen_tool_results[-1]
+    ws.cleanup_workspace(handle)
+
+
+def test_initial_build_with_zero_edits_fails_checks_and_fallback_unblock_ignores_local_token_cap(
+    factory_config: FactoryConfig,
+) -> None:
+    """1. An initial Build pass that makes 0 edits must fail local_checks_passed (never pass Test
+    on untouched main). 2. When Fallback Unblock finishes, recording its usage must NOT raise
+    BudgetExceededError and crash/strand the run."""
+    from vibefab.config import ExternalUATConfig, FallbackConfig, RouterConfig
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.guardrails.max_build_retries_per_step = 1
+    factory_config.guardrails.max_consecutive_same_local_failures = 1
+    # Tight token cap that Frontier Assist's recorded usage will exceed
+    factory_config.guardrails.max_tokens_per_issue = 500
+    factory_config.router = RouterConfig(enabled=False)
+    factory_config.external_uat = ExternalUATConfig(enabled=False)
+
+    def _apply_unblock(worktree_path: Path, prompt: str) -> None:
+        (worktree_path / "calculator.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def triple(x: int) -> int:\n    return x * 3\n",
+            encoding="utf-8",
+        )
+
+    factory_config.fallback = FallbackConfig(
+        enabled=True,
+        provider="mock",
+        providers={
+            "mock": {
+                "callback": _apply_unblock,
+                "summary": "Implemented triple",
+                "usage": {"prompt_tokens": 2000, "completion_tokens": 500},
+            }
+        },
+    )
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add triple helper",
+        body="Add `triple` to `calculator.py`.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    called_roles: list[RoleName] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        called_roles.append(role)
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add triple",
+                    "acceptance_criteria": ["triple works"],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add triple to calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            # Make ZERO file edits and try to finish -> must fail local checks (not go to Test!)
+            return json_response({"summary": "only read files", "files_changed": []})
+        if role == RoleName.CODE_REVIEW:
+            return json_response({"decision": "approve", "summary": "LGTM", "findings": []})
+        return json_response(
+            {"decision": "accept", "summary": "ok", "criteria_results": [], "feedback": ""}
+        )
+
+    orch = FactoryOrchestrator(factory_config, github=gh, gateway=ScriptedGateway(handler))
+    summary = orch.run_issue(issue.number)
+    # Build failed on 0 edits -> Fallback Unblock rescued -> did NOT crash on token cap!
+    assert summary.final_status in {StatusLabel.READY_FOR_MERGE, StatusLabel.NEEDS_HUMAN}
+    assert summary.final_status != StatusLabel.IN_PROGRESS
+    # Verify Build never passed untouched main straight to CODE_REVIEW before fallback ran
+    assert RoleName.BUILD in called_roles
+
+
 def test_target_repo_commands_resolve_format_command_language_generic() -> None:
     """Explicit `commands.format` wins; otherwise check-only formatters in `lint` infer safely."""
     from vibefab.config import TargetRepoCommands

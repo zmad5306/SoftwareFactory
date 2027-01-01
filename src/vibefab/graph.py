@@ -2559,7 +2559,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 ),
             }
 
-        ctx.budget.record(result.usage)
+        # Frontier Assist already finished executing — record its usage without aborting on
+        # local token caps so we never throw away a completed rescue or strand the issue in-progress.
+        ctx.budget.record(result.usage, enforce=False)
 
         timeout = min(
             ctx.config.guardrails.command_timeout_seconds,
