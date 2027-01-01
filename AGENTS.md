@@ -1,5 +1,14 @@
 # Agent Guidelines for VibeFab
 
+## Core Architecture Principle (State Machine > Model Memory)
+
+- **VibeFab is a deterministic state machine; local models are stateless, narrow transition workers.** Local models cannot reliably store massive state, track multi-step progress, or stay focused across long loops.
+- **Design litmus test:** Whenever implementing a feature or fixing a factory failure, move state *out* of the LLM's context window and *into* VibeFab's deterministic state machine:
+  - Persist plans, checkpoints, and progress on disk / git (and push checkpoints to remote feature branches) instead of re-planning moving targets or losing work across retries.
+  - Keep local worker prompts narrow and focused on the active transition (e.g., one `BuildStep` or a compact **Targeted Verification Repair** prompt without greenfield boilerplate or stale resolved errors).
+  - Verify transitions deterministically and enforce monotonic progress (commit/advance on forward progress; roll back via git on regressions; enforce hard anti-drift/focus guards).
+- See [`ARCHITECTURE.md` §1.2](./ARCHITECTURE.md#12-core-design-paradigm-deterministic-state-machine--stateless-local-workers) for the full design paradigm.
+
 ## Pull Request Workflow (Required)
 
 - **Always open a Pull Request for code changes.** Whenever you implement a feature, fix a bug, or modify repository files, do not leave changes uncommitted or local-only:
