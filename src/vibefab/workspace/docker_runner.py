@@ -833,6 +833,35 @@ class DockerWorkspaceRunner:
             )
             handle.container_id = container_id
             handle.container_name = container_name
+            # Dual-network sidecars: when the configured sandbox network allows outbound access
+            # (e.g. `bridge` for crates.io / npm / PyPI) AND sidecar services are active on the
+            # ephemeral `--internal` network, also attach the main build container to the configured
+            # network so BOTH sidecar hostnames (`postgres`, `minio`) AND package registries work
+            # while sidecar containers remain isolated on `--internal`.
+            configured_network = (self.sandbox_config.network or "none").strip()
+            if (
+                network_override is not None
+                and configured_network
+                and configured_network != "none"
+                and configured_network != network_override
+            ):
+                connect_proc = self._run_runtime(
+                    ["network", "connect", configured_network, container_id],
+                    timeout=20,
+                )
+                if connect_proc.returncode != 0:
+                    detail = (connect_proc.stderr or connect_proc.stdout).strip()[:400]
+                    raise EnvironmentToolchainError(
+                        f"Failed to attach sandbox container to configured network "
+                        f"'{configured_network}' ({self.runtime_binary} network connect, "
+                        f"exit {connect_proc.returncode}): {detail}"
+                    )
+                logger.info(
+                    "Attached sandbox container %s to dual networks (%s + %s)",
+                    container_name,
+                    network_override,
+                    configured_network,
+                )
             handle.sandbox_backend = self.sandbox_config.backend
             handle.sandbox_image = image_tag
             handle.sandbox_services = list(self.sandbox_config.active_service_names)
