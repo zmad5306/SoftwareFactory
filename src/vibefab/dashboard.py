@@ -186,7 +186,10 @@ class EffectivenessVerdict(BaseModel):
 
 
 class CostComparisonMetrics(BaseModel):
+    billing_mode: Literal["cli_plan", "api", "hybrid"] = "cli_plan"
     actual_total_cost_usd: float = 0.0
+    settled_actual_cost_usd: float = 0.0
+    in_progress_frontier_equiv_cost_usd: float = 0.0
     actual_recorded_cost_usd: float = 0.0
     actual_local_cost_usd: float = 0.0
     actual_frontier_cost_usd: float = 0.0
@@ -484,14 +487,84 @@ def _synthesize_verdict(
         )
 
     signals: list[VerdictSignal] = []
+    is_cli_plan = cost.billing_mode == "cli_plan"
+    resolved = eff.delivered_stories + eff.needs_human_stories + eff.blocked_stories
+    settled_or_awaiting = resolved + eff.awaiting_merge_stories
 
-    # Signal 1: Net savings vs Frontier
+    def _fmt_tok_short(n: int) -> str:
+        if n >= 1_000_000:
+            return f"{n / 1_000_000:.1f}M"
+        if n >= 1_000:
+            return f"{n / 1_000:.0f}k"
+        return str(n)
+
+    # All stories are actively in progress (none delivered, awaiting merge, or stalled yet):
+    # never grade in-flight work as negative ROI / ineffective.
+    if settled_or_awaiting == 0 and eff.in_progress_stories > 0:
+        if tokens.local_uncached_tokens + tokens.frontier_uncached_tokens > 0:
+            signals.append(
+                VerdictSignal(
+                    tone=(
+                        "emerald"
+                        if tokens.local_share_pct >= 70
+                        else "amber"
+                        if tokens.local_share_pct >= 45
+                        else "crimson"
+                    ),
+                    label="Local GPU offload",
+                    value=f"{tokens.local_share_pct:.0f}% local ({tokens.local_calls}L / {tokens.frontier_calls}F calls)",
+                )
+            )
+        if is_cli_plan:
+            signals.append(
+                VerdictSignal(
+                    tone="slate",
+                    label="Frontier CLI usage",
+                    value=f"{tokens.frontier_calls} calls ({_fmt_tok_short(tokens.frontier_uncached_tokens)} tok · $0 billed)",
+                )
+            )
+        elif cost.actual_total_cost_usd > 0:
+            signals.append(
+                VerdictSignal(
+                    tone="slate",
+                    label="In-progress spend",
+                    value=f"${cost.actual_total_cost_usd:.2f} across {eff.total_runs} runs",
+                )
+            )
+        signals.append(
+            VerdictSignal(
+                tone="slate",
+                label="Active User Stories",
+                value=f"{eff.in_progress_stories} in progress",
+            )
+        )
+        story_phrase = "User Story is" if eff.in_progress_stories == 1 else "User Stories are"
+        detail = (
+            f"Personal CLI plan ($0.00 API billed): local GPU is handling {tokens.local_share_pct:.0f}% "
+            f"of uncached tokens ({tokens.local_calls} local vs. {tokens.frontier_calls} Frontier calls; "
+            f"est. ${cost.frontier_token_parity_cost_usd:.2f} API-equivalent work so far). "
+            "Effectiveness and net ROI settle once stories finish or stall."
+            if is_cli_plan
+            else (
+                f"Local models are handling {tokens.local_share_pct:.0f}% of uncached tokens across "
+                f"{eff.total_runs} run(s). Effectiveness and net savings settle once stories finish or stall."
+            )
+        )
+        return EffectivenessVerdict(
+            tone="slate",
+            label="In Progress — Pending Delivery",
+            headline=f"{eff.in_progress_stories} {story_phrase} actively running across {eff.total_runs} run(s).",
+            detail=detail,
+            signals=signals,
+        )
+
+    # Signal 1: Quota / Net savings vs Frontier (settled stories only)
     if cost.frontier_adjusted_cost_usd > 0:
         if cost.net_savings_usd >= 0:
             signals.append(
                 VerdictSignal(
                     tone="emerald" if cost.net_savings_pct >= 35 else "amber",
-                    label="Net cloud savings",
+                    label="Est. API value saved" if is_cli_plan else "Net cloud savings",
                     value=f"+${cost.net_savings_usd:.2f} ({cost.net_savings_pct:.0f}%)",
                 )
             )
@@ -499,21 +572,28 @@ def _synthesize_verdict(
             signals.append(
                 VerdictSignal(
                     tone="crimson",
-                    label="Net cloud savings",
-                    value=f"-${abs(cost.net_savings_usd):.2f} (costing more than Frontier)",
+                    label="Est. Frontier overhead" if is_cli_plan else "Net cloud savings",
+                    value=(
+                        f"+${abs(cost.net_savings_usd):.2f} API-equiv over direct Frontier"
+                        if is_cli_plan
+                        else f"-${abs(cost.net_savings_usd):.2f} (costing more than Frontier)"
+                    ),
                 )
             )
-    elif cost.actual_total_cost_usd > 0:
+    elif cost.settled_actual_cost_usd > 0:
         signals.append(
             VerdictSignal(
                 tone="crimson",
-                label="Unrecovered spend",
-                value=f"${cost.actual_total_cost_usd:.2f} with 0 stories delivered",
+                label="Unrecovered Frontier quota" if is_cli_plan else "Unrecovered spend",
+                value=(
+                    f"{tokens.frontier_calls} CLI calls (~${cost.settled_actual_cost_usd:.2f} API-equiv) with 0 delivered"
+                    if is_cli_plan
+                    else f"${cost.settled_actual_cost_usd:.2f} with 0 stories delivered"
+                ),
             )
         )
 
     # Signal 2: Story delivery vs escalation
-    resolved = eff.delivered_stories + eff.needs_human_stories + eff.blocked_stories
     if resolved > 0:
         signals.append(
             VerdictSignal(
@@ -572,15 +652,20 @@ def _synthesize_verdict(
     )
 
     if eff.delivered_stories == 0 and (eff.needs_human_stories > 0 or eff.blocked_stories > 0):
+        usage_note = (
+            f"Used {tokens.frontier_calls} Frontier CLI calls (~${cost.settled_actual_cost_usd:.2f} API-equiv, $0 billed)"
+            if is_cli_plan
+            else f"Spent ${cost.settled_actual_cost_usd:.2f}"
+        )
         return EffectivenessVerdict(
             tone="crimson",
             label="Ineffective — No Stories Delivered",
             headline=(
-                f"0 of {eff.total_stories} User Stories delivered "
+                f"0 of {resolved} settled User Stories delivered "
                 f"({eff.needs_human_stories} stalled in Needs Human, {eff.blocked_stories} blocked)."
             ),
             detail=(
-                f"Spent ${cost.actual_total_cost_usd:.2f} across {eff.total_runs} run(s) "
+                f"{usage_note} across {eff.total_runs} run(s) "
                 "without shipping a merged User Story. Check stage friction and Factory Health alerts "
                 "before running more backlog items."
             ),
@@ -590,10 +675,16 @@ def _synthesize_verdict(
     if negative_roi or low_delivery or high_stalls:
         reasons: list[str] = []
         if negative_roi:
-            reasons.append(
-                f"actual spend (${cost.actual_total_cost_usd:.2f}) exceeded efficiency-adjusted "
-                f"Frontier baseline (${cost.frontier_adjusted_cost_usd:.2f})"
-            )
+            if is_cli_plan:
+                reasons.append(
+                    f"Frontier CLI usage (~${cost.settled_actual_cost_usd:.2f} API-equiv) exceeded "
+                    f"direct Frontier baseline (${cost.frontier_adjusted_cost_usd:.2f})"
+                )
+            else:
+                reasons.append(
+                    f"actual spend (${cost.settled_actual_cost_usd:.2f}) exceeded efficiency-adjusted "
+                    f"Frontier baseline (${cost.frontier_adjusted_cost_usd:.2f})"
+                )
         if low_delivery or high_stalls:
             reasons.append(
                 f"only {eff.story_delivery_rate_pct:.0f}% of resolved User Stories merged "
@@ -612,29 +703,41 @@ def _synthesize_verdict(
         or (cost.frontier_adjusted_cost_usd > 0 and cost.net_savings_pct < 25.0)
         or (resolved > 0 and eff.story_delivery_rate_pct < 75.0)
     ):
+        savings_phrase = (
+            f"Offloading {tokens.local_share_pct:.0f}% locally (~${cost.net_savings_usd:.2f} API-equiv saved)"
+            if is_cli_plan
+            else f"Saving ${cost.net_savings_usd:.2f} ({cost.net_savings_pct:.0f}%)"
+        )
         return EffectivenessVerdict(
             tone="amber",
             label="Mixed — Rework or Escalation Drag",
             headline=(
-                f"Saving ${cost.net_savings_usd:.2f} ({cost.net_savings_pct:.0f}%), but User Stories "
+                f"{savings_phrase}, but User Stories "
                 f"average {eff.avg_attempts_per_story:.1f} attempts and {eff.avg_turns_per_story:.1f} LLM turns."
             ),
             detail=(
                 f"Local models handled {tokens.local_share_pct:.0f}% of uncached tokens, while "
-                f"{eff.fallback_unblock_story_rate_pct:.0f}% of stories needed Frontier unblock and "
+                f"{eff.fallback_unblock_story_rate_pct:.0f}% of stories needed Frontier assist and "
                 f"{cost.wasted_tokens_pct:.0f}% of tokens went to rework or stalled runs."
             ),
             signals=signals,
         )
 
-    return EffectivenessVerdict(
-        tone="emerald",
-        label="Effective & Cost-Saving",
-        headline=(
+    effective_headline = (
+        f"Personal CLI plan: offloading {tokens.local_share_pct:.0f}% locally (~${cost.net_savings_usd:.2f} "
+        f"API-equiv saved) across {eff.delivered_stories} delivered User "
+        f"{'Story' if eff.delivered_stories == 1 else 'Stories'}."
+        if is_cli_plan
+        else (
             f"Saving ${cost.net_savings_usd:.2f} ({cost.net_savings_pct:.0f}%) vs. "
             f"direct Frontier while delivering {eff.delivered_stories} User "
             f"{'Story' if eff.delivered_stories == 1 else 'Stories'}."
-        ),
+        )
+    )
+    return EffectivenessVerdict(
+        tone="emerald",
+        label="Effective & Quota-Saving" if is_cli_plan else "Effective & Cost-Saving",
+        headline=effective_headline,
         detail=(
             f"Local models absorbed {tokens.local_share_pct:.0f}% of uncached tokens with "
             f"{eff.avg_attempts_per_story:.1f} avg attempts ({eff.avg_turns_per_story:.1f} LLM turns) "
@@ -907,6 +1010,8 @@ def compute_dashboard(
 
     story_rows: list[UserStoryRow] = []
     total_adjusted_frontier_cost = 0.0
+    settled_actual_cost = 0.0
+    in_progress_actual_cost = 0.0
     wasted_cost_usd = 0.0
     wasted_uncached_tokens = 0
     total_sub_tasks_rolled_up = 0
@@ -1008,14 +1113,23 @@ def compute_dashboard(
         s_parity_cost = sum(float(run_metrics[r.run_id]["parity_cost"]) for r in s_runs)
 
         # Honest counterfactual: only delivered or awaiting-merge stories earn Frontier value credit.
-        # Stalled (needs_human/blocked) stories deliver $0 credit so their actual spend hurts Net Savings.
+        # Stalled (needs_human/blocked) stories deliver $0 credit so their spend hurts Net Savings.
+        # Actively in-progress stories are kept out of settled Net Savings so in-flight work never
+        # looks like negative ROI before it finishes.
         if outcome in {"delivered", "awaiting_merge"}:
             s_adjusted_frontier = s_parity_cost * clamped_efficiency
+            settled_actual_cost += s_actual_cost
+            s_net_savings = s_adjusted_frontier - s_actual_cost
+        elif outcome == "in_progress":
+            s_adjusted_frontier = 0.0
+            in_progress_actual_cost += s_actual_cost
+            s_net_savings = 0.0
         else:
             s_adjusted_frontier = 0.0
+            settled_actual_cost += s_actual_cost
+            s_net_savings = s_adjusted_frontier - s_actual_cost
 
         total_adjusted_frontier_cost += s_adjusted_frontier
-        s_net_savings = s_adjusted_frontier - s_actual_cost
 
         # Track waste: failed/blocked stories are 100% waste; on delivered/in-progress stories,
         # non-final rework runs or failed attempts contribute to rework waste.
@@ -1207,7 +1321,13 @@ def compute_dashboard(
     actual_frontier_total = recorded_frontier_cost + estimated_unpriced_frontier_cost
     actual_total_cost = recorded_local_cost + actual_frontier_total
     gross_savings_usd = total_parity_cost - actual_total_cost
-    net_savings_usd = total_adjusted_frontier_cost - actual_total_cost
+    net_savings_usd = total_adjusted_frontier_cost - settled_actual_cost
+    if actual_recorded_cost <= 0.0:
+        billing_mode: Literal["cli_plan", "api", "hybrid"] = "cli_plan"
+    elif unpriced_frontier_events == 0:
+        billing_mode = "api"
+    else:
+        billing_mode = "hybrid"
 
     total_uncached_all = local_uncached + frontier_uncached
     total_llm_calls = local_calls_total + frontier_calls_total
@@ -1222,7 +1342,10 @@ def compute_dashboard(
         frontier_share_pct = 0.0
 
     cost_comparison = CostComparisonMetrics(
+        billing_mode=billing_mode,
         actual_total_cost_usd=round(actual_total_cost, 6),
+        settled_actual_cost_usd=round(settled_actual_cost, 6),
+        in_progress_frontier_equiv_cost_usd=round(in_progress_actual_cost, 6),
         actual_recorded_cost_usd=round(actual_recorded_cost, 6),
         actual_local_cost_usd=round(recorded_local_cost, 6),
         actual_frontier_cost_usd=round(actual_frontier_total, 6),
