@@ -10705,8 +10705,9 @@ button.cockpit-kpi-pill:hover {
 }
 
 .cockpit-dash-kpi .dash-kpi-foot {
+  display: block;
   font-size: 11px;
-  line-height: 1.35;
+  line-height: 1.4;
 }
 
 .cockpit-dash-analytics {

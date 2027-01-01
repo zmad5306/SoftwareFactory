@@ -28,6 +28,8 @@ interface TopBarProps {
   workerBusy: boolean
   daemonRunning: boolean
   activeRunIssueNumber: number | null
+  activeRunStage?: string | null
+  activeRunTitle?: string | null
   activeRunParentIssueNumber?: number | null
   activeRunParentTitle?: string | null
   skillsStatus: SkillsStatusPayload | null
@@ -56,6 +58,8 @@ export const TopBar = memo(function TopBar({
   workerBusy,
   daemonRunning,
   activeRunIssueNumber,
+  activeRunStage,
+  activeRunTitle,
   activeRunParentIssueNumber,
   activeRunParentTitle,
   skillsStatus,
@@ -210,12 +214,18 @@ export const TopBar = memo(function TopBar({
     )
   }
 
+  const stageBadge = activeRunStage
+    ? activeRunStage.charAt(0).toUpperCase() + activeRunStage.slice(1)
+    : null
+
   const statusLabel = !connected
     ? 'Offline'
     : isRunning
-      ? activeRunParentIssueNumber != null
-        ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
-        : `Running #${activeRunIssueNumber ?? ''}`
+      ? `${
+          activeRunParentIssueNumber != null
+            ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
+            : `Running #${activeRunIssueNumber ?? ''}`
+        }${stageBadge ? ` · ${stageBadge}` : ''}`
       : daemonRunning
         ? 'Polling'
         : 'Idle'
@@ -226,8 +236,8 @@ export const TopBar = memo(function TopBar({
       : 'Disconnected — reconnecting to live updates...'
     : isRunning
       ? activeRunParentIssueNumber != null
-        ? `Task #${activeRunIssueNumber ?? ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''} is running — click to open Live monitor`
-        : `Issue #${activeRunIssueNumber ?? ''} is running — click to open Live monitor`
+        ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+        : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
       : daemonRunning
         ? 'Polling daemon active — connected to live updates'
         : 'Idle — connected to live updates'
