@@ -951,3 +951,168 @@ def test_parent_story_context_flows_into_plan_build_accept_and_merge(
         assert "Calculator Precision Suite" in seen_prompts[stage_key], f"Missing parent title in {stage_key}"
     assert merge_prompts and "Parent User Story Context" in merge_prompts[0]
     assert "Calculator Precision Suite" in merge_prompts[0]
+
+
+def test_merge_rework_skips_frontier_plan_and_escalates_after_two_rejections() -> None:
+    """Targeted Merge reworks avoid redundant Frontier Plan and escalate to Frontier assist at round 3."""
+    from vibefab.config import FactoryConfig, RouterConfig, TargetRepoConfig
+    from vibefab.models import ArchitectOutput, GitHubIssue
+    from vibefab.router import evaluate_plan_route, evaluate_pre_build_route
+    from vibefab.scheduler import parse_issue_metadata
+
+    cfg = FactoryConfig(target_repo="sandbox/veil", router=RouterConfig(enabled=True))
+    target = TargetRepoConfig(
+        stack="rust",
+        adversarial_security_paths=["crates/veil-storage/**"],
+    )
+    issue = GitHubIssue(
+        number=37,
+        title="[Story] Blind Storage Backend",
+        body="Implement `crates/veil-storage/src/local.rs`.",
+        labels=[StatusLabel.CHANGES_REQUESTED.value, "priority:P0"],
+    )
+    meta = parse_issue_metadata(issue)
+    arch = ArchitectOutput(
+        decision="proceed",
+        plan_summary="Fix Windows cfg compile typo",
+        files_to_modify=["crates/veil-storage/src/local.rs"],
+        test_plan=["cargo test"],
+        risk_surfaces=["security"],
+    )
+
+    # Round 2 (1 prior Merge rejection): skips Frontier Plan -> local_plan; Build stays local
+    p1 = evaluate_plan_route(
+        config=cfg,
+        target_config=target,
+        issue=issue,
+        metadata=meta,
+        is_rework=True,
+        prior_merge_rejections=1,
+    )
+    assert p1.route == "local_plan"
+    b1 = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=issue,
+        metadata=meta,
+        architect_output=arch,
+        is_rework=True,
+        prior_merge_rejections=1,
+    )
+    assert b1.route == "local_build"
+
+    # Round 3 (2 prior Merge rejections): Build escalates directly to Frontier assist
+    b2 = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=issue,
+        metadata=meta,
+        architect_output=arch,
+        is_rework=True,
+        prior_merge_rejections=2,
+        frontier_builds_today=0,
+    )
+    assert b2.route == "frontier_build_escape"
+    assert b2.frontier_tier == "deep"
+    assert any("2 Merge gate reviews" in r for r in b2.reasons)
+
+
+def test_fast_rework_track_skips_local_reviews_and_hands_pr_feedback_to_frontier_assist(
+    factory_config: FactoryConfig,
+) -> None:
+    """On a Merge-gate rework after 2 rejections, Fast Rework Track skips local Review/Accept and
+    hands the exact Merge PR findings directly to Frontier assist -> deterministic Test -> Merge."""
+    from vibefab.config import ExternalUATConfig, FallbackConfig, RouterConfig
+    from vibefab.uat import MockExternalUATProvider
+    from vibefab.uat.base import ExternalUATRequest
+    from vibefab.uat.models import UAT_COMMENT_MARKER, UAT_REJECTION_MARKER, ExternalUATVerdict
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.router = RouterConfig(
+        enabled=True,
+        skip_local_reviews_on_merge_rework=True,
+        escalate_to_frontier_after_merge_rejections=2,
+        frontier_plan_on_merge_rework=False,
+        allow_frontier_build_escape=True,
+    )
+    factory_config.external_uat = ExternalUATConfig(
+        enabled=True,
+        run_inline=True,
+        auto_merge=True,
+        provider="mock",
+        max_uat_rounds=3,
+    )
+
+    unblock_prompts: list[str] = []
+
+    def _apply_unblock(worktree_path: Path, prompt: str) -> None:
+        unblock_prompts.append(prompt)
+        (worktree_path / "calculator.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def subtract(a: int, b: int) -> int:\n    return a - b\n",
+            encoding="utf-8",
+        )
+
+    factory_config.fallback = FallbackConfig(
+        enabled=True,
+        provider="mock",
+        providers={"mock": {"callback": _apply_unblock, "summary": "Applied Merge rework fix"}},
+    )
+
+    from vibefab.issue_parser import branch_name_for_issue
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add subtract helper",
+        body="Add `subtract` to `calculator.py`.",
+        labels=[StatusLabel.CHANGES_REQUESTED.value, "priority:P1"],
+    )
+    pr = gh.open_or_update_pr(
+        head_branch=branch_name_for_issue(issue.number, issue.title),
+        base_branch="main",
+        title=f"[Factory #{issue.number}] Add subtract helper",
+        body="Initial PR",
+    )
+    gh.add_pr_comment(
+        pr.number,
+        f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n#### Summary\nRound 1 finding.",
+    )
+    gh.add_pr_comment(
+        pr.number,
+        (
+            f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+            "#### Summary\nFix UNIQUE_MERGE_FINDING_99 in calculator.py."
+        ),
+    )
+
+    called_roles: list[RoleName] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        called_roles.append(role)
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Fix subtract in calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        raise AssertionError(f"Unexpected local LLM role on Fast Rework Track: {role}")
+
+    def uat_handler(req: ExternalUATRequest) -> ExternalUATVerdict:
+        return ExternalUATVerdict(decision="approve", summary="Verified rework fix")
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+        uat_provider=MockExternalUATProvider(handler=uat_handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.DONE
+    assert called_roles == [RoleName.PLAN]
+    assert RoleName.CODE_REVIEW not in called_roles
+    assert RoleName.SECURITY_REVIEW not in called_roles
+    assert RoleName.ACCEPT not in called_roles
+    assert unblock_prompts and "UNIQUE_MERGE_FINDING_99" in unblock_prompts[0]

@@ -743,6 +743,7 @@ class RouterConfig(BaseModel):
     )
     frontier_plan_tier: FrontierTierName = "fast"
     frontier_plan_on_prior_failure: bool = True
+    frontier_plan_on_merge_rework: bool = False
     frontier_plan_min_estimated_loc: int = Field(default=500, ge=1)
     frontier_plan_provider: str | None = None
     frontier_plan_timeout_seconds: int = Field(default=300, ge=30)
@@ -761,6 +762,7 @@ class RouterConfig(BaseModel):
     max_split_depth: int = Field(default=2, ge=0)
     allow_frontier_build_escape: bool = True
     max_frontier_builds_per_day: int = Field(default=3, ge=0)
+    escalate_to_frontier_after_merge_rejections: int = Field(default=2, ge=0)
 
     # Pre-Merge Local Auto-Merge & Risk Thresholds
     local_auto_merge_enabled: bool = True
@@ -771,6 +773,7 @@ class RouterConfig(BaseModel):
     local_auto_merge_poll_interval_seconds: int = Field(default=10, ge=2, le=60)
     consolidate_adversarial_and_merge: bool = True
     skip_frontier_test_rerun_when_verified: bool = True
+    skip_local_reviews_on_merge_rework: bool = True
     escalate_tier_on_retry: bool = True
 
     # 3-Tier Frontier Model/Effort Profiles

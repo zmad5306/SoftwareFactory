@@ -354,6 +354,7 @@ def evaluate_plan_route(
     is_rework: bool = False,
     prior_failed_local_runs: int = 0,
     prior_local_cap_exhausted: bool = False,
+    prior_merge_rejections: int = 0,
     provider_override: str | None = None,
 ) -> PlanRouteDecision:
     """Deterministic 0-token Pre-Plan (Planner vs. Worker) evaluator called right after Spec."""
@@ -473,6 +474,29 @@ def evaluate_plan_route(
     large_files_triggered = len(path_hints) >= router_cfg.local_max_files
     large_story_triggered = bool(large_loc_triggered or large_files_triggered)
 
+    # On targeted Merge-gate reworks, the Merge gate already supplied exact file:line findings and
+    # rework instructions — skip redundant Frontier Plan unless explicitly requested or configured.
+    if (
+        is_rework
+        and prior_merge_rejections >= 1
+        and not router_cfg.frontier_plan_on_merge_rework
+        and not explicit_frontier
+    ):
+        return PlanRouteDecision(
+            route="local_plan",
+            risk_level=risk_level,
+            frontier_tier="none",
+            resolved_model="",
+            resolved_effort="",
+            reasons=[
+                "Merge gate already provided specific rework findings — planning locally without re-running Frontier Plan"
+            ],
+            matched_paths=matched_paths,
+            matched_risk_signals=matched_signals,
+            prior_failed_local_runs=prior_failed_local_runs,
+            is_rework=is_rework,
+        )
+
     if (
         explicit_frontier
         or risk_triggered
@@ -570,6 +594,7 @@ def evaluate_pre_build_route(
     split_depth: int = 0,
     prior_failed_local_runs: int = 0,
     prior_local_cap_exhausted: bool = False,
+    prior_merge_rejections: int = 0,
     frontier_builds_today: int = 0,
 ) -> PreBuildRouteDecision:
     """Deterministic 0-token Pre-Build evaluator called right after Plan."""
@@ -826,7 +851,46 @@ def evaluate_pre_build_route(
             build_steps_count=step_count,
         )
 
-    # 4. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
+    # 4. Repeated Merge-gate rejections on local rework -> escalate to Frontier assist before hitting max_uat_rounds
+    merge_esc_threshold = router_cfg.escalate_to_frontier_after_merge_rejections
+    if (
+        is_rework
+        and merge_esc_threshold > 0
+        and prior_merge_rejections >= merge_esc_threshold
+        and router_cfg.allow_frontier_build_escape
+        and under_daily_cap
+    ):
+        escape_tier = "deep" if is_crypto_or_auth else "standard"
+        provider = config.fallback.provider or DEFAULT_UAT_PROVIDER
+        model, effort = resolve_frontier_tier(
+            escape_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+        )
+        round_word = "review" if prior_merge_rejections == 1 else "reviews"
+        cap_str = f" ({frontier_builds_today + 1} of {daily_cap} daily limit)" if daily_cap else ""
+        reasons = [
+            f"Local rework already failed {prior_merge_rejections} Merge gate {round_word}; "
+            f"handing this rework directly to Frontier assist{cap_str}",
+        ]
+        if is_crypto_or_auth:
+            reasons.append("Touches security/crypto code, so using the deep Frontier tier")
+        return PreBuildRouteDecision(
+            route="frontier_build_escape",
+            complexity_score=complexity_score,
+            risk_level=risk_level,
+            frontier_tier=escape_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            reasons=reasons,
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=effective_loc,
+            split_depth=split_depth,
+            build_steps_count=step_count,
+        )
+
+    # 5. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
     if prior_failed_local_runs >= 1 and (
         is_indivisible
         or split_depth >= router_cfg.max_split_depth
