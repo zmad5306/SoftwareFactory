@@ -584,7 +584,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       ? 'rejected'
                       : status === 'done'
                         ? 'done'
-                        : ''
+                        : status === 'skipped'
+                          ? 'skipped'
+                          : ''
                 const nodeProgressPct = isStageActive
                   ? maxSteps > 0
                     ? Math.max(6, stepPct)
@@ -659,7 +661,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       title={
                         isStageActive
                           ? `${stage.label} — click to pop down live stage details`
-                          : `${stage.label} — click to inspect ${stageRecords.length > 0 ? `${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}` : 'stage details'}`
+                          : status === 'skipped'
+                            ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''} — click to inspect prior stage records`
+                            : `${stage.label} — click to inspect ${stageRecords.length > 0 ? `${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}` : 'stage details'}`
                       }
                     >
                       {content}
@@ -674,7 +678,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     title={
                       isBuildFallback
                         ? 'Frontier assist — stepping in to finish the build'
-                        : stage.label
+                        : status === 'skipped'
+                          ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''}`
+                          : stage.label
                     }
                   >
                     {content}
@@ -963,6 +969,14 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       {isSelectedActive && (
                         <span className={`badge badge-${isFallbackActive ? 'amber' : 'cobalt'} mono`}>
                           Active · {formatSecs(stageSecs)}
+                        </span>
+                      )}
+                      {stageStates[selectedStageKey]?.status === 'skipped' && (
+                        <span
+                          className="badge badge-slate"
+                          title={stageStates[selectedStageKey]?.skippedReason || undefined}
+                        >
+                          Skipped
                         </span>
                       )}
                       {selectedStageRecords.length > 0 && (

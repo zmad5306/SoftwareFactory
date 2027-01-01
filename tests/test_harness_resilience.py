@@ -1103,11 +1103,13 @@ def test_fast_rework_track_skips_local_reviews_and_hands_pr_feedback_to_frontier
     def uat_handler(req: ExternalUATRequest) -> ExternalUATVerdict:
         return ExternalUATVerdict(decision="approve", summary="Verified rework fix")
 
+    captured_fast_events: list[dict[str, Any]] = []
     orch = FactoryOrchestrator(
         factory_config,
         github=gh,
         gateway=ScriptedGateway(handler),
         uat_provider=MockExternalUATProvider(handler=uat_handler),
+        on_event=captured_fast_events.append,
     )
     summary = orch.run_issue(issue.number)
     assert summary.final_status == StatusLabel.DONE
@@ -1116,6 +1118,12 @@ def test_fast_rework_track_skips_local_reviews_and_hands_pr_feedback_to_frontier
     assert RoleName.SECURITY_REVIEW not in called_roles
     assert RoleName.ACCEPT not in called_roles
     assert unblock_prompts and "UNIQUE_MERGE_FINDING_99" in unblock_prompts[0]
+    fast_skipped = [e for e in captured_fast_events if e.get("type") == "stage_skipped"]
+    assert any("spec" in (e.get("stages") or []) for e in fast_skipped)
+    assert any(
+        "review" in (e.get("stages") or []) and "accept" in (e.get("stages") or [])
+        for e in fast_skipped
+    )
 
 
 def test_frontier_assist_build_skips_redundant_local_reviews_when_merge_gate_enabled(
@@ -1207,11 +1215,13 @@ def test_frontier_assist_build_skips_redundant_local_reviews_when_merge_gate_ena
         merge_calls += 1
         return ExternalUATVerdict(decision="approve", summary="Frontier Merge Gate approved")
 
+    captured_frontier_events: list[dict[str, Any]] = []
     orch = FactoryOrchestrator(
         factory_config,
         github=gh,
         gateway=ScriptedGateway(handler),
         uat_provider=MockExternalUATProvider(handler=uat_handler),
+        on_event=captured_frontier_events.append,
     )
     summary = orch.run_issue(issue.number)
     assert summary.final_status == StatusLabel.DONE
@@ -1219,6 +1229,11 @@ def test_frontier_assist_build_skips_redundant_local_reviews_when_merge_gate_ena
     assert RoleName.CODE_REVIEW not in called_roles
     assert RoleName.SECURITY_REVIEW not in called_roles
     assert RoleName.ACCEPT not in called_roles
+    frontier_skipped = [e for e in captured_frontier_events if e.get("type") == "stage_skipped"]
+    assert any(
+        e.get("stages") == ["review", "accept"] and "Frontier Build Track" in str(e.get("reason") or "")
+        for e in frontier_skipped
+    )
 
 
 def test_local_specialist_reviewer_receives_plan_write_scope_boundary(

@@ -1117,6 +1117,11 @@ body {
   border-color: var(--tone-crimson-bd);
 }
 
+.mini-stage.skipped {
+  border-style: dashed;
+  opacity: 0.65;
+}
+
 /* Buttons & Inputs */
 .btn {
   display: inline-flex;
@@ -3425,6 +3430,16 @@ button.cockpit-issue-tag:hover {
 .stage-node.rejected .stage-node-name,
 .stage-node.rejected .stage-node-status {
   color: var(--tone-crimson-fg);
+}
+
+.stage-node.skipped {
+  border-style: dashed;
+  opacity: 0.72;
+}
+
+.stage-node.skipped .stage-node-name,
+.stage-node.skipped .stage-node-status {
+  color: var(--text-muted);
 }
 
 .stage-node-index {

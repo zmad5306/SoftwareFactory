@@ -175,14 +175,18 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
                 ? 'failed'
                 : status === 'done'
                   ? 'done'
-                  : ''
+                  : status === 'skipped'
+                    ? 'skipped'
+                    : ''
           const title = isBuildFallback
             ? 'Build — Frontier fallback unblock active'
             : status === 'failed'
               ? `${stage.label}: ${resolved.lastDecision ?? 'failed'} (triggered rework)`
               : status === 'stale'
                 ? `${stage.label}: needs re-run after rework`
-                : stage.label
+                : status === 'skipped'
+                  ? `${stage.label}: skipped${resolved.skippedReason ? ` (${resolved.skippedReason})` : ''}`
+                  : stage.label
           return (
             <span key={stage.key} className={`mini-stage ${cls}`} title={title}>
               {status === 'done' && !isBuildFallback && <Check size={11} />}

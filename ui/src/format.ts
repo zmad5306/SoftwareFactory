@@ -116,6 +116,7 @@ export type StageVisualStatus = 'active' | 'done' | 'failed' | 'stale' | 'skippe
 export interface ResolvedStageState {
   status: StageVisualStatus
   lastDecision: string | null
+  skippedReason?: string | null
 }
 
 const REJECTING_DECISIONS = new Set(['fail', 'reject', 'blocked', 'error', 'request_changes'])
@@ -131,7 +132,21 @@ export function resolvePipelineStageStates(
       lastRun?.final_status === 'status:ready-for-merge' ||
       lastRun?.final_status === 'status:ready-for-uat' ||
       lastRun?.final_status === 'status:done'
+    const skippedMap = lastRun?.skipped_stages ?? {}
     for (const stage of PIPELINE_STAGES) {
+      const explicitSkipReason = skippedMap[stage.key]
+      if (explicitSkipReason) {
+        result[stage.key] = {
+          status: 'skipped',
+          lastDecision: null,
+          skippedReason: explicitSkipReason,
+        }
+        continue
+      }
+      if (stage.key === 'spec' && lastRun?.is_rework) {
+        result[stage.key] = { status: 'skipped', lastDecision: null }
+        continue
+      }
       const done =
         stage.key === 'merge' ? lastRun?.final_status === 'status:done' : completedAll
       result[stage.key] = {
@@ -144,20 +159,32 @@ export function resolvePipelineStageStates(
 
   const currentStageKey = normalizeStageKey(activeRun.current_stage)
   const currentIdx = PIPELINE_STAGES.findIndex((s) => s.key === currentStageKey)
+  const skippedMap = activeRun.skipped_stages ?? {}
 
   // Group stage completions by normalized phase key and track decisions from the
   // most recent rework cycle that reached each phase. If multiple reviewers run
   // in the same cycle, any rejecting decision takes precedence over an approve;
   // for sequential phases (e.g. Build fresh-context retries sharing a rework
-  // cycle), always use the latest decision.
+  // cycle), always use the latest decision. Also track chronological stage
+  // indices so stages bypassed in a post-assist pass (even when rework_cycles
+  // did not increment, such as Merge self-heal Frontier assist recovery) are
+  // reliably identified as skipped.
   const latestCycleByStage = new Map<string, number>()
+  const latestIndexByStage = new Map<string, number>()
   const decisionByStage = new Map<string, string>()
+  let lastBuildPassIndex = -1
 
-  for (const s of activeRun.stages) {
+  for (let i = 0; i < activeRun.stages.length; i++) {
+    const s = activeRun.stages[i]
     const key = normalizeStageKey(s.stage || s.role)
     const cycle = s.rework_cycles ?? 0
     const decision = (s.decision || '').toLowerCase()
     const prevCycle = latestCycleByStage.get(key)
+
+    latestIndexByStage.set(key, i)
+    if (key === 'build') {
+      lastBuildPassIndex = i
+    }
 
     if (prevCycle === undefined || cycle > prevCycle) {
       latestCycleByStage.set(key, cycle)
@@ -177,13 +204,37 @@ export function resolvePipelineStageStates(
   for (let idx = 0; idx < PIPELINE_STAGES.length; idx++) {
     const stage = PIPELINE_STAGES[idx]
     const lastDecision = decisionByStage.get(stage.key) ?? null
+    const lastStageIdx = latestIndexByStage.get(stage.key) ?? -1
 
     if (currentStageKey === stage.key) {
       result[stage.key] = { status: 'active', lastDecision }
       continue
     }
 
+    const explicitSkipReason = skippedMap[stage.key]
+    if (explicitSkipReason) {
+      result[stage.key] = {
+        status: 'skipped',
+        lastDecision: null,
+        skippedReason: explicitSkipReason,
+      }
+      continue
+    }
+
     if (stage.key === 'spec' && activeRun.is_rework && !lastDecision) {
+      result[stage.key] = { status: 'skipped', lastDecision: null }
+      continue
+    }
+
+    // When execution has moved past Review/Accept (to Publish or Merge) after a
+    // Build or Frontier Assist pass without executing Review/Accept in that pass
+    // (e.g. Frontier Build Track or Fast Rework Track), mark them skipped.
+    if (
+      (stage.key === 'review' || stage.key === 'accept') &&
+      currentIdx > idx &&
+      lastBuildPassIndex >= 0 &&
+      lastStageIdx < lastBuildPassIndex
+    ) {
       result[stage.key] = { status: 'skipped', lastDecision: null }
       continue
     }
