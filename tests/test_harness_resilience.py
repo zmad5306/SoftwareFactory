@@ -1116,3 +1116,120 @@ def test_fast_rework_track_skips_local_reviews_and_hands_pr_feedback_to_frontier
     assert RoleName.SECURITY_REVIEW not in called_roles
     assert RoleName.ACCEPT not in called_roles
     assert unblock_prompts and "UNIQUE_MERGE_FINDING_99" in unblock_prompts[0]
+
+
+def test_target_repo_commands_resolve_format_command_language_generic() -> None:
+    """Explicit `commands.format` wins; otherwise check-only formatters in `lint` infer safely."""
+    from vibefab.config import TargetRepoCommands
+
+    # Explicit repo config works for any custom toolchain/language
+    explicit = TargetRepoCommands(format="./gradlew spotlessApply", lint="./gradlew spotlessCheck")
+    assert explicit.resolve_format_command() == "./gradlew spotlessApply"
+
+    # Zero-config inference across common ecosystems
+    assert (
+        TargetRepoCommands(
+            lint="cargo fmt --all -- --check && cargo clippy --workspace -D warnings"
+        ).resolve_format_command()
+        == "cargo fmt --all"
+    )
+    assert TargetRepoCommands(lint="ruff format --check . && ruff check .").resolve_format_command() == "ruff format ."
+    assert TargetRepoCommands(lint="black --check src/").resolve_format_command() == "black ."
+    assert TargetRepoCommands(lint="npx prettier --check .").resolve_format_command() == "npx prettier --write ."
+    assert TargetRepoCommands(lint="gofmt -l .").resolve_format_command() == "gofmt -w ."
+    assert (
+        TargetRepoCommands(lint="dotnet format --verify-no-changes").resolve_format_command()
+        == "dotnet format"
+    )
+    assert TargetRepoCommands(lint="eslint src/").resolve_format_command() == ""
+
+
+def test_auto_format_runs_only_in_build_before_lint_and_never_in_test() -> None:
+    """Auto-format executes deterministically before `lint` in Build, never in read-only Test."""
+    from vibefab.config import GuardrailsConfig, TargetRepoCommands, TargetRepoConfig
+    from vibefab.models import CommandEvidence
+    from vibefab.roles.runner import _run_deterministic_checks
+
+    executed: list[tuple[str, str]] = []
+
+    class _FakeWorkspace:
+        def run_command(self, handle: Any, *, command: str, name: str, timeout_seconds: int) -> CommandEvidence:
+            executed.append((name, command))
+            return CommandEvidence(
+                name=name,
+                command=command,
+                exit_code=0,
+                passed=True,
+                duration_seconds=0.05,
+            )
+
+        def find_unresolved_conflicts(self, handle: Any) -> list[str]:
+            return []
+
+    class _FakeHandle:
+        worktree_path = Path(".")
+
+    target = TargetRepoConfig(
+        stack="python",
+        commands=TargetRepoCommands(format="ruff format .", lint="ruff check .", test="pytest -q"),
+    )
+    guardrails = GuardrailsConfig(auto_format_before_lint=True)
+
+    _run_deterministic_checks(
+        workspace=_FakeWorkspace(),  # type: ignore[arg-type]
+        handle=_FakeHandle(),  # type: ignore[arg-type]
+        target_config=target,
+        timeout=30,
+        role=RoleName.BUILD,
+        event_prefix="dev_command",
+        guardrails=guardrails,
+    )
+    assert executed == [
+        ("format", "ruff format ."),
+        ("lint", "ruff check ."),
+        ("test", "pytest -q"),
+    ]
+
+    executed.clear()
+    _run_deterministic_checks(
+        workspace=_FakeWorkspace(),  # type: ignore[arg-type]
+        handle=_FakeHandle(),  # type: ignore[arg-type]
+        target_config=target,
+        timeout=30,
+        role=RoleName.TEST,
+        event_prefix="qa_command",
+        guardrails=guardrails,
+    )
+    assert executed == [
+        ("lint", "ruff check ."),
+        ("test", "pytest -q"),
+    ]
+
+
+def test_failure_fingerprint_normalizes_shifting_line_numbers_across_languages() -> None:
+    """Shifting line/column numbers or diff hunk headers produce the same stagnation fingerprint."""
+    from vibefab.safety import compute_failure_fingerprint
+
+    fp_rust_1 = compute_failure_fingerprint(
+        "build_verification",
+        ["Command `lint` exited with code 1"],
+        "Diff in /workspace/crates/veil-server/src/store/postgres.rs:645:\n@@ -640,5 +640,6 @@",
+    )
+    fp_rust_2 = compute_failure_fingerprint(
+        "build_verification",
+        ["Command `lint` exited with code 1"],
+        "Diff in /workspace/crates/veil-server/src/store/postgres.rs:661:\n@@ -658,5 +658,6 @@",
+    )
+    assert fp_rust_1 == fp_rust_2
+
+    fp_py_1 = compute_failure_fingerprint(
+        "build_verification",
+        ["Command `lint` exited with code 1"],
+        "src/app.py:12:4: E501 line too long (line 12)",
+    )
+    fp_py_2 = compute_failure_fingerprint(
+        "build_verification",
+        ["Command `lint` exited with code 1"],
+        "src/app.py:48:9: E501 line too long (line 48)",
+    )
+    assert fp_py_1 == fp_py_2

@@ -155,6 +155,11 @@ class GuardrailsConfig(BaseModel):
 
     max_stagnant_cycles: int = 3
     max_consecutive_same_local_failures: int = 2
+    # Hard safety ceiling on fresh-context Build retries for a single build step (0 = unlimited).
+    max_build_retries_per_step: int = Field(default=4, ge=0)
+    # Run the repo's formatter (explicit `commands.format` or inferred from check-only `lint`)
+    # automatically during Build right before `lint` so local models never burn retries on formatting.
+    auto_format_before_lint: bool = True
     # Optional hard safety ceiling on total rework cycles (0 = unbounded; rely on
     # progress/stagnation detection + wall-clock + token/cost caps).
     max_rework_cycles: int = 0
@@ -1655,6 +1660,7 @@ class TargetRepoCommands(BaseModel):
     """Deterministic verification commands for a target repository."""
 
     install: str = ""
+    format: str = ""
     lint: str = ""
     typecheck: str = ""
     test: str = ""
@@ -1669,6 +1675,32 @@ class TargetRepoCommands(BaseModel):
             ("build", self.build),
         ]
         return [(name, cmd.strip()) for name, cmd in steps if cmd and cmd.strip()]
+
+    def resolve_format_command(self) -> str:
+        """Return the explicit `format` command or infer a safe in-place formatter from `lint`."""
+        explicit = (self.format or "").strip()
+        if explicit:
+            return explicit
+        lint_cmd = (self.lint or "").strip()
+        if not lint_cmd:
+            return ""
+        # Language-generic inference from standard check-only formatter flags in `lint`.
+        inferred_rules: tuple[tuple[str, str], ...] = (
+            (r"\bcargo\s+fmt\b[^\n;&|]*--check\b", "cargo fmt --all"),
+            (r"\bruff\s+format\b[^\n;&|]*--check\b", "ruff format ."),
+            (r"\bblack\b[^\n;&|]*--check\b", "black ."),
+            (r"\bnpx\s+prettier\b[^\n;&|]*--check\b", "npx prettier --write ."),
+            (r"\bpnpm\s+(?:exec\s+)?prettier\b[^\n;&|]*--check\b", "pnpm exec prettier --write ."),
+            (r"\bprettier\b[^\n;&|]*--check\b", "prettier --write ."),
+            (r"\bnpx\s+(?:@biomejs/)?biome\s+(?:format|check)\b", "npx biome format --write ."),
+            (r"\bbiome\s+(?:format|check)\b", "biome format --write ."),
+            (r"\bgofmt\s+-[a-zA-Z]*l\b", "gofmt -w ."),
+            (r"\bdotnet\s+format\b[^\n;&|]*--verify-no-changes\b", "dotnet format"),
+        )
+        for pattern, write_cmd in inferred_rules:
+            if re.search(pattern, lint_cmd):
+                return write_cmd
+        return ""
 
 
 def _default_protected_paths() -> list[str]:

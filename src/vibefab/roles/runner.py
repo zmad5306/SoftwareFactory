@@ -165,6 +165,36 @@ def _run_deterministic_checks(
         deterministic_steps.append(("test", safe_targeted, "targeted"))
 
     evidence: list[CommandEvidence] = []
+    auto_fmt_enabled = guardrails.auto_format_before_lint if guardrails is not None else True
+    is_writable_build_role = role in {
+        RoleName.BUILD,
+        RoleName.DEVELOPER,
+        RoleName.FALLBACK_UNBLOCK,
+    }
+    if (
+        is_writable_build_role
+        and auto_fmt_enabled
+        and any(step_name == "lint" for step_name, _, _ in deterministic_steps)
+    ):
+        fmt_cmd = target_config.commands.resolve_format_command()
+        if fmt_cmd:
+            try:
+                fmt_ev = workspace.run_command(
+                    handle,
+                    command=fmt_cmd,
+                    name="format",
+                    timeout_seconds=min(timeout, 60),
+                )
+                logger.info(
+                    "[%s] Auto-format `%s` finished (exit=%d, %.2fs)",
+                    role.value,
+                    fmt_cmd,
+                    fmt_ev.exit_code,
+                    fmt_ev.duration_seconds,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[%s] Best-effort auto-format `%s` skipped: %s", role.value, fmt_cmd, exc)
+
     total_cmds = len(deterministic_steps)
     for idx, (step_name, cmd, scope) in enumerate(deterministic_steps, start=1):
         _emit_progress(
