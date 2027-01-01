@@ -19,7 +19,7 @@ from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfi
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, STATUS_COMMENT_MARKERS, GitHubControlPlane
 from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
-from vibefab.llm import LLMGateway
+from vibefab.llm import LLMGateway, StructuredOutputParseError
 from vibefab.models import (
     ArchitectOutput,
     CodeReviewOutput,
@@ -1513,32 +1513,59 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         current_action=action_text,
                         build_steps=_steps_snapshot(active_idx=idx),
                     )
-                    step_output, transcript, usage = run_developer(
-                        gateway=ctx.gateway,
-                        config=ctx.config,
-                        workspace=ctx.workspace,
-                        handle=ctx.handle,
-                        target_config=ctx.target_config,
-                        issue=ctx.issue,
-                        po_output=po_out,
-                        architect_output=arch_out,
-                        conflict_info=ctx.handle.conflict_info,
-                        rework_feedback=current_feedback,
-                        rework_cycle=rework_cycles,
-                        dev_retry_cycle=current_step_retry,
-                        previous_developer_output=current_prev_dev,
-                        budget=ctx.budget,
-                        repo_instructions_source=ctx.repo_instructions_source,
-                        repo_instructions=ctx.repo_instructions,
-                        parent_story_context=ctx.parent_story_context,
-                        on_event=_role_event_forwarder(ctx, state["run_id"]),
-                        phase_skill=ctx.phase_skills.get("build"),
-                        active_build_step=build_step,
-                        build_step_index=idx,
-                        total_build_steps=total_steps,
-                        completed_build_steps=completed_objs,
-                        upcoming_build_steps=upcoming_objs,
-                    )
+                    try:
+                        step_output, transcript, usage = run_developer(
+                            gateway=ctx.gateway,
+                            config=ctx.config,
+                            workspace=ctx.workspace,
+                            handle=ctx.handle,
+                            target_config=ctx.target_config,
+                            issue=ctx.issue,
+                            po_output=po_out,
+                            architect_output=arch_out,
+                            conflict_info=ctx.handle.conflict_info,
+                            rework_feedback=current_feedback,
+                            rework_cycle=rework_cycles,
+                            dev_retry_cycle=current_step_retry,
+                            previous_developer_output=current_prev_dev,
+                            budget=ctx.budget,
+                            repo_instructions_source=ctx.repo_instructions_source,
+                            repo_instructions=ctx.repo_instructions,
+                            parent_story_context=ctx.parent_story_context,
+                            on_event=_role_event_forwarder(ctx, state["run_id"]),
+                            phase_skill=ctx.phase_skills.get("build"),
+                            active_build_step=build_step,
+                            build_step_index=idx,
+                            total_build_steps=total_steps,
+                            completed_build_steps=completed_objs,
+                            upcoming_build_steps=upcoming_objs,
+                        )
+                    except StructuredOutputParseError as parse_exc:
+                        logger.warning(
+                            "Build Step %d/%d [%s] failed structured JSON parsing (%s); "
+                            "converting to retryable step failure while preserving %d checkpoint(s)",
+                            idx + 1,
+                            total_steps,
+                            sid,
+                            parse_exc,
+                            len(completed_ids),
+                        )
+                        step_output = DeveloperOutput(
+                            summary=(
+                                f"Build step `{sid}` failed to emit valid DeveloperOutput JSON; "
+                                "retrying in a fresh context."
+                            ),
+                            files_changed=sorted(ctx.workspace.get_changed_files(ctx.handle)),
+                            local_checks_passed=False,
+                            failures=[
+                                f"Structured output parse failed: {parse_exc}. "
+                                "Write files incrementally (smaller write_file/edit_file chunks) "
+                                "and emit a concise valid DeveloperOutput JSON object when done."
+                            ],
+                            completed_step_ids=list(completed_ids),
+                        )
+                        transcript = []
+                        usage = TokenUsage()
                     if (
                         ctx.target_config.stack == "generic"
                         and ctx.config.target_repo_config_override is None
@@ -1752,27 +1779,49 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             rework_cycles=rework_cycles,
         )
         try:
-            output, transcript, usage = run_developer(
-                gateway=ctx.gateway,
-                config=ctx.config,
-                workspace=ctx.workspace,
-                handle=ctx.handle,
-                target_config=ctx.target_config,
-                issue=ctx.issue,
-                po_output=po_out,
-                architect_output=arch_out,
-                conflict_info=ctx.handle.conflict_info,
-                rework_feedback=state.get("rework_feedback", ""),
-                rework_cycle=rework_cycles,
-                dev_retry_cycle=dev_retry_cycles,
-                previous_developer_output=prev_dev_out,
-                budget=ctx.budget,
-                repo_instructions_source=ctx.repo_instructions_source,
-                repo_instructions=ctx.repo_instructions,
-                parent_story_context=ctx.parent_story_context,
-                on_event=_role_event_forwarder(ctx, state["run_id"]),
-                phase_skill=ctx.phase_skills.get("build"),
-            )
+            try:
+                output, transcript, usage = run_developer(
+                    gateway=ctx.gateway,
+                    config=ctx.config,
+                    workspace=ctx.workspace,
+                    handle=ctx.handle,
+                    target_config=ctx.target_config,
+                    issue=ctx.issue,
+                    po_output=po_out,
+                    architect_output=arch_out,
+                    conflict_info=ctx.handle.conflict_info,
+                    rework_feedback=state.get("rework_feedback", ""),
+                    rework_cycle=rework_cycles,
+                    dev_retry_cycle=dev_retry_cycles,
+                    previous_developer_output=prev_dev_out,
+                    budget=ctx.budget,
+                    repo_instructions_source=ctx.repo_instructions_source,
+                    repo_instructions=ctx.repo_instructions,
+                    parent_story_context=ctx.parent_story_context,
+                    on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    phase_skill=ctx.phase_skills.get("build"),
+                )
+            except StructuredOutputParseError as parse_exc:
+                logger.warning(
+                    "Build phase failed structured JSON parsing (%s); "
+                    "converting to retryable build verification failure",
+                    parse_exc,
+                )
+                output = DeveloperOutput(
+                    summary=(
+                        "Build failed to emit valid DeveloperOutput JSON; "
+                        "retrying in a fresh context."
+                    ),
+                    files_changed=sorted(ctx.workspace.get_changed_files(ctx.handle)),
+                    local_checks_passed=False,
+                    failures=[
+                        f"Structured output parse failed: {parse_exc}. "
+                        "Write files incrementally (smaller write_file/edit_file chunks) "
+                        "and emit a concise valid DeveloperOutput JSON object when done."
+                    ],
+                )
+                transcript = []
+                usage = TokenUsage()
             # Re-detect target stack if repo started empty/generic and Build scaffolded build files.
             if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
                 refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
