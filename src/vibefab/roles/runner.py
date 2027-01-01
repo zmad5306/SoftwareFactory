@@ -1027,6 +1027,11 @@ def run_developer(
     before_rework_diff = (
         workspace.get_diff(handle, against_base=True) if is_rework_pass else ""
     )
+    before_step_diff = (
+        workspace.get_diff(handle, against_base=True)
+        if active_build_step is not None and not is_rework_pass
+        else ""
+    )
 
     def _rework_has_zero_file_changes() -> bool:
         if not is_rework_pass:
@@ -1035,8 +1040,19 @@ def run_developer(
             return False
         return workspace.get_diff(handle, against_base=True) == before_rework_diff
 
+    def _active_build_step_has_zero_file_changes() -> bool:
+        if active_build_step is None or is_rework_pass:
+            return False
+        if toolbox.file_mutation_count > 0:
+            return False
+        if dev_retry_cycle == 0:
+            return workspace.get_diff(handle, against_base=True) == before_step_diff
+        # On a fresh-context retry of a build step, allow verification if an earlier attempt
+        # of this same step already left uncommitted edits on top of the previous checkpoint.
+        return not workspace.get_diff(handle, against_base=False).strip()
+
     def _initial_build_has_zero_file_changes() -> bool:
-        if is_rework_pass:
+        if is_rework_pass or active_build_step is not None:
             return False
         if toolbox.file_mutation_count > 0:
             return False
@@ -1060,10 +1076,23 @@ def run_developer(
         nonlocal verify_attempts, last_failure_fingerprint, same_failure_streak
         nonlocal manifest_only_nudges, no_edit_rework_nudges
         budget.check()
-        # Guard against rework OR initial Build passes that try to finish without modifying any files
-        # (e.g., after exhausting reads — passing untouched `main` through to Test/Review wastes a cycle).
-        if (_rework_has_zero_file_changes() or _initial_build_has_zero_file_changes()) and no_edit_rework_nudges < 1:
+        # Guard against rework, active multi-step, OR initial Build passes that try to finish
+        # without modifying any files (e.g., after exhausting reads — earlier checkpointed steps
+        # must NOT allow a subsequent step with 0 edits to exit green).
+        if (
+            _rework_has_zero_file_changes()
+            or _active_build_step_has_zero_file_changes()
+            or _initial_build_has_zero_file_changes()
+        ) and no_edit_rework_nudges < 1:
             no_edit_rework_nudges += 1
+            if active_build_step is not None and not is_rework_pass:
+                return (
+                    "[No Changes Applied] You have not modified or created any files for active "
+                    f"step `{active_build_step.step_id}` ({active_build_step.title}) yet (earlier "
+                    "checkpointed steps do not satisfy this step). Apply this step's planned "
+                    "implementation using `edit_file` or `write_file` and verify it compiles and "
+                    "passes tests before finishing."
+                )
             return (
                 "[No Changes Applied] You have not modified or created any files yet. "
                 "Apply the planned implementation using `edit_file` or `write_file` and verify "
@@ -1139,11 +1168,18 @@ def run_developer(
         completion_gate=_completion_gate,
     )
 
-    # Never pass a rework OR initial Build through to Test/Review if it made zero file modifications.
+    # Never pass a rework, active multi-step, OR initial Build through if it made zero file edits.
     if _rework_has_zero_file_changes():
         last_verified_passed = False
         latest_failures = [
             "Rework Build pass made zero file modifications; skipping Test/Review on unchanged code."
+        ]
+    elif _active_build_step_has_zero_file_changes():
+        assert active_build_step is not None
+        last_verified_passed = False
+        latest_failures = [
+            f"Build step '{active_build_step.step_id}' ({active_build_step.title}) made zero file "
+            "modifications; retrying this step in a fresh context instead of checkpointing 0 edits."
         ]
     elif _initial_build_has_zero_file_changes():
         last_verified_passed = False

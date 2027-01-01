@@ -1068,24 +1068,41 @@ def run_bounded_tool_loop(
                 )
             continue
 
-        # Thinking/reasoning models can exhaust `max_tokens` inside reasoning and return
-        # empty content + no tool calls mid-loop (especially with finish_reason="length").
-        # Recover in-context instead of mistaking a truncated turn for the final JSON output.
+        # Thinking/reasoning models can exhaust `max_tokens` inside reasoning (leaving
+        # empty visible content), get cut off mid-generation (`finish_reason="length"`),
+        # or narrate their next edit ("Writing foo.rs:") without emitting a tool call
+        # or JSON object. Recover in-context instead of mistaking that turn for a final exit.
+        visible_content = _THINK_BLOCK_RE.sub("", response.content or "").strip()
+        is_empty_turn = not visible_content
+        is_truncated_length = (response.finish_reason or "").lower() == "length"
+        is_narration_without_json = (
+            toolbox is not None
+            and bool(visible_content)
+            and "{" not in visible_content
+        )
         if (
             not response.tool_calls
-            and not (response.content or "").strip()
+            and (is_empty_turn or is_truncated_length or is_narration_without_json)
             and not is_final_turn
             and step < max_steps - 1
             and consecutive_empty_turns < max_empty_turn_retries
         ):
             consecutive_empty_turns += 1
+            recovery_reason = (
+                "empty"
+                if is_empty_turn
+                else ("truncated_length" if is_truncated_length else "narration_no_json")
+            )
             logger.warning(
-                "[%s] empty/truncated assistant turn at step %d/%d "
-                "(finish_reason=%s, reasoning_chars=%d); injecting recovery nudge (%d/%d)",
+                "[%s] recoverable non-tool turn (%s) at step %d/%d "
+                "(finish_reason=%s, visible_chars=%d, reasoning_chars=%d); "
+                "injecting recovery nudge (%d/%d)",
                 role.value,
+                recovery_reason,
                 step + 1,
                 max_steps,
                 response.finish_reason or "unknown",
+                len(visible_content),
                 len(response.reasoning_content or ""),
                 consecutive_empty_turns,
                 max_empty_turn_retries,
@@ -1099,24 +1116,44 @@ def run_bounded_tool_loop(
                 attempt=consecutive_empty_turns,
                 max_attempts=max_empty_turn_retries,
                 finish_reason=response.finish_reason,
+                reason=recovery_reason,
             )
             messages.append(
                 {
                     "role": "assistant",
-                    "content": "(response truncated before emitting a tool call or output)",
+                    "content": (
+                        response.content
+                        if (response.content or "").strip()
+                        else "(response truncated before emitting a tool call or output)"
+                    ),
                 }
             )
+            if recovery_reason == "empty":
+                nudge_detail = (
+                    "Your previous turn produced no tool calls and no visible output "
+                    "(this typically happens when internal reasoning hits the max_tokens "
+                    "output limit before emitting an action)."
+                )
+            elif recovery_reason == "truncated_length":
+                nudge_detail = (
+                    "Your previous turn was truncated at the max_tokens limit before "
+                    "emitting a complete tool call or JSON response."
+                )
+            else:
+                nudge_detail = (
+                    "Your previous turn emitted prose narration without calling a tool "
+                    "or returning a structured JSON object."
+                )
             messages.append(
                 {
                     "role": "user",
                     "content": (
-                        "[Empty / Truncated Turn Recovery] Your previous turn produced no tool "
-                        "calls and no visible output (this typically happens when internal "
-                        "reasoning hits the max_tokens output limit before emitting an action). "
+                        f"[Empty / Truncated Turn Recovery] {nudge_detail} "
                         "Keep your reasoning very brief and immediately emit a small, "
-                        "incremental tool call (e.g., write_file or edit_file on one file at a "
-                        "time) — or if all work is already complete and verified, output ONLY "
-                        "your final JSON object."
+                        "incremental tool call (e.g., `write_file` or `edit_file` on one file "
+                        "at a time — for large files, write a compact skeleton first and "
+                        "expand it incrementally with `edit_file`) — or if all work is "
+                        "already complete and verified, output ONLY your final JSON object."
                     ),
                 }
             )
@@ -1216,12 +1253,14 @@ def run_structured_role_loop[TModel: BaseModel](
                 if not (raw or "").strip()
                 else ""
             )
+            schema_keys = ", ".join(schema_cls.model_fields.keys())
             messages.append(
                 {
                     "role": "user",
                     "content": (
                         f"Your previous response could not be parsed as valid `{schema_cls.__name__}` JSON.\n"
                         f"Error: {exc}\n"
+                        f"Required top-level JSON keys: {schema_keys}\n"
                         "Respond ONLY with a single valid JSON object matching the required schema "
                         f"(no prose or extra markdown outside the JSON).{empty_hint}"
                     ),
@@ -1275,7 +1314,11 @@ def run_structured_role_loop[TModel: BaseModel](
             raw = response.content
             messages.append({"role": "assistant", "content": raw})
 
-    raise ValueError(f"Failed to parse {schema_cls.__name__}: {last_error}")
+    raise StructuredOutputParseError(f"Failed to parse {schema_cls.__name__}: {last_error}")
+
+
+class StructuredOutputParseError(ValueError):
+    """Raised when an LLM response cannot be parsed into the required structured schema."""
 
 
 _THINK_BLOCK_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
@@ -1308,12 +1351,12 @@ def parse_structured_output[TModel: BaseModel](raw_text: str, schema_cls: type[T
             last_error = exc
 
     if not text:
-        raise ValueError(
+        raise StructuredOutputParseError(
             f"Failed to parse {schema_cls.__name__} JSON from model output: "
             "empty response (model emitted no visible text outside thinking tags)"
         )
 
-    raise ValueError(
+    raise StructuredOutputParseError(
         f"Failed to parse {schema_cls.__name__} JSON from model output: {last_error}\n"
         f"Raw output preview: {text[:400]}"
     )
