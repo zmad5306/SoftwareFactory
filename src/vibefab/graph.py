@@ -276,7 +276,11 @@ def _squash_local_step_checkpoints(
 
         def _is_wip_checkpoint(msg: str) -> bool:
             first_line = msg.splitlines()[0].strip() if msg.splitlines() else ""
-            return first_line.startswith("wip(step-") or bool(_extract_build_step_trailer(msg))
+            return (
+                first_line.startswith("wip(step-")
+                or first_line.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
+                or bool(_extract_build_step_trailer(msg))
+            )
 
         if only_trailing_step_commits:
             trailing_count = 0
@@ -529,6 +533,29 @@ def _apply_retry_regression_ratchet(
         "best_retry_feedback": new_feedback,
         "best_retry_step_id": step_key,
     }
+
+
+def _try_push_checkpoint(ctx: PipelineContext, *, label: str) -> bool:
+    """Best-effort push of a local step/WIP checkpoint commit to the remote feature branch."""
+    if not ctx.config.guardrails.push_checkpoints_to_remote:
+        return False
+    try:
+        ctx.workspace.push_branch(ctx.handle)
+        logger.info(
+            "Pushed %s checkpoint to origin/%s (issue #%d)",
+            label,
+            ctx.handle.branch_name,
+            ctx.issue.number,
+        )
+        return True
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not push %s checkpoint to origin/%s (continuing locally): %s",
+            label,
+            ctx.handle.branch_name,
+            exc,
+        )
+        return False
 
 
 def _extract_upstream_review_feedback(prior_feedback: str) -> str:
@@ -1867,6 +1894,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         checkpoint_committed = bool(
                             ctx.workspace.commit_all(ctx.handle, checkpoint_msg)
                         )
+                        checkpoint_pushed = (
+                            _try_push_checkpoint(ctx, label=f"step-{idx + 1}/{total_steps} ({sid})")
+                            if checkpoint_committed
+                            else False
+                        )
                         completed_ids.append(sid)
                         completed_set.add(sid)
                         step_output.completed_step_ids = list(completed_ids)
@@ -1895,6 +1927,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                                 "build_step_total": total_steps,
                                 "build_step_title": build_step.title,
                                 "checkpoint_committed": checkpoint_committed,
+                                "checkpoint_pushed": checkpoint_pushed,
                             },
                             rework_cycles=rework_cycles,
                             summary=(
@@ -2972,6 +3005,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 len(changed_files),
                 result.duration_seconds,
             )
+            if ctx.config.guardrails.push_checkpoints_to_remote:
+                try:
+                    if not ctx.workspace.find_unresolved_conflicts(ctx.handle):
+                        committed_fb = ctx.workspace.commit_all(
+                            ctx.handle,
+                            f"{WIP_CHECKPOINT_COMMIT_PREFIX} after Frontier assist (#{ctx.issue.number})",
+                        )
+                        if committed_fb:
+                            _try_push_checkpoint(ctx, label="fallback-unblock")
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Could not checkpoint fallback_unblock commit: %s", exc)
             return {
                 "step_counter": step,
                 "current_stage": "fallback_unblock",
@@ -3050,7 +3094,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 if state.get("is_rework")
                 else f"feat: implement #{ctx.issue.number} - {ctx.issue.title}"
             )
-            _squash_local_step_checkpoints(
+            squashed_wip = _squash_local_step_checkpoints(
                 ctx.handle.worktree_path,
                 ctx.handle.base_branch,
                 only_trailing_step_commits=bool(state.get("is_rework")),
@@ -3058,7 +3102,13 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             ctx.workspace.commit_all(ctx.handle, commit_msg)
             final_diff = ctx.workspace.get_diff(ctx.handle, against_base=True)
             ctx.audit.save_diff_artifact(state["run_id"], final_diff)
-            ctx.workspace.push_branch(ctx.handle)
+            if squashed_wip:
+                try:
+                    ctx.workspace.push_branch(ctx.handle, force_with_lease=True)
+                except TypeError:
+                    ctx.workspace.push_branch(ctx.handle)
+            else:
+                ctx.workspace.push_branch(ctx.handle)
 
             arch_out = (
                 ArchitectOutput.model_validate(state["architect_output"])
@@ -3320,10 +3370,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     )
                     if committed or wip_diff.strip():
                         ctx.handle.preserve_branch = True
-                        wip_notes.append(
-                            f"WIP changes checkpointed on local branch `{ctx.handle.branch_name}` "
-                            "(preserved across worktree cleanup) and saved to the run diff artifact."
-                        )
+                        pushed_wip = _try_push_checkpoint(ctx, label="escalation-wip")
+                        if pushed_wip:
+                            wip_notes.append(
+                                f"WIP changes checkpointed and pushed to `origin/{ctx.handle.branch_name}` "
+                                "(also preserved locally and saved to the run diff artifact)."
+                            )
+                        else:
+                            wip_notes.append(
+                                f"WIP changes checkpointed on local branch `{ctx.handle.branch_name}` "
+                                "(preserved across worktree cleanup) and saved to the run diff artifact."
+                            )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Failed to checkpoint WIP commit on escalation: %s", exc)
 
