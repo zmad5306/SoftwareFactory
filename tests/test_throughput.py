@@ -397,3 +397,24 @@ def test_ui_runtime_and_api_expose_live_and_per_issue_throughput() -> None:
         )
     finally:
         runtime.close()
+
+
+def test_buffered_tool_call_burst_does_not_inflate_peak_tps() -> None:
+    """Server-buffered tool-call dumps (e.g. 5,000 tokens arriving 52ms before [DONE]) must not
+    inflate max_tokens_per_second to tens of thousands."""
+    budget = CostBudgetTracker(GuardrailsConfig())
+    # Normal step: 200 tokens over 2.0s -> 100 tok/s
+    budget.record_throughput(completion_tokens=200, generation_seconds=2.0)
+    assert budget.throughput.max_tokens_per_second == 100.0
+
+    # Sub-250ms buffered burst artifact (5,000 tokens / 0.052s = 96,153.8 tok/s) must NOT corrupt peak
+    budget.record_throughput(completion_tokens=5000, generation_seconds=0.052)
+    assert budget.throughput.max_tokens_per_second == 100.0
+
+    # Implausible live peak spike (>2500 tok/s) is also ignored
+    budget.record_live_peak(96115.9)
+    assert budget.throughput.max_tokens_per_second == 100.0
+
+    # Plausible live peak still updates cleanly
+    budget.record_live_peak(148.5)
+    assert budget.throughput.max_tokens_per_second == 148.5

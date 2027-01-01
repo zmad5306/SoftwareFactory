@@ -1339,9 +1339,14 @@ class FactoryRuntimeManager:
                 raw_tp = event.get("throughput")
                 if isinstance(raw_tp, dict):
                     reported_max = float(raw_tp.get("max_tokens_per_second") or 0.0)
-                    if reported_max > tp["max_tps"]:
+                    if 0 < reported_max <= 2500.0 and reported_max > tp["max_tps"]:
                         tp["max_tps"] = round(reported_max, 2)
-                if streamed_tokens >= 8 and gen_secs >= 0.4 and live_tps > tp["max_tps"]:
+                if (
+                    streamed_tokens >= 8
+                    and gen_secs >= 0.5
+                    and live_tps <= 2500.0
+                    and live_tps > tp["max_tps"]
+                ):
                     tp["max_tps"] = live_tps
                 if live_tps > 0:
                     pts: list[float] = tp["recent_points"]
@@ -1378,11 +1383,17 @@ class FactoryRuntimeManager:
                         raw_tp.get("timed_completion_tokens") or 0
                     )
                     tp["avg_tps"] = round(float(raw_tp.get("avg_tokens_per_second") or 0.0), 2)
+                    reported_max = float(raw_tp.get("max_tokens_per_second") or 0.0)
+                    candidate_step_tps = (
+                        step_tps
+                        if gen_secs >= 0.25 and step_comp_tokens >= 8 and step_tps <= 2500.0
+                        else 0.0
+                    )
                     tp["max_tps"] = round(
                         max(
                             float(tp.get("max_tps") or 0.0),
-                            float(raw_tp.get("max_tokens_per_second") or 0.0),
-                            step_tps,
+                            reported_max if reported_max <= 2500.0 else 0.0,
+                            candidate_step_tps,
                         ),
                         2,
                     )
