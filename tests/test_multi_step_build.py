@@ -974,7 +974,7 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
     )
     assert bad_step_dec.route == "auto_split"
 
-    # H. Rework pass with build_steps -> local_build (targeted single-pass rework)
+    # H. Rework pass with multi-step plan -> multi_step_local_build; small rework with no steps -> local_build
     rework_dec = evaluate_pre_build_route(
         config=cfg,
         target_config=target,
@@ -983,7 +983,19 @@ def test_router_plan_and_pre_build_multi_step_alignment() -> None:
         architect_output=cohesive_plan,
         is_rework=True,
     )
-    assert rework_dec.route == "local_build"
+    assert rework_dec.route == "multi_step_local_build"
+    small_rework_dec = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=large_driver_issue,
+        metadata=parse_issue_metadata(large_driver_issue),
+        architect_output=ArchitectOutput(
+            plan_summary="Quick 1-file fix",
+            files_to_modify=["crates/veil-storage/src/gdrive/json.rs"],
+        ),
+        is_rework=True,
+    )
+    assert small_rework_dec.route == "local_build"
 
     # I. Pre-Merge auto-merges clean low-risk PRs up to 1000 LOC / 12 files,
     #    and routes larger multi-step PRs (>1000 diff LOC) to Frontier Merge.
@@ -1792,3 +1804,267 @@ def test_greenfield_label_bootstrap_cli_and_repo_switch(
     )
     runtime.switch_repo("owner/new-repo", default_branch="main")
     assert expected_labels.issubset(set(switched_gh.labels.keys()))
+
+
+def test_rework_trailing_step_checkpoint_detection_and_partial_squash(tmp_path: Path) -> None:
+    """On a PR rework branch with an existing PR commit, detect only the trailing step checkpoints
+    and squash ONLY those trailing wip(step-...) commits without touching the prior PR commit."""
+    from vibefab.graph import (
+        _format_build_step_checkpoint_message,
+        _squash_local_step_checkpoints,
+        detect_checkpointed_build_steps,
+    )
+
+    repo = tmp_path / "repo-rework"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-b", "main"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+    (repo / "README.md").write_text("# Demo\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo, check=True, capture_output=True)
+
+    # Initial PR commit pushed previously
+    subprocess.run(
+        ["git", "checkout", "-b", "vibefab/issue-47"], cwd=repo, check=True, capture_output=True
+    )
+    (repo / "initial.py").write_text("INIT = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(
+        ["git", "commit", "-m", "feat: implement #47 - KeyVaultStore"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    # Rework step 1 & step 2 checkpoints on top of initial PR commit
+    (repo / "fix1.py").write_text("FIX1 = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "commit",
+            "-m",
+            _format_build_step_checkpoint_message(1, 3, "rework-1", "Schema & types"),
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    (repo / "fix2.py").write_text("FIX2 = True\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(
+        [
+            "git",
+            "commit",
+            "-m",
+            _format_build_step_checkpoint_message(2, 3, "rework-2", "Dual backends"),
+        ],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+
+    expected = ["rework-1", "rework-2", "rework-3"]
+    assert detect_checkpointed_build_steps(repo, "main", expected) == ["rework-1", "rework-2"]
+
+    # Squashing trailing step commits on rework preserves the initial PR commit untouched
+    assert _squash_local_step_checkpoints(repo, "main", only_trailing_step_commits=True) is True
+    subprocess.run(
+        ["git", "commit", "-m", "fix: address review feedback for #47"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+    )
+    log_proc = subprocess.run(
+        ["git", "log", "--format=%s", "main..HEAD"],
+        cwd=repo,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subjects = [s.strip() for s in log_proc.stdout.splitlines() if s.strip()]
+    assert subjects == [
+        "fix: address review feedback for #47",
+        "feat: implement #47 - KeyVaultStore",
+    ]
+
+
+def test_multi_step_rework_runs_focused_steps_preserves_pr_history_and_merges(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    """End-to-end: a PR in status:changes-requested with a 2-step rework plan executes each step
+    in a fresh local context, delivers Merge feedback to both steps, squashes only the rework
+    checkpoints on top of the PR's initial commit, and merges cleanly."""
+    from vibefab.issue_parser import branch_name_for_issue
+    from vibefab.uat import MockExternalUATProvider
+    from vibefab.uat.base import ExternalUATRequest
+    from vibefab.uat.models import UAT_COMMENT_MARKER, UAT_REJECTION_MARKER, ExternalUATVerdict
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.router = RouterConfig(
+        enabled=True,
+        frontier_plan_enabled=False,
+        multi_step_build_enabled=True,
+        skip_local_reviews_on_merge_rework=True,
+        escalate_to_frontier_after_merge_rejections=2,
+        local_auto_merge_enabled=False,
+    )
+    factory_config.external_uat = ExternalUATConfig(
+        enabled=True,
+        run_inline=True,
+        auto_merge=True,
+        provider="mock",
+        max_uat_rounds=3,
+    )
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        number=47,
+        title="Add math helpers",
+        body="Add `subtract` and `multiply` helpers with tests.",
+        labels=[StatusLabel.CHANGES_REQUESTED.value, "priority:P0"],
+    )
+    branch_name = branch_name_for_issue(issue.number, issue.title)
+
+    # Seed the initial PR commit on origin/<branch_name>
+    seed_orch = FactoryOrchestrator(factory_config, github=gh, gateway=ScriptedGateway(lambda *_: json_response({})))
+    seed_handle = seed_orch.workspace.prepare_issue_workspace(
+        issue_number=issue.number,
+        branch_name=branch_name,
+        base_branch="main",
+        is_rework=False,
+    )
+    (seed_handle.worktree_path / "calculator.py").write_text(
+        "# initial pr v1\ndef add(a: int, b: int) -> int:\n    return a + b\n",
+        encoding="utf-8",
+    )
+    assert seed_orch.workspace.commit_all(seed_handle, "feat: implement #47 - Add math helpers")
+    seed_orch.workspace.push_branch(seed_handle)
+    seed_orch.workspace.cleanup_workspace(seed_handle)
+
+    pr = gh.open_or_update_pr(
+        head_branch=branch_name,
+        base_branch="main",
+        title="[Factory #47] Add math helpers",
+        body="Initial PR",
+    )
+    gh.add_pr_comment(
+        pr.number,
+        (
+            f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+            "#### Summary\nFix REWORK_FINDING_ALPHA in calculator.py and REWORK_FINDING_BETA in tests."
+        ),
+    )
+
+    build_prompts: list[str] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Address Merge findings in 2 sequential steps",
+                    "files_to_modify": ["calculator.py", "test_rework_ops.py"],
+                    "test_plan": ["pytest -q"],
+                    "build_steps": [
+                        {
+                            "step_id": "rework-1",
+                            "title": "Fix calculator helpers",
+                            "goal": "Implement subtract and multiply per REWORK_FINDING_ALPHA",
+                            "files_to_modify": ["calculator.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 40,
+                        },
+                        {
+                            "step_id": "rework-2",
+                            "title": "Add rework tests",
+                            "goal": "Cover subtract and multiply per REWORK_FINDING_BETA",
+                            "files_to_modify": ["test_rework_ops.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 40,
+                        },
+                    ],
+                }
+            )
+        if role == RoleName.BUILD:
+            user_text = str(messages[1].get("content", ""))
+            if len(messages) == 2:
+                build_prompts.append(user_text)
+                if "### Active Step: ▶ `rework-1`" in user_text:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="rw_s1",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                                        "def subtract(a: int, b: int) -> int:\n    return a - b\n\n"
+                                        "def multiply(a: int, b: int) -> int:\n    return a * b\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="rw_s2",
+                            name="write_file",
+                            arguments={
+                                "path": "test_rework_ops.py",
+                                "content": (
+                                    "from calculator import add, multiply, subtract\n\n"
+                                    "def test_ops() -> None:\n"
+                                    "    assert add(1, 2) == 3\n"
+                                    "    assert subtract(5, 2) == 3\n"
+                                    "    assert multiply(3, 4) == 12\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response({"summary": "step done", "files_changed": []})
+        raise AssertionError(f"Unexpected role on Fast Multi-Step Rework Track: {role}")
+
+    def uat_handler(req: ExternalUATRequest) -> ExternalUATVerdict:
+        return ExternalUATVerdict(decision="approve", summary="All rework findings verified")
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+        uat_provider=MockExternalUATProvider(handler=uat_handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.DONE
+    assert summary.router_decisions is not None
+    assert summary.router_decisions.pre_build is not None
+    assert summary.router_decisions.pre_build.route == "multi_step_local_build"
+    assert len(build_prompts) == 2
+    assert "REWORK_FINDING_ALPHA" in build_prompts[0]
+    assert "REWORK_FINDING_BETA" in build_prompts[1]
+
+    # Verify pushed PR branch has 2 clean commits (initial PR commit + 1 squashed rework commit, no wip(step-...))
+    verify_clone = tmp_path / "verify-rework-clone"
+    assert factory_config.repo_clone_url is not None
+    subprocess.run(
+        ["git", "clone", "-b", branch_name, factory_config.repo_clone_url, str(verify_clone)],
+        check=True,
+        capture_output=True,
+    )
+    log_proc = subprocess.run(
+        ["git", "log", "--format=%s", "origin/main..HEAD"],
+        cwd=verify_clone,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    subjects = [s.strip() for s in log_proc.stdout.splitlines() if s.strip()]
+    assert subjects == [
+        "fix: address review feedback for #47",
+        "feat: implement #47 - Add math helpers",
+    ]
