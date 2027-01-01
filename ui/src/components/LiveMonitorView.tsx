@@ -18,7 +18,13 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import {
+  type PointerEvent as ReactPointerEvent,
+  memo,
+  useEffect,
+  useRef,
+  useState,
+} from 'react'
 import {
   PIPELINE_STAGES,
   buildActiveRunBriefing,
@@ -51,6 +57,33 @@ import { RouterBadge } from './RouterBadge'
 import { ClusterArcDial, ServerTelemetryClusterPod } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
+
+type MonitorDockTab = 'activity' | 'logs' | 'retries'
+
+const DOCK_WIDTH_STORAGE_KEY = 'vf-monitor-dock-width'
+const DEFAULT_DOCK_WIDTH = 520
+const MIN_DOCK_WIDTH = 320
+const MAX_DOCK_WIDTH = 1100
+
+function clampDockWidth(width: number): number {
+  const viewportMax =
+    typeof window !== 'undefined'
+      ? Math.max(MIN_DOCK_WIDTH, Math.min(MAX_DOCK_WIDTH, window.innerWidth - 56))
+      : MAX_DOCK_WIDTH
+  return Math.max(MIN_DOCK_WIDTH, Math.min(viewportMax, Math.round(width)))
+}
+
+function readStoredDockWidth(): number {
+  if (typeof window === 'undefined') return DEFAULT_DOCK_WIDTH
+  try {
+    const raw = window.localStorage.getItem(DOCK_WIDTH_STORAGE_KEY)
+    if (!raw) return DEFAULT_DOCK_WIDTH
+    const parsed = Number.parseInt(raw, 10)
+    return Number.isFinite(parsed) ? clampDockWidth(parsed) : DEFAULT_DOCK_WIDTH
+  } catch {
+    return DEFAULT_DOCK_WIDTH
+  }
+}
 
 interface LiveMonitorViewProps {
   overview: OverviewPayload
@@ -118,7 +151,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   onSelectIssue,
 }: LiveMonitorViewProps) {
   const [autoScroll, setAutoScroll] = useState(true)
-  const [streamDrawerTab, setStreamDrawerTab] = useState<'activity' | 'logs' | null>(null)
+  const [streamDrawerTab, setStreamDrawerTab] = useState<MonitorDockTab | null>(null)
+  const [dockWidth, setDockWidth] = useState<number>(readStoredDockWidth)
+  const [isResizingDock, setIsResizingDock] = useState(false)
   const [selectedStageKey, setSelectedStageKey] = useState<string | null>(null)
   const [briefingExpanded, setBriefingExpanded] = useState(false)
   const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
@@ -126,6 +161,52 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
+  const dockWidthRef = useRef(dockWidth)
+
+  useEffect(() => {
+    dockWidthRef.current = dockWidth
+  }, [dockWidth])
+
+  const persistDockWidth = (width: number) => {
+    try {
+      window.localStorage.setItem(DOCK_WIDTH_STORAGE_KEY, String(width))
+    } catch {
+      // Ignore storage errors in restricted browsing contexts.
+    }
+  }
+
+  const handleDockResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    e.currentTarget.setPointerCapture(e.pointerId)
+    setIsResizingDock(true)
+  }
+
+  const handleDockResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isResizingDock) return
+    const next = clampDockWidth(window.innerWidth - e.clientX)
+    dockWidthRef.current = next
+    setDockWidth(next)
+  }
+
+  const handleDockResizeEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!isResizingDock) return
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId)
+    }
+    setIsResizingDock(false)
+    persistDockWidth(dockWidthRef.current)
+  }
+
+  const handleDockResizeReset = () => {
+    const next = clampDockWidth(DEFAULT_DOCK_WIDTH)
+    dockWidthRef.current = next
+    setDockWidth(next)
+    persistDockWidth(next)
+  }
+
+  const toggleDockTab = (tab: MonitorDockTab) => {
+    setStreamDrawerTab((prev) => (prev === tab ? null : tab))
+  }
 
   const activeRun = runtime.active_run
   const isBusy = runtime.worker_state === 'running'
@@ -152,26 +233,47 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   }, [activeRun, isBusy])
 
   useEffect(() => {
+    if (!isResizingDock) return
+    const prevUserSelect = document.body.style.userSelect
+    const prevCursor = document.body.style.cursor
+    document.body.style.userSelect = 'none'
+    document.body.style.cursor = 'col-resize'
+    return () => {
+      document.body.style.userSelect = prevUserSelect
+      document.body.style.cursor = prevCursor
+    }
+  }, [isResizingDock])
+
+  useEffect(() => {
+    const onResize = () => setDockWidth((w) => clampDockWidth(w))
+    window.addEventListener('resize', onResize)
+    return () => window.removeEventListener('resize', onResize)
+  }, [])
+
+  useEffect(() => {
     if (streamDrawerTab === 'logs' && autoScroll && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight
     }
   }, [runtime.recent_logs.length, autoScroll, streamDrawerTab])
 
   useEffect(() => {
-    if (!streamDrawerTab && !selectedStageKey) return
+    if (!streamDrawerTab && !selectedStageKey && !briefingExpanded) return
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return
-      if (streamDrawerTab) {
-        e.stopPropagation()
-        setStreamDrawerTab(null)
-      } else if (selectedStageKey) {
+      if (selectedStageKey) {
         e.stopPropagation()
         setSelectedStageKey(null)
+      } else if (briefingExpanded) {
+        e.stopPropagation()
+        setBriefingExpanded(false)
+      } else if (streamDrawerTab) {
+        e.stopPropagation()
+        setStreamDrawerTab(null)
       }
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)
-  }, [streamDrawerTab, selectedStageKey])
+  }, [streamDrawerTab, selectedStageKey, briefingExpanded])
 
   const activeUsage = activeRun ? activeRun.usage : runtime.last_run?.usage
   const activeTokens = uncachedTokens(activeUsage)
@@ -236,6 +338,20 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const integrityGuard = activeRun?.integrity_guard || null
   const routing = activeRun?.review_routing || null
 
+  const reworkEvents = activeRun?.rework_events ?? []
+  const hasReworkContext = Boolean(activeRun?.is_rework && activeRun?.rework_reason_summary)
+  const retryCount = reworkEvents.length + (hasReworkContext ? 1 : 0)
+  const devRetryCount = reworkEvents.filter((rw) => rw.is_dev_retry).length
+  const gateReworkCount = reworkEvents.length - devRetryCount
+  const retryChipLabel =
+    gateReworkCount > 0 && devRetryCount > 0
+      ? `${gateReworkCount} rework · ${devRetryCount} ${devRetryCount === 1 ? 'retry' : 'retries'}`
+      : gateReworkCount > 0
+        ? `${gateReworkCount} ${gateReworkCount === 1 ? 'rework' : 'reworks'}`
+        : devRetryCount > 0
+          ? `${devRetryCount} ${devRetryCount === 1 ? 'retry' : 'retries'}`
+          : 'Rework context'
+
   const monitoredBoardIssue =
     monitoredIssueNumber != null && board
       ? board.issues.find((i) => i.number === monitoredIssueNumber) ?? null
@@ -249,6 +365,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
       ? monitoredParentStory.sub_issues.findIndex((s) => s.number === monitoredIssueNumber) + 1
       : 0
 
+  const activeStageKey = activeRun ? normalizeStageKey(activeRun.current_stage) : null
+  const buildSteps = activeRun?.build_steps ?? []
+  const activeBuildStep = buildSteps.find((bs) => bs.status === 'active') ?? null
+  const completedBuildSteps = buildSteps.filter((bs) => bs.status === 'completed').length
+
   const stageRecordsByKey = new Map<string, ActiveStageRecord[]>()
   for (const rec of activeRun?.stages ?? []) {
     const key = normalizeStageKey(rec.stage || rec.role)
@@ -256,15 +377,25 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     if (list) list.push(rec)
     else stageRecordsByKey.set(key, [rec])
   }
+
+  const hasStagePopoverContent = (stageKey: string): boolean => {
+    if ((stageRecordsByKey.get(stageKey)?.length ?? 0) > 0) return true
+    if (activeStageKey === stageKey) return true
+    if (stageKey === 'build' && (buildSteps.length >= 2 || devCommands.length > 0)) return true
+    if (stageKey === 'test' && (qaCommands.length > 0 || Boolean(integrityGuard))) return true
+    if (stageKey === 'review' && Boolean(routing && routing.reviewers.length > 0)) return true
+    return false
+  }
+
   const selectedStageRecords = selectedStageKey
     ? stageRecordsByKey.get(selectedStageKey) ?? []
     : []
   const selectedStageMeta = selectedStageKey
     ? PIPELINE_STAGES.find((s) => s.key === selectedStageKey) ?? null
     : null
-
-  const previewActivities = recentActivities.slice(0, 5)
-  const previewLogs = runtime.recent_logs.slice(-5)
+  const isStageOverlayOpen = Boolean(
+    selectedStageMeta && selectedStageKey && hasStagePopoverContent(selectedStageKey),
+  )
 
   const hasProvenance = Boolean(
     liveProvenance &&
@@ -288,7 +419,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
         : 'emerald'
 
   return (
-    <section aria-label="Live monitor" className="cockpit-shell">
+    <section
+      aria-label="Live monitor"
+      className={`cockpit-shell ${isResizingDock ? 'is-resizing-dock' : ''}`}
+    >
       {/* Unified Glass-Cockpit Instrument Cluster */}
       <div className="cockpit-cluster">
         {/* Band 1: Flight Mode Annunciator Bar (Issue identity, vital lamps, cockpit switches) */}
@@ -458,38 +592,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 </button>
               </>
             ) : null}
-
-            <span className="monitor-header-sep" aria-hidden="true" />
-
-            <button
-              id="btn-open-activity-drawer"
-              type="button"
-              className={`btn btn-sm ${streamDrawerTab === 'activity' ? 'btn-primary' : ''}`}
-              onClick={() =>
-                setStreamDrawerTab((prev) => (prev === 'activity' ? null : 'activity'))
-              }
-              title="Open full live activity stream drawer"
-            >
-              <Activity size={13} />
-              <span>Activity</span>
-              {recentActivities.length > 0 && (
-                <span className="tab-count">{recentActivities.length}</span>
-              )}
-            </button>
-
-            <button
-              id="btn-open-logs-drawer"
-              type="button"
-              className={`btn btn-sm ${streamDrawerTab === 'logs' ? 'btn-primary' : ''}`}
-              onClick={() => setStreamDrawerTab((prev) => (prev === 'logs' ? null : 'logs'))}
-              title="Open full live logs drawer"
-            >
-              <Terminal size={13} />
-              <span>Logs</span>
-              {runtime.recent_logs.length > 0 && (
-                <span className="tab-count">{runtime.recent_logs.length}</span>
-              )}
-            </button>
           </div>
         </div>
 
@@ -505,7 +607,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
           />
         )}
 
-        {/* Band 2: Flight Plan / Waypoint Ribbon (8 stages, completed stages clickable) */}
+        {/* Band 2: Interactive Phase Pipeline + Top-Level Step Progress + Pop-Down Overlay */}
         <div className="cockpit-waypoint-band">
           <div className="monitor-stepper-wrap">
             <div
@@ -517,8 +619,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 const status = resolved?.status ?? 'pending'
                 const lastDecision = resolved?.lastDecision
                 const isBuildFallback = stage.key === 'build' && isFallbackActive
+                const isStageActive = status === 'active' || isBuildFallback
                 const stageRecords = stageRecordsByKey.get(stage.key) ?? []
-                const hasDetails = stageRecords.length > 0
+                const hasDetails = hasStagePopoverContent(stage.key)
                 const isSelected = selectedStageKey === stage.key && hasDetails
                 const nodeClass = isBuildFallback
                   ? 'fallback'
@@ -529,12 +632,35 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       : status === 'done'
                         ? 'done'
                         : ''
+                const nodeProgressPct = isStageActive
+                  ? maxSteps > 0
+                    ? Math.max(6, stepPct)
+                    : buildSteps.length >= 2
+                      ? Math.max(
+                          6,
+                          Math.round(
+                            ((completedBuildSteps + (activeBuildStep ? 0.5 : 0)) /
+                              buildSteps.length) *
+                              100,
+                          ),
+                        )
+                      : 0
+                  : 0
 
                 const content = (
                   <>
-                    <span className="stage-node-index">
-                      {String(idx + 1).padStart(2, '0')}
-                    </span>
+                    <div className="stage-node-top">
+                      <span className="stage-node-index">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      {hasDetails && (
+                        <ChevronDown
+                          size={11}
+                          className={`stage-node-caret ${isSelected ? 'is-open' : ''}`}
+                          aria-hidden="true"
+                        />
+                      )}
+                    </div>
                     <span className="stage-node-name">
                       {isBuildFallback ? 'Assist' : stage.short}
                     </span>
@@ -555,6 +681,14 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                   ? 'done'
                                   : 'pending'}
                     </span>
+                    {nodeProgressPct > 0 && (
+                      <span className="stage-node-progress" aria-hidden="true">
+                        <span
+                          className="stage-node-progress-fill"
+                          style={{ width: `${nodeProgressPct}%` }}
+                        />
+                      </span>
+                    )}
                   </>
                 )
 
@@ -564,11 +698,16 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       key={stage.key}
                       type="button"
                       className={`stage-node is-interactive ${nodeClass} ${isSelected ? 'is-selected' : ''}`}
-                      onClick={() =>
+                      onClick={() => {
+                        setBriefingExpanded(false)
                         setSelectedStageKey((prev) => (prev === stage.key ? null : stage.key))
-                      }
+                      }}
                       aria-expanded={isSelected}
-                      title={`${stage.label} — click to inspect ${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}`}
+                      title={
+                        isStageActive
+                          ? `${stage.label} — click to pop down live stage details`
+                          : `${stage.label} — click to inspect ${stageRecords.length > 0 ? `${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}` : 'stage details'}`
+                      }
                     >
                       {content}
                     </button>
@@ -591,65 +730,723 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               })}
             </div>
 
-            {selectedStageMeta && selectedStageRecords.length > 0 && (
-              <div
-                className="monitor-stage-popover"
-                role="region"
-                aria-label={`${selectedStageMeta.short} stage details`}
-              >
-                <div className="monitor-stage-popover-head">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                    <strong style={{ fontSize: 13 }}>{selectedStageMeta.label}</strong>
-                    <span className="badge badge-slate mono">
-                      {selectedStageRecords.length}{' '}
-                      {selectedStageRecords.length === 1 ? 'entry' : 'entries'}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-icon btn-ghost"
-                    onClick={() => setSelectedStageKey(null)}
-                    aria-label="Close stage details"
+            {/* Compact Top-Level Current Step Progress Strip */}
+            {activeRun ? (
+              (() => {
+                const barPct =
+                  maxSteps > 0
+                    ? Math.max(4, stepPct)
+                    : buildSteps.length >= 2
+                      ? Math.max(
+                          6,
+                          Math.round(
+                            ((completedBuildSteps + (activeBuildStep ? 0.5 : 0)) /
+                              buildSteps.length) *
+                              100,
+                          ),
+                        )
+                      : 0
+                const isActiveStageOpen = Boolean(
+                  activeStageKey && selectedStageKey === activeStageKey,
+                )
+                return (
+                  <div
+                    className={`cockpit-progress-strip ${isFallbackActive ? 'is-fallback' : ''}`}
+                    id="active-progress-card"
                   >
-                    <X size={13} />
-                  </button>
-                </div>
-                <div className="monitor-stage-popover-list">
-                  {[...selectedStageRecords].reverse().map((rec, i) => (
-                    <div key={`${rec.timestamp}-${i}`} className="monitor-stage-record">
-                      <div className="monitor-stage-record-head">
-                        <span style={{ fontWeight: 600, fontSize: 12.5 }}>
-                          {formatRoleName(rec.role)}
+                    <div className="cockpit-progress-row">
+                      <div className="cockpit-progress-left">
+                        <span className="cockpit-exec-stage">
+                          {isFallbackActive ? (
+                            <Sparkles
+                              size={13}
+                              color="var(--tone-amber-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : activeRun.current_phase === 'tool_running' ? (
+                            <Wrench
+                              size={13}
+                              color="var(--tone-cobalt-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : activeRun.current_phase === 'qa_command' ||
+                            activeRun.current_phase === 'dev_command' ? (
+                            <Terminal
+                              size={13}
+                              color="var(--tone-teal-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : activeRun.current_phase === 'json_repair' ||
+                            activeRun.current_phase === 'dev_fixing' ? (
+                            <AlertTriangle
+                              size={13}
+                              color="var(--tone-amber-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : (
+                            <Cpu
+                              size={13}
+                              color="var(--tone-cobalt-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          )}
+                          <strong>{formatRoleName(activeRun.current_stage)}</strong>
                         </span>
-                        <span className={`badge badge-${statusTone(rec.decision)}`}>
-                          {formatStageDecision(rec.decision)}
-                        </span>
-                        {rec.model && (
-                          <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                            {rec.model}
+
+                        {activeRun.active_tier && (
+                          <span
+                            className={`badge badge-${
+                              activeRun.active_tier === 'frontier'
+                                ? isFallbackActive
+                                  ? 'amber'
+                                  : 'cobalt'
+                                : 'emerald'
+                            }`}
+                          >
+                            {activeRun.active_tier === 'frontier' ? 'Frontier' : 'Local'}
                           </span>
                         )}
-                        <span
-                          className="mono"
-                          style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}
-                        >
-                          {formatTokens(uncachedTokens(rec.usage))} tok ·{' '}
-                          {formatUsd(rec.usage.estimated_cost_usd)} · {formatTimeShort(rec.timestamp)}
+
+                        {activeRun.active_model && (
+                          <span
+                            className="mono cockpit-exec-model"
+                            title={activeRun.active_model}
+                          >
+                            {activeRun.active_model}
+                          </span>
+                        )}
+
+                        <span className="cockpit-exec-sep" aria-hidden="true" />
+
+                        <span className="cockpit-progress-action mono">
+                          <Loader2
+                            size={12}
+                            className="spin"
+                            color={
+                              isFallbackActive
+                                ? 'var(--tone-amber-fg)'
+                                : 'var(--tone-cobalt-fg)'
+                            }
+                            style={{ flexShrink: 0 }}
+                          />
+                          <span
+                            className="cockpit-exec-action-text"
+                            title={activeRun.current_action || 'Running stage...'}
+                          >
+                            {activeRun.current_action || 'Running stage...'}
+                          </span>
                         </span>
                       </div>
-                      {rec.summary && (
-                        <p className="monitor-stage-record-summary">{rec.summary}</p>
-                      )}
+
+                      <div className="cockpit-progress-right">
+                        {buildSteps.length >= 2 && (
+                          <button
+                            type="button"
+                            className="badge badge-cobalt mono cockpit-step-pill-btn"
+                            onClick={() =>
+                              setSelectedStageKey((prev) => (prev === 'build' ? null : 'build'))
+                            }
+                            title={
+                              activeBuildStep
+                                ? `Step ${activeBuildStep.index}/${activeBuildStep.total}: ${activeBuildStep.title} — click for build steps`
+                                : `${completedBuildSteps}/${buildSteps.length} build steps completed — click to inspect`
+                            }
+                          >
+                            Build{' '}
+                            {activeBuildStep
+                              ? `${activeBuildStep.index}/${activeBuildStep.total}`
+                              : `${completedBuildSteps}/${buildSteps.length}`}
+                          </button>
+                        )}
+
+                        <span className="mono cockpit-bay-sub">
+                          {maxSteps > 0 ? `Step ${stepNum}/${maxSteps} (${stepPct}%) · ` : ''}
+                          {formatSecs(actionSecs)} / {formatSecs(stageSecs)}
+                        </span>
+
+                        {retryCount > 0 && (
+                          <button
+                            type="button"
+                            className={`cockpit-retry-chip ${streamDrawerTab === 'retries' ? 'is-active' : ''}`}
+                            onClick={() => toggleDockTab('retries')}
+                            aria-expanded={streamDrawerTab === 'retries'}
+                            title="Inspect build retries & rework history in side panel"
+                          >
+                            <RotateCcw size={11} />
+                            <span>{retryChipLabel}</span>
+                          </button>
+                        )}
+
+                        {activeStageKey && (
+                          <button
+                            type="button"
+                            className={`cockpit-pod-action ${isActiveStageOpen ? 'is-active' : ''}`}
+                            onClick={() =>
+                              setSelectedStageKey((prev) =>
+                                prev === activeStageKey ? null : activeStageKey,
+                              )
+                            }
+                            aria-expanded={isActiveStageOpen}
+                            title="Pop down active stage details over gauges"
+                          >
+                            <span>{isActiveStageOpen ? 'Close' : 'Details'}</span>
+                            {isActiveStageOpen ? (
+                              <ChevronDown size={12} />
+                            ) : (
+                              <ChevronRight size={12} />
+                            )}
+                          </button>
+                        )}
+                      </div>
                     </div>
-                  ))}
+
+                    {barPct > 0 && (
+                      <div className="cockpit-exec-progress-rail" aria-hidden="true">
+                        <div
+                          className="cockpit-exec-progress-fill"
+                          style={{ width: `${barPct}%` }}
+                        />
+                      </div>
+                    )}
+                  </div>
+                )
+              })()
+            ) : runtime.last_run ? (
+              (() => {
+                const outcome = buildRunOutcomeBriefing(runtime.last_run)
+                const hasExtraDetail = Boolean(outcome.detail)
+                return (
+                  <div className="cockpit-progress-strip" id="last-run-plain-briefing" role="status">
+                    <div className="cockpit-progress-row">
+                      <div className="cockpit-progress-left">
+                        <span className="cockpit-bay-kicker">Outcome</span>
+                        <span className="cockpit-exec-sep" aria-hidden="true" />
+                        <span
+                          className={`cockpit-exec-headline tone-${outcome.tone}`}
+                          title={outcome.headline}
+                        >
+                          {outcome.headline}
+                        </span>
+                        {outcome.nextStep && (
+                          <span
+                            className="cockpit-progress-next"
+                            title={`Next: ${outcome.nextStep}`}
+                          >
+                            <strong>Next:</strong> {outcome.nextStep}
+                          </span>
+                        )}
+                      </div>
+                      <div className="cockpit-progress-right">
+                        {hasExtraDetail && (
+                          <button
+                            type="button"
+                            className={`cockpit-pod-action ${briefingExpanded ? 'is-active' : ''}`}
+                            onClick={() => {
+                              setSelectedStageKey(null)
+                              setBriefingExpanded((v) => !v)
+                            }}
+                            aria-expanded={briefingExpanded}
+                          >
+                            <span>{briefingExpanded ? 'Close' : 'Details'}</span>
+                            {briefingExpanded ? (
+                              <ChevronDown size={12} />
+                            ) : (
+                              <ChevronRight size={12} />
+                            )}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                )
+              })()
+            ) : (
+              <div className="cockpit-progress-strip">
+                <div className="cockpit-progress-row">
+                  <div className="cockpit-progress-left">
+                    <span className="cockpit-bay-kicker">Standby</span>
+                    <span className="cockpit-exec-sep" aria-hidden="true" />
+                    <span className="cockpit-exec-standby-text">
+                      All systems ready. Launch the next ready issue from{' '}
+                      <strong>Run next</strong> in the top bar or pick an issue on the Board.
+                    </span>
+                  </div>
                 </div>
               </div>
             )}
           </div>
+
+          {/* Pop-Down Stage Details Overlay (floats over Band 3 gauges; close to reveal gauges) */}
+          {isStageOverlayOpen &&
+            selectedStageMeta &&
+            selectedStageKey &&
+            (() => {
+              const isSelectedActive = Boolean(activeRun && selectedStageKey === activeStageKey)
+              const briefing = isSelectedActive && activeRun ? buildActiveRunBriefing(activeRun) : null
+              const showBuildSteps = selectedStageKey === 'build' && buildSteps.length >= 2
+              const showDevChecks =
+                devCommands.length > 0 && (selectedStageKey === 'build' || isSelectedActive)
+              const showQaChecks =
+                qaCommands.length > 0 && (selectedStageKey === 'test' || isSelectedActive)
+              const showIntegrity =
+                Boolean(integrityGuard) &&
+                (selectedStageKey === 'build' ||
+                  selectedStageKey === 'test' ||
+                  isSelectedActive)
+              const showReviewers =
+                Boolean(routing && routing.reviewers.length > 0) &&
+                (selectedStageKey === 'review' || isSelectedActive)
+              const showGatesCol = showDevChecks || showQaChecks || showIntegrity || showReviewers
+
+              return (
+                <div
+                  className="cockpit-stage-overlay"
+                  role="region"
+                  aria-label={`${selectedStageMeta.short} stage details`}
+                >
+                  <div className="cockpit-stage-overlay-head">
+                    <div className="cockpit-stage-overlay-title">
+                      <strong>{selectedStageMeta.label}</strong>
+                      {isSelectedActive && (
+                        <span className={`badge badge-${isFallbackActive ? 'amber' : 'cobalt'} mono`}>
+                          Active · {formatSecs(stageSecs)}
+                        </span>
+                      )}
+                      {selectedStageRecords.length > 0 && (
+                        <span className="badge badge-slate mono">
+                          {selectedStageRecords.length}{' '}
+                          {selectedStageRecords.length === 1 ? 'entry' : 'entries'}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="cockpit-pod-action"
+                      onClick={() => setSelectedStageKey(null)}
+                      aria-label="Close stage details to view gauges"
+                      title="Close overlay (Esc)"
+                    >
+                      <span>Close</span>
+                      <X size={12} />
+                    </button>
+                  </div>
+
+                  <div className="cockpit-stage-overlay-body">
+                    {isSelectedActive && activeRun && briefing && (
+                      <div className="cockpit-overlay-live-block">
+                        <div className="cockpit-overlay-status-line" id="live-plain-briefing" role="status">
+                          <span className={`cockpit-exec-headline tone-${briefing.tone}`}>
+                            {briefing.headline}
+                          </span>
+                          {activeRun.active_model && (
+                            <span className="mono cockpit-bay-sub">{activeRun.active_model}</span>
+                          )}
+                        </div>
+                        <div className="cockpit-overlay-action mono">
+                          <Loader2
+                            size={12}
+                            className="spin"
+                            color={
+                              isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'
+                            }
+                            style={{ flexShrink: 0 }}
+                          />
+                          <span>{activeRun.current_action || 'Running stage...'}</span>
+                        </div>
+                        {briefing.whyLines.length > 0 && (
+                          <ul className="cockpit-exec-why">
+                            {briefing.whyLines.map((line, i) => (
+                              <li key={i}>{line}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
+
+                    {(showBuildSteps || showGatesCol) && (
+                      <div
+                        className={`cockpit-exec-subgrid ${showBuildSteps && showGatesCol ? 'has-both' : ''}`}
+                      >
+                        {showBuildSteps && (
+                          <div className="cockpit-exec-subcol">
+                            <div className="cockpit-exec-subhead">
+                              <span className="cockpit-bay-kicker">Build Steps</span>
+                              <span className="mono cockpit-bay-sub">
+                                {completedBuildSteps}/{buildSteps.length} done
+                              </span>
+                            </div>
+                            <div
+                              className="cockpit-step-list"
+                              data-testid="live-build-steps-row"
+                            >
+                              {buildSteps.map((bs) => {
+                                const indicator =
+                                  bs.status === 'completed'
+                                    ? '✓'
+                                    : bs.status === 'active'
+                                      ? '▶'
+                                      : bs.status === 'failed'
+                                        ? '✗'
+                                        : '○'
+                                return (
+                                  <div
+                                    key={`build-step-${bs.step_id}-${bs.index}`}
+                                    className={`cockpit-step-item is-${bs.status}`}
+                                    title={`${bs.step_id}: ${bs.title} (${bs.status})`}
+                                  >
+                                    <span className="cockpit-step-mark mono">{indicator}</span>
+                                    <span className="cockpit-step-idx mono">
+                                      {bs.index}/{bs.total}
+                                    </span>
+                                    <span className="cockpit-step-title">{bs.title}</span>
+                                  </div>
+                                )
+                              })}
+                            </div>
+                          </div>
+                        )}
+
+                        {showGatesCol && (
+                          <div className="cockpit-exec-subcol">
+                            <div className="cockpit-exec-subhead">
+                              <span className="cockpit-bay-kicker">Checks & Gates</span>
+                            </div>
+                            <div className="cockpit-gate-list">
+                              {showDevChecks && (
+                                <div className="cockpit-gate-row">
+                                  <span className="cockpit-gate-label">
+                                    {isFallbackActive ? 'Frontier' : 'Local'}
+                                  </span>
+                                  <div className="cockpit-gate-pills">
+                                    {devCommands.map((cmd, idx) => {
+                                      const warnCount = cmd.hygiene_warnings?.length ?? 0
+                                      const slowCount = cmd.slow_tests?.length ?? 0
+                                      const hasHygiene = warnCount > 0 || slowCount > 0
+                                      const tone =
+                                        cmd.status === 'failed'
+                                          ? 'crimson'
+                                          : cmd.status === 'passed'
+                                            ? hasHygiene
+                                              ? 'amber'
+                                              : 'emerald'
+                                            : 'cobalt'
+                                      const tip = [
+                                        cmd.command,
+                                        ...(cmd.hygiene_warnings || []),
+                                      ].join('\n')
+                                      return (
+                                        <span
+                                          key={`dev-${cmd.name}-${idx}`}
+                                          className={`badge badge-${tone} mono`}
+                                          title={tip}
+                                        >
+                                          {cmd.status === 'running' ? (
+                                            <Loader2 size={10} className="spin" />
+                                          ) : cmd.status === 'failed' ? (
+                                            <XCircle size={10} />
+                                          ) : hasHygiene ? (
+                                            <AlertTriangle size={10} />
+                                          ) : (
+                                            <CheckCircle2 size={10} />
+                                          )}
+                                          <span>{cmd.name}</span>
+                                          {cmd.duration_seconds !== null && (
+                                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                                          )}
+                                          {slowCount > 0 && (
+                                            <span
+                                              style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: 2,
+                                              }}
+                                            >
+                                              <Clock size={10} />
+                                              {slowCount}
+                                            </span>
+                                          )}
+                                          {warnCount > 0 && slowCount === 0 && (
+                                            <span>· {warnCount} warn</span>
+                                          )}
+                                        </span>
+                                      )
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {showQaChecks && (
+                                <div className="cockpit-gate-row">
+                                  <span className="cockpit-gate-label">Tests</span>
+                                  <div className="cockpit-gate-pills">
+                                    {qaCommands.map((cmd, idx) => {
+                                      const warnCount = cmd.hygiene_warnings?.length ?? 0
+                                      const slowCount = cmd.slow_tests?.length ?? 0
+                                      const hasHygiene = warnCount > 0 || slowCount > 0
+                                      const tone =
+                                        cmd.status === 'failed'
+                                          ? 'crimson'
+                                          : cmd.status === 'passed'
+                                            ? hasHygiene
+                                              ? 'amber'
+                                              : 'emerald'
+                                            : 'cobalt'
+                                      const tip = [
+                                        cmd.command,
+                                        ...(cmd.hygiene_warnings || []),
+                                      ].join('\n')
+                                      return (
+                                        <span
+                                          key={`${cmd.name}-${idx}`}
+                                          className={`badge badge-${tone} mono`}
+                                          title={tip}
+                                        >
+                                          {cmd.status === 'running' ? (
+                                            <Loader2 size={10} className="spin" />
+                                          ) : cmd.status === 'failed' ? (
+                                            <XCircle size={10} />
+                                          ) : hasHygiene ? (
+                                            <AlertTriangle size={10} />
+                                          ) : (
+                                            <CheckCircle2 size={10} />
+                                          )}
+                                          <span>{cmd.name}</span>
+                                          {cmd.duration_seconds !== null && (
+                                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                                          )}
+                                          {slowCount > 0 && (
+                                            <span
+                                              style={{
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                gap: 2,
+                                              }}
+                                            >
+                                              <Clock size={10} />
+                                              {slowCount}
+                                            </span>
+                                          )}
+                                          {warnCount > 0 && slowCount === 0 && (
+                                            <span>· {warnCount} warn</span>
+                                          )}
+                                        </span>
+                                      )
+                                    })}
+                                  </div>
+                                </div>
+                              )}
+
+                              {showIntegrity && integrityGuard && (
+                                <div className="cockpit-gate-row is-wrap">
+                                  <span className="cockpit-gate-label">Integrity</span>
+                                  <div className="cockpit-gate-pills">
+                                    <span
+                                      className={`badge badge-${integrityGuard.passed ? 'emerald' : 'crimson'} mono`}
+                                      title={integrityGuard.summary}
+                                    >
+                                      {integrityGuard.passed ? (
+                                        <CheckCircle2 size={10} />
+                                      ) : (
+                                        <ShieldAlert size={10} />
+                                      )}
+                                      <span>
+                                        {integrityGuard.passed
+                                          ? 'Conformance & stubs clean'
+                                          : `${integrityGuard.violations.length} violation(s)`}
+                                      </span>
+                                    </span>
+                                  </div>
+                                  {!integrityGuard.passed &&
+                                    integrityGuard.violations.length > 0 && (
+                                      <div className="issue-reason blocker cockpit-integrity-violations">
+                                        {integrityGuard.violations.slice(0, 4).map((v, idx) => (
+                                          <div key={idx}>
+                                            <span className="mono" style={{ fontWeight: 700 }}>
+                                              [{v.kind}] {v.file}
+                                              {v.line ? `:${v.line}` : ''}:
+                                            </span>{' '}
+                                            {v.message}
+                                          </div>
+                                        ))}
+                                      </div>
+                                    )}
+                                </div>
+                              )}
+
+                              {showReviewers && routing && activeRun && (
+                                <div className="cockpit-gate-row">
+                                  <span className="cockpit-gate-label">Reviewers</span>
+                                  <div className="cockpit-gate-pills">
+                                    {routing.reviewers.map((r) => {
+                                      const completed = activeRun.stages.find(
+                                        (s) => s.role === r,
+                                      )
+                                      const isActive = activeRun.current_stage === r
+                                      return (
+                                        <span
+                                          key={r}
+                                          className={`badge badge-${
+                                            completed
+                                              ? statusTone(completed.decision)
+                                              : isActive
+                                                ? 'cobalt'
+                                                : 'slate'
+                                          }`}
+                                          title={routing.reasons[r] || ''}
+                                        >
+                                          {isActive && <Loader2 size={10} className="spin" />}
+                                          {formatRoleName(r)}
+                                          {completed ? ` · ${completed.decision}` : ''}
+                                        </span>
+                                      )
+                                    })}
+                                    {routing.adversarial_security_required &&
+                                      (() => {
+                                        const advDone = activeRun.stages.find(
+                                          (s) => s.role === 'adversarial_security',
+                                        )
+                                        const advActive =
+                                          activeRun.current_stage === 'adversarial_security'
+                                        return (
+                                          <span
+                                            className={`badge badge-${
+                                              advDone
+                                                ? statusTone(advDone.decision)
+                                                : advActive
+                                                  ? 'ochre'
+                                                  : 'cobalt'
+                                            }`}
+                                            title={(
+                                              routing.adversarial_security_reasons || []
+                                            ).join('; ')}
+                                          >
+                                            {advActive ? (
+                                              <Loader2 size={10} className="spin" />
+                                            ) : (
+                                              <Sparkles size={10} />
+                                            )}
+                                            Security audit (Frontier)
+                                            {advDone ? ` · ${advDone.decision}` : ''}
+                                          </span>
+                                        )
+                                      })()}
+                                    {routing.protected_paths_hit.length > 0 && (
+                                      <span className="badge badge-amber">
+                                        <ShieldAlert size={10} />
+                                        Protected path
+                                      </span>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    )}
+
+                    {selectedStageRecords.length > 0 && (
+                      <div className="monitor-stage-popover-list">
+                        {[...selectedStageRecords].reverse().map((rec, i) => (
+                          <div key={`${rec.timestamp}-${i}`} className="monitor-stage-record">
+                            <div className="monitor-stage-record-head">
+                              <span style={{ fontWeight: 600, fontSize: 12.5 }}>
+                                {formatRoleName(rec.role)}
+                              </span>
+                              <span className={`badge badge-${statusTone(rec.decision)}`}>
+                                {formatStageDecision(rec.decision)}
+                              </span>
+                              {rec.model && (
+                                <span
+                                  className="mono"
+                                  style={{ fontSize: 11.5, color: 'var(--text-muted)' }}
+                                >
+                                  {rec.model}
+                                </span>
+                              )}
+                              <span
+                                className="mono"
+                                style={{
+                                  fontSize: 11.5,
+                                  color: 'var(--text-muted)',
+                                  marginLeft: 'auto',
+                                }}
+                              >
+                                {formatTokens(uncachedTokens(rec.usage))} tok ·{' '}
+                                {formatUsd(rec.usage.estimated_cost_usd)} ·{' '}
+                                {formatTimeShort(rec.timestamp)}
+                              </span>
+                            </div>
+                            {rec.summary && (
+                              <p className="monitor-stage-record-summary">{rec.summary}</p>
+                            )}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )
+            })()}
+
+          {/* Pop-Down Outcome Detail Overlay (when idle & user clicked Details) */}
+          {!activeRun &&
+            runtime.last_run &&
+            briefingExpanded &&
+            (() => {
+              const outcome = buildRunOutcomeBriefing(runtime.last_run)
+              return (
+                <div
+                  className="cockpit-stage-overlay"
+                  role="region"
+                  aria-label="Last run outcome details"
+                >
+                  <div className="cockpit-stage-overlay-head">
+                    <div className="cockpit-stage-overlay-title">
+                      <strong>Run #{runtime.last_run.issue_number} Outcome</strong>
+                      <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
+                        {formatStatusLabel(runtime.last_run.final_status)}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="cockpit-pod-action"
+                      onClick={() => setBriefingExpanded(false)}
+                      aria-label="Close outcome details"
+                    >
+                      <span>Close</span>
+                      <X size={12} />
+                    </button>
+                  </div>
+                  <div className="cockpit-stage-overlay-body">
+                    {outcome.detail && (
+                      <p className="cockpit-exec-summary-detail">{outcome.detail}</p>
+                    )}
+                    {outcome.nextStep && (
+                      <p className="cockpit-exec-summary-next">
+                        <span>Next:</span> {outcome.nextStep}
+                      </p>
+                    )}
+                  </div>
+                </div>
+              )
+            })()}
         </div>
 
         {/* Band 3: Primary 3-Bay Instrument Cluster (Tachometer | Run Guardrails | Host Engine) */}
-        <div className="cockpit-gauge-bank">
+        <div className="cockpit-gauges-wrap">
+          {(isStageOverlayOpen || (!activeRun && Boolean(runtime.last_run) && briefingExpanded)) && (
+            <button
+              type="button"
+              className="cockpit-gauge-scrim"
+              onClick={() => {
+                setSelectedStageKey(null)
+                setBriefingExpanded(false)
+              }}
+              aria-label="Close stage details and return to gauges"
+            />
+          )}
+          <div className="cockpit-gauge-bank">
           {/* Bay 1: Inference Speed Tachometer */}
           <ThroughputGauge
             live={activeRun?.throughput}
@@ -816,687 +1613,141 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             onRefresh={onRefreshSystemStats}
             refreshing={refreshingSystemStats}
           />
-        </div>
-
-        {/* Band 4: Lower Multi-Function Display (Autopilot / Active Execution | Live Event Tape) */}
-        <div className="cockpit-mfd-band">
-          {/* Left MFD: Active Stage / Autopilot Readout */}
-          <div className="cockpit-mfd-exec">
-            <div className="cockpit-bay-head">
-              <span className="cockpit-bay-kicker">
-                <Cpu size={12} color="var(--tone-cobalt-fg)" />
-                <span>{activeRun ? 'Active Execution' : 'Run Summary'}</span>
-              </span>
-              {activeRun && (
-                <span className="mono cockpit-bay-sub">
-                  {maxSteps > 0 ? `Step ${stepNum}/${maxSteps} · ` : ''}
-                  Action {formatSecs(actionSecs)} · Stage {formatSecs(stageSecs)}
-                </span>
-              )}
-            </div>
-
-            {activeRun ? (
-              <div
-                className={`progress-hero cockpit-exec-card ${isFallbackActive ? 'is-fallback' : ''}`}
-                id="active-progress-card"
-              >
-                <div className="progress-hero-top">
-                  <div
-                    style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      gap: 8,
-                      minWidth: 0,
-                      flexWrap: 'wrap',
-                    }}
-                  >
-                    {isFallbackActive ? (
-                      <Sparkles
-                        size={14}
-                        color="var(--tone-amber-fg)"
-                        style={{ flexShrink: 0 }}
-                      />
-                    ) : activeRun.current_phase === 'tool_running' ? (
-                      <Wrench size={14} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
-                    ) : activeRun.current_phase === 'qa_command' ||
-                      activeRun.current_phase === 'dev_command' ? (
-                      <Terminal size={14} color="var(--tone-teal-fg)" style={{ flexShrink: 0 }} />
-                    ) : activeRun.current_phase === 'json_repair' ||
-                      activeRun.current_phase === 'dev_fixing' ? (
-                      <AlertTriangle
-                        size={14}
-                        color="var(--tone-amber-fg)"
-                        style={{ flexShrink: 0 }}
-                      />
-                    ) : (
-                      <Cpu size={14} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
-                    )}
-                    <strong style={{ fontSize: 13.5 }}>
-                      {formatRoleName(activeRun.current_stage)}
-                    </strong>
-                    {activeRun.active_tier && (
-                      <span
-                        className={`badge badge-${
-                          activeRun.active_tier === 'frontier'
-                            ? isFallbackActive
-                              ? 'amber'
-                              : 'cobalt'
-                            : 'emerald'
-                        }`}
-                      >
-                        {activeRun.active_tier === 'frontier' ? 'Frontier' : 'Local'}
-                      </span>
-                    )}
-                    {activeRun.active_model && (
-                      <span
-                        className="mono"
-                        style={{
-                          fontSize: 11.5,
-                          color: 'var(--text-muted)',
-                          overflowWrap: 'anywhere',
-                        }}
-                      >
-                        {activeRun.active_model}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <div className="progress-hero-action mono">
-                  <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
-                  <span>{activeRun.current_action || 'Running stage...'}</span>
-                </div>
-
-                {maxSteps > 0 && (
-                  <div className="meter-track" style={{ marginTop: 8 }}>
-                    <div
-                      className="meter-fill"
-                      style={{ width: `${Math.max(4, stepPct)}%` }}
-                    />
-                  </div>
-                )}
-
-                {/* Multi-step Build progress pills */}
-                {(activeRun.build_steps?.length ?? 0) >= 2 && (
-                  <div
-                    className="qa-pill-row"
-                    style={{ marginTop: 8 }}
-                    data-testid="live-build-steps-row"
-                  >
-                    <span
-                      style={{
-                        fontSize: 11.5,
-                        color: 'var(--text-muted)',
-                        fontWeight: 600,
-                      }}
-                    >
-                      Build steps
-                    </span>
-                    {(activeRun.build_steps ?? []).map((bs) => {
-                      const tone =
-                        bs.status === 'completed'
-                          ? 'emerald'
-                          : bs.status === 'active'
-                            ? 'cobalt'
-                            : bs.status === 'failed'
-                              ? 'crimson'
-                              : 'slate'
-                      const indicator =
-                        bs.status === 'completed'
-                          ? '✓'
-                          : bs.status === 'active'
-                            ? '▶'
-                            : bs.status === 'failed'
-                              ? '✗'
-                              : '○'
-                      return (
-                        <span
-                          key={`build-step-${bs.step_id}-${bs.index}`}
-                          className={`badge badge-${tone} mono`}
-                          title={`${bs.step_id}: ${bs.title} (${bs.status})`}
-                        >
-                          <span>{indicator}</span>
-                          <span>
-                            Step {bs.index}/{bs.total}: {bs.title}
-                          </span>
-                        </span>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {/* Live build / post-unblock local checks */}
-                {devCommands.length > 0 &&
-                  (activeRun.current_stage === 'build' ||
-                    activeRun.current_stage === 'developer' ||
-                    activeRun.current_stage === 'fallback_unblock') && (
-                    <div className="qa-pill-row">
-                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        {isFallbackActive ? 'Frontier checks' : 'Local checks'}
-                      </span>
-                      {devCommands.map((cmd, idx) => {
-                        const warnCount = cmd.hygiene_warnings?.length ?? 0
-                        const slowCount = cmd.slow_tests?.length ?? 0
-                        const hasHygiene = warnCount > 0 || slowCount > 0
-                        const tone =
-                          cmd.status === 'failed'
-                            ? 'crimson'
-                            : cmd.status === 'passed'
-                              ? hasHygiene
-                                ? 'amber'
-                                : 'emerald'
-                              : 'cobalt'
-                        const tip = [cmd.command, ...(cmd.hygiene_warnings || [])].join('\n')
-                        return (
-                          <span
-                            key={`dev-${cmd.name}-${idx}`}
-                            className={`badge badge-${tone} mono`}
-                            title={tip}
-                          >
-                            {cmd.status === 'running' ? (
-                              <Loader2 size={11} className="spin" />
-                            ) : cmd.status === 'failed' ? (
-                              <XCircle size={11} />
-                            ) : hasHygiene ? (
-                              <AlertTriangle size={11} />
-                            ) : (
-                              <CheckCircle2 size={11} />
-                            )}
-                            <span>{cmd.name}</span>
-                            {cmd.duration_seconds !== null && (
-                              <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                            )}
-                            {slowCount > 0 && (
-                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                                <Clock size={10} />
-                                {slowCount}
-                              </span>
-                            )}
-                            {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
-                          </span>
-                        )
-                      })}
-                    </div>
-                  )}
-
-                {/* Live test checks */}
-                {qaCommands.length > 0 && (
-                  <div className="qa-pill-row">
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                      Test checks
-                    </span>
-                    {qaCommands.map((cmd, idx) => {
-                      const warnCount = cmd.hygiene_warnings?.length ?? 0
-                      const slowCount = cmd.slow_tests?.length ?? 0
-                      const hasHygiene = warnCount > 0 || slowCount > 0
-                      const tone =
-                        cmd.status === 'failed'
-                          ? 'crimson'
-                          : cmd.status === 'passed'
-                            ? hasHygiene
-                              ? 'amber'
-                              : 'emerald'
-                            : 'cobalt'
-                      const tip = [cmd.command, ...(cmd.hygiene_warnings || [])].join('\n')
-                      return (
-                        <span
-                          key={`${cmd.name}-${idx}`}
-                          className={`badge badge-${tone} mono`}
-                          title={tip}
-                        >
-                          {cmd.status === 'running' ? (
-                            <Loader2 size={11} className="spin" />
-                          ) : cmd.status === 'failed' ? (
-                            <XCircle size={11} />
-                          ) : hasHygiene ? (
-                            <AlertTriangle size={11} />
-                          ) : (
-                            <CheckCircle2 size={11} />
-                          )}
-                          <span>{cmd.name}</span>
-                          {cmd.duration_seconds !== null && (
-                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                          )}
-                          {slowCount > 0 && (
-                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                              <Clock size={10} />
-                              {slowCount}
-                            </span>
-                          )}
-                          {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
-                        </span>
-                      )
-                    })}
-                  </div>
-                )}
-
-                {/* Live deterministic integrity guard */}
-                {integrityGuard && (
-                  <div style={{ marginTop: 8 }}>
-                    <div className="qa-pill-row" style={{ marginTop: 0 }}>
-                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                        Integrity guard
-                      </span>
-                      <span
-                        className={`badge badge-${integrityGuard.passed ? 'emerald' : 'crimson'} mono`}
-                        title={integrityGuard.summary}
-                      >
-                        {integrityGuard.passed ? (
-                          <CheckCircle2 size={11} />
-                        ) : (
-                          <ShieldAlert size={11} />
-                        )}
-                        <span>
-                          {integrityGuard.passed
-                            ? 'Conformance & stubs clean'
-                            : `${integrityGuard.violations.length} violation(s)`}
-                        </span>
-                      </span>
-                    </div>
-                    {!integrityGuard.passed && integrityGuard.violations.length > 0 && (
-                      <div className="issue-reason blocker" style={{ marginTop: 6, fontSize: 12 }}>
-                        {integrityGuard.violations.slice(0, 4).map((v, idx) => (
-                          <div key={idx}>
-                            <span className="mono" style={{ fontWeight: 700 }}>
-                              [{v.kind}] {v.file}
-                              {v.line ? `:${v.line}` : ''}:
-                            </span>{' '}
-                            {v.message}
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Live reviewer routing pills */}
-                {routing && routing.reviewers.length > 0 && (
-                  <div className="qa-pill-row">
-                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                      Reviewers
-                    </span>
-                    {routing.reviewers.map((r) => {
-                      const completed = activeRun.stages.find((s) => s.role === r)
-                      const isActive = activeRun.current_stage === r
-                      return (
-                        <span
-                          key={r}
-                          className={`badge badge-${
-                            completed
-                              ? statusTone(completed.decision)
-                              : isActive
-                                ? 'cobalt'
-                                : 'slate'
-                          }`}
-                          title={routing.reasons[r] || ''}
-                        >
-                          {isActive && <Loader2 size={11} className="spin" />}
-                          {formatRoleName(r)}
-                          {completed ? ` · ${completed.decision}` : ''}
-                        </span>
-                      )
-                    })}
-                    {routing.adversarial_security_required && (() => {
-                      const advDone = activeRun.stages.find(
-                        (s) => s.role === 'adversarial_security',
-                      )
-                      const advActive = activeRun.current_stage === 'adversarial_security'
-                      return (
-                        <span
-                          className={`badge badge-${
-                            advDone
-                              ? statusTone(advDone.decision)
-                              : advActive
-                                ? 'ochre'
-                                : 'cobalt'
-                          }`}
-                          title={(routing.adversarial_security_reasons || []).join('; ')}
-                        >
-                          {advActive ? (
-                            <Loader2 size={11} className="spin" />
-                          ) : (
-                            <Sparkles size={11} />
-                          )}
-                          Security audit (Frontier)
-                          {advDone ? ` · ${advDone.decision}` : ''}
-                        </span>
-                      )
-                    })()}
-                    {routing.protected_paths_hit.length > 0 && (
-                      <span className="badge badge-amber">
-                        <ShieldAlert size={11} />
-                        Protected path
-                      </span>
-                    )}
-                  </div>
-                )}
-              </div>
-            ) : !runtime.last_run ? (
-              <div className="cockpit-standby-box">
-                All systems standing by. Launch the next ready issue from <strong>Run next</strong>{' '}
-                in the top bar or pick a specific issue on the Board.
-              </div>
-            ) : null}
-
-            {/* Concise Plain-English status (active run) */}
-            {activeRun &&
-              (() => {
-                const briefing = buildActiveRunBriefing(activeRun)
-                const hasWhy = briefing.whyLines.length > 0
-                return (
-                  <div
-                    className={`plain-status-brief is-compact tone-${briefing.tone}`}
-                    id="live-plain-briefing"
-                    role="status"
-                  >
-                    <div className="plain-status-brief-head">
-                      <span className="plain-status-brief-kicker">Status</span>
-                      <strong style={{ flex: '1 1 180px' }}>{briefing.headline}</strong>
-                      {isFallbackActive && activeRun.active_model && (
-                        <span className="badge badge-amber mono">{activeRun.active_model}</span>
-                      )}
-                      {hasWhy && (
-                        <button
-                          type="button"
-                          className="monitor-inline-toggle"
-                          onClick={() => setBriefingExpanded((v) => !v)}
-                          aria-expanded={briefingExpanded}
-                        >
-                          <span>
-                            {briefingExpanded ? 'Hide why' : `Why (${briefing.whyLines.length})`}
-                          </span>
-                          {briefingExpanded ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                    {briefingExpanded && hasWhy && (
-                      <ul className="plain-status-brief-why">
-                        {briefing.whyLines.map((line, i) => (
-                          <li key={i}>{line}</li>
-                        ))}
-                      </ul>
-                    )}
-                  </div>
-                )
-              })()}
-
-            {/* Outcome & next step (last completed run when idle) */}
-            {!activeRun &&
-              runtime.last_run &&
-              (() => {
-                const outcome = buildRunOutcomeBriefing(runtime.last_run)
-                const isLongDetail = Boolean(
-                  outcome.detail && (outcome.detail.length > 160 || outcome.detail.includes('\n')),
-                )
-                return (
-                  <div
-                    className={`plain-status-brief is-compact tone-${outcome.tone}`}
-                    id="last-run-plain-briefing"
-                    role="status"
-                  >
-                    <div className="plain-status-brief-head">
-                      <span className="plain-status-brief-kicker">Outcome</span>
-                      <strong style={{ flex: '1 1 180px' }}>{outcome.headline}</strong>
-                      {isLongDetail && (
-                        <button
-                          type="button"
-                          className="monitor-inline-toggle"
-                          onClick={() => setBriefingExpanded((v) => !v)}
-                          aria-expanded={briefingExpanded}
-                        >
-                          <span>{briefingExpanded ? 'Hide details' : 'Details'}</span>
-                          {briefingExpanded ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                        </button>
-                      )}
-                    </div>
-                    {outcome.detail && (!isLongDetail || briefingExpanded) && (
-                      <p className="plain-status-brief-detail">{outcome.detail}</p>
-                    )}
-                    {outcome.nextStep && (
-                      <p className="plain-status-brief-next">
-                        <span>Next:</span> {outcome.nextStep}
-                      </p>
-                    )}
-                  </div>
-                )
-              })()}
-
-            {/* Rework context card */}
-            {activeRun && activeRun.is_rework && activeRun.rework_reason_summary && (
-              <div className="rework-event-card" id="rework-context-card">
-                <button
-                  type="button"
-                  className="rework-event-toggle"
-                  disabled={!activeRun.rework_reason_detail}
-                  onClick={() => setReworkContextExpanded((v) => !v)}
-                  aria-expanded={reworkContextExpanded}
-                >
-                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                  <strong className="rework-event-tag">
-                    Rework context
-                    {activeRun.existing_pr_number ? ` (PR #${activeRun.existing_pr_number})` : ''}
-                  </strong>
-                  <span className="rework-event-summary">{activeRun.rework_reason_summary}</span>
-                  {activeRun.rework_reason_detail && (
-                    <span className="rework-event-chevron">
-                      <span>{reworkContextExpanded ? 'Hide' : 'What’s requested'}</span>
-                      {reworkContextExpanded ? (
-                        <ChevronDown size={13} />
-                      ) : (
-                        <ChevronRight size={13} />
-                      )}
-                    </span>
-                  )}
-                </button>
-                {reworkContextExpanded && activeRun.rework_reason_detail && (
-                  <pre className="rework-event-details mono">{activeRun.rework_reason_detail}</pre>
-                )}
-              </div>
-            )}
-
-            {/* Rework loop events */}
-            {activeRun && activeRun.rework_events.length > 0 && (
-              <div className="rework-event-list" style={{ marginBottom: 0 }}>
-                {activeRun.rework_events.map((rw, idx) => {
-                  const summaryText = summarizeReworkEvent(rw)
-                  const detailText = (rw.feedback || '').trim()
-                  const hasMoreDetail = detailText.length > 0 && detailText !== summaryText
-                  const isOpen = !!expandedReworkIdx[idx]
-                  return (
-                    <div key={idx} className="rework-event-card">
-                      <button
-                        type="button"
-                        className="rework-event-toggle"
-                        disabled={!hasMoreDetail}
-                        onClick={() =>
-                          setExpandedReworkIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                        }
-                        aria-expanded={isOpen}
-                      >
-                        <RotateCcw size={13} style={{ flexShrink: 0 }} />
-                        <strong className="rework-event-tag">
-                          {rw.is_dev_retry
-                            ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
-                            : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
-                        </strong>
-                        <span className="rework-event-summary">{summaryText}</span>
-                        {hasMoreDetail && (
-                          <span className="rework-event-chevron">
-                            <span>{isOpen ? 'Hide' : 'Details'}</span>
-                            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                          </span>
-                        )}
-                      </button>
-                      {isOpen && hasMoreDetail && (
-                        <pre className="rework-event-details mono">{detailText}</pre>
-                      )}
-                    </div>
-                  )
-                })}
-              </div>
-            )}
-          </div>
-
-          {/* Right MFD: Live Comms / Event Tape (5-line pulse -> 1-click slide-in drawer) */}
-          <div className="cockpit-mfd-comms">
-            <div className="cockpit-bay-head">
-              <span className="cockpit-bay-kicker">
-                {previewActivities.length > 0 ? (
-                  <>
-                    <Activity size={12} color="var(--tone-cobalt-fg)" />
-                    <span>Live Tape</span>
-                  </>
-                ) : (
-                  <>
-                    <Terminal size={12} />
-                    <span>Log Tape</span>
-                  </>
-                )}
-              </span>
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                {recentActivities.length > 0 && (
-                  <button
-                    type="button"
-                    className="cockpit-pod-action"
-                    onClick={() => setStreamDrawerTab('activity')}
-                  >
-                    <span>Activity ({recentActivities.length})</span>
-                    <ChevronRight size={12} />
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="cockpit-pod-action"
-                  onClick={() => setStreamDrawerTab('logs')}
-                >
-                  <span>Logs ({runtime.recent_logs.length})</span>
-                  <ChevronRight size={12} />
-                </button>
-              </div>
-            </div>
-
-            {previewActivities.length > 0 ? (
-              <div className="monitor-pulse-list">
-                {previewActivities.map((item, idx) => (
-                  <button
-                    key={idx}
-                    type="button"
-                    className="activity-row is-clickable is-compact"
-                    onClick={() => setStreamDrawerTab('activity')}
-                    title="Open full activity stream drawer"
-                  >
-                    <div className="activity-left">
-                      <span className="mono activity-time">
-                        {formatTimeShort(item.timestamp)}
-                      </span>
-                      <span
-                        className={`badge badge-${
-                          item.status === 'error'
-                            ? 'crimson'
-                            : item.kind === 'frontier' || item.status === 'warn'
-                              ? 'amber'
-                              : item.kind === 'tool'
-                                ? 'slate'
-                                : item.kind === 'qa' || item.kind === 'check'
-                                  ? 'teal'
-                                  : 'emerald'
-                        }`}
-                      >
-                        {item.kind === 'llm'
-                          ? 'model'
-                          : item.kind === 'tool'
-                            ? 'tool'
-                            : item.kind}
-                      </span>
-                      <span className="mono activity-label" title={item.label}>
-                        {item.label}
-                      </span>
-                    </div>
-                    <div className="mono activity-right">
-                      {typeof item.tokens_per_second === 'number' &&
-                        item.tokens_per_second > 0 && (
-                          <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
-                            {formatTps(item.tokens_per_second)} t/s
-                          </span>
-                        )}
-                      {typeof item.elapsed_seconds === 'number' && (
-                        <span>{item.elapsed_seconds.toFixed(1)}s</span>
-                      )}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            ) : previewLogs.length > 0 ? (
-              <button
-                type="button"
-                className="monitor-pulse-logs"
-                onClick={() => setStreamDrawerTab('logs')}
-                title="Open full logs drawer"
-              >
-                {previewLogs.map((entry, idx) => (
-                  <div key={idx} className="log-line">
-                    <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
-                    <span className={`log-level ${entry.level}`}>{entry.level}</span>
-                    <span className="log-msg">{entry.message}</span>
-                  </div>
-                ))}
-              </button>
-            ) : (
-              <div className="monitor-pulse-empty">
-                No events recorded yet. Live tool calls, model steps, and logs stream here.
-              </div>
-            )}
           </div>
         </div>
       </div>
 
-      {/* Right-Side Slide-Over Drawer for full Activity & Logs streams */}
-      {streamDrawerTab && (
+      {/* Right-Edge Anchored Vertical Pop-Out Tabs & Resizable Dock Panel */}
+      <aside
+        className={`cockpit-edge-dock ${streamDrawerTab ? 'is-open' : ''}`}
+        aria-label="Live streams and retry history dock"
+      >
         <div
-          className="drawer-backdrop"
-          role="dialog"
-          aria-modal="true"
-          aria-label="Live activity and logs"
-          onClick={(e) => {
-            if (e.target === e.currentTarget) setStreamDrawerTab(null)
-          }}
+          className="cockpit-edge-tabs"
+          role="tablist"
+          aria-label="Side telemetry panels"
+          aria-orientation="vertical"
         >
-          <div className="drawer-panel monitor-stream-drawer">
-            <div className="drawer-header monitor-stream-drawer-header">
-              <div className="monitor-stream-tabs" role="tablist" aria-label="Live stream views">
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={streamDrawerTab === 'activity'}
-                  className={`btn btn-sm ${streamDrawerTab === 'activity' ? 'btn-primary' : ''}`}
-                  onClick={() => setStreamDrawerTab('activity')}
-                >
-                  <Activity size={13} />
-                  <span>Activity</span>
-                  <span className="tab-count">{recentActivities.length}</span>
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={streamDrawerTab === 'logs'}
-                  className={`btn btn-sm ${streamDrawerTab === 'logs' ? 'btn-primary' : ''}`}
-                  onClick={() => setStreamDrawerTab('logs')}
-                >
-                  <Terminal size={13} />
-                  <span>Logs</span>
-                  <span className="tab-count">{runtime.recent_logs.length}</span>
-                </button>
+          <button
+            id="btn-open-activity-drawer"
+            type="button"
+            role="tab"
+            aria-selected={streamDrawerTab === 'activity'}
+            className={`cockpit-edge-tab ${streamDrawerTab === 'activity' ? 'is-active' : ''}`}
+            onClick={() => toggleDockTab('activity')}
+            title="Toggle live activity stream panel"
+          >
+            <Activity size={13} className="cockpit-edge-tab-icon" />
+            <span className="cockpit-edge-tab-label">Activity</span>
+            {recentActivities.length > 0 && (
+              <span className="cockpit-edge-tab-count mono">{recentActivities.length}</span>
+            )}
+          </button>
+
+          <button
+            id="btn-open-logs-drawer"
+            type="button"
+            role="tab"
+            aria-selected={streamDrawerTab === 'logs'}
+            className={`cockpit-edge-tab ${streamDrawerTab === 'logs' ? 'is-active' : ''}`}
+            onClick={() => toggleDockTab('logs')}
+            title="Toggle live logs panel"
+          >
+            <Terminal size={13} className="cockpit-edge-tab-icon" />
+            <span className="cockpit-edge-tab-label">Logs</span>
+            {runtime.recent_logs.length > 0 && (
+              <span className="cockpit-edge-tab-count mono">{runtime.recent_logs.length}</span>
+            )}
+          </button>
+
+          {(retryCount > 0 || Boolean(activeRun)) && (
+            <button
+              id="btn-open-retries-drawer"
+              type="button"
+              role="tab"
+              aria-selected={streamDrawerTab === 'retries'}
+              className={`cockpit-edge-tab is-muted-tab ${streamDrawerTab === 'retries' ? 'is-active' : ''}`}
+              onClick={() => toggleDockTab('retries')}
+              title="Toggle build retries & rework log"
+            >
+              <RotateCcw size={13} className="cockpit-edge-tab-icon" />
+              <span className="cockpit-edge-tab-label">Retries</span>
+              {retryCount > 0 && (
+                <span className="cockpit-edge-tab-count mono">{retryCount}</span>
+              )}
+            </button>
+          )}
+        </div>
+
+        {streamDrawerTab && (
+          <div
+            className={`cockpit-dock-panel ${isResizingDock ? 'is-resizing' : ''}`}
+            style={{ width: dockWidth }}
+            role="tabpanel"
+            aria-label={
+              streamDrawerTab === 'activity'
+                ? 'Live activity stream'
+                : streamDrawerTab === 'logs'
+                  ? 'Live logs'
+                  : 'Build retries and rework history'
+            }
+          >
+            <div
+              className={`cockpit-dock-resizer ${isResizingDock ? 'is-dragging' : ''}`}
+              role="separator"
+              aria-orientation="vertical"
+              aria-label="Resize side panel width"
+              aria-valuenow={dockWidth}
+              aria-valuemin={MIN_DOCK_WIDTH}
+              aria-valuemax={MAX_DOCK_WIDTH}
+              tabIndex={0}
+              title="Drag to resize · Double-click to reset width"
+              onPointerDown={handleDockResizeStart}
+              onPointerMove={handleDockResizeMove}
+              onPointerUp={handleDockResizeEnd}
+              onPointerCancel={handleDockResizeEnd}
+              onDoubleClick={handleDockResizeReset}
+              onKeyDown={(e) => {
+                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
+                  e.preventDefault()
+                  const delta = e.key === 'ArrowLeft' ? 32 : -32
+                  const next = clampDockWidth(dockWidth + delta)
+                  dockWidthRef.current = next
+                  setDockWidth(next)
+                  persistDockWidth(next)
+                }
+              }}
+            >
+              <span className="cockpit-dock-resizer-grip" aria-hidden="true" />
+            </div>
+
+            <div className="cockpit-dock-header">
+              <div className="cockpit-dock-title-group">
+                {streamDrawerTab === 'activity' ? (
+                  <>
+                    <Activity size={14} color="var(--tone-cobalt-fg)" />
+                    <strong>Activity</strong>
+                    <span className="tab-count">{recentActivities.length}</span>
+                  </>
+                ) : streamDrawerTab === 'logs' ? (
+                  <>
+                    <Terminal size={14} color="var(--tone-cobalt-fg)" />
+                    <strong>Logs</strong>
+                    <span className="tab-count">{runtime.recent_logs.length}</span>
+                  </>
+                ) : (
+                  <>
+                    <RotateCcw size={14} color="var(--text-muted)" />
+                    <strong>Retries & Rework</strong>
+                    <span className="tab-count">{retryCount}</span>
+                  </>
+                )}
               </div>
 
-              <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <div className="cockpit-dock-actions">
+                {isResizingDock && (
+                  <span className="mono cockpit-dock-width-readout">{dockWidth}px</span>
+                )}
                 {streamDrawerTab === 'logs' && (
                   <label className="checkbox-row" style={{ fontSize: 12 }}>
                     <input
@@ -1508,23 +1759,27 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   </label>
                 )}
                 {streamDrawerTab === 'activity' && (
-                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Newest first</span>
+                  <span className="cockpit-dock-hint">Newest first</span>
+                )}
+                {streamDrawerTab === 'retries' && retryCount > 0 && (
+                  <span className="cockpit-dock-hint">Latest first</span>
                 )}
                 <button
                   type="button"
                   className="btn btn-sm btn-icon btn-ghost"
                   onClick={() => setStreamDrawerTab(null)}
-                  aria-label="Close live stream drawer"
+                  aria-label="Collapse side panel"
+                  title="Collapse panel (Esc)"
                 >
                   <X size={15} />
                 </button>
               </div>
             </div>
 
-            <div className="drawer-body monitor-stream-drawer-body">
+            <div className="cockpit-dock-body">
               {streamDrawerTab === 'activity' ? (
                 recentActivities.length === 0 ? (
-                  <div style={{ color: 'var(--text-muted)', fontSize: 13 }}>
+                  <div className="cockpit-dock-empty">
                     No activity recorded for the active run yet.
                   </div>
                 ) : (
@@ -1582,7 +1837,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     ))}
                   </div>
                 )
-              ) : (
+              ) : streamDrawerTab === 'logs' ? (
                 <div className="log-terminal monitor-drawer-logs" ref={logRef}>
                   {runtime.recent_logs.length === 0 ? (
                     <div style={{ color: '#7b8498' }}>
@@ -1598,11 +1853,115 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     ))
                   )}
                 </div>
+              ) : (
+                <div className="cockpit-retry-list">
+                  {hasReworkContext && activeRun && (
+                    <div className="cockpit-retry-card is-context" id="rework-context-card">
+                      <button
+                        type="button"
+                        className="cockpit-retry-toggle"
+                        disabled={!activeRun.rework_reason_detail}
+                        onClick={() => setReworkContextExpanded((v) => !v)}
+                        aria-expanded={reworkContextExpanded}
+                      >
+                        <AlertTriangle
+                          size={13}
+                          color="var(--tone-amber-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
+                        <strong className="cockpit-retry-tag">
+                          Rework context
+                          {activeRun.existing_pr_number
+                            ? ` · PR #${activeRun.existing_pr_number}`
+                            : ''}
+                        </strong>
+                        <span className="cockpit-retry-summary">
+                          {activeRun.rework_reason_summary}
+                        </span>
+                        {activeRun.rework_reason_detail && (
+                          <span className="cockpit-retry-chevron">
+                            <span>{reworkContextExpanded ? 'Hide' : 'Details'}</span>
+                            {reworkContextExpanded ? (
+                              <ChevronDown size={12} />
+                            ) : (
+                              <ChevronRight size={12} />
+                            )}
+                          </span>
+                        )}
+                      </button>
+                      {reworkContextExpanded && activeRun.rework_reason_detail && (
+                        <pre className="cockpit-retry-details mono">
+                          {activeRun.rework_reason_detail}
+                        </pre>
+                      )}
+                    </div>
+                  )}
+
+                  {reworkEvents.length === 0 && !hasReworkContext ? (
+                    <div className="cockpit-dock-empty">
+                      No build retries or rework cycles recorded for this run.
+                    </div>
+                  ) : (
+                    reworkEvents
+                      .map((rw, idx) => ({ rw, idx }))
+                      .reverse()
+                      .map(({ rw, idx }) => {
+                        const summaryText = summarizeReworkEvent(rw)
+                        const detailText = (rw.feedback || '').trim()
+                        const hasMoreDetail =
+                          detailText.length > 0 && detailText !== summaryText
+                        const isOpen = !!expandedReworkIdx[idx]
+                        return (
+                          <div key={idx} className="cockpit-retry-card">
+                            <button
+                              type="button"
+                              className="cockpit-retry-toggle"
+                              disabled={!hasMoreDetail}
+                              onClick={() =>
+                                setExpandedReworkIdx((prev) => ({
+                                  ...prev,
+                                  [idx]: !prev[idx],
+                                }))
+                              }
+                              aria-expanded={isOpen}
+                            >
+                              <RotateCcw
+                                size={12}
+                                color="var(--text-muted)"
+                                style={{ flexShrink: 0 }}
+                              />
+                              <strong className="cockpit-retry-tag">
+                                {rw.is_dev_retry
+                                  ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
+                                  : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
+                              </strong>
+                              <span className="cockpit-retry-summary" title={summaryText}>
+                                {summaryText}
+                              </span>
+                              {hasMoreDetail && (
+                                <span className="cockpit-retry-chevron">
+                                  <span>{isOpen ? 'Hide' : 'Details'}</span>
+                                  {isOpen ? (
+                                    <ChevronDown size={12} />
+                                  ) : (
+                                    <ChevronRight size={12} />
+                                  )}
+                                </span>
+                              )}
+                            </button>
+                            {isOpen && hasMoreDetail && (
+                              <pre className="cockpit-retry-details mono">{detailText}</pre>
+                            )}
+                          </div>
+                        )
+                      })
+                  )}
+                </div>
               )}
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </aside>
     </section>
   )
 })
