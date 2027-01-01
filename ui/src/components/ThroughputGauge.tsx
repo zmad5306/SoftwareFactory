@@ -77,7 +77,11 @@ export function ThroughputGauge({
   // When actively working, dial shows live tok/s (or last step rate briefly).
   // When idle on a completed run, dial rests at the run's average tok/s so the gauge stays informative.
   const dialValue = isActive ? currentTps : avgTps
-  const scaleMax = pickScaleCeiling(Math.max(currentTps, maxTps, avgTps, lastTps))
+  // Guard dial scale against legacy burst-artifact peak outliers (e.g. 96k tok/s from buffered tool calls)
+  // so the real live/average needle is never squashed to 0%.
+  const safePeakForScale =
+    avgTps > 0 && maxTps > Math.max(avgTps * 8, 2500) ? 0 : maxTps
+  const scaleMax = pickScaleCeiling(Math.max(currentTps, safePeakForScale, avgTps, lastTps))
   const dialFrac = Math.max(0, Math.min(1, dialValue / Math.max(1, scaleMax)))
   const dashOffset = ARC_LENGTH * (1 - dialFrac)
 
@@ -85,8 +89,8 @@ export function ThroughputGauge({
   const dialAngle = angleForValue(dialValue, scaleMax)
   const [dotX, dotY] = polarToCartesian(CX, CY, RADIUS, dialAngle)
 
-  const hasPeakMarker = maxTps > 0
-  const peakAngle = angleForValue(maxTps, scaleMax)
+  const hasPeakMarker = safePeakForScale > 0
+  const peakAngle = angleForValue(safePeakForScale, scaleMax)
   const [peakInX, peakInY] = polarToCartesian(CX, CY, RADIUS - 8, peakAngle)
   const [peakOutX, peakOutY] = polarToCartesian(CX, CY, RADIUS + 8, peakAngle)
 
@@ -127,7 +131,7 @@ export function ThroughputGauge({
   if (recentPoints.length >= 2) {
     const sparkW = 196
     const sparkH = 26
-    const sparkMax = Math.max(scaleMax * 0.85, ...recentPoints, maxTps, 10)
+    const sparkMax = Math.max(scaleMax * 0.85, ...recentPoints, safePeakForScale, 10)
     const stepX = sparkW / Math.max(1, recentPoints.length - 1)
     sparklinePath = recentPoints
       .map((pt, i) => {

@@ -305,6 +305,8 @@ class LiteLLMGateway:
         t_first_token: float | None = None
         last_emit_at = 0.0
         streamed_tokens = 0
+        stream_chunks = 0
+        max_chunk_tokens = 0
         peak_live_tps = 0.0
         rate_window: deque[tuple[float, int]] = deque()
         received_any_chunk = False
@@ -364,6 +366,9 @@ class LiteLLMGateway:
                         t_first_token = now
                         last_emit_at = now
                     streamed_tokens += delta_tokens
+                    stream_chunks += 1
+                    if delta_tokens > max_chunk_tokens:
+                        max_chunk_tokens = delta_tokens
                     rate_window.append((now, delta_tokens))
                     cutoff = now - 2.5
                     while rate_window and rate_window[0][0] < cutoff:
@@ -375,13 +380,30 @@ class LiteLLMGateway:
                         and gen_elapsed >= 0.25
                         and (now - last_emit_at) >= 0.35
                     ):
-                        if len(rate_window) >= 2 and (now - rate_window[0][0]) >= 0.35:
-                            win_tokens = sum(t for _, t in rate_window)
-                            win_span = now - rate_window[0][0]
+                        win_tokens = sum(t for _, t in rate_window)
+                        win_max_chunk = max((t for _, t in rate_window), default=0)
+                        win_span = (now - rate_window[0][0]) if rate_window else 0.0
+                        is_genuine_stream = (
+                            len(rate_window) >= 4
+                            and win_span >= 0.5
+                            and win_tokens > 0
+                            and win_max_chunk <= win_tokens * 0.5
+                        )
+                        if is_genuine_stream:
                             live_tps = round(win_tokens / win_span, 2)
-                        else:
+                        elif stream_chunks >= 4 and max_chunk_tokens <= streamed_tokens * 0.5:
                             live_tps = round(streamed_tokens / gen_elapsed, 2)
-                        if streamed_tokens >= 8 and gen_elapsed >= 0.4 and live_tps > peak_live_tps:
+                        else:
+                            # Buffered server burst (e.g. Ollama tool-call dump): fall back to wall elapsed
+                            wall_elapsed = max(0.05, now - t_start)
+                            live_tps = round(streamed_tokens / wall_elapsed, 2)
+                        if (
+                            is_genuine_stream
+                            and streamed_tokens >= 8
+                            and gen_elapsed >= 0.5
+                            and live_tps <= 2500.0
+                            and live_tps > peak_live_tps
+                        ):
                             peak_live_tps = live_tps
                         last_emit_at = now
                         try:
@@ -404,7 +426,17 @@ class LiteLLMGateway:
             raise
 
         t_end = time.monotonic()
-        if t_first_token is not None and (t_end - t_first_token) >= 0.05:
+        # Only use post-first-token span when tokens genuinely streamed across multiple chunks;
+        # buffered tool-call dumps (e.g. Ollama emitting 5,000 JSON tokens in 1 chunk 50ms before
+        # [DONE]) otherwise inflate tok/s to tens of thousands.
+        streamed_genuinely = (
+            t_first_token is not None
+            and stream_chunks >= 4
+            and streamed_tokens > 0
+            and max_chunk_tokens <= streamed_tokens * 0.5
+            and (t_end - t_first_token) >= 0.4
+        )
+        if streamed_genuinely and t_first_token is not None:
             gen_seconds = round(t_end - t_first_token, 3)
         else:
             gen_seconds = round(max(0.0, t_end - t_start), 3)

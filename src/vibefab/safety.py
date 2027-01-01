@@ -1650,9 +1650,13 @@ class CostBudgetTracker:
             samples=self._tps_samples,
         )
 
+    _MIN_PEAK_GENERATION_SECONDS: float = 0.25
+    _MAX_PLAUSIBLE_TPS: float = 2500.0
+
     def record_live_peak(self, tokens_per_second: float) -> None:
-        if tokens_per_second > self._max_tokens_per_second:
-            self._max_tokens_per_second = round(float(tokens_per_second), 2)
+        tps = float(tokens_per_second)
+        if 0 < tps <= self._MAX_PLAUSIBLE_TPS and tps > self._max_tokens_per_second:
+            self._max_tokens_per_second = round(tps, 2)
 
     def record_throughput(
         self,
@@ -1662,7 +1666,10 @@ class CostBudgetTracker:
         peak_tokens_per_second: float = 0.0,
     ) -> float:
         """Record a completed LLM generation step and return its tokens/sec."""
-        if peak_tokens_per_second > self._max_tokens_per_second:
+        if (
+            0 < peak_tokens_per_second <= self._MAX_PLAUSIBLE_TPS
+            and peak_tokens_per_second > self._max_tokens_per_second
+        ):
             self._max_tokens_per_second = round(float(peak_tokens_per_second), 2)
         if completion_tokens <= 0 or generation_seconds <= 0:
             return 0.0
@@ -1670,7 +1677,12 @@ class CostBudgetTracker:
         self._timed_completion_tokens += int(completion_tokens)
         self._generation_seconds += float(generation_seconds)
         self._tps_samples += 1
-        if step_tps > self._max_tokens_per_second:
+        if (
+            generation_seconds >= self._MIN_PEAK_GENERATION_SECONDS
+            and completion_tokens >= 8
+            and step_tps <= self._MAX_PLAUSIBLE_TPS
+            and step_tps > self._max_tokens_per_second
+        ):
             self._max_tokens_per_second = step_tps
         return step_tps
 
