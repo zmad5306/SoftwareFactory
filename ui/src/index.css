@@ -10710,22 +10710,32 @@ button.cockpit-kpi-pill:hover {
   line-height: 1.4;
 }
 
+.cockpit-dash-frame {
+  position: relative;
+  height: auto;
+  max-height: none;
+}
+
+@media (min-width: 1024px) and (min-height: 680px) {
+  .cockpit-dash-frame {
+    min-height: calc(100dvh - 168px);
+  }
+}
+
 .cockpit-dash-analytics {
   flex: 1 1 auto;
-  min-height: 0;
   display: grid;
   grid-template-columns: minmax(0, 1.25fr) minmax(0, 1fr) minmax(0, 0.95fr);
-  overflow: hidden;
+  overflow: visible;
   border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
 }
 
 .cockpit-dash-bay {
   display: flex;
   flex-direction: column;
-  min-height: 0;
   border-right: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  overflow: hidden;
+  overflow: visible;
 }
 
 .cockpit-dash-bay:last-child {
@@ -10752,8 +10762,7 @@ button.cockpit-kpi-pill:hover {
 
 .cockpit-dash-bay-body {
   flex: 1 1 auto;
-  min-height: 0;
-  overflow-y: auto;
+  overflow: visible;
   padding: 10px 12px;
   display: flex;
   flex-direction: column;
@@ -10805,7 +10814,7 @@ button.cockpit-kpi-pill:hover {
 
   .cockpit-dash-analytics {
     grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
-    overflow-y: auto;
+    overflow: visible;
   }
 
   .cockpit-dash-bay {

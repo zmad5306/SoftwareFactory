@@ -923,7 +923,7 @@ export const DashboardView = memo(function DashboardView({
       id="dashboard-view"
       aria-label="Effectiveness and cloud cost savings dashboard"
     >
-      <div className="cockpit-cluster cockpit-viewport-frame">
+      <div className="cockpit-cluster cockpit-dash-frame">
         {/* Band 1: Header, Verdict & Modeling Controls */}
         <header className="cockpit-annunciator-bar">
           <div className="cockpit-annunciator-row1">
