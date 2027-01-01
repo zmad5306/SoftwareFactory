@@ -153,6 +153,7 @@ class ResolvedUATSettings(BaseModel):
     require_skill: bool = False
     timeout_seconds: int = 900
     max_uat_rounds: int = 3
+    convergence_bonus_rounds: int = 3
     on_provider_error: Literal[
         "leave_ready_for_merge", "leave_ready_for_uat", "needs_human"
     ] = "leave_ready_for_merge"

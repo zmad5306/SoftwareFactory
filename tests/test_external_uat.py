@@ -782,3 +782,139 @@ def test_ui_api_exposes_external_uat_overview_and_run_uat_action() -> None:
         assert updated_detail["state"] == "closed"
     finally:
         runtime.close()
+
+
+def test_convergence_aware_merge_rounds_grants_bonus_when_findings_shrink_and_stops_on_stagnation(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    """Strictly shrinking Merge gate findings grant bounded convergence bonus rounds,
+    while stagnant/repeated findings or the bonus ceiling escalate cleanly to needs-human."""
+    from vibefab.audit import AuditStore
+    from vibefab.config import TargetRepoConfig
+    from vibefab.models import ParsedIssueMetadata
+    from vibefab.uat.executor import execute_external_uat, extract_prior_uat_finding_counts
+    from vibefab.uat.models import (
+        UAT_COMMENT_MARKER,
+        UAT_REJECTION_MARKER,
+        ExternalUATVerdict,
+        UATFinding,
+    )
+    from vibefab.workspace import WorkspaceHandle
+
+    factory_config.external_uat.enabled = True
+    factory_config.external_uat.max_uat_rounds = 1
+    factory_config.external_uat.convergence_bonus_rounds = 2
+    factory_config.router.local_auto_merge_enabled = False
+
+    github = InMemoryGitHubControlPlane("sandbox/veil")
+    github.create_issue(
+        number=39,
+        title="Client pin verification",
+        body="## Acceptance Criteria\n- [ ] Works\n",
+        labels=[StatusLabel.READY_FOR_MERGE.value],
+    )
+    pr = github.open_or_update_pr(
+        head_branch="vibefab/issue-39",
+        base_branch="main",
+        title="Fix #39",
+        body="Closes #39",
+    )
+    # Seed a legacy Round-1 PR comment (no HTML findings marker, only #### Findings bullets: 5 findings)
+    github.add_pr_comment(
+        pr.number,
+        f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n### External UAT Verdict — **CHANGES REQUESTED**\n\n"
+        "#### Findings\n"
+        "- **[critical]** `a.rs:1`: f1\n"
+        "- **[major]** `a.rs:2`: f2\n"
+        "- **[major]** `a.rs:3`: f3\n"
+        "- **[major]** `a.rs:4`: f4\n"
+        "- **[minor]** `a.rs:5`: f5\n",
+    )
+    assert extract_prior_uat_finding_counts(github.get_issue(39), github.find_open_pr_for_issue(39)) == [5]
+
+    finding_counts = [2, 1, 1]  # 5 -> 2 (bonus 1/2), 2 -> 1 (bonus 2/2), 1 -> 1 (stagnant -> needs-human)
+
+    class _ShrinkingProvider(ExternalUATProvider):
+        name = "shrinking"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_uat(
+            self,
+            request: ExternalUATRequest,
+            *,
+            on_event: Any = None,
+        ) -> ExternalUATRunResult:
+            del request, on_event
+            n = finding_counts.pop(0)
+            findings = [
+                UATFinding(severity="major", file="pre_decrypt.rs", line=i + 1, message=f"bug {i + 1}")
+                for i in range(n)
+            ]
+            return ExternalUATRunResult(
+                provider="mock",
+                model="mock-helium",
+                effort="medium",
+                verdict=ExternalUATVerdict(
+                    decision="request_changes",
+                    summary=f"{n} finding(s) remaining",
+                    findings=findings,
+                    feedback="Fix remaining items.",
+                ),
+            )
+
+    class _FakeWS:
+        def get_diff(self, _h: Any, against_base: bool = True) -> str:
+            return "diff --git a/pre_decrypt.rs b/pre_decrypt.rs\n+fn ok() {}\n"
+
+        def get_changed_files(self, _h: Any, against_base: bool = True) -> list[str]:
+            return ["pre_decrypt.rs"]
+
+        def get_head_sha(self, _h: Any) -> str:
+            return "abc123"
+
+    audit = AuditStore(db_path=tmp_path / "audit.db", artifacts_dir=tmp_path / "runs")
+    handle = WorkspaceHandle(
+        issue_number=39,
+        worktree_path=tmp_path,
+        branch_name="vibefab/issue-39",
+        base_branch="main",
+    )
+    provider = _ShrinkingProvider()
+    target_cfg = TargetRepoConfig(stack="rust")
+
+    def _run_round() -> Any:
+        cur_issue = github.get_issue(39)
+        cur_pr = github.find_open_pr_for_issue(39)
+        assert cur_pr is not None
+        return execute_external_uat(
+            config=factory_config,
+            target_config=target_cfg,
+            github=github,
+            workspace=_FakeWS(),  # type: ignore[arg-type]
+            handle=handle,
+            audit=audit,
+            run_id="run-conv",
+            iteration=1,
+            issue=cur_issue,
+            metadata=ParsedIssueMetadata(),
+            pr=cur_pr,
+            provider_override=provider,
+        )
+
+    # Round 2: 5 -> 2 findings (strictly shrinking, exceeds base 1 but within +2 bonus) -> continues!
+    out2 = _run_round()
+    assert out2.final_status == StatusLabel.CHANGES_REQUESTED
+    assert "Findings reduced (5 -> 2)" in out2.reason
+
+    # Round 3: 2 -> 1 finding (strictly shrinking, bonus 2/2) -> continues!
+    out3 = _run_round()
+    assert out3.final_status == StatusLabel.CHANGES_REQUESTED
+    assert "Findings reduced (2 -> 1)" in out3.reason
+
+    # Round 4: 1 -> 1 finding (stagnant AND exceeds ceiling) -> escalates to needs-human!
+    out4 = _run_round()
+    assert out4.final_status == StatusLabel.NEEDS_HUMAN
+    assert "Exceeded max external UAT rework rounds" in out4.reason

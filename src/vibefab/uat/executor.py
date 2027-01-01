@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 import time
 from collections.abc import Callable, Collection
 from dataclasses import dataclass
@@ -59,24 +60,51 @@ def build_default_uat_registry() -> UATProviderRegistry:
 default_uat_registry = build_default_uat_registry()
 
 
-def count_prior_uat_rejections(issue: GitHubIssue, pr: PullRequestInfo | None) -> int:
-    """Count prior automated external UAT `request_changes` rounds on this issue/PR."""
-    count = 0
+_UAT_FINDINGS_META_RE = re.compile(r"<!--\s*vibefab-uat-findings:\s*total=(\d+)\b[^>]*-->")
+_UAT_FINDING_BULLET_RE = re.compile(r"^\s*-\s+\*\*\[[^\]]+\]\*\*", re.MULTILINE)
+
+
+def _extract_comment_finding_count(body: str) -> int | None:
+    """Extract the number of Merge gate findings recorded in a prior rejection comment."""
+    meta = _UAT_FINDINGS_META_RE.search(body or "")
+    if meta is not None:
+        return int(meta.group(1))
+    section_marker = "#### Findings"
+    idx = (body or "").find(section_marker)
+    if idx < 0:
+        return None
+    rest = (body or "")[idx + len(section_marker) :]
+    next_heading = re.search(r"\n####\s+", rest)
+    section = rest[: next_heading.start()] if next_heading is not None else rest
+    bullets = _UAT_FINDING_BULLET_RE.findall(section)
+    return len(bullets) if bullets else None
+
+
+def extract_prior_uat_finding_counts(
+    issue: GitHubIssue,
+    pr: PullRequestInfo | None,
+) -> list[int | None]:
+    """Return chronological finding counts for prior automated external UAT rejections."""
+    comments: list[tuple[int, int, str]] = []
     seen_ids: set[int] = set()
-    for comment in issue.comments:
-        if comment.id in seen_ids:
-            continue
-        seen_ids.add(comment.id)
-        if any(marker in comment.body for marker in UAT_REJECTION_MARKERS):
-            count += 1
-    if pr is not None:
-        for comment in pr.comments:
+    seq = 0
+    for source_comments in (issue.comments, pr.comments if pr is not None else ()):
+        for comment in source_comments:
             if comment.id in seen_ids:
                 continue
             seen_ids.add(comment.id)
             if any(marker in comment.body for marker in UAT_REJECTION_MARKERS):
-                count += 1
-    return count
+                comments.append((comment.id, seq, comment.body))
+                seq += 1
+    # Preserve chronological order when GitHub IDs are populated (>0); fall back to insertion order.
+    if comments and all(cid > 0 for cid, _, _ in comments):
+        comments.sort(key=lambda item: item[0])
+    return [_extract_comment_finding_count(body) for _, _, body in comments]
+
+
+def count_prior_uat_rejections(issue: GitHubIssue, pr: PullRequestInfo | None) -> int:
+    """Count prior automated external UAT `request_changes` rounds on this issue/PR."""
+    return len(extract_prior_uat_finding_counts(issue, pr))
 
 
 def render_uat_pr_comment(
@@ -86,6 +114,7 @@ def render_uat_pr_comment(
     auto_merge_enabled: bool,
     escalated_reason: str = "",
     pre_merge_decision: PreMergeRouteDecision | None = None,
+    convergence_note: str = "",
 ) -> str:
     """Render a clean, structured GitHub PR comment recording the external UAT verdict."""
     verdict = result.verdict
@@ -100,11 +129,17 @@ def render_uat_pr_comment(
     lines = [
         UAT_COMMENT_MARKER,
         marker,
-        f"### External UAT Verdict — **{badge}**",
-        f"- **Provider / Model:** `{result.provider}` / `{result.model}` (effort: `{result.effort}`)",
-        f"- **Skill:** {skill_desc}",
-        f"- **Duration:** {result.duration_seconds:.1f}s",
     ]
+    if verdict.decision != "approve":
+        lines.append(f"<!-- vibefab-uat-findings: total={len(verdict.findings)} -->")
+    lines.extend(
+        [
+            f"### External UAT Verdict — **{badge}**",
+            f"- **Provider / Model:** `{result.provider}` / `{result.model}` (effort: `{result.effort}`)",
+            f"- **Skill:** {skill_desc}",
+            f"- **Duration:** {result.duration_seconds:.1f}s",
+        ]
+    )
     if pre_merge_decision is not None:
         tier_suffix = (
             f"`{pre_merge_decision.frontier_tier}` + Consolidated Adversarial Security"
@@ -125,6 +160,8 @@ def render_uat_pr_comment(
     elif escalated_reason:
         lines.append(f"- **Action:** Escalated to `status:needs-human` ({escalated_reason}).")
     else:
+        if convergence_note:
+            lines.append(f"- **Convergence:** {convergence_note}")
         lines.append(
             "- **Action:** Transitioned issue to `status:changes-requested` for autonomous rework."
         )
@@ -1108,14 +1145,46 @@ def execute_external_uat(
         )
 
     # decision == "request_changes"
-    prior_rejections = count_prior_uat_rejections(issue, pr)
+    prior_finding_counts = extract_prior_uat_finding_counts(issue, pr)
+    prior_rejections = len(prior_finding_counts)
     next_round = prior_rejections + 1
     effective_max_rounds = (
         settings.max_uat_rounds + max(0, int(extra_merge_rounds))
         if settings.max_uat_rounds > 0
         else 0
     )
-    exceeded_rounds = effective_max_rounds > 0 and next_round > effective_max_rounds
+    bonus_cap = max(0, int(settings.convergence_bonus_rounds))
+    hard_max_rounds = effective_max_rounds + bonus_cap if effective_max_rounds > 0 else 0
+    prev_findings = next((c for c in reversed(prior_finding_counts) if c is not None), None)
+    current_findings = len(verdict.findings)
+    is_converging = (
+        current_findings > 0
+        and prev_findings is not None
+        and current_findings < prev_findings
+    )
+    convergence_note = ""
+    if (
+        effective_max_rounds > 0
+        and next_round > effective_max_rounds
+        and is_converging
+        and next_round <= hard_max_rounds
+    ):
+        exceeded_rounds = False
+        bonus_used = next_round - effective_max_rounds
+        convergence_note = (
+            f"Findings reduced ({prev_findings} -> {current_findings}); granted convergence "
+            f"continuation (bonus round {bonus_used}/{bonus_cap})."
+        )
+        logger.info(
+            "PR #%d Merge gate converging (%d -> %d findings); granting bonus round %d/%d",
+            pr.number,
+            prev_findings,
+            current_findings,
+            bonus_used,
+            bonus_cap,
+        )
+    else:
+        exceeded_rounds = effective_max_rounds > 0 and next_round > effective_max_rounds
     escalated_reason = (
         f"Exceeded max external UAT rework rounds ({settings.max_uat_rounds})"
         if exceeded_rounds
@@ -1128,6 +1197,7 @@ def execute_external_uat(
         auto_merge_enabled=settings.auto_merge,
         escalated_reason=escalated_reason,
         pre_merge_decision=pre_merge_decision,
+        convergence_note=convergence_note,
     )
     github.add_pr_comment(pr.number, comment_body)
 
@@ -1143,13 +1213,15 @@ def execute_external_uat(
         )
 
     github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+    round_cap_display = hard_max_rounds if convergence_note else settings.max_uat_rounds
     return ExternalUATExecutionOutcome(
         final_status=StatusLabel.CHANGES_REQUESTED,
         decision="request_changes",
         merged=False,
         reason=(
-            f"Merge gate requested changes (round {next_round}/{settings.max_uat_rounds}): "
-            f"{verdict.summary}"
+            f"Merge gate requested changes (round {next_round}/{round_cap_display}"
+            + (f"; {convergence_note}" if convergence_note else "")
+            + f"): {verdict.summary}"
         ),
         settings=settings,
         result=result,
