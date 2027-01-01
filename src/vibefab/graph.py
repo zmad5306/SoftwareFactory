@@ -2559,7 +2559,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 ),
             }
 
-        ctx.budget.record(result.usage)
+        # Frontier Assist already finished executing — record its usage without aborting on
+        # local token caps so we never throw away a completed rescue or strand the issue in-progress.
+        ctx.budget.record(result.usage, enforce=False)
 
         timeout = min(
             ctx.config.guardrails.command_timeout_seconds,
@@ -2678,7 +2680,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 iteration=step,
                 decision="fail",
                 rework_cycles=rework_cycles,
-                usage={},
+                usage=TokenUsage().model_dump(),
                 total_usage=ctx.budget.usage.model_dump(),
                 summary=conflict_reason,
             )
@@ -2776,7 +2778,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 iteration=step,
                 decision="published",
                 rework_cycles=rework_cycles,
-                usage={},
+                usage=TokenUsage().model_dump(),
                 total_usage=ctx.budget.usage.model_dump(),
                 summary=f"Published PR #{pr.number}: {pr.html_url}",
                 pr_number=pr.number,
@@ -2802,7 +2804,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 iteration=step,
                 decision="fail",
                 rework_cycles=rework_cycles,
-                usage={},
+                usage=TokenUsage().model_dump(),
                 total_usage=ctx.budget.usage.model_dump(),
                 summary=fail_reason,
             )
