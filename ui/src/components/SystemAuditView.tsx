@@ -37,6 +37,9 @@ import type {
   SystemAuditSeverity,
   SystemAuditsListPayload,
 } from '../types'
+import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+
+type AuditDockTab = 'health' | 'scorecards' | 'remediation' | 'stream'
 
 interface SystemAuditViewProps {
   activeRepo: string
@@ -135,8 +138,9 @@ export const SystemAuditView = memo(function SystemAuditView({
   const [autoRemediating, setAutoRemediating] = useState<boolean>(false)
   const [notice, setNotice] = useState<{ kind: 'info' | 'error'; message: string } | null>(null)
 
-  // Optional run options
+  // Optional run options & side dock
   const [optionsOpen, setOptionsOpen] = useState<boolean>(false)
+  const [dockTab, setDockTab] = useState<AuditDockTab | null>(null)
   const [runProvider, setRunProvider] = useState<string>('')
   const [runModel, setRunModel] = useState<string>('')
   const [runEffort, setRunEffort] = useState<string>('high')
@@ -461,466 +465,399 @@ export const SystemAuditView = memo(function SystemAuditView({
     }
   }
 
-  return (
-    <div className="audit-view" id="system-audit-view">
-      {/* Header Control Bar */}
-      <section className="panel audit-hero-panel">
-        <div className="panel-body audit-hero-body">
-          <div className="audit-hero-main">
-            <div className="audit-hero-title-row">
-              <div className="audit-hero-icon" aria-hidden="true">
-                <ShieldCheck size={20} />
-              </div>
-              <div>
-                <h2 className="audit-hero-title">Holistic System Audit</h2>
-                <p className="audit-hero-subtitle">
-                  Whole-repository Frontier audit across integration wiring, backend parity,
-                  adversarial security, external protocol reality, and test hygiene.
-                </p>
-              </div>
-            </div>
+  const healthAlertCount = factoryHealth?.alerts.length ?? 0
 
-            <div className="audit-hero-meta">
-              <span className="badge badge-slate mono">
+  return (
+    <section
+      className="cockpit-shell cockpit-viewport-shell"
+      id="system-audit-view"
+      aria-label="Holistic system audit"
+    >
+      <div className="cockpit-cluster cockpit-viewport-frame">
+        {/* Band 1: Unified Annunciator Header + Pop-Down Options Overlay */}
+        <div className="cockpit-annunciator-bar" style={{ position: 'relative', zIndex: 20 }}>
+          <div className="cockpit-header-primary">
+            <div className="cockpit-header-id">
+              <ShieldCheck size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
+              <h1 className="monitor-run-title">Holistic System Audit</h1>
+              <span className="cockpit-mode-tag mono">
                 {activeRepo}
                 {listPayload?.default_branch ? `/${listPayload.default_branch}` : ''}
               </span>
               {activeAudit?.commit_sha && (
                 <span className="badge badge-cobalt mono" title="Audited HEAD commit SHA">
-                  <GitCommit size={12} />
+                  <GitCommit size={11} />
                   {activeAudit.commit_sha}
                 </span>
               )}
+              {healthAlertCount > 0 && (
+                <button
+                  type="button"
+                  className={`cockpit-retry-chip ${dockTab === 'health' ? 'is-active' : ''}`}
+                  style={{
+                    borderColor:
+                      factoryHealth?.status === 'critical'
+                        ? 'var(--tone-crimson-bd)'
+                        : 'var(--tone-amber-bd)',
+                    color:
+                      factoryHealth?.status === 'critical'
+                        ? 'var(--tone-crimson-fg)'
+                        : 'var(--tone-amber-fg)',
+                  }}
+                  onClick={() => setDockTab((prev) => (prev === 'health' ? null : 'health'))}
+                  title="Inspect Factory health & bug watch alerts in side panel"
+                >
+                  <ShieldAlert size={11} />
+                  <span>
+                    {healthAlertCount} health {healthAlertCount === 1 ? 'alert' : 'alerts'}
+                  </span>
+                </button>
+              )}
+            </div>
+
+            <div className="cockpit-header-actions">
+              {mergedAudits.length > 0 && (
+                <select
+                  id="select-audit-history"
+                  aria-label="Select audit report"
+                  className="select mono"
+                  style={{ maxWidth: 230, fontSize: 11.5 }}
+                  value={activeAudit?.audit_id ?? ''}
+                  onChange={(e) => {
+                    const nextId = e.target.value || null
+                    setSelectedAuditId(nextId)
+                    onSelectAudit?.(nextId)
+                  }}
+                >
+                  {mergedAudits.map((a) => (
+                    <option key={a.audit_id} value={a.audit_id}>
+                      {a.status === 'running' ? '[RUNNING] ' : `[${a.overall_grade}] `}
+                      {a.audit_id} ({a.commit_sha || 'HEAD'})
+                    </option>
+                  ))}
+                </select>
+              )}
+
+              <button
+                type="button"
+                className={`btn btn-sm btn-ghost ${optionsOpen ? 'active' : ''}`}
+                onClick={() => setOptionsOpen((v) => !v)}
+                aria-expanded={optionsOpen}
+                title="Configure provider, model, effort, or focus components"
+              >
+                <SlidersHorizontal size={13} />
+                <span>Options</span>
+              </button>
+
+              <button
+                type="button"
+                className="btn btn-sm btn-icon btn-ghost"
+                onClick={() => void loadAudits(true)}
+                title="Refresh audits"
+                aria-label="Refresh audits"
+              >
+                <RefreshCw size={13} />
+              </button>
+
+              {runningAudit ? (
+                <button
+                  type="button"
+                  className="btn btn-sm btn-danger"
+                  onClick={() => void handleCancelAudit(runningAudit.audit_id)}
+                >
+                  <Square size={12} />
+                  <span>Cancel</span>
+                </button>
+              ) : (
+                <button
+                  id="btn-run-holistic-audit"
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => void handleRunAudit()}
+                  disabled={startingAudit}
+                >
+                  {startingAudit ? (
+                    <Loader2 size={13} className="spin" />
+                  ) : (
+                    <Play size={13} />
+                  )}
+                  <span>Run Audit</span>
+                </button>
+              )}
+            </div>
+          </div>
+
+          <div className="cockpit-header-sub">
+            <div className="cockpit-parent-crumb mono" style={{ fontSize: 11 }}>
               {listPayload && (
-                <span className="badge badge-slate mono">
+                <span>
                   {listPayload.merged_prs_since_last_audit} merged PR
                   {listPayload.merged_prs_since_last_audit === 1 ? '' : 's'} since last audit
                 </span>
               )}
               {listPayload && listPayload.auto_trigger_every_n_merges > 0 && (
-                <span className="badge badge-emerald mono">
-                  Auto: every {listPayload.auto_trigger_every_n_merges} merges
-                </span>
+                <span>· Auto every {listPayload.auto_trigger_every_n_merges} merges</span>
               )}
-              {listPayload?.auto_trigger_on_epic_complete && (
-                <span className="badge badge-teal mono">Auto: on Epic complete</span>
-              )}
+              {listPayload?.auto_trigger_on_epic_complete && <span>· On Epic complete</span>}
+              {demoMode && <span className="badge badge-amber mono">Demo</span>}
+            </div>
+
+            <div className="cockpit-header-meta">
               {listPayload?.auto_remediate_enabled && (
                 <span
                   className="badge badge-emerald mono"
                   title={`Auto-remediates ${(listPayload.auto_remediate_severities ?? ['critical', 'high']).join('/')} findings (cap ${listPayload.auto_remediate_max_issues_per_audit ?? 6} issues/audit) via 1-Shot Fast Refine`}
                 >
-                  <Zap size={11} />
-                  Auto-Remediate: {listPayload.auto_remediate_priority_label || 'priority:P0'} →{' '}
-                  {listPayload.auto_remediate_queue_label || 'status:ready'}
+                  <Zap size={10} />
+                  Auto-Remediate: {listPayload.auto_remediate_priority_label || 'P0'} →{' '}
+                  {listPayload.auto_remediate_queue_label || 'ready'}
                 </span>
               )}
-              {demoMode && <span className="badge badge-amber mono">Demo fixture</span>}
+              {activeAudit && activeAudit.scorecards.length > 0 && (
+                <button
+                  type="button"
+                  className={`cockpit-pod-action ${dockTab === 'scorecards' ? 'is-active' : ''}`}
+                  onClick={() =>
+                    setDockTab((prev) => (prev === 'scorecards' ? null : 'scorecards'))
+                  }
+                >
+                  <Layers size={11} />
+                  <span>Scorecards ({activeAudit.scorecards.length})</span>
+                </button>
+              )}
+              {activeAudit?.auto_remediation && (
+                <button
+                  type="button"
+                  className={`cockpit-pod-action ${dockTab === 'remediation' ? 'is-active' : ''}`}
+                  onClick={() =>
+                    setDockTab((prev) => (prev === 'remediation' ? null : 'remediation'))
+                  }
+                >
+                  <Zap size={11} />
+                  <span>
+                    Remediation ({activeAudit.auto_remediation.published_issue_numbers.length})
+                  </span>
+                </button>
+              )}
+              {activeAudit?.status === 'running' && (
+                <button
+                  type="button"
+                  className={`cockpit-pod-action ${dockTab === 'stream' ? 'is-active' : ''}`}
+                  onClick={() => setDockTab((prev) => (prev === 'stream' ? null : 'stream'))}
+                >
+                  <Loader2 size={11} className="spin" />
+                  <span>Live Stream</span>
+                </button>
+              )}
             </div>
           </div>
 
-          <div className="audit-hero-actions">
-            {mergedAudits.length > 0 && (
-              <select
-                id="select-audit-history"
-                aria-label="Select audit report"
-                className="input audit-history-select mono"
-                value={activeAudit?.audit_id ?? ''}
-                onChange={(e) => {
-                  const nextId = e.target.value || null
-                  setSelectedAuditId(nextId)
-                  onSelectAudit?.(nextId)
-                }}
-              >
-                {mergedAudits.map((a) => (
-                  <option key={a.audit_id} value={a.audit_id}>
-                    {a.status === 'running' ? '[RUNNING] ' : `[${a.overall_grade}] `}
-                    {a.audit_id} ({a.commit_sha || 'HEAD'})
-                  </option>
-                ))}
-              </select>
-            )}
+          {/* Pop-down Options Overlay (floats over the audit body; zero layout shift) */}
+          {optionsOpen && (
+            <div className="cockpit-stage-overlay" role="region" aria-label="Audit run options">
+              <div className="cockpit-stage-overlay-head">
+                <div className="cockpit-stage-overlay-title">
+                  <SlidersHorizontal size={13} />
+                  <strong>Audit Run Options</strong>
+                </div>
+                <button
+                  type="button"
+                  className="cockpit-pod-action"
+                  onClick={() => setOptionsOpen(false)}
+                >
+                  <span>Close</span>
+                  <X size={12} />
+                </button>
+              </div>
+              <div className="audit-options-bar" style={{ borderTop: 'none' }}>
+                <label className="audit-option-field">
+                  <span>Provider</span>
+                  <select
+                    className="input mono"
+                    value={runProvider}
+                    onChange={(e) => {
+                      const next = e.target.value
+                      setRunProvider(next)
+                      const info = listPayload?.providers.find((p) => p.name === next)
+                      if (info?.default_model) {
+                        setRunModel(info.default_model)
+                      }
+                    }}
+                  >
+                    {(listPayload?.providers ?? []).map((p) => (
+                      <option key={p.name} value={p.name}>
+                        {p.name} {p.available ? '' : '(unavailable)'}
+                      </option>
+                    ))}
+                    {!listPayload?.providers?.length && (
+                      <option value={runProvider || 'antigravity'}>
+                        {runProvider || 'antigravity'}
+                      </option>
+                    )}
+                  </select>
+                </label>
 
+                <label className="audit-option-field">
+                  <span>Model</span>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={runModel}
+                    onChange={(e) => setRunModel(e.target.value)}
+                    placeholder="gemini-4-neon"
+                  />
+                </label>
+
+                <label className="audit-option-field">
+                  <span>Effort</span>
+                  <select
+                    className="input mono"
+                    value={runEffort}
+                    onChange={(e) => setRunEffort(e.target.value)}
+                  >
+                    <option value="medium">medium</option>
+                    <option value="high">high</option>
+                    <option value="xhigh">xhigh</option>
+                  </select>
+                </label>
+
+                <label className="audit-option-field audit-option-field-wide">
+                  <span>Focus components (optional, comma-separated)</span>
+                  <input
+                    type="text"
+                    className="input mono"
+                    value={focusInput}
+                    onChange={(e) => setFocusInput(e.target.value)}
+                    placeholder="e.g. crates/veil-crypto, crates/veil-server"
+                  />
+                </label>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {notice && (
+          <div
+            className={`alert-banner ${notice.kind}`}
+            role="alert"
+            style={{ margin: 0, borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}
+          >
+            <span>{notice.message}</span>
             <button
               type="button"
-              className={`btn btn-ghost ${optionsOpen ? 'active' : ''}`}
-              onClick={() => setOptionsOpen((v) => !v)}
-              title="Configure provider, model, effort, or focus components"
+              className="btn btn-sm btn-ghost"
+              onClick={() => setNotice(null)}
+              aria-label="Dismiss message"
             >
-              <SlidersHorizontal size={14} />
-              <span>Options</span>
+              <X size={14} />
             </button>
+          </div>
+        )}
 
-            <button
-              type="button"
-              className="btn btn-icon btn-ghost"
-              onClick={() => void loadAudits(true)}
-              title="Refresh audits"
-              aria-label="Refresh audits"
-            >
-              <RefreshCw size={14} />
-            </button>
-
-            {runningAudit ? (
+        {/* Main Viewport-Locked Body */}
+        {loading ? (
+          <div className="cockpit-audit-center-state">
+            <Loader2 size={16} className="spin" />
+            <span>Loading holistic system audits...</span>
+          </div>
+        ) : !activeAudit ? (
+          <div className="cockpit-audit-center-state">
+            <div className="audit-empty-state">
+              <ShieldCheck size={32} className="audit-empty-icon" />
+              <h3>No holistic system audits yet for {activeRepo}</h3>
+              <p>
+                Run a whole-repository Frontier audit on live{' '}
+                <code>origin/{listPayload?.default_branch || 'main'}</code> to uncover cross-PR
+                wiring drift, backend parity gaps, crypto/security invariants, mock-echo protocol
+                bugs, and test hygiene issues.
+              </p>
               <button
-                type="button"
-                className="btn btn-danger"
-                onClick={() => void handleCancelAudit(runningAudit.audit_id)}
-              >
-                <Square size={13} />
-                <span>Cancel Audit</span>
-              </button>
-            ) : (
-              <button
-                id="btn-run-holistic-audit"
                 type="button"
                 className="btn btn-primary"
                 onClick={() => void handleRunAudit()}
                 disabled={startingAudit}
               >
-                {startingAudit ? (
-                  <Loader2 size={14} className="spin" />
-                ) : (
-                  <Play size={14} />
-                )}
-                <span>Run Holistic Audit</span>
+                <Play size={14} />
+                <span>Run First Holistic Audit</span>
               </button>
-            )}
+            </div>
           </div>
-        </div>
-
-        {optionsOpen && (
-          <div className="audit-options-bar">
-            <label className="audit-option-field">
-              <span>Provider</span>
-              <select
-                className="input mono"
-                value={runProvider}
-                onChange={(e) => {
-                  const next = e.target.value
-                  setRunProvider(next)
-                  const info = listPayload?.providers.find((p) => p.name === next)
-                  if (info?.default_model) {
-                    setRunModel(info.default_model)
-                  }
-                }}
-              >
-                {(listPayload?.providers ?? []).map((p) => (
-                  <option key={p.name} value={p.name}>
-                    {p.name} {p.available ? '' : '(unavailable)'}
-                  </option>
-                ))}
-                {!listPayload?.providers?.length && <option value={runProvider || 'antigravity'}>{runProvider || 'antigravity'}</option>}
-              </select>
-            </label>
-
-            <label className="audit-option-field">
-              <span>Model</span>
-              <input
-                type="text"
-                className="input mono"
-                value={runModel}
-                onChange={(e) => setRunModel(e.target.value)}
-                placeholder="gemini-4-neon"
-              />
-            </label>
-
-            <label className="audit-option-field">
-              <span>Effort</span>
-              <select
-                className="input mono"
-                value={runEffort}
-                onChange={(e) => setRunEffort(e.target.value)}
-              >
-                <option value="medium">medium</option>
-                <option value="high">high</option>
-                <option value="xhigh">xhigh</option>
-              </select>
-            </label>
-
-            <label className="audit-option-field audit-option-field-wide">
-              <span>Focus components (optional, comma-separated)</span>
-              <input
-                type="text"
-                className="input mono"
-                value={focusInput}
-                onChange={(e) => setFocusInput(e.target.value)}
-                placeholder="e.g. crates/veil-crypto, crates/veil-server"
-              />
-            </label>
-          </div>
-        )}
-      </section>
-
-      {notice && (
-        <div className={`alert-banner ${notice.kind}`} role="alert">
-          <span>{notice.message}</span>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => setNotice(null)}
-            aria-label="Dismiss message"
-          >
-            <X size={14} />
-          </button>
-        </div>
-      )}
-
-      {/* Factory Health & Bug Watch (systemic cross-run pipeline alerts) */}
-      {factoryHealth && factoryHealth.alerts.length > 0 && (
-        <section className="panel" id="factory-health-panel" aria-label="Factory health and bug watch">
-          <div className="panel-header">
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <ShieldAlert
-                size={15}
-                color={
-                  factoryHealth.status === 'critical'
-                    ? 'var(--tone-crimson-fg)'
-                    : 'var(--tone-amber-fg)'
-                }
-              />
-              <h2 className="panel-title">Factory health &amp; bug watch</h2>
-              <span
-                className={`badge badge-${
-                  factoryHealth.status === 'critical' ? 'crimson' : 'amber'
-                }`}
-              >
-                {factoryHealth.alerts.length}{' '}
-                {factoryHealth.alerts.length === 1 ? 'alert' : 'alerts'}
+        ) : activeAudit.status === 'running' ? (
+          <div className="cockpit-audit-live-wrap" id="audit-live-stream">
+            <div className="cockpit-subbar">
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Loader2 size={14} className="spin" color="var(--tone-cobalt-fg)" />
+                <span className="cockpit-bay-kicker">
+                  Live Audit Stream — <span className="mono">{activeAudit.audit_id}</span>
+                </span>
+              </div>
+              <span className="badge badge-cobalt mono">
+                {activeAudit.provider}/{activeAudit.model}
               </span>
             </div>
-            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-              Last {factoryHealth.analyzed_runs} runs
-            </span>
-          </div>
-          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {factoryHealth.alerts.map((alert) => {
-              const catLabel =
-                alert.category === 'factory_bug'
-                  ? 'Factory bug'
-                  : alert.category === 'efficiency'
-                    ? 'Efficiency'
-                    : 'Infra'
-              return (
-                <div
-                  key={alert.id}
-                  className={`plain-status-brief tone-${
-                    alert.severity === 'critical' ? 'crimson' : 'amber'
-                  }`}
-                  style={{ marginBottom: 0 }}
-                >
-                  <div className="plain-status-brief-head">
-                    <span
-                      className={`badge badge-${
-                        alert.category === 'factory_bug' ? 'crimson' : 'amber'
-                      }`}
-                    >
-                      {catLabel}
+            <div className="audit-activity-log cockpit-audit-live-log mono">
+              {activeActivities.length === 0 ? (
+                <div className="audit-activity-row">
+                  <Terminal size={13} />
+                  <span>
+                    Preparing detached read-only worktree and starting Frontier auditor...
+                  </span>
+                </div>
+              ) : (
+                activeActivities.map((act, idx) => (
+                  <div key={`${act.timestamp}-${idx}`} className="audit-activity-row">
+                    <span className="audit-activity-time">
+                      {act.timestamp ? act.timestamp.slice(11, 19) : ''}
                     </span>
-                    <strong>{alert.title}</strong>
+                    <span className={`audit-activity-kind kind-${act.kind}`}>{act.kind}</span>
+                    <span className="audit-activity-label">{act.label}</span>
                   </div>
-                  <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
-                  <p className="plain-status-brief-next">
-                    <span>Suggested fix:</span> {alert.suggested_fix}
-                  </p>
-                  {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
-                      {alert.affected_issues.map((num) =>
-                        onSelectIssue ? (
-                          <button
-                            key={`fh-iss-${num}`}
-                            type="button"
-                            className="btn btn-sm"
-                            onClick={() => onSelectIssue(num)}
-                          >
-                            <span className="mono">#{num}</span>
-                          </button>
-                        ) : (
-                          <span key={`fh-iss-${num}`} className="badge badge-slate mono">
-                            #{num}
-                          </span>
-                        ),
-                      )}
-                      {alert.run_ids[0] && onInspectRun && (
-                        <button
-                          type="button"
-                          className="btn btn-sm btn-ghost"
-                          onClick={() => onInspectRun(alert.run_ids[0])}
-                        >
-                          Inspect latest run
-                        </button>
-                      )}
-                    </div>
-                  )}
-                </div>
-              )
-            })}
-          </div>
-        </section>
-      )}
-
-      {loading ? (
-        <div className="panel">
-          <div className="panel-body" style={{ display: 'flex', alignItems: 'center', gap: 10, color: 'var(--text-muted)' }}>
-            <Loader2 size={16} className="spin" />
-            <span>Loading holistic system audits...</span>
-          </div>
-        </div>
-      ) : !activeAudit ? (
-        <div className="panel">
-          <div className="panel-body audit-empty-state">
-            <ShieldCheck size={32} className="audit-empty-icon" />
-            <h3>No holistic system audits yet for {activeRepo}</h3>
-            <p>
-              Run a whole-repository Frontier audit on live{' '}
-              <code>origin/{listPayload?.default_branch || 'main'}</code> to uncover cross-PR
-              wiring drift, backend parity gaps, crypto/security invariants, mock-echo protocol
-              bugs, and test hygiene issues.
-            </p>
-            <button
-              type="button"
-              className="btn btn-primary"
-              onClick={() => void handleRunAudit()}
-              disabled={startingAudit}
-            >
-              <Play size={14} />
-              <span>Run First Holistic Audit</span>
-            </button>
-          </div>
-        </div>
-      ) : (
-        <>
-          {/* Live Streaming Activity Panel while running */}
-          {activeAudit.status === 'running' && (
-            <section className="panel audit-live-panel" id="audit-live-stream">
-              <div className="panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Loader2 size={15} className="spin" />
-                  <h3 className="panel-title">
-                    Live Audit Stream — <span className="mono">{activeAudit.audit_id}</span>
-                  </h3>
-                </div>
-                <span className="badge badge-cobalt mono">
-                  {activeAudit.provider}/{activeAudit.model}
-                </span>
-              </div>
-              <div className="panel-body">
-                <div className="audit-activity-log mono">
-                  {activeActivities.length === 0 ? (
-                    <div className="audit-activity-row">
-                      <Terminal size={13} />
-                      <span>Preparing detached read-only worktree and starting Frontier auditor...</span>
-                    </div>
-                  ) : (
-                    activeActivities.map((act, idx) => (
-                      <div key={`${act.timestamp}-${idx}`} className="audit-activity-row">
-                        <span className="audit-activity-time">
-                          {act.timestamp ? act.timestamp.slice(11, 19) : ''}
-                        </span>
-                        <span className={`audit-activity-kind kind-${act.kind}`}>{act.kind}</span>
-                        <span className="audit-activity-label">{act.label}</span>
-                      </div>
-                    ))
-                  )}
-                </div>
-              </div>
-            </section>
-          )}
-
-          {/* Failed State */}
-          {activeAudit.status === 'failed' && (
-            <div className="alert-banner error" role="alert">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <AlertTriangle size={16} />
-                <span>
-                  Audit <code>{activeAudit.audit_id}</code> failed:{' '}
-                  {activeAudit.error || 'Unknown Frontier provider error.'}
-                </span>
-              </div>
+                ))
+              )}
             </div>
-          )}
-
-          {/* Overall Grade + Executive Summary + Severity Breakdown */}
-          {activeAudit.status !== 'running' && (
-            <section className="panel audit-summary-panel">
-              <div className="panel-body audit-summary-grid">
-                <div className={`audit-grade-card ${gradeToneClass(activeAudit.overall_grade)}`}>
-                  <div className="audit-grade-eyebrow">Overall Grade</div>
-                  <div className="audit-grade-value" id="audit-overall-grade">
-                    {activeAudit.overall_grade}
-                  </div>
-                  <div className="audit-grade-sub mono">{activeAudit.commit_sha || 'HEAD'}</div>
+          </div>
+        ) : (
+          <>
+            {activeAudit.status === 'failed' && (
+              <div
+                className="alert-banner error"
+                role="alert"
+                style={{ margin: 0, borderRadius: 0, borderLeft: 'none', borderRight: 'none' }}
+              >
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <AlertTriangle size={15} />
+                  <span>
+                    Audit <code>{activeAudit.audit_id}</code> failed:{' '}
+                    {activeAudit.error || 'Unknown Frontier provider error.'}
+                  </span>
                 </div>
+              </div>
+            )}
 
-                <div className="audit-summary-content">
-                  <div className="audit-summary-header">
-                    <div className="audit-summary-badges">
-                      <span className="badge badge-slate">{formatTriggerLabel(activeAudit.trigger)}</span>
-                      <span className="badge badge-slate mono">
-                        {activeAudit.provider}/{activeAudit.model}
-                      </span>
-                      <span className="badge badge-slate mono">
-                        <Clock size={11} /> {activeAudit.duration_seconds.toFixed(1)}s
-                      </span>
-                      <span className="badge badge-slate mono" title={activeAudit.created_at}>
-                        {formatRelativeTime(activeAudit.created_at)}
-                      </span>
-                    </div>
+            {/* Band 2: Compact Grade + Executive Summary + Severity Instrument Strip */}
+            <div className="cockpit-audit-summary-band">
+              <div className={`audit-grade-card cockpit-audit-grade ${gradeToneClass(activeAudit.overall_grade)}`}>
+                <div className="audit-grade-eyebrow">Grade</div>
+                <div className="audit-grade-value" id="audit-overall-grade">
+                  {activeAudit.overall_grade}
+                </div>
+                <div className="audit-grade-sub mono">{activeAudit.commit_sha || 'HEAD'}</div>
+              </div>
 
-                    {criticalHighCount > 0 && (
-                      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                        <button
-                          id="btn-auto-remediate-audit"
-                          type="button"
-                          className="btn btn-primary btn-sm"
-                          disabled={autoRemediating || sendingRefinement}
-                          onClick={() => void handleAutoRemediate()}
-                          title="Deduplicate against open GitHub issues, group by component, run 1-Shot Fast Refine, and queue P0 stories"
-                        >
-                          {autoRemediating ? (
-                            <Loader2 size={13} className="spin" />
-                          ) : (
-                            <Zap size={13} />
-                          )}
-                          <span>Auto-Remediate (Fast 1-Shot)</span>
-                        </button>
-                        <button
-                          id="btn-send-all-critical-high"
-                          type="button"
-                          className="btn btn-sm"
-                          disabled={sendingRefinement || autoRemediating}
-                          onClick={() => void handleSendToRefinement('all_high_critical')}
-                        >
-                          {sendingRefinement ? (
-                            <Loader2 size={13} className="spin" />
-                          ) : (
-                            <Sparkles size={13} />
-                          )}
-                          <span>Send All Critical/High ({criticalHighCount}) to Refinement</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  <p className="audit-exec-summary">{activeAudit.executive_summary}</p>
-
-                  <div className="audit-severity-strip">
-                    {ALL_SEVERITIES.map((sev) => (
-                      <button
-                        key={sev}
-                        type="button"
-                        className={`audit-sev-pill ${SEVERITY_META[sev].badgeClass} ${
-                          severityFilter === sev ? 'is-selected' : ''
-                        }`}
-                        onClick={() =>
-                          setSeverityFilter((prev) => (prev === sev ? 'all' : sev))
-                        }
-                      >
-                        <span className="audit-sev-pill-count">{severityCounts[sev]}</span>
-                        <span>{SEVERITY_META[sev].label}</span>
-                      </button>
-                    ))}
-                    <span className="audit-token-meta mono">
+              <div className="cockpit-audit-summary-main">
+                <div className="cockpit-audit-summary-top">
+                  <div className="audit-summary-badges">
+                    <span className="badge badge-slate">{formatTriggerLabel(activeAudit.trigger)}</span>
+                    <span className="badge badge-slate mono">
+                      {activeAudit.provider}/{activeAudit.model}
+                    </span>
+                    <span className="badge badge-slate mono">
+                      <Clock size={10} /> {activeAudit.duration_seconds.toFixed(1)}s
+                    </span>
+                    <span className="badge badge-slate mono" title={activeAudit.created_at}>
+                      {formatRelativeTime(activeAudit.created_at)}
+                    </span>
+                    <span className="mono cockpit-bay-sub">
                       {(
                         (activeAudit.usage?.prompt_tokens ?? 0) +
                         (activeAudit.usage?.completion_tokens ?? 0)
@@ -928,203 +865,73 @@ export const SystemAuditView = memo(function SystemAuditView({
                       tok · ${(activeAudit.usage?.estimated_cost_usd ?? 0).toFixed(3)}
                     </span>
                   </div>
-                </div>
-              </div>
-            </section>
-          )}
 
-          {/* Autonomous Remediation Summary */}
-          {activeAudit.status !== 'running' && activeAudit.auto_remediation && (
-            <section className="panel" id="audit-auto-remediation-summary">
-              <div className="panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <Zap size={15} />
-                  <h3 className="panel-title">Autonomous Remediation Summary</h3>
-                  <span className="badge badge-emerald mono">
-                    {activeAudit.auto_remediation.published_issue_numbers.length} published
-                  </span>
-                  <span className="badge badge-slate mono">
-                    {activeAudit.auto_remediation.sessions_created.length} fast-refine session
-                    {activeAudit.auto_remediation.sessions_created.length === 1 ? '' : 's'}
-                  </span>
-                  {Object.keys(activeAudit.auto_remediation.skipped_duplicate_open_issues ?? {}).length > 0 && (
-                    <span className="badge badge-cobalt mono">
-                      {Object.keys(activeAudit.auto_remediation.skipped_duplicate_open_issues ?? {}).length}{' '}
-                      open-issue deduped
-                    </span>
-                  )}
-                  {activeAudit.auto_remediation.capped_finding_ids.length > 0 && (
-                    <span className="badge badge-amber mono">
-                      {activeAudit.auto_remediation.capped_finding_ids.length} capped
-                    </span>
-                  )}
-                </div>
-                <span className="badge badge-slate mono">
-                  {activeAudit.auto_remediation.priority_label} →{' '}
-                  {activeAudit.auto_remediation.queue_label}
-                </span>
-              </div>
-              <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-                {activeAudit.auto_remediation.batches.length > 0 && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {activeAudit.auto_remediation.batches.map((b) => (
-                      <div
-                        key={`${b.component}-${b.session_id || b.finding_ids.join(',')}`}
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          flexWrap: 'wrap',
-                          fontSize: 12.5,
-                        }}
+                  {criticalHighCount > 0 && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                      <button
+                        id="btn-auto-remediate-audit"
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        disabled={autoRemediating || sendingRefinement}
+                        onClick={() => void handleAutoRemediate()}
+                        title="Deduplicate against open GitHub issues, group by component, run 1-Shot Fast Refine, and queue P0 stories"
                       >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                          <span className="badge badge-slate mono">{b.component}</span>
-                          <span className="mono" style={{ color: 'var(--text-muted)' }}>
-                            {b.finding_ids.join(', ')}
-                          </span>
-                          {b.published_issue_numbers.map((num) => (
-                            <span key={num} className="badge badge-emerald mono">
-                              #{num}
-                            </span>
-                          ))}
-                          {b.error && (
-                            <span className="badge badge-crimson" title={b.error}>
-                              error: {b.error}
-                            </span>
-                          )}
-                        </div>
-                        {b.session_id && (
-                          <button
-                            type="button"
-                            className="btn btn-sm btn-ghost mono"
-                            onClick={() => onOpenRefinementSession(b.session_id)}
-                          >
-                            <Sparkles size={12} />
-                            <span>{b.session_id}</span>
-                            <ArrowUpRight size={12} />
-                          </button>
+                        {autoRemediating ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : (
+                          <Zap size={12} />
                         )}
-                      </div>
-                    ))}
-                  </div>
-                )}
-                {activeAudit.auto_remediation.errors.length > 0 && (
-                  <div className="alert-banner error" role="alert" style={{ margin: 0 }}>
-                    <span>
-                      {activeAudit.auto_remediation.errors.length} error(s):{' '}
-                      {activeAudit.auto_remediation.errors.join(' · ')}
-                    </span>
-                  </div>
-                )}
-              </div>
-            </section>
-          )}
-
-          {/* Component Scorecards Table */}
-          {activeAudit.scorecards.length > 0 && (
-            <section className="panel">
-              <div className="panel-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                  <Layers size={15} />
-                  <h3 className="panel-title">Component Scorecards</h3>
-                  <span className="badge badge-slate mono">{activeAudit.scorecards.length}</span>
+                        <span>Auto-Remediate</span>
+                      </button>
+                      <button
+                        id="btn-send-all-critical-high"
+                        type="button"
+                        className="btn btn-sm"
+                        disabled={sendingRefinement || autoRemediating}
+                        onClick={() => void handleSendToRefinement('all_high_critical')}
+                      >
+                        {sendingRefinement ? (
+                          <Loader2 size={12} className="spin" />
+                        ) : (
+                          <Sparkles size={12} />
+                        )}
+                        <span>Refine Crit/High ({criticalHighCount})</span>
+                      </button>
+                    </div>
+                  )}
                 </div>
-                {componentFilter && (
-                  <button
-                    type="button"
-                    className="btn btn-sm btn-ghost"
-                    onClick={() => setComponentFilter(null)}
-                  >
-                    <X size={13} />
-                    <span>Clear component filter ({componentFilter})</span>
-                  </button>
-                )}
-              </div>
-              <div className="panel-body" style={{ padding: 0 }}>
-                <div className="audit-scorecard-table-wrap">
-                  <table className="audit-scorecard-table">
-                    <thead>
-                      <tr>
-                        <th>Component</th>
-                        <th style={{ width: 90, textAlign: 'center' }}>Grade</th>
-                        <th style={{ width: 110, textAlign: 'center' }}>Findings</th>
-                        <th>Strengths</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {activeAudit.scorecards.map((sc: ComponentScorecard) => {
-                        const isSelected = componentFilter === sc.component
-                        const compFindings = activeAudit.findings.filter(
-                          (f) => sc.finding_ids.includes(f.id) || f.component === sc.component,
-                        )
-                        const hasCrit = compFindings.some((f) => f.severity === 'critical')
-                        const hasHigh = compFindings.some((f) => f.severity === 'high')
-                        return (
-                          <tr
-                            key={sc.component}
-                            className={`audit-scorecard-row ${isSelected ? 'is-selected' : ''}`}
-                            onClick={() =>
-                              setComponentFilter((prev) =>
-                                prev === sc.component ? null : sc.component,
-                              )
-                            }
-                            title="Click to filter findings by this component"
-                          >
-                            <td className="mono audit-comp-cell">{sc.component}</td>
-                            <td style={{ textAlign: 'center' }}>
-                              <span
-                                className={`audit-grade-pill ${gradeToneClass(sc.grade)}`}
-                              >
-                                {sc.grade}
-                              </span>
-                            </td>
-                            <td style={{ textAlign: 'center' }}>
-                              <span
-                                className={`badge mono ${
-                                  hasCrit
-                                    ? 'badge-crimson'
-                                    : hasHigh
-                                      ? 'badge-amber'
-                                      : compFindings.length > 0
-                                        ? 'badge-cobalt'
-                                        : 'badge-emerald'
-                                }`}
-                              >
-                                {compFindings.length}
-                              </span>
-                            </td>
-                            <td className="audit-strengths-cell">
-                              {sc.strengths.length > 0 ? (
-                                <ul>
-                                  {sc.strengths.map((st, idx) => (
-                                    <li key={idx}>{st}</li>
-                                  ))}
-                                </ul>
-                              ) : (
-                                <span style={{ color: 'var(--text-muted)' }}>—</span>
-                              )}
-                            </td>
-                          </tr>
-                        )
-                      })}
-                    </tbody>
-                  </table>
+
+                <p className="cockpit-audit-exec-summary" title={activeAudit.executive_summary}>
+                  {activeAudit.executive_summary}
+                </p>
+
+                <div className="audit-severity-strip">
+                  {ALL_SEVERITIES.map((sev) => (
+                    <button
+                      key={sev}
+                      type="button"
+                      className={`audit-sev-pill ${SEVERITY_META[sev].badgeClass} ${
+                        severityFilter === sev ? 'is-selected' : ''
+                      }`}
+                      onClick={() =>
+                        setSeverityFilter((prev) => (prev === sev ? 'all' : sev))
+                      }
+                    >
+                      <span className="audit-sev-pill-count">{severityCounts[sev]}</span>
+                      <span>{SEVERITY_META[sev].label}</span>
+                    </button>
+                  ))}
                 </div>
               </div>
-            </section>
-          )}
+            </div>
 
-          {/* Filterable Findings List + Multi-Select Refinement Handoff */}
-          {activeAudit.status !== 'running' && (
-            <section className="panel" id="audit-findings-panel">
-              <div className="panel-header audit-findings-header">
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
-                  <ShieldAlert size={15} />
-                  <h3 className="panel-title">Findings</h3>
-                  <span className="badge badge-slate mono">
-                    {filteredFindings.length} / {activeAudit.findings.length}
+            {/* Band 3: Viewport-Locked Scrollable Findings Bay */}
+            <div className="cockpit-audit-findings-bay" id="audit-findings-panel">
+              <div className="audit-filter-bar cockpit-audit-filter-bar">
+                <div className="audit-filter-group">
+                  <ShieldAlert size={13} color="var(--text-muted)" />
+                  <span className="cockpit-bay-kicker">
+                    Findings ({filteredFindings.length}/{activeAudit.findings.length})
                   </span>
                   {componentFilter && (
                     <span className="badge badge-cobalt mono">
@@ -1139,6 +946,33 @@ export const SystemAuditView = memo(function SystemAuditView({
                       </button>
                     </span>
                   )}
+                  <Filter size={12} className="audit-filter-icon" />
+                  <select
+                    aria-label="Filter by audit lens category"
+                    className="select"
+                    style={{ fontSize: 11.5 }}
+                    value={categoryFilter}
+                    onChange={(e) =>
+                      setCategoryFilter(e.target.value as SystemAuditCategory | 'all')
+                    }
+                  >
+                    <option value="all">All lenses</option>
+                    {ALL_CATEGORIES.map((cat) => (
+                      <option key={cat} value={cat}>
+                        {CATEGORY_LABELS[cat]}
+                      </option>
+                    ))}
+                  </select>
+                  <div className="audit-search-wrap">
+                    <Search size={12} className="audit-search-icon" />
+                    <input
+                      type="text"
+                      className="input audit-search-input"
+                      placeholder="Search findings or paths..."
+                      value={searchQuery}
+                      onChange={(e) => setSearchQuery(e.target.value)}
+                    />
+                  </div>
                 </div>
 
                 <div className="audit-findings-actions">
@@ -1148,8 +982,8 @@ export const SystemAuditView = memo(function SystemAuditView({
                     onClick={toggleSelectAllVisible}
                     disabled={filteredFindings.length === 0}
                   >
-                    <CheckSquare size={13} />
-                    <span>{allVisibleSelected ? 'Clear selection' : 'Select visible'}</span>
+                    <CheckSquare size={12} />
+                    <span>{allVisibleSelected ? 'Clear' : 'Select visible'}</span>
                   </button>
 
                   <button
@@ -1162,73 +996,19 @@ export const SystemAuditView = memo(function SystemAuditView({
                     }
                   >
                     {sendingRefinement ? (
-                      <Loader2 size={13} className="spin" />
+                      <Loader2 size={12} className="spin" />
                     ) : (
-                      <Send size={13} />
+                      <Send size={12} />
                     )}
                     <span>
-                      Send Selected to Refinement Studio
+                      Send Selected
                       {selectedFindingIds.size > 0 ? ` (${selectedFindingIds.size})` : ''}
                     </span>
                   </button>
                 </div>
               </div>
 
-              {/* Filter Bar */}
-              <div className="audit-filter-bar">
-                <div className="audit-filter-group">
-                  <Filter size={13} className="audit-filter-icon" />
-                  <button
-                    type="button"
-                    className={`audit-filter-chip ${severityFilter === 'all' ? 'active' : ''}`}
-                    onClick={() => setSeverityFilter('all')}
-                  >
-                    All severities
-                  </button>
-                  {ALL_SEVERITIES.map((sev) => (
-                    <button
-                      key={sev}
-                      type="button"
-                      className={`audit-filter-chip ${severityFilter === sev ? 'active' : ''}`}
-                      onClick={() => setSeverityFilter(sev)}
-                    >
-                      {SEVERITY_META[sev].label} ({severityCounts[sev]})
-                    </button>
-                  ))}
-                </div>
-
-                <div className="audit-filter-right">
-                  <select
-                    aria-label="Filter by audit lens category"
-                    className="input audit-category-select"
-                    value={categoryFilter}
-                    onChange={(e) =>
-                      setCategoryFilter(e.target.value as SystemAuditCategory | 'all')
-                    }
-                  >
-                    <option value="all">All 5 lenses & categories</option>
-                    {ALL_CATEGORIES.map((cat) => (
-                      <option key={cat} value={cat}>
-                        {CATEGORY_LABELS[cat]}
-                      </option>
-                    ))}
-                  </select>
-
-                  <div className="audit-search-wrap">
-                    <Search size={13} className="audit-search-icon" />
-                    <input
-                      type="text"
-                      className="input audit-search-input"
-                      placeholder="Search findings or file paths..."
-                      value={searchQuery}
-                      onChange={(e) => setSearchQuery(e.target.value)}
-                    />
-                  </div>
-                </div>
-              </div>
-
-              {/* Finding Cards */}
-              <div className="panel-body audit-findings-list">
+              <div className="audit-findings-list cockpit-audit-findings-scroll">
                 {filteredFindings.length === 0 ? (
                   <div className="audit-findings-empty">
                     {activeAudit.findings.length === 0 ? (
@@ -1372,10 +1152,322 @@ export const SystemAuditView = memo(function SystemAuditView({
                   })
                 )}
               </div>
-            </section>
-          )}
-        </>
-      )}
-    </div>
+            </div>
+          </>
+        )}
+      </div>
+
+      {/* Right-Edge Resizable Dock: Factory Health, Scorecards, Remediation & Stream */}
+      <EdgeDock<AuditDockTab>
+        ariaLabel="System audit side panels"
+        storageKey="vf-audit-dock-width"
+        defaultWidth={540}
+        activeTab={dockTab}
+        onActiveTabChange={setDockTab}
+        tabs={
+          [
+            {
+              id: 'health',
+              buttonId: 'btn-audit-open-health',
+              label: 'Health',
+              panelTitle: 'Factory Health & Bug Watch',
+              icon: <ShieldAlert size={13} />,
+              count: healthAlertCount,
+              alert: healthAlertCount > 0,
+              headerRight: factoryHealth ? (
+                <span className="cockpit-dock-hint mono">
+                  Last {factoryHealth.analyzed_runs} runs
+                </span>
+              ) : undefined,
+              render: () => (
+                <div
+                  className="cockpit-dock-scroll"
+                  id="factory-health-panel"
+                  style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+                >
+                  {!factoryHealth || factoryHealth.alerts.length === 0 ? (
+                    <div className="cockpit-dock-empty">
+                      No systemic pipeline alerts across recent runs.
+                    </div>
+                  ) : (
+                    factoryHealth.alerts.map((alert) => {
+                      const catLabel =
+                        alert.category === 'factory_bug'
+                          ? 'Factory bug'
+                          : alert.category === 'efficiency'
+                            ? 'Efficiency'
+                            : 'Infra'
+                      return (
+                        <div
+                          key={alert.id}
+                          className={`plain-status-brief tone-${
+                            alert.severity === 'critical' ? 'crimson' : 'amber'
+                          }`}
+                          style={{ marginBottom: 0 }}
+                        >
+                          <div className="plain-status-brief-head">
+                            <span
+                              className={`badge badge-${
+                                alert.category === 'factory_bug' ? 'crimson' : 'amber'
+                              }`}
+                            >
+                              {catLabel}
+                            </span>
+                            <strong>{alert.title}</strong>
+                          </div>
+                          <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
+                          <p className="plain-status-brief-next">
+                            <span>Suggested fix:</span> {alert.suggested_fix}
+                          </p>
+                          {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
+                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                              {alert.affected_issues.map((num) =>
+                                onSelectIssue ? (
+                                  <button
+                                    key={`fh-iss-${num}`}
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => onSelectIssue(num)}
+                                  >
+                                    <span className="mono">#{num}</span>
+                                  </button>
+                                ) : (
+                                  <span key={`fh-iss-${num}`} className="badge badge-slate mono">
+                                    #{num}
+                                  </span>
+                                ),
+                              )}
+                              {alert.run_ids[0] && onInspectRun && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost"
+                                  onClick={() => onInspectRun(alert.run_ids[0])}
+                                >
+                                  Inspect latest run
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+                      )
+                    })
+                  )}
+                </div>
+              ),
+            },
+            ...(activeAudit && activeAudit.scorecards.length > 0
+              ? [
+                  {
+                    id: 'scorecards' as const,
+                    buttonId: 'btn-audit-open-scorecards',
+                    label: 'Scorecards',
+                    panelTitle: 'Component Scorecards',
+                    icon: <Layers size={13} />,
+                    count: activeAudit.scorecards.length,
+                    headerRight: componentFilter ? (
+                      <button
+                        type="button"
+                        className="btn btn-sm btn-ghost"
+                        onClick={() => setComponentFilter(null)}
+                      >
+                        Clear filter
+                      </button>
+                    ) : undefined,
+                    render: () => (
+                      <div className="cockpit-dock-scroll">
+                        <table className="audit-scorecard-table">
+                          <thead>
+                            <tr>
+                              <th>Component</th>
+                              <th style={{ width: 72, textAlign: 'center' }}>Grade</th>
+                              <th style={{ width: 82, textAlign: 'center' }}>Findings</th>
+                              <th>Strengths</th>
+                            </tr>
+                          </thead>
+                          <tbody>
+                            {activeAudit.scorecards.map((sc: ComponentScorecard) => {
+                              const isSelected = componentFilter === sc.component
+                              const compFindings = activeAudit.findings.filter(
+                                (f) =>
+                                  sc.finding_ids.includes(f.id) || f.component === sc.component,
+                              )
+                              const hasCrit = compFindings.some((f) => f.severity === 'critical')
+                              const hasHigh = compFindings.some((f) => f.severity === 'high')
+                              return (
+                                <tr
+                                  key={sc.component}
+                                  className={`audit-scorecard-row ${isSelected ? 'is-selected' : ''}`}
+                                  onClick={() =>
+                                    setComponentFilter((prev) =>
+                                      prev === sc.component ? null : sc.component,
+                                    )
+                                  }
+                                  title="Click to filter findings by this component"
+                                >
+                                  <td className="mono audit-comp-cell">{sc.component}</td>
+                                  <td style={{ textAlign: 'center' }}>
+                                    <span
+                                      className={`audit-grade-pill ${gradeToneClass(sc.grade)}`}
+                                    >
+                                      {sc.grade}
+                                    </span>
+                                  </td>
+                                  <td style={{ textAlign: 'center' }}>
+                                    <span
+                                      className={`badge mono ${
+                                        hasCrit
+                                          ? 'badge-crimson'
+                                          : hasHigh
+                                            ? 'badge-amber'
+                                            : compFindings.length > 0
+                                              ? 'badge-cobalt'
+                                              : 'badge-emerald'
+                                      }`}
+                                    >
+                                      {compFindings.length}
+                                    </span>
+                                  </td>
+                                  <td className="audit-strengths-cell">
+                                    {sc.strengths.length > 0 ? (
+                                      <ul>
+                                        {sc.strengths.map((st, idx) => (
+                                          <li key={idx}>{st}</li>
+                                        ))}
+                                      </ul>
+                                    ) : (
+                                      <span style={{ color: 'var(--text-muted)' }}>—</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              )
+                            })}
+                          </tbody>
+                        </table>
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+            ...(activeAudit?.auto_remediation
+              ? [
+                  {
+                    id: 'remediation' as const,
+                    buttonId: 'btn-audit-open-remediation',
+                    label: 'Remediation',
+                    panelTitle: 'Autonomous Remediation',
+                    icon: <Zap size={13} />,
+                    count: activeAudit.auto_remediation.published_issue_numbers.length,
+                    render: () => {
+                      const ar = activeAudit.auto_remediation!
+                      return (
+                        <div
+                          className="cockpit-dock-scroll"
+                          id="audit-auto-remediation-summary"
+                          style={{ display: 'flex', flexDirection: 'column', gap: 10 }}
+                        >
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            <span className="badge badge-emerald mono">
+                              {ar.published_issue_numbers.length} published
+                            </span>
+                            <span className="badge badge-slate mono">
+                              {ar.sessions_created.length} fast-refine
+                            </span>
+                            <span className="badge badge-slate mono">
+                              {ar.priority_label} → {ar.queue_label}
+                            </span>
+                            {Object.keys(ar.skipped_duplicate_open_issues ?? {}).length > 0 && (
+                              <span className="badge badge-cobalt mono">
+                                {Object.keys(ar.skipped_duplicate_open_issues ?? {}).length} deduped
+                              </span>
+                            )}
+                            {ar.capped_finding_ids.length > 0 && (
+                              <span className="badge badge-amber mono">
+                                {ar.capped_finding_ids.length} capped
+                              </span>
+                            )}
+                          </div>
+                          {ar.batches.map((b) => (
+                            <div
+                              key={`${b.component}-${b.session_id || b.finding_ids.join(',')}`}
+                              className="cockpit-retry-card"
+                              style={{ padding: '8px 10px', display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}
+                            >
+                              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                                <span className="badge badge-slate mono">{b.component}</span>
+                                <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
+                                  {b.finding_ids.join(', ')}
+                                </span>
+                                {b.published_issue_numbers.map((num) => (
+                                  <span key={num} className="badge badge-emerald mono">
+                                    #{num}
+                                  </span>
+                                ))}
+                                {b.error && (
+                                  <span className="badge badge-crimson" title={b.error}>
+                                    error: {b.error}
+                                  </span>
+                                )}
+                              </div>
+                              {b.session_id && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm btn-ghost mono"
+                                  onClick={() => onOpenRefinementSession(b.session_id)}
+                                >
+                                  <Sparkles size={12} />
+                                  <span>{b.session_id}</span>
+                                  <ArrowUpRight size={12} />
+                                </button>
+                              )}
+                            </div>
+                          ))}
+                          {ar.errors.length > 0 && (
+                            <div className="alert-banner error" role="alert" style={{ margin: 0 }}>
+                              <span>
+                                {ar.errors.length} error(s): {ar.errors.join(' · ')}
+                              </span>
+                            </div>
+                          )}
+                        </div>
+                      )
+                    },
+                  },
+                ]
+              : []),
+            ...(activeAudit && (activeAudit.status === 'running' || activeActivities.length > 0)
+              ? [
+                  {
+                    id: 'stream' as const,
+                    buttonId: 'btn-audit-open-stream',
+                    label: 'Stream',
+                    panelTitle: 'Audit Activity Stream',
+                    icon: <Terminal size={13} />,
+                    count: activeActivities.length,
+                    render: () => (
+                      <div className="audit-activity-log cockpit-audit-live-log mono">
+                        {activeActivities.length === 0 ? (
+                          <div className="cockpit-dock-empty">No audit activity events yet.</div>
+                        ) : (
+                          activeActivities.map((act, idx) => (
+                            <div key={`${act.timestamp}-${idx}`} className="audit-activity-row">
+                              <span className="audit-activity-time">
+                                {act.timestamp ? act.timestamp.slice(11, 19) : ''}
+                              </span>
+                              <span className={`audit-activity-kind kind-${act.kind}`}>
+                                {act.kind}
+                              </span>
+                              <span className="audit-activity-label">{act.label}</span>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+          ] satisfies EdgeDockTab<AuditDockTab>[]
+        }
+      />
+    </section>
   )
 })

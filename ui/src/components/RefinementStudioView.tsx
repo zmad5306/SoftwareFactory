@@ -1,4 +1,5 @@
 import {
+  Activity,
   AlertTriangle,
   ArrowRight,
   BookOpen,
@@ -42,6 +43,9 @@ import type {
   RefinementSessionSummary,
   PublishResult,
 } from '../types'
+import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+
+type RefineDockTab = 'drafts' | 'activity'
 
 interface RefinementStudioViewProps {
   activeRepo: string
@@ -317,9 +321,13 @@ export const RefinementStudioView = memo(function RefinementStudioView({
   const [model, setModel] = useState<string>('gemini-4-neon')
   const [effort, setEffort] = useState<string>('high')
 
-  // Advanced disclosure (collapsed by default)
+  // Advanced disclosure (collapsed by default) & right-edge EdgeDock
   const [advancedOpen, setAdvancedOpen] = useState<boolean>(false)
   const [showGroundingJson, setShowGroundingJson] = useState<boolean>(false)
+  const [activeDock, setActiveDock] = useState<RefineDockTab | null>(null)
+  const toggleDock = useCallback((tab: RefineDockTab) => {
+    setActiveDock((prev) => (prev === tab ? null : tab))
+  }, [])
 
   // Guided Spec (Grill Me / Decision Cards) state
   const [decisionSelections, setDecisionSelections] = useState<Record<string, string>>({})
@@ -1826,500 +1834,653 @@ export const RefinementStudioView = memo(function RefinementStudioView({
     return matched.slice(startIdx).slice(-6)
   })()
 
-  return (
-    <div className="refine-root">
-      {/* Compact Top Bar + Collapsed Advanced Disclosure */}
-      <div className="refine-context-ribbon">
-        <div className="refine-context-pills">
-          <span className="refine-context-label">Backlog Intake</span>
-          <span className="mono refine-meta-text">
-            {context?.default_branch ?? 'main'}@{context?.base_sha || 'HEAD'}
-          </span>
-          {activeSession && (
-            <span className="mono refine-meta-text">
-              · {(activeSession.total_usage.prompt_tokens + activeSession.total_usage.completion_tokens).toLocaleString()}{' '}
-              tok · ${activeSession.total_usage.estimated_cost_usd.toFixed(2)}
-            </span>
-          )}
-          {demoMode && <span className="demo-tag">Mock Frontier</span>}
-        </div>
+  const sessionActivityList =
+    activeLiveActivities.length > 0
+      ? activeLiveActivities
+      : (activeSession?.activities ?? [])
 
-        <div className="refine-context-actions">
-          <button
-            type="button"
-            id="btn-refine-advanced"
-            className={`btn btn-sm ${advancedOpen ? 'btn-primary' : 'btn-ghost'}`}
-            aria-expanded={advancedOpen}
-            onClick={() => setAdvancedOpen((prev) => !prev)}
-          >
-            <SlidersHorizontal size={13} />
-            <span>Advanced</span>
-            {pendingLessonsCount > 0 && (
-              <span className="refine-badge warn">{pendingLessonsCount}</span>
-            )}
-            <ChevronDown
-              size={13}
-              style={{
-                transform: advancedOpen ? 'rotate(180deg)' : undefined,
-                transition: 'transform 120ms ease',
-              }}
-            />
-          </button>
-        </div>
-      </div>
-
-      {/* Collapsed-by-default Advanced Drawer */}
-      {advancedOpen && (
-        <div className="refine-advanced-panel panel">
-          <div className="panel-body refine-stage-body" style={{ padding: '12px 14px', gap: 12 }}>
-            <div className="refine-options-grid">
-              <div className="refine-field">
-                <label htmlFor="refine-provider">Frontier Provider</label>
-                <select
-                  id="refine-provider"
-                  className="refine-select mono"
-                  value={provider}
-                  onChange={(e) => {
-                    setProvider(e.target.value)
-                    const found = context?.providers.find((p) => p.name === e.target.value)
-                    if (found) {
-                      setModel(found.default_model)
-                      if (found.default_effort) setEffort(found.default_effort)
+  const dockTabs: EdgeDockTab<RefineDockTab>[] = [
+    {
+      id: 'drafts',
+      buttonId: 'btn-refine-sessions-dock',
+      label: 'Drafts',
+      title: 'Intake & refinement drafts',
+      panelTitle: `Drafts (${sessions.length})`,
+      panelAriaLabel: 'Saved intake drafts',
+      icon: <Layers size={13} />,
+      count: sessions.length,
+      alert: runningSessionCount > 0,
+      headerRight: (
+        <button
+          type="button"
+          className="btn btn-sm btn-primary"
+          onClick={() => {
+            handleNewDraft()
+            setActiveDock(null)
+          }}
+        >
+          <Plus size={12} />
+          <span>New</span>
+        </button>
+      ),
+      render: () => (
+        <div
+          className="refine-rail-list cockpit-dock-scroll"
+          style={{ padding: 0, maxHeight: 'none' }}
+        >
+          {sessions.length === 0 ? (
+            <div className="refine-empty-rail">
+              No intake drafts for this repo yet. Describe a feature, bug, or audit finding in the
+              workspace!
+            </div>
+          ) : (
+            sessions.map((sess) => {
+              const isSel = activeSession?.id === sess.id
+              const sessPending = pendingStagesBySession[sess.id] ?? null
+              const sessRunningStage = sessPending?.stageKey ?? sess.active_stage_running ?? null
+              const sessHasError =
+                !sessRunningStage &&
+                (sessionNotices[sess.id]?.kind === 'error' || Boolean(sess.last_error))
+              const targetStep =
+                sessPending?.step ??
+                runningStageToStepNumber(sessRunningStage) ??
+                stageToStepNumber(sess.stage)
+              return (
+                <div
+                  key={sess.id}
+                  className={`refine-session-card ${isSel ? 'active' : ''}`}
+                  onClick={() => {
+                    void selectSessionById(sess.id, { summary: sess, targetStep })
+                    onSelectSession?.(sess.id)
+                  }}
+                  role="button"
+                  tabIndex={0}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      void selectSessionById(sess.id, { summary: sess, targetStep })
+                      onSelectSession?.(sess.id)
                     }
                   }}
                 >
-                  {(context?.providers ?? []).map((p) => (
-                    <option key={p.name} value={p.name}>
-                      {p.name} {p.available ? '✓' : '(unavailable)'}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="refine-field">
-                <label htmlFor="refine-model">Model &amp; Effort</label>
-                <div style={{ display: 'flex', gap: 6 }}>
-                  <input
-                    id="refine-model"
-                    type="text"
-                    className="refine-input mono"
-                    placeholder="default"
-                    value={model}
-                    onChange={(e) => setModel(e.target.value)}
-                  />
-                  <select
-                    aria-label="Reasoning effort"
-                    className="refine-select mono"
-                    style={{ width: 96 }}
-                    value={effort}
-                    onChange={(e) => setEffort(e.target.value)}
-                  >
-                    <option value="low">low</option>
-                    <option value="medium">medium</option>
-                    <option value="high">high</option>
-                    <option value="xhigh">xhigh</option>
-                    <option value="max">max</option>
-                  </select>
-                </div>
-              </div>
-
-              <div className="refine-field">
-                <label htmlFor="refine-issue-num">Import Existing Issue # (Optional)</label>
-                <input
-                  id="refine-issue-num"
-                  type="number"
-                  className="refine-input mono"
-                  placeholder="e.g. 42"
-                  value={intakeIssueNum}
-                  onChange={(e) => {
-                    setIntakeIssueNum(e.target.value)
-                    if (e.target.value.trim()) {
-                      setIntakeMode('existing_issue')
-                    } else if (intakeMode === 'existing_issue') {
-                      setIntakeMode('idea')
-                    }
-                  }}
-                />
-              </div>
-            </div>
-
-            <div className="refine-context-pills" style={{ flexWrap: 'wrap', gap: 8 }}>
-              <span className="refine-pill">
-                <span className={`refine-dot ${context?.agent_files.length ? 'ok' : 'muted'}`} />
-                <span className="mono">
-                  {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
-                </span>
-              </span>
-              <span className="refine-pill">
-                <span className={`refine-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
-                <span className="mono">
-                  .vibefab.yml ({context?.detected_stack ?? 'generic'})
-                </span>
-              </span>
-              <span className="refine-pill">
-                <span className={`refine-dot ${context?.overlay_skill ? 'ok' : 'muted'}`} />
-                <span className="mono">
-                  {context?.overlay_skill
-                    ? `Overlay: ${context.overlay_skill.name}`
-                    : 'Core skills'}
-                </span>
-              </span>
-              <label className="refine-checkbox-row" style={{ margin: 0 }}>
-                <input
-                  type="checkbox"
-                  checked={sanitizationEnabled}
-                  onChange={(e) => setSanitizationEnabled(e.target.checked)}
-                />
-                <span>Clean-Room Sanitization Scan</span>
-              </label>
-            </div>
-
-            <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
-              <button
-                type="button"
-                id="btn-refine-lessons"
-                className="btn btn-sm"
-                onClick={() => setLessonsOpen(true)}
-              >
-                <BookOpen size={13} />
-                <span>Lessons</span>
-                {pendingLessonsCount > 0 && (
-                  <span className="refine-badge warn">{pendingLessonsCount}</span>
-                )}
-              </button>
-              {!context?.overlay_skill && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => void handleScaffoldOverlay(false)}
-                  disabled={globalBusyLabel !== null}
-                >
-                  <Wand2 size={12} />
-                  <span>Scaffold Repo Overlay</span>
-                </button>
-              )}
-              {activeSession?.grounding && (
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => setShowGroundingJson((prev) => !prev)}
-                >
-                  <Code2 size={12} />
-                  <span>{showGroundingJson ? 'Hide Grounding JSON' : 'Inspect Grounding JSON'}</span>
-                </button>
-              )}
-              {context?.enable_legacy_dor_audit && activeSession?.draft && (
-                <button
-                  type="button"
-                  id="btn-run-legacy-dor"
-                  className="btn btn-sm"
-                  disabled={isBusy}
-                  onClick={() => void handleRunDorAudit()}
-                >
-                  <ShieldCheck size={12} />
-                  <span>Run Readiness Audit</span>
-                </button>
-              )}
-            </div>
-
-            {showGroundingJson && activeSession?.grounding && (
-              <pre className="refine-code-block mono" style={{ maxHeight: 240, overflow: 'auto' }}>
-                {JSON.stringify(activeSession.grounding, null, 2)}
-              </pre>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* 3-Step Backlog Intake Stepper */}
-      <nav className="refine-stepper" aria-label="Backlog intake steps">
-        {STAGES.map((st, idx) => {
-          const isCurrent = activeStep === st.id
-          const isRunning = runningStep === st.id
-          const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
-          const highestReachedStep = Math.max(currentStageNum, runningStep ?? 1)
-          const isDone =
-            (Boolean(activeSession) || runningStep !== null) &&
-            !isRunning &&
-            (activeSession?.stage === 'published' || st.id < highestReachedStep)
-          const blockedByRunningStage = runningStep !== null && st.id > runningStep
-          const canJump =
-            !blockedByRunningStage &&
-            (st.id === 1 ||
-              isRunning ||
-              (st.id === 2 && Boolean(activeSession?.draft)) ||
-              (st.id === 3 && Boolean(activeSession?.draft)))
-
-          return (
-            <div key={st.id} className="refine-step-item">
-              <button
-                type="button"
-                id={`refine-step-${st.id}`}
-                disabled={!canJump}
-                aria-current={isCurrent ? 'step' : undefined}
-                className={`refine-step-btn ${isCurrent ? 'active' : ''} ${isRunning ? 'running' : ''} ${isDone ? 'done' : ''}`}
-                onClick={() => setActiveStep(st.id)}
-              >
-                <span className="refine-step-num">
-                  {isRunning ? (
-                    <Loader2 size={12} className="spin" />
-                  ) : isDone && !isCurrent ? (
-                    '✓'
-                  ) : (
-                    st.id
-                  )}
-                </span>
-                <span className="refine-step-copy">
-                  <span className="refine-step-title">
-                    {st.label}
-                    {st.id === 2 && !isRunning && activeSession?.dor_report && dorFails > 0 && (
-                      <span className="refine-badge error" title={`${dorFails} structural check issue(s)`}>
-                        {dorFails}
+                  <div className="refine-session-top">
+                    <span className="refine-session-title">{sess.title}</span>
+                    <button
+                      type="button"
+                      className="refine-icon-btn"
+                      title={
+                        sessRunningStage ? 'Cancel running step before deleting' : 'Delete draft'
+                      }
+                      disabled={Boolean(sessRunningStage)}
+                      onClick={(e) => {
+                        e.stopPropagation()
+                        void handleDeleteSession(sess.id)
+                      }}
+                    >
+                      <Trash2 size={12} />
+                    </button>
+                  </div>
+                  <div className="refine-session-meta mono">
+                    {sessRunningStage ? (
+                      <span className="refine-session-running">
+                        <Loader2 size={10} className="spin" />
+                        <span>{sessRunningStage}…</span>
+                      </span>
+                    ) : sessHasError ? (
+                      <span
+                        className="refine-session-error"
+                        title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Failed'}
+                      >
+                        <AlertTriangle size={10} />
+                        <span>{sess.stage} · error</span>
+                      </span>
+                    ) : (
+                      <span>
+                        {sess.stage === 'published'
+                          ? 'published'
+                          : sess.story_count > 0
+                            ? 'draft ready'
+                            : sess.stage}
                       </span>
                     )}
-                    {st.id === 2 &&
-                      !isRunning &&
-                      activeSession?.dor_report &&
-                      dorFails === 0 &&
-                      dorWarns > 0 && (
-                        <span className="refine-badge warn" title={`${dorWarns} warning(s)`}>
-                          {dorWarns}
-                        </span>
-                      )}
-                  </span>
-                  <span className="refine-step-skill">{st.subtitle}</span>
-                </span>
-              </button>
-              {idx < STAGES.length - 1 && (
-                <div
-                  className={`refine-step-line ${st.id < highestReachedStep && !(runningStep !== null && st.id >= runningStep) ? 'done' : ''}`}
-                />
-              )}
-            </div>
-          )
-        })}
-      </nav>
-
-      {/* Banners */}
-      {globalBusyLabel && (
-        <div className="alert-banner info" role="status">
-          <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <Loader2 size={14} className="spin" />
-            <span>{globalBusyLabel}</span>
-          </span>
+                    <span>
+                      {sess.story_count > 0 ? `${sess.story_count} stories` : sess.mode}
+                    </span>
+                  </div>
+                </div>
+              )
+            })
+          )}
         </div>
-      )}
-      {effectiveBusyLabel && (
+      ),
+    },
+    {
+      id: 'activity',
+      buttonId: 'btn-refine-activity-dock',
+      label: 'Activity',
+      title: 'Session activity stream & grounding context',
+      panelTitle: `Activity & Context (${sessionActivityList.length})`,
+      panelAriaLabel: 'Refinement session activity and grounding context',
+      icon: <Activity size={13} />,
+      count: sessionActivityList.length,
+      muted: sessionActivityList.length === 0 && !activeSession?.grounding,
+      render: () => (
         <div
-          className="alert-banner info"
-          role="status"
-          style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+          className="cockpit-dock-scroll"
+          style={{ display: 'flex', flexDirection: 'column', gap: 12 }}
         >
-          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-            <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Loader2 size={14} className="spin" />
-              <span>{effectiveBusyLabel}</span>
-              <span className="mono" style={{ opacity: 0.75, fontSize: 11 }}>
-                ({busyElapsedSec}s)
-              </span>
-            </span>
-            {activeSession && (
-              <button
-                type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() => void api.cancelRefinementSession(activeSession.id)}
-              >
-                Cancel
-              </button>
-            )}
-          </div>
-          {activeLiveActivities.length > 0 && (
-            <div
-              className="mono"
-              style={{
-                fontSize: 11,
-                lineHeight: 1.5,
-                opacity: 0.9,
-                borderTop: '1px solid rgba(148, 163, 184, 0.2)',
-                paddingTop: 6,
-                display: 'flex',
-                flexDirection: 'column',
-                gap: 2,
-              }}
-            >
-              {activeLiveActivities.slice(-5).map((act, i) => (
-                <div
-                  key={`${act.timestamp}-${i}`}
-                  style={{
-                    overflow: 'hidden',
-                    textOverflow: 'ellipsis',
-                    whiteSpace: 'nowrap',
-                  }}
-                >
-                  <span style={{ opacity: 0.65 }}>[{act.kind}]</span> {act.label}
+          {sessionActivityList.length === 0 ? (
+            <div className="refine-empty-rail">
+              No live or recorded activity events for the current draft yet.
+            </div>
+          ) : (
+            <div className="refine-running-log mono" style={{ borderTop: 'none', paddingTop: 0 }}>
+              {sessionActivityList.map((act, i) => (
+                <div key={`${act.timestamp}-${i}`} className="refine-running-log-row">
+                  <span className="refine-muted">[{act.kind}]</span>
+                  <span>{act.label}</span>
                 </div>
               ))}
             </div>
           )}
-        </div>
-      )}
-      {globalNotice && (
-        <div
-          className={`alert-banner ${globalNotice.kind === 'error' ? 'error' : 'info'}`}
-          role={globalNotice.kind === 'error' ? 'alert' : 'status'}
-        >
-          <span>{globalNotice.message}</span>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => setGlobalNotice(null)}
-            aria-label="Dismiss notification"
-          >
-            <X size={13} />
-          </button>
-        </div>
-      )}
-      {activeNotice && (
-        <div
-          className={`alert-banner ${activeNotice.kind === 'error' ? 'error' : 'info'}`}
-          role={activeNotice.kind === 'error' ? 'alert' : 'status'}
-        >
-          <span>{activeNotice.message}</span>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() => {
-              if (activeSessionId) {
-                clearSessionNotice(activeSessionId)
-              } else {
-                setDraftErrorMsg(null)
-              }
-            }}
-            aria-label={activeNotice.kind === 'error' ? 'Dismiss error' : 'Dismiss notice'}
-          >
-            <X size={13} />
-          </button>
-        </div>
-      )}
-      {activeServerError && activeSession && (
-        <div className="alert-banner error" role="alert">
-          <span>{activeServerError}</span>
-          <button
-            type="button"
-            className="btn btn-sm btn-ghost"
-            onClick={() =>
-              setDismissedServerErrors((prev) => ({
-                ...prev,
-                [activeSession.id]: activeServerError,
-              }))
-            }
-            aria-label="Dismiss error"
-          >
-            <X size={13} />
-          </button>
-        </div>
-      )}
 
-      {/* Main Split Grid: Session Rail + Step Workspace */}
-      <div className="refine-grid">
-        {/* Left Session Rail */}
-        <aside className="refine-rail panel">
-          <div className="panel-header" style={{ padding: '12px 14px' }}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 6, minWidth: 0 }}>
-              <span className="panel-title">Drafts ({sessions.length})</span>
-              {runningSessionCount > 0 && (
-                <span className="refine-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
-                  {runningSessionCount} running
+          {activeSession?.grounding && (
+            <details className="lesson-test-details">
+              <summary>Repository Grounding Snapshot (JSON)</summary>
+              <pre className="refine-code-block mono" style={{ maxHeight: 320, overflow: 'auto' }}>
+                {JSON.stringify(activeSession.grounding, null, 2)}
+              </pre>
+            </details>
+          )}
+        </div>
+      ),
+    },
+  ]
+
+  return (
+    <section
+      className="cockpit-shell cockpit-viewport-shell"
+      id="refinement-studio-view"
+      aria-label="Backlog intake and refinement studio"
+    >
+      <div className="cockpit-cluster cockpit-viewport-frame">
+        {/* Band 1: Header + Pop-Down Advanced Overlay */}
+        <header className="cockpit-annunciator-bar" style={{ position: 'relative' }}>
+          <div className="cockpit-annunciator-row1">
+            <div className="cockpit-identity">
+              <strong className="cockpit-issue-title">Backlog Intake</strong>
+              {activeSession && (
+                <span className="badge badge-cobalt" title={activeSession.title}>
+                  {activeSession.title.length > 36
+                    ? `${activeSession.title.slice(0, 36)}…`
+                    : activeSession.title}
                 </span>
               )}
+              <span className="mono refine-meta-text">
+                {context?.default_branch ?? 'main'}@{context?.base_sha || 'HEAD'}
+              </span>
+              {activeSession && (
+                <span className="mono refine-meta-text">
+                  ·{' '}
+                  {(
+                    activeSession.total_usage.prompt_tokens +
+                    activeSession.total_usage.completion_tokens
+                  ).toLocaleString()}{' '}
+                  tok · ${activeSession.total_usage.estimated_cost_usd.toFixed(2)}
+                </span>
+              )}
+              {runningSessionCount > 0 && (
+                <span className="refine-pill running mono" style={{ fontSize: 10.5, padding: '1px 6px' }}>
+                  <Loader2 size={10} className="spin" />
+                  <span>{runningSessionCount} running</span>
+                </span>
+              )}
+              {demoMode && <span className="demo-tag">Mock Frontier</span>}
             </div>
-            <button
-              type="button"
-              id="btn-new-refine-session"
-              className="btn btn-sm btn-primary"
-              onClick={handleNewDraft}
-            >
-              <Plus size={13} />
-              <span>New</span>
-            </button>
+
+            <div className="cockpit-actions-row">
+              <button
+                type="button"
+                id="btn-new-refine-session"
+                className="btn btn-sm btn-primary"
+                onClick={handleNewDraft}
+              >
+                <Plus size={12} />
+                <span>New Draft</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activeDock === 'drafts' ? 'btn-primary' : ''}`}
+                onClick={() => toggleDock('drafts')}
+                title="Open saved intake drafts in right dock"
+              >
+                <Layers size={12} />
+                <span>Drafts</span>
+                <span className="mono">{sessions.length}</span>
+              </button>
+              {pendingLessonsCount > 0 && (
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => setLessonsOpen(true)}
+                  title="Review harvested lessons"
+                >
+                  <BookOpen size={12} />
+                  <span>Lessons</span>
+                  <span className="refine-badge warn">{pendingLessonsCount}</span>
+                </button>
+              )}
+              <button
+                type="button"
+                id="btn-refine-advanced"
+                className={`btn btn-sm ${advancedOpen ? 'btn-primary' : 'btn-ghost'}`}
+                aria-expanded={advancedOpen}
+                onClick={() => setAdvancedOpen((prev) => !prev)}
+              >
+                <SlidersHorizontal size={12} />
+                <span>Advanced</span>
+                <ChevronDown
+                  size={12}
+                  style={{
+                    transform: advancedOpen ? 'rotate(180deg)' : undefined,
+                    transition: 'transform 120ms ease',
+                  }}
+                />
+              </button>
+            </div>
           </div>
-          <div className="refine-rail-list">
-            {sessions.length === 0 ? (
-              <div className="refine-empty-rail">
-                No intake drafts for this repo yet. Describe a feature, bug, or audit finding on the
-                right!
+
+          {/* Pop-Down Advanced Overlay */}
+          {advancedOpen && (
+            <div
+              className="cockpit-stage-overlay"
+              role="region"
+              aria-label="Advanced intake options"
+            >
+              <div className="cockpit-stage-overlay-head">
+                <div className="cockpit-stage-overlay-title">
+                  <SlidersHorizontal size={13} />
+                  <span>Advanced Provider &amp; Grounding Options</span>
+                </div>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-ghost"
+                  onClick={() => setAdvancedOpen(false)}
+                >
+                  <X size={13} />
+                  <span>Close</span>
+                </button>
               </div>
-            ) : (
-              sessions.map((sess) => {
-                const isSel = activeSession?.id === sess.id
-                const sessPending = pendingStagesBySession[sess.id] ?? null
-                const sessRunningStage = sessPending?.stageKey ?? sess.active_stage_running ?? null
-                const sessHasError =
-                  !sessRunningStage &&
-                  (sessionNotices[sess.id]?.kind === 'error' || Boolean(sess.last_error))
-                const targetStep =
-                  sessPending?.step ??
-                  runningStageToStepNumber(sessRunningStage) ??
-                  stageToStepNumber(sess.stage)
-                return (
-                  <div
-                    key={sess.id}
-                    className={`refine-session-card ${isSel ? 'active' : ''}`}
-                    onClick={() => {
-                      void selectSessionById(sess.id, { summary: sess, targetStep })
-                      onSelectSession?.(sess.id)
-                    }}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        void selectSessionById(sess.id, { summary: sess, targetStep })
-                        onSelectSession?.(sess.id)
-                      }
-                    }}
-                  >
-                    <div className="refine-session-top">
-                      <span className="refine-session-title">{sess.title}</span>
-                      <button
-                        type="button"
-                        className="refine-icon-btn"
-                        title={sessRunningStage ? 'Cancel running step before deleting' : 'Delete draft'}
-                        disabled={Boolean(sessRunningStage)}
-                        onClick={(e) => {
-                          e.stopPropagation()
-                          void handleDeleteSession(sess.id)
-                        }}
+              <div className="cockpit-stage-overlay-body refine-stage-body">
+                <div className="refine-options-grid">
+                  <div className="refine-field">
+                    <label htmlFor="refine-provider">Frontier Provider</label>
+                    <select
+                      id="refine-provider"
+                      className="refine-select mono"
+                      value={provider}
+                      onChange={(e) => {
+                        setProvider(e.target.value)
+                        const found = context?.providers.find((p) => p.name === e.target.value)
+                        if (found) {
+                          setModel(found.default_model)
+                          if (found.default_effort) setEffort(found.default_effort)
+                        }
+                      }}
+                    >
+                      {(context?.providers ?? []).map((p) => (
+                        <option key={p.name} value={p.name}>
+                          {p.name} {p.available ? '✓' : '(unavailable)'}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  <div className="refine-field">
+                    <label htmlFor="refine-model">Model &amp; Effort</label>
+                    <div style={{ display: 'flex', gap: 6 }}>
+                      <input
+                        id="refine-model"
+                        type="text"
+                        className="refine-input mono"
+                        placeholder="default"
+                        value={model}
+                        onChange={(e) => setModel(e.target.value)}
+                      />
+                      <select
+                        aria-label="Reasoning effort"
+                        className="refine-select mono"
+                        style={{ width: 96 }}
+                        value={effort}
+                        onChange={(e) => setEffort(e.target.value)}
                       >
-                        <Trash2 size={12} />
-                      </button>
-                    </div>
-                    <div className="refine-session-meta mono">
-                      {sessRunningStage ? (
-                        <span className="refine-session-running">
-                          <Loader2 size={10} className="spin" />
-                          <span>{sessRunningStage}…</span>
-                        </span>
-                      ) : sessHasError ? (
-                        <span className="refine-session-error" title={sessionNotices[sess.id]?.message ?? sess.last_error ?? 'Failed'}>
-                          <AlertTriangle size={10} />
-                          <span>{sess.stage} · error</span>
-                        </span>
-                      ) : (
-                        <span>{sess.stage === 'published' ? 'published' : sess.story_count > 0 ? 'draft ready' : sess.stage}</span>
-                      )}
-                      <span>
-                        {sess.story_count > 0 ? `${sess.story_count} stories` : sess.mode}
-                      </span>
+                        <option value="low">low</option>
+                        <option value="medium">medium</option>
+                        <option value="high">high</option>
+                        <option value="xhigh">xhigh</option>
+                        <option value="max">max</option>
+                      </select>
                     </div>
                   </div>
-                )
-              })
-            )}
-          </div>
-        </aside>
 
-        {/* Right Active Step Workspace */}
-        <div className="refine-workspace">
+                  <div className="refine-field">
+                    <label htmlFor="refine-issue-num">Import Existing Issue # (Optional)</label>
+                    <input
+                      id="refine-issue-num"
+                      type="number"
+                      className="refine-input mono"
+                      placeholder="e.g. 42"
+                      value={intakeIssueNum}
+                      onChange={(e) => {
+                        setIntakeIssueNum(e.target.value)
+                        if (e.target.value.trim()) {
+                          setIntakeMode('existing_issue')
+                        } else if (intakeMode === 'existing_issue') {
+                          setIntakeMode('idea')
+                        }
+                      }}
+                    />
+                  </div>
+                </div>
+
+                <div className="refine-context-pills" style={{ flexWrap: 'wrap', gap: 8 }}>
+                  <span className="refine-pill">
+                    <span
+                      className={`refine-dot ${context?.agent_files.length ? 'ok' : 'muted'}`}
+                    />
+                    <span className="mono">
+                      {context?.agent_files.length ? context.agent_files.join(', ') : 'No AGENTS.md'}
+                    </span>
+                  </span>
+                  <span className="refine-pill">
+                    <span className={`refine-dot ${context?.factory_yml_found ? 'ok' : 'warn'}`} />
+                    <span className="mono">
+                      .vibefab.yml ({context?.detected_stack ?? 'generic'})
+                    </span>
+                  </span>
+                  <span className="refine-pill">
+                    <span className={`refine-dot ${context?.overlay_skill ? 'ok' : 'muted'}`} />
+                    <span className="mono">
+                      {context?.overlay_skill
+                        ? `Overlay: ${context.overlay_skill.name}`
+                        : 'Core skills'}
+                    </span>
+                  </span>
+                  <label className="refine-checkbox-row" style={{ margin: 0 }}>
+                    <input
+                      type="checkbox"
+                      checked={sanitizationEnabled}
+                      onChange={(e) => setSanitizationEnabled(e.target.checked)}
+                    />
+                    <span>Clean-Room Sanitization Scan</span>
+                  </label>
+                </div>
+
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <button
+                    type="button"
+                    id="btn-refine-lessons"
+                    className="btn btn-sm"
+                    onClick={() => {
+                      setAdvancedOpen(false)
+                      setLessonsOpen(true)
+                    }}
+                  >
+                    <BookOpen size={13} />
+                    <span>Lessons</span>
+                    {pendingLessonsCount > 0 && (
+                      <span className="refine-badge warn">{pendingLessonsCount}</span>
+                    )}
+                  </button>
+                  {!context?.overlay_skill && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => void handleScaffoldOverlay(false)}
+                      disabled={globalBusyLabel !== null}
+                    >
+                      <Wand2 size={12} />
+                      <span>Scaffold Repo Overlay</span>
+                    </button>
+                  )}
+                  {activeSession?.grounding && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => setShowGroundingJson((prev) => !prev)}
+                    >
+                      <Code2 size={12} />
+                      <span>
+                        {showGroundingJson ? 'Hide Grounding JSON' : 'Inspect Grounding JSON'}
+                      </span>
+                    </button>
+                  )}
+                  {context?.enable_legacy_dor_audit && activeSession?.draft && (
+                    <button
+                      type="button"
+                      id="btn-run-legacy-dor"
+                      className="btn btn-sm"
+                      disabled={isBusy}
+                      onClick={() => void handleRunDorAudit()}
+                    >
+                      <ShieldCheck size={12} />
+                      <span>Run Readiness Audit</span>
+                    </button>
+                  )}
+                </div>
+
+                {showGroundingJson && activeSession?.grounding && (
+                  <pre className="refine-code-block mono" style={{ maxHeight: 200, overflow: 'auto' }}>
+                    {JSON.stringify(activeSession.grounding, null, 2)}
+                  </pre>
+                )}
+              </div>
+            </div>
+          )}
+        </header>
+
+        {/* Band 2: 3-Step Backlog Intake Stepper */}
+        <nav className="refine-stepper cockpit-refine-stepper" aria-label="Backlog intake steps">
+          {STAGES.map((st, idx) => {
+            const isCurrent = activeStep === st.id
+            const isRunning = runningStep === st.id
+            const currentStageNum = activeSession ? stageToStepNumber(activeSession.stage) : 1
+            const highestReachedStep = Math.max(currentStageNum, runningStep ?? 1)
+            const isDone =
+              (Boolean(activeSession) || runningStep !== null) &&
+              !isRunning &&
+              (activeSession?.stage === 'published' || st.id < highestReachedStep)
+            const blockedByRunningStage = runningStep !== null && st.id > runningStep
+            const canJump =
+              !blockedByRunningStage &&
+              (st.id === 1 ||
+                isRunning ||
+                (st.id === 2 && Boolean(activeSession?.draft)) ||
+                (st.id === 3 && Boolean(activeSession?.draft)))
+
+            return (
+              <div key={st.id} className="refine-step-item">
+                <button
+                  type="button"
+                  id={`refine-step-${st.id}`}
+                  disabled={!canJump}
+                  aria-current={isCurrent ? 'step' : undefined}
+                  className={`refine-step-btn ${isCurrent ? 'active' : ''} ${isRunning ? 'running' : ''} ${isDone ? 'done' : ''}`}
+                  onClick={() => setActiveStep(st.id)}
+                >
+                  <span className="refine-step-num">
+                    {isRunning ? (
+                      <Loader2 size={12} className="spin" />
+                    ) : isDone && !isCurrent ? (
+                      '✓'
+                    ) : (
+                      st.id
+                    )}
+                  </span>
+                  <span className="refine-step-copy">
+                    <span className="refine-step-title">
+                      {st.label}
+                      {st.id === 2 && !isRunning && activeSession?.dor_report && dorFails > 0 && (
+                        <span
+                          className="refine-badge error"
+                          title={`${dorFails} structural check issue(s)`}
+                        >
+                          {dorFails}
+                        </span>
+                      )}
+                      {st.id === 2 &&
+                        !isRunning &&
+                        activeSession?.dor_report &&
+                        dorFails === 0 &&
+                        dorWarns > 0 && (
+                          <span className="refine-badge warn" title={`${dorWarns} warning(s)`}>
+                            {dorWarns}
+                          </span>
+                        )}
+                    </span>
+                    <span className="refine-step-skill">{st.subtitle}</span>
+                  </span>
+                </button>
+                {idx < STAGES.length - 1 && (
+                  <div
+                    className={`refine-step-line ${st.id < highestReachedStep && !(runningStep !== null && st.id >= runningStep) ? 'done' : ''}`}
+                  />
+                )}
+              </div>
+            )
+          })}
+        </nav>
+
+        {/* Band 3: Full-Width Scrollable Workspace */}
+        <div className="cockpit-refine-workspace">
+          {/* Banners */}
+          {globalBusyLabel && (
+            <div className="alert-banner info" role="status">
+              <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <Loader2 size={14} className="spin" />
+                <span>{globalBusyLabel}</span>
+              </span>
+            </div>
+          )}
+          {effectiveBusyLabel && (
+            <div
+              className="alert-banner info"
+              role="status"
+              style={{ flexDirection: 'column', alignItems: 'stretch', gap: 8 }}
+            >
+              <div
+                style={{
+                  display: 'flex',
+                  alignItems: 'center',
+                  justifyContent: 'space-between',
+                  gap: 8,
+                }}
+              >
+                <span style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <Loader2 size={14} className="spin" />
+                  <span>{effectiveBusyLabel}</span>
+                  <span className="mono" style={{ opacity: 0.75, fontSize: 11 }}>
+                    ({busyElapsedSec}s)
+                  </span>
+                </span>
+                {activeSession && (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-ghost"
+                    onClick={() => void api.cancelRefinementSession(activeSession.id)}
+                  >
+                    Cancel
+                  </button>
+                )}
+              </div>
+              {activeLiveActivities.length > 0 && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11,
+                    lineHeight: 1.5,
+                    opacity: 0.9,
+                    borderTop: '1px solid rgba(148, 163, 184, 0.2)',
+                    paddingTop: 6,
+                    display: 'flex',
+                    flexDirection: 'column',
+                    gap: 2,
+                  }}
+                >
+                  {activeLiveActivities.slice(-5).map((act, i) => (
+                    <div
+                      key={`${act.timestamp}-${i}`}
+                      style={{
+                        overflow: 'hidden',
+                        textOverflow: 'ellipsis',
+                        whiteSpace: 'nowrap',
+                      }}
+                    >
+                      <span style={{ opacity: 0.65 }}>[{act.kind}]</span> {act.label}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+          {globalNotice && (
+            <div
+              className={`alert-banner ${globalNotice.kind === 'error' ? 'error' : 'info'}`}
+              role={globalNotice.kind === 'error' ? 'alert' : 'status'}
+            >
+              <span>{globalNotice.message}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => setGlobalNotice(null)}
+                aria-label="Dismiss notification"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {activeNotice && (
+            <div
+              className={`alert-banner ${activeNotice.kind === 'error' ? 'error' : 'info'}`}
+              role={activeNotice.kind === 'error' ? 'alert' : 'status'}
+            >
+              <span>{activeNotice.message}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() => {
+                  if (activeSessionId) {
+                    clearSessionNotice(activeSessionId)
+                  } else {
+                    setDraftErrorMsg(null)
+                  }
+                }}
+                aria-label={activeNotice.kind === 'error' ? 'Dismiss error' : 'Dismiss notice'}
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+          {activeServerError && activeSession && (
+            <div className="alert-banner error" role="alert">
+              <span>{activeServerError}</span>
+              <button
+                type="button"
+                className="btn btn-sm btn-ghost"
+                onClick={() =>
+                  setDismissedServerErrors((prev) => ({
+                    ...prev,
+                    [activeSession.id]: activeServerError,
+                  }))
+                }
+                aria-label="Dismiss error"
+              >
+                <X size={13} />
+              </button>
+            </div>
+          )}
+
+          {/* Active Step Workspace (100% full width) */}
+          <div className="refine-workspace">
           {/* IN-PROGRESS VIEW */}
           {showStageProgressView && activeStageProgressCopy && (
             <section className="panel">
@@ -3631,8 +3792,21 @@ export const RefinementStudioView = memo(function RefinementStudioView({
               </div>
             </section>
           )}
+          </div>
         </div>
       </div>
+
+      {/* Right-Edge Resizable Dock for Saved Drafts & Activity Stream */}
+      <EdgeDock<RefineDockTab>
+        ariaLabel="Intake studio drawers"
+        storageKey="vf-refine-dock-width"
+        defaultWidth={380}
+        minWidth={300}
+        maxWidth={720}
+        tabs={dockTabs}
+        activeTab={activeDock}
+        onActiveTabChange={setActiveDock}
+      />
 
       {/* Lessons Harvester Modal */}
       {lessonsOpen && (
@@ -3965,6 +4139,6 @@ export const RefinementStudioView = memo(function RefinementStudioView({
           </div>
         </div>
       )}
-    </div>
+    </section>
   )
 })

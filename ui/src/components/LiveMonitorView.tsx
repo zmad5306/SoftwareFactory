@@ -18,13 +18,7 @@ import {
   X,
   XCircle,
 } from 'lucide-react'
-import {
-  type PointerEvent as ReactPointerEvent,
-  memo,
-  useEffect,
-  useRef,
-  useState,
-} from 'react'
+import { memo, useEffect, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
   buildActiveRunBriefing,
@@ -52,6 +46,7 @@ import type {
   RuntimeState,
   SystemStatsSnapshot,
 } from '../types'
+import { EdgeDock, type EdgeDockTab } from './EdgeDock'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { ClusterArcDial, ServerTelemetryClusterPod } from './ServerStatsPanel'
@@ -59,31 +54,6 @@ import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 type MonitorDockTab = 'activity' | 'logs' | 'retries' | 'history'
-
-const DOCK_WIDTH_STORAGE_KEY = 'vf-monitor-dock-width'
-const DEFAULT_DOCK_WIDTH = 520
-const MIN_DOCK_WIDTH = 320
-const MAX_DOCK_WIDTH = 1100
-
-function clampDockWidth(width: number): number {
-  const viewportMax =
-    typeof window !== 'undefined'
-      ? Math.max(MIN_DOCK_WIDTH, Math.min(MAX_DOCK_WIDTH, window.innerWidth - 56))
-      : MAX_DOCK_WIDTH
-  return Math.max(MIN_DOCK_WIDTH, Math.min(viewportMax, Math.round(width)))
-}
-
-function readStoredDockWidth(): number {
-  if (typeof window === 'undefined') return DEFAULT_DOCK_WIDTH
-  try {
-    const raw = window.localStorage.getItem(DOCK_WIDTH_STORAGE_KEY)
-    if (!raw) return DEFAULT_DOCK_WIDTH
-    const parsed = Number.parseInt(raw, 10)
-    return Number.isFinite(parsed) ? clampDockWidth(parsed) : DEFAULT_DOCK_WIDTH
-  } catch {
-    return DEFAULT_DOCK_WIDTH
-  }
-}
 
 interface LiveMonitorViewProps {
   overview: OverviewPayload
@@ -152,7 +122,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
 }: LiveMonitorViewProps) {
   const [autoScroll, setAutoScroll] = useState(true)
   const [streamDrawerTab, setStreamDrawerTab] = useState<MonitorDockTab | null>(null)
-  const [dockWidth, setDockWidth] = useState<number>(readStoredDockWidth)
   const [isResizingDock, setIsResizingDock] = useState(false)
   const [selectedStageKey, setSelectedStageKey] = useState<string | null>(null)
   const [briefingExpanded, setBriefingExpanded] = useState(false)
@@ -160,48 +129,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
-  const dockWidthRef = useRef(dockWidth)
-
-  useEffect(() => {
-    dockWidthRef.current = dockWidth
-  }, [dockWidth])
-
-  const persistDockWidth = (width: number) => {
-    try {
-      window.localStorage.setItem(DOCK_WIDTH_STORAGE_KEY, String(width))
-    } catch {
-      // Ignore storage errors in restricted browsing contexts.
-    }
-  }
-
-  const handleDockResizeStart = (e: ReactPointerEvent<HTMLDivElement>) => {
-    e.preventDefault()
-    e.currentTarget.setPointerCapture(e.pointerId)
-    setIsResizingDock(true)
-  }
-
-  const handleDockResizeMove = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isResizingDock) return
-    const next = clampDockWidth(window.innerWidth - e.clientX)
-    dockWidthRef.current = next
-    setDockWidth(next)
-  }
-
-  const handleDockResizeEnd = (e: ReactPointerEvent<HTMLDivElement>) => {
-    if (!isResizingDock) return
-    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-      e.currentTarget.releasePointerCapture(e.pointerId)
-    }
-    setIsResizingDock(false)
-    persistDockWidth(dockWidthRef.current)
-  }
-
-  const handleDockResizeReset = () => {
-    const next = clampDockWidth(DEFAULT_DOCK_WIDTH)
-    dockWidthRef.current = next
-    setDockWidth(next)
-    persistDockWidth(next)
-  }
 
   const toggleDockTab = (tab: MonitorDockTab) => {
     setStreamDrawerTab((prev) => (prev === tab ? null : tab))
@@ -226,24 +153,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     const id = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(id)
   }, [activeRun, isBusy])
-
-  useEffect(() => {
-    if (!isResizingDock) return
-    const prevUserSelect = document.body.style.userSelect
-    const prevCursor = document.body.style.cursor
-    document.body.style.userSelect = 'none'
-    document.body.style.cursor = 'col-resize'
-    return () => {
-      document.body.style.userSelect = prevUserSelect
-      document.body.style.cursor = prevCursor
-    }
-  }, [isResizingDock])
-
-  useEffect(() => {
-    const onResize = () => setDockWidth((w) => clampDockWidth(w))
-    window.addEventListener('resize', onResize)
-    return () => window.removeEventListener('resize', onResize)
-  }, [])
 
   useEffect(() => {
     if (streamDrawerTab === 'logs' && autoScroll && logRef.current) {
@@ -1662,196 +1571,25 @@ export const LiveMonitorView = memo(function LiveMonitorView({
       </div>
 
       {/* Right-Edge Anchored Vertical Pop-Out Tabs & Resizable Dock Panel */}
-      <aside
-        className={`cockpit-edge-dock ${streamDrawerTab ? 'is-open' : ''}`}
-        aria-label="Live streams and retry history dock"
-      >
-        <div
-          className="cockpit-edge-tabs"
-          role="tablist"
-          aria-label="Side telemetry panels"
-          aria-orientation="vertical"
-        >
-          <button
-            id="btn-open-activity-drawer"
-            type="button"
-            role="tab"
-            aria-selected={streamDrawerTab === 'activity'}
-            className={`cockpit-edge-tab ${streamDrawerTab === 'activity' ? 'is-active' : ''}`}
-            onClick={() => toggleDockTab('activity')}
-            title="Toggle live activity stream panel"
-          >
-            <Activity size={13} className="cockpit-edge-tab-icon" />
-            <span className="cockpit-edge-tab-label">Activity</span>
-            {recentActivities.length > 0 && (
-              <span className="cockpit-edge-tab-count mono">{recentActivities.length}</span>
-            )}
-          </button>
-
-          <button
-            id="btn-open-logs-drawer"
-            type="button"
-            role="tab"
-            aria-selected={streamDrawerTab === 'logs'}
-            className={`cockpit-edge-tab ${streamDrawerTab === 'logs' ? 'is-active' : ''}`}
-            onClick={() => toggleDockTab('logs')}
-            title="Toggle live logs panel"
-          >
-            <Terminal size={13} className="cockpit-edge-tab-icon" />
-            <span className="cockpit-edge-tab-label">Logs</span>
-            {runtime.recent_logs.length > 0 && (
-              <span className="cockpit-edge-tab-count mono">{runtime.recent_logs.length}</span>
-            )}
-          </button>
-
-          {(retryCount > 0 || Boolean(activeRun)) && (
-            <button
-              id="btn-open-retries-drawer"
-              type="button"
-              role="tab"
-              aria-selected={streamDrawerTab === 'retries'}
-              className={`cockpit-edge-tab is-muted-tab ${streamDrawerTab === 'retries' ? 'is-active' : ''}`}
-              onClick={() => toggleDockTab('retries')}
-              title="Toggle build retries & rework log"
-            >
-              <RotateCcw size={13} className="cockpit-edge-tab-icon" />
-              <span className="cockpit-edge-tab-label">Retries</span>
-              {retryCount > 0 && (
-                <span className="cockpit-edge-tab-count mono">{retryCount}</span>
-              )}
-            </button>
-          )}
-
-          {monitoredIssueNumber != null && (
-            <button
-              id="btn-live-issue-history"
-              type="button"
-              role="tab"
-              aria-selected={streamDrawerTab === 'history'}
-              className={`cockpit-edge-tab ${streamDrawerTab === 'history' ? 'is-active' : ''}`}
-              onClick={() => toggleDockTab('history')}
-              title={`Toggle multi-run lifecycle history for issue #${monitoredIssueNumber}`}
-            >
-              <History size={13} className="cockpit-edge-tab-icon" />
-              <span className="cockpit-edge-tab-label">History</span>
-              {issueHistoryRunCount > 0 && (
-                <span className="cockpit-edge-tab-count mono">{issueHistoryRunCount}</span>
-              )}
-            </button>
-          )}
-        </div>
-
-        {streamDrawerTab && (
-          <div
-            className={`cockpit-dock-panel ${isResizingDock ? 'is-resizing' : ''}`}
-            style={{ width: dockWidth }}
-            role="tabpanel"
-            aria-label={
-              streamDrawerTab === 'activity'
-                ? 'Live activity stream'
-                : streamDrawerTab === 'logs'
-                  ? 'Live logs'
-                  : streamDrawerTab === 'history'
-                    ? 'Issue run history'
-                    : 'Build retries and rework history'
-            }
-          >
-            <div
-              className={`cockpit-dock-resizer ${isResizingDock ? 'is-dragging' : ''}`}
-              role="separator"
-              aria-orientation="vertical"
-              aria-label="Resize side panel width"
-              aria-valuenow={dockWidth}
-              aria-valuemin={MIN_DOCK_WIDTH}
-              aria-valuemax={MAX_DOCK_WIDTH}
-              tabIndex={0}
-              title="Drag to resize · Double-click to reset width"
-              onPointerDown={handleDockResizeStart}
-              onPointerMove={handleDockResizeMove}
-              onPointerUp={handleDockResizeEnd}
-              onPointerCancel={handleDockResizeEnd}
-              onDoubleClick={handleDockResizeReset}
-              onKeyDown={(e) => {
-                if (e.key === 'ArrowLeft' || e.key === 'ArrowRight') {
-                  e.preventDefault()
-                  const delta = e.key === 'ArrowLeft' ? 32 : -32
-                  const next = clampDockWidth(dockWidth + delta)
-                  dockWidthRef.current = next
-                  setDockWidth(next)
-                  persistDockWidth(next)
-                }
-              }}
-            >
-              <span className="cockpit-dock-resizer-grip" aria-hidden="true" />
-            </div>
-
-            <div className="cockpit-dock-header">
-              <div className="cockpit-dock-title-group">
-                {streamDrawerTab === 'activity' ? (
-                  <>
-                    <Activity size={14} color="var(--tone-cobalt-fg)" />
-                    <strong>Activity</strong>
-                    <span className="tab-count">{recentActivities.length}</span>
-                  </>
-                ) : streamDrawerTab === 'logs' ? (
-                  <>
-                    <Terminal size={14} color="var(--tone-cobalt-fg)" />
-                    <strong>Logs</strong>
-                    <span className="tab-count">{runtime.recent_logs.length}</span>
-                  </>
-                ) : streamDrawerTab === 'history' ? (
-                  <>
-                    <History size={14} color="var(--tone-cobalt-fg)" />
-                    <strong>
-                      History{monitoredIssueNumber != null ? ` · #${monitoredIssueNumber}` : ''}
-                    </strong>
-                    {issueHistoryRunCount > 0 && (
-                      <span className="tab-count">{issueHistoryRunCount}</span>
-                    )}
-                  </>
-                ) : (
-                  <>
-                    <RotateCcw size={14} color="var(--text-muted)" />
-                    <strong>Retries & Rework</strong>
-                    <span className="tab-count">{retryCount}</span>
-                  </>
-                )}
-              </div>
-
-              <div className="cockpit-dock-actions">
-                {isResizingDock && (
-                  <span className="mono cockpit-dock-width-readout">{dockWidth}px</span>
-                )}
-                {streamDrawerTab === 'logs' && (
-                  <label className="checkbox-row" style={{ fontSize: 12 }}>
-                    <input
-                      type="checkbox"
-                      checked={autoScroll}
-                      onChange={(e) => setAutoScroll(e.target.checked)}
-                    />
-                    <span>Auto-scroll</span>
-                  </label>
-                )}
-                {streamDrawerTab === 'activity' && (
-                  <span className="cockpit-dock-hint">Newest first</span>
-                )}
-                {streamDrawerTab === 'retries' && retryCount > 0 && (
-                  <span className="cockpit-dock-hint">Latest first</span>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm btn-icon btn-ghost"
-                  onClick={() => setStreamDrawerTab(null)}
-                  aria-label="Collapse side panel"
-                  title="Collapse panel (Esc)"
-                >
-                  <X size={15} />
-                </button>
-              </div>
-            </div>
-
-            <div className="cockpit-dock-body">
-              {streamDrawerTab === 'activity' ? (
+      <EdgeDock<MonitorDockTab>
+        ariaLabel="Live streams and issue history dock"
+        storageKey="vf-monitor-dock-width"
+        activeTab={streamDrawerTab}
+        onActiveTabChange={setStreamDrawerTab}
+        onResizingChange={setIsResizingDock}
+        closeOnEscape={false}
+        tabs={
+          [
+            {
+              id: 'activity',
+              buttonId: 'btn-open-activity-drawer',
+              label: 'Activity',
+              title: 'Toggle live activity stream panel',
+              panelAriaLabel: 'Live activity stream',
+              icon: <Activity size={13} />,
+              count: recentActivities.length,
+              headerRight: <span className="cockpit-dock-hint">Newest first</span>,
+              render: () =>
                 recentActivities.length === 0 ? (
                   <div className="cockpit-dock-empty">
                     No activity recorded for the active run yet.
@@ -1910,8 +1648,27 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       </div>
                     ))}
                   </div>
-                )
-              ) : streamDrawerTab === 'logs' ? (
+                ),
+            },
+            {
+              id: 'logs',
+              buttonId: 'btn-open-logs-drawer',
+              label: 'Logs',
+              title: 'Toggle live logs panel',
+              panelAriaLabel: 'Live logs',
+              icon: <Terminal size={13} />,
+              count: runtime.recent_logs.length,
+              headerRight: (
+                <label className="checkbox-row" style={{ fontSize: 12 }}>
+                  <input
+                    type="checkbox"
+                    checked={autoScroll}
+                    onChange={(e) => setAutoScroll(e.target.checked)}
+                  />
+                  <span>Auto-scroll</span>
+                </label>
+              ),
+              render: () => (
                 <div className="log-terminal monitor-drawer-logs" ref={logRef}>
                   {runtime.recent_logs.length === 0 ? (
                     <div style={{ color: '#7b8498' }}>
@@ -1927,112 +1684,53 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     ))
                   )}
                 </div>
-              ) : streamDrawerTab === 'history' ? (
-                monitoredIssueNumber != null ? (
-                  <div className="cockpit-history-pane">
-                    <IssueLifecycleDiagram
-                      issueNumber={monitoredIssueNumber}
-                      compact
-                      highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
-                      refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
-                      onInspectRun={onInspectRun}
-                      onSelectIssue={onSelectIssue}
-                    />
-                  </div>
-                ) : (
-                  <div className="cockpit-dock-empty">
-                    No issue selected yet. Start or finish a run to inspect its lifecycle history.
-                  </div>
-                )
-              ) : (
-                <div className="cockpit-retry-list">
-                  {hasReworkContext && activeRun && (
-                    <div className="cockpit-retry-card is-context" id="rework-context-card">
-                      <button
-                        type="button"
-                        className="cockpit-retry-toggle"
-                        disabled={!activeRun.rework_reason_detail}
-                        onClick={() => setReworkContextExpanded((v) => !v)}
-                        aria-expanded={reworkContextExpanded}
-                      >
-                        <AlertTriangle
-                          size={13}
-                          color="var(--tone-amber-fg)"
-                          style={{ flexShrink: 0 }}
-                        />
-                        <strong className="cockpit-retry-tag">
-                          Rework context
-                          {activeRun.existing_pr_number
-                            ? ` · PR #${activeRun.existing_pr_number}`
-                            : ''}
-                        </strong>
-                        <span className="cockpit-retry-summary">
-                          {activeRun.rework_reason_summary}
-                        </span>
-                        {activeRun.rework_reason_detail && (
-                          <span className="cockpit-retry-chevron">
-                            <span>{reworkContextExpanded ? 'Hide' : 'Details'}</span>
-                            {reworkContextExpanded ? (
-                              <ChevronDown size={12} />
-                            ) : (
-                              <ChevronRight size={12} />
-                            )}
-                          </span>
-                        )}
-                      </button>
-                      {reworkContextExpanded && activeRun.rework_reason_detail && (
-                        <pre className="cockpit-retry-details mono">
-                          {activeRun.rework_reason_detail}
-                        </pre>
-                      )}
-                    </div>
-                  )}
-
-                  {reworkEvents.length === 0 && !hasReworkContext ? (
-                    <div className="cockpit-dock-empty">
-                      No build retries or rework cycles recorded for this run.
-                    </div>
-                  ) : (
-                    reworkEvents
-                      .map((rw, idx) => ({ rw, idx }))
-                      .reverse()
-                      .map(({ rw, idx }) => {
-                        const summaryText = summarizeReworkEvent(rw)
-                        const detailText = (rw.feedback || '').trim()
-                        const hasMoreDetail =
-                          detailText.length > 0 && detailText !== summaryText
-                        const isOpen = !!expandedReworkIdx[idx]
-                        return (
-                          <div key={idx} className="cockpit-retry-card">
+              ),
+            },
+            ...(retryCount > 0 || Boolean(activeRun)
+              ? [
+                  {
+                    id: 'retries' as const,
+                    buttonId: 'btn-open-retries-drawer',
+                    label: 'Retries',
+                    panelTitle: 'Retries & Rework',
+                    title: 'Toggle build retries & rework log',
+                    panelAriaLabel: 'Build retries and rework history',
+                    icon: <RotateCcw size={13} />,
+                    count: retryCount,
+                    muted: true,
+                    headerRight:
+                      retryCount > 0 ? (
+                        <span className="cockpit-dock-hint">Latest first</span>
+                      ) : undefined,
+                    render: () => (
+                      <div className="cockpit-retry-list">
+                        {hasReworkContext && activeRun && (
+                          <div className="cockpit-retry-card is-context" id="rework-context-card">
                             <button
                               type="button"
                               className="cockpit-retry-toggle"
-                              disabled={!hasMoreDetail}
-                              onClick={() =>
-                                setExpandedReworkIdx((prev) => ({
-                                  ...prev,
-                                  [idx]: !prev[idx],
-                                }))
-                              }
-                              aria-expanded={isOpen}
+                              disabled={!activeRun.rework_reason_detail}
+                              onClick={() => setReworkContextExpanded((v) => !v)}
+                              aria-expanded={reworkContextExpanded}
                             >
-                              <RotateCcw
-                                size={12}
-                                color="var(--text-muted)"
+                              <AlertTriangle
+                                size={13}
+                                color="var(--tone-amber-fg)"
                                 style={{ flexShrink: 0 }}
                               />
                               <strong className="cockpit-retry-tag">
-                                {rw.is_dev_retry
-                                  ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
-                                  : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
+                                Rework context
+                                {activeRun.existing_pr_number
+                                  ? ` · PR #${activeRun.existing_pr_number}`
+                                  : ''}
                               </strong>
-                              <span className="cockpit-retry-summary" title={summaryText}>
-                                {summaryText}
+                              <span className="cockpit-retry-summary">
+                                {activeRun.rework_reason_summary}
                               </span>
-                              {hasMoreDetail && (
+                              {activeRun.rework_reason_detail && (
                                 <span className="cockpit-retry-chevron">
-                                  <span>{isOpen ? 'Hide' : 'Details'}</span>
-                                  {isOpen ? (
+                                  <span>{reworkContextExpanded ? 'Hide' : 'Details'}</span>
+                                  {reworkContextExpanded ? (
                                     <ChevronDown size={12} />
                                   ) : (
                                     <ChevronRight size={12} />
@@ -2040,19 +1738,107 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                 </span>
                               )}
                             </button>
-                            {isOpen && hasMoreDetail && (
-                              <pre className="cockpit-retry-details mono">{detailText}</pre>
+                            {reworkContextExpanded && activeRun.rework_reason_detail && (
+                              <pre className="cockpit-retry-details mono">
+                                {activeRun.rework_reason_detail}
+                              </pre>
                             )}
                           </div>
-                        )
-                      })
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
-      </aside>
+                        )}
+
+                        {reworkEvents.length === 0 && !hasReworkContext ? (
+                          <div className="cockpit-dock-empty">
+                            No build retries or rework cycles recorded for this run.
+                          </div>
+                        ) : (
+                          reworkEvents
+                            .map((rw, idx) => ({ rw, idx }))
+                            .reverse()
+                            .map(({ rw, idx }) => {
+                              const summaryText = summarizeReworkEvent(rw)
+                              const detailText = (rw.feedback || '').trim()
+                              const hasMoreDetail =
+                                detailText.length > 0 && detailText !== summaryText
+                              const isOpen = !!expandedReworkIdx[idx]
+                              return (
+                                <div key={idx} className="cockpit-retry-card">
+                                  <button
+                                    type="button"
+                                    className="cockpit-retry-toggle"
+                                    disabled={!hasMoreDetail}
+                                    onClick={() =>
+                                      setExpandedReworkIdx((prev) => ({
+                                        ...prev,
+                                        [idx]: !prev[idx],
+                                      }))
+                                    }
+                                    aria-expanded={isOpen}
+                                  >
+                                    <RotateCcw
+                                      size={12}
+                                      color="var(--text-muted)"
+                                      style={{ flexShrink: 0 }}
+                                    />
+                                    <strong className="cockpit-retry-tag">
+                                      {rw.is_dev_retry
+                                        ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
+                                        : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
+                                    </strong>
+                                    <span className="cockpit-retry-summary" title={summaryText}>
+                                      {summaryText}
+                                    </span>
+                                    {hasMoreDetail && (
+                                      <span className="cockpit-retry-chevron">
+                                        <span>{isOpen ? 'Hide' : 'Details'}</span>
+                                        {isOpen ? (
+                                          <ChevronDown size={12} />
+                                        ) : (
+                                          <ChevronRight size={12} />
+                                        )}
+                                      </span>
+                                    )}
+                                  </button>
+                                  {isOpen && hasMoreDetail && (
+                                    <pre className="cockpit-retry-details mono">{detailText}</pre>
+                                  )}
+                                </div>
+                              )
+                            })
+                        )}
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+            ...(monitoredIssueNumber != null
+              ? [
+                  {
+                    id: 'history' as const,
+                    buttonId: 'btn-live-issue-history',
+                    label: 'History',
+                    panelTitle: `History · #${monitoredIssueNumber}`,
+                    title: `Toggle multi-run lifecycle history for issue #${monitoredIssueNumber}`,
+                    panelAriaLabel: 'Issue run history',
+                    icon: <History size={13} />,
+                    count: issueHistoryRunCount,
+                    render: () => (
+                      <div className="cockpit-history-pane">
+                        <IssueLifecycleDiagram
+                          issueNumber={monitoredIssueNumber}
+                          compact
+                          highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
+                          refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
+                          onInspectRun={onInspectRun}
+                          onSelectIssue={onSelectIssue}
+                        />
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+          ] satisfies EdgeDockTab<MonitorDockTab>[]
+        }
+      />
     </section>
   )
 })

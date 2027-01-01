@@ -36,6 +36,8 @@ import type {
   UserStoryRow,
 } from '../types'
 
+import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+
 interface DashboardViewProps {
   overview: OverviewPayload
   board: BoardPayload
@@ -54,6 +56,7 @@ interface DashboardViewProps {
 
 type StoryFilter = 'all' | 'delivered' | 'drag' | 'split' | 'negative_roi'
 type StorySort = 'recent' | 'attempts' | 'turns' | 'savings' | 'worst_roi'
+type DashDockTab = 'stories' | 'roles' | 'repos'
 
 const EFFICIENCY_PRESETS = [
   { value: 0.65, label: '65% Realistic', hint: 'Assumes Frontier cloud solves delivered stories in 35% fewer tokens than local models, with $0 credit for stalled stories.' },
@@ -385,6 +388,11 @@ export const DashboardView = memo(function DashboardView({
   const [storyFilter, setStoryFilter] = useState<StoryFilter>('all')
   const [storySort, setStorySort] = useState<StorySort>('recent')
   const [expandedStories, setExpandedStories] = useState<Record<string, boolean>>({})
+  const [activeDock, setActiveDock] = useState<DashDockTab | null>(null)
+
+  const toggleDock = useCallback((tab: DashDockTab) => {
+    setActiveDock((prev) => (prev === tab ? null : tab))
+  }, [])
 
   useEffect(() => {
     try {
@@ -473,6 +481,12 @@ export const DashboardView = memo(function DashboardView({
   const verdict = data?.verdict
   const efficiencyPct = Math.round(frontierEfficiency * 100)
 
+  const isCliPlan = Boolean(
+    cost &&
+      (cost.billing_mode === 'cli_plan' ||
+        (cost.actual_recorded_cost_usd === 0 && cost.unpriced_frontier_events > 0)),
+  )
+
   const maxAttemptBucketStories = useMemo(() => {
     if (!eff) return 1
     return Math.max(1, ...eff.attempt_distribution.map((b) => b.stories))
@@ -486,126 +500,447 @@ export const DashboardView = memo(function DashboardView({
     }
   }
 
-  return (
-    <div className="dash-root" id="dashboard-view">
-      {/* Header & Modeling Controls */}
-      <div className="dash-toolbar">
-        <div className="dash-toolbar-title">
-          <h2 className="dash-heading">Effectiveness &amp; Cloud Cost Savings</h2>
-          <p className="dash-subheading">
-            Measures actual VibeFab performance vs. Frontier cloud models — rolling sub-tasks,
-            rework rounds, and LLM turns back up to each User Story.
-          </p>
-        </div>
-
-        <div className="dash-controls">
-          <div className="dash-segmented" role="group" aria-label="Repository scope">
-            <button
-              type="button"
-              className={`dash-seg-btn ${scope === 'repo' ? 'active' : ''}`}
-              onClick={() => setScope('repo')}
-            >
-              Active repo
-            </button>
-            <button
-              type="button"
-              className={`dash-seg-btn ${scope === 'all' ? 'active' : ''}`}
-              onClick={() => setScope('all')}
-            >
-              All repos
-            </button>
-          </div>
-
-          <div className="dash-segmented" role="group" aria-label="Time window">
-            {DAY_PRESETS.map((preset) => (
+  const renderStoriesDock = () =>
+    data ? (
+      <div className="cockpit-dock-stack">
+        <div className="dash-ledger-controls">
+          <div className="dash-filter-pills" role="group" aria-label="Filter User Stories">
+            {(
+              [
+                ['all', 'All'],
+                ['delivered', 'Delivered'],
+                ['drag', 'Multi-attempt / Stalled'],
+                ['split', 'Split'],
+                ['negative_roi', 'Negative ROI'],
+              ] as const
+            ).map(([key, label]) => (
               <button
-                key={preset.value}
+                key={key}
                 type="button"
-                className={`dash-seg-btn ${days === preset.value ? 'active' : ''}`}
-                onClick={() => setDays(preset.value)}
+                className={`dash-pill-btn ${storyFilter === key ? 'active' : ''}`}
+                onClick={() => setStoryFilter(key)}
               >
-                {preset.label}
+                {label}
               </button>
             ))}
           </div>
 
-          <label className="dash-select-wrap" title="Frontier cloud model pricing baseline">
-            <span className="dash-select-label">Compare vs</span>
+          <label className="dash-select-wrap">
+            <span className="dash-select-label">Sort</span>
             <select
-              id="dash-benchmark-select"
               className="dash-select"
-              value={benchmark}
-              onChange={(e) => setBenchmark(e.target.value)}
+              value={storySort}
+              onChange={(e) => setStorySort(e.target.value as StorySort)}
             >
-              {(data?.available_benchmarks ?? [
-                { id: 'claude-sonnet-4-6', label: 'Claude Sonnet 4.6', input_per_1m_usd: 3, output_per_1m_usd: 15 },
-                { id: 'claude-opus-4-6', label: 'Claude Opus 4.6', input_per_1m_usd: 5, output_per_1m_usd: 25 },
-                { id: 'gpt-5.2', label: 'GPT-5.2 / Codex', input_per_1m_usd: 1.75, output_per_1m_usd: 14 },
-                { id: 'gemini-2.5-pro', label: 'Gemini 2.5 Pro', input_per_1m_usd: 1.25, output_per_1m_usd: 10 },
-              ]).map((b) => (
-                <option key={b.id} value={b.id}>
-                  {b.label} (${b.input_per_1m_usd}/${b.output_per_1m_usd})
-                </option>
-              ))}
+              <option value="recent">Most recent</option>
+              <option value="attempts">Most attempts</option>
+              <option value="turns">Most LLM turns</option>
+              <option value="savings">Biggest savings</option>
+              <option value="worst_roi">Worst ROI / drag</option>
             </select>
           </label>
+        </div>
 
-          <div
-            className="dash-segmented"
-            role="group"
-            aria-label="Frontier efficiency assumption"
-            title="Adjust how many tokens you expect a direct Frontier cloud model would need compared to VibeFab's hybrid pipeline"
-          >
-            {EFFICIENCY_PRESETS.map((preset) => (
-              <button
-                key={preset.value}
-                type="button"
-                className={`dash-seg-btn ${Math.abs(frontierEfficiency - preset.value) < 0.01 ? 'active' : ''}`}
-                title={preset.hint}
-                onClick={() => setFrontierEfficiency(preset.value)}
-              >
-                {preset.label}
-              </button>
-            ))}
+        {filteredStories.length === 0 ? (
+          <div className="dash-chart-empty">
+            {data.stories.length === 0
+              ? 'No User Story runs recorded in this window yet.'
+              : 'No User Stories match the current filter.'}
           </div>
+        ) : (
+          <div className="dash-table-scroll cockpit-dock-scroll">
+            <table className="dash-table dash-story-table">
+              <thead>
+                <tr>
+                  <th>User Story</th>
+                  <th>Outcome</th>
+                  <th className="num">Attempts</th>
+                  <th className="num">Rounds</th>
+                  <th className="num">Turns</th>
+                  <th className="num">Time</th>
+                  <th className="num">Local %</th>
+                  <th className="num">Actual / Fr.</th>
+                  <th className="num">Net Savings</th>
+                  <th className="num">Run</th>
+                </tr>
+              </thead>
+              <tbody>
+                {filteredStories.map((story) => {
+                  const rowKey = `${story.target_repo}#${story.story_number}`
+                  const hasSubs = story.sub_tasks.length > 0
+                  const expanded = Boolean(expandedStories[rowKey])
+                  const om = outcomeMeta(story.outcome, story.first_pass)
+                  const provMeta = formatProvenanceBadge(story.provenance_badge)
+                  return (
+                    <Fragment key={rowKey}>
+                      <tr className={story.net_savings_usd < 0 ? 'dash-row-negative' : ''}>
+                        <td>
+                          <div className="dash-story-cell">
+                            {hasSubs ? (
+                              <button
+                                type="button"
+                                className="dash-expand-btn"
+                                onClick={() => toggleExpandStory(rowKey)}
+                                aria-expanded={expanded}
+                                title={
+                                  expanded
+                                    ? 'Hide rolled-up sub-tasks'
+                                    : 'Show rolled-up sub-tasks'
+                                }
+                              >
+                                {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                              </button>
+                            ) : (
+                              <span className="dash-expand-spacer" />
+                            )}
+                            <div className="dash-story-title-wrap">
+                              <button
+                                type="button"
+                                className="dash-story-link"
+                                onClick={() => openStoryIssue(story)}
+                              >
+                                <span className="mono dash-story-num">#{story.story_number}</span>
+                                <span>{story.title}</span>
+                              </button>
+                              <div className="dash-story-submeta">
+                                {scope === 'all' && story.target_repo && (
+                                  <span className="mono dash-repo-tag">{story.target_repo}</span>
+                                )}
+                                <span
+                                  className={`badge badge-${provMeta.tone}`}
+                                  title={provMeta.description}
+                                >
+                                  {provMeta.label}
+                                </span>
+                                {hasSubs && (
+                                  <button
+                                    type="button"
+                                    className="badge badge-teal dash-clickable-badge mono"
+                                    onClick={() => toggleExpandStory(rowKey)}
+                                  >
+                                    <GitBranch size={10} />
+                                    {story.sub_task_count} sub
+                                  </button>
+                                )}
+                                <span className="mono dash-muted-xs">
+                                  {formatRelativeTime(story.last_activity_at)}
+                                </span>
+                              </div>
+                            </div>
+                          </div>
+                        </td>
+                        <td>
+                          <span className={`badge badge-${om.tone}`}>
+                            {story.outcome === 'delivered' ? (
+                              <CheckCircle2 size={11} />
+                            ) : story.outcome === 'needs_human' ? (
+                              <XCircle size={11} />
+                            ) : (
+                              <Clock size={11} />
+                            )}
+                            {om.label}
+                          </span>
+                        </td>
+                        <td className="num mono">
+                          <strong>{story.run_attempts}</strong>
+                        </td>
+                        <td className="num mono" title="Rework rounds / Merge gate rounds">
+                          <span>{story.rework_rounds} rw</span>
+                          <span className="dash-muted-xs"> · {story.merge_rounds} mrg</span>
+                        </td>
+                        <td className="num mono" title="Total LLM turns (Local / Frontier)">
+                          <strong>{story.llm_turns}</strong>
+                          <span className="dash-muted-xs">
+                            {' '}
+                            ({story.local_turns}L/{story.frontier_turns}F)
+                          </span>
+                        </td>
+                        <td className="num mono">{fmtDurationSecs(story.duration_seconds)}</td>
+                        <td className="num mono">{story.local_share_pct.toFixed(0)}%</td>
+                        <td className="num mono">
+                          <span>{fmtMoney(story.actual_cost_usd)}</span>
+                          <span className="dash-muted-xs">
+                            {' '}
+                            / {fmtMoney(story.frontier_adjusted_cost_usd)}
+                          </span>
+                        </td>
+                        <td className="num mono">
+                          {story.outcome === 'in_progress' ? (
+                            <span className="dash-muted-xs">In progress</span>
+                          ) : (
+                            <strong
+                              className={
+                                story.net_savings_usd > 0
+                                  ? 'dash-text-emerald'
+                                  : story.net_savings_usd < 0
+                                    ? 'dash-text-crimson'
+                                    : ''
+                              }
+                            >
+                              {fmtSignedMoney(story.net_savings_usd)}
+                            </strong>
+                          )}
+                        </td>
+                        <td className="num">
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            onClick={() => onInspectRun(story.latest_run_id)}
+                            title="Inspect latest run in Run History"
+                          >
+                            <ExternalLink size={12} />
+                          </button>
+                        </td>
+                      </tr>
 
-          <button
-            type="button"
-            className="btn btn-sm"
-            onClick={() => void loadDashboard()}
-            disabled={loading}
-            title="Refresh dashboard metrics"
-          >
-            <RefreshCw size={13} className={loading ? 'spin' : ''} />
-            <span>Refresh</span>
-          </button>
-        </div>
+                      {hasSubs &&
+                        expanded &&
+                        story.sub_tasks.map((sub) => (
+                          <tr
+                            key={`${rowKey}-sub-${sub.issue_number}`}
+                            className="dash-subtask-row"
+                          >
+                            <td>
+                              <div className="dash-subtask-cell">
+                                <span className="dash-subtask-branch">└</span>
+                                <button
+                                  type="button"
+                                  className="dash-story-link"
+                                  onClick={() => onSelectIssue(sub.issue_number)}
+                                >
+                                  <span className="mono dash-story-num">#{sub.issue_number}</span>
+                                  <span>{sub.title}</span>
+                                </button>
+                                <span className="badge badge-slate">sub-task</span>
+                              </div>
+                            </td>
+                            <td>
+                              <span className="badge badge-slate mono">
+                                {sub.latest_status.replace(/^status:/, '')}
+                              </span>
+                            </td>
+                            <td className="num mono">{sub.run_attempts}</td>
+                            <td className="num mono">
+                              {sub.rework_rounds} rw · {sub.merge_rounds} mrg
+                            </td>
+                            <td className="num mono">
+                              {sub.llm_turns} ({sub.local_turns}L/{sub.frontier_turns}F)
+                            </td>
+                            <td className="num mono">{fmtDurationSecs(sub.duration_seconds)}</td>
+                            <td className="num mono">—</td>
+                            <td className="num mono">{fmtMoney(sub.actual_cost_usd)}</td>
+                            <td className="num mono dash-muted-xs">rolled up</td>
+                            <td className="num">
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                onClick={() => onInspectRun(sub.latest_run_id)}
+                                title="Inspect sub-task run"
+                              >
+                                <ExternalLink size={12} />
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                    </Fragment>
+                  )
+                })}
+              </tbody>
+            </table>
+          </div>
+        )}
       </div>
+    ) : null
 
-      {error && (
-        <div className="alert-banner error" role="alert">
-          <span>{error}</span>
-          <button type="button" className="btn btn-sm" onClick={() => void loadDashboard()}>
-            Retry
-          </button>
-        </div>
-      )}
+  const renderRolesDock = () =>
+    data ? (
+      <div className="cockpit-dock-scroll">
+        {data.role_breakdown.length === 0 ? (
+          <div className="dash-chart-empty">No role token usage recorded yet.</div>
+        ) : (
+          <div className="dash-table-scroll">
+            <table className="dash-table">
+              <thead>
+                <tr>
+                  <th>Role</th>
+                  <th>Tier</th>
+                  <th className="num">Calls</th>
+                  <th className="num">Uncached</th>
+                  <th className="num">
+                    {cost?.billing_mode === 'cli_plan' ? 'CLI equiv.' : 'Actual'}
+                  </th>
+                  <th className="num">Frontier eq.</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.role_breakdown.map((r) => (
+                  <tr key={`${r.role}-${r.tier}`}>
+                    <td>
+                      <strong>{r.label}</strong>
+                    </td>
+                    <td>
+                      <span
+                        className={`badge badge-${
+                          r.tier === 'frontier'
+                            ? 'cobalt'
+                            : r.tier === 'deterministic'
+                              ? 'slate'
+                              : 'emerald'
+                        }`}
+                      >
+                        {r.tier}
+                      </span>
+                    </td>
+                    <td className="num mono">
+                      {r.calls}
+                      {r.fail_calls > 0 && (
+                        <span className="dash-text-amber"> ({r.fail_calls}✗)</span>
+                      )}
+                    </td>
+                    <td className="num mono">{formatTokens(r.uncached_tokens)}</td>
+                    <td className="num mono">{fmtMoney(r.actual_cost_usd)}</td>
+                    <td className="num mono">{fmtMoney(r.frontier_parity_cost_usd)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    ) : null
 
-      {/* Honest Verdict Banner + Live Queue Strip */}
-      {verdict && (
-        <section className={`dash-verdict tone-${verdict.tone}`} aria-label="Factory effectiveness verdict">
-          <div className="dash-verdict-main">
-            <div className="dash-verdict-head">
-              <span className={`badge badge-${verdict.tone}`}>
-                {verdict.tone === 'emerald' ? (
-                  <TrendingUp size={12} />
-                ) : verdict.tone === 'crimson' ? (
-                  <TrendingDown size={12} />
-                ) : (
-                  <AlertTriangle size={12} />
-                )}
-                {verdict.label}
-              </span>
+  const renderReposDock = () =>
+    data ? (
+      <div className="cockpit-dock-scroll">
+        {data.repos.length === 0 ? (
+          <div className="dash-chart-empty">No repository breakdown available for this window.</div>
+        ) : (
+          <div className="dash-table-scroll">
+            <table className="dash-table">
+              <thead>
+                <tr>
+                  <th>Repository</th>
+                  <th className="num">Stories</th>
+                  <th className="num">Delivery %</th>
+                  <th className="num">Avg Att.</th>
+                  <th className="num">Avg Turns</th>
+                  <th className="num">Local %</th>
+                  <th className="num">Actual</th>
+                  <th className="num">Est. Frontier</th>
+                  <th className="num">Net Savings</th>
+                </tr>
+              </thead>
+              <tbody>
+                {data.repos.map((r) => (
+                  <tr key={r.target_repo}>
+                    <td className="mono">
+                      <strong>{r.target_repo}</strong>
+                    </td>
+                    <td className="num mono">
+                      {r.delivered_stories}/{r.stories}
+                    </td>
+                    <td className="num mono">{r.delivery_rate_pct.toFixed(0)}%</td>
+                    <td className="num mono">{r.avg_attempts_per_story.toFixed(1)}</td>
+                    <td className="num mono">{r.avg_turns_per_story.toFixed(1)}</td>
+                    <td className="num mono">{r.local_share_pct.toFixed(0)}%</td>
+                    <td className="num mono">{fmtMoney(r.actual_cost_usd)}</td>
+                    <td className="num mono">{fmtMoney(r.frontier_adjusted_cost_usd)}</td>
+                    <td className="num mono">
+                      <strong
+                        className={
+                          r.net_savings_usd > 0
+                            ? 'dash-text-emerald'
+                            : r.net_savings_usd < 0
+                              ? 'dash-text-crimson'
+                              : ''
+                        }
+                      >
+                        {fmtSignedMoney(r.net_savings_usd)}
+                      </strong>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+    ) : null
+
+  const dockTabs: EdgeDockTab<DashDockTab>[] = [
+    {
+      id: 'stories',
+      buttonId: 'btn-dash-stories-dock',
+      label: 'Stories',
+      title: 'User Stories — Attempts, Turns, Rounds & ROI',
+      panelTitle: `User Stories Ledger (${filteredStories.length})`,
+      panelAriaLabel: 'User Stories effort and ROI ledger',
+      icon: <History size={13} />,
+      count: data?.stories.length ?? 0,
+      headerRight: (
+        <button type="button" className="btn btn-sm" onClick={onNavigateHistory}>
+          Full Run History
+        </button>
+      ),
+      render: renderStoriesDock,
+    },
+    {
+      id: 'roles',
+      buttonId: 'btn-dash-roles-dock',
+      label: 'Roles',
+      title: 'Token & Cost Savings by Role',
+      panelTitle: 'Token & Cost Savings by Role',
+      panelAriaLabel: 'Token and cost savings by role',
+      icon: <Activity size={13} />,
+      count: data?.role_breakdown.length ?? 0,
+      headerRight: data ? (
+        <span className="mono dash-panel-meta">
+          {data.tokens.local_calls}L · {data.tokens.frontier_calls}F calls
+        </span>
+      ) : undefined,
+      render: renderRolesDock,
+    },
+    {
+      id: 'repos',
+      buttonId: 'btn-dash-repos-dock',
+      label: 'Repos',
+      title: 'Effectiveness & Savings by Repository',
+      panelTitle: 'Effectiveness & Savings by Repository',
+      panelAriaLabel: 'Effectiveness and savings by repository',
+      icon: <GitBranch size={13} />,
+      count: data?.repos.length ?? 0,
+      muted: (data?.repos.length ?? 0) <= 1,
+      headerRight: data ? (
+        <span className="mono dash-panel-meta">{data.repos.length} repos</span>
+      ) : undefined,
+      render: renderReposDock,
+    },
+  ]
+
+  return (
+    <section
+      className="cockpit-shell cockpit-viewport-shell"
+      id="dashboard-view"
+      aria-label="Effectiveness and cloud cost savings dashboard"
+    >
+      <div className="cockpit-cluster cockpit-viewport-frame">
+        {/* Band 1: Header, Verdict & Modeling Controls */}
+        <header className="cockpit-annunciator-bar">
+          <div className="cockpit-annunciator-row1">
+            <div className="cockpit-identity">
+              <strong className="cockpit-issue-title">Effectiveness &amp; Cloud Savings</strong>
+              {verdict && (
+                <span className={`badge badge-${verdict.tone}`} title={verdict.detail}>
+                  {verdict.tone === 'emerald' ? (
+                    <TrendingUp size={11} />
+                  ) : verdict.tone === 'crimson' ? (
+                    <TrendingDown size={11} />
+                  ) : (
+                    <AlertTriangle size={11} />
+                  )}
+                  {verdict.label}
+                </span>
+              )}
               {healthAlerts.length > 0 && (
                 <button
                   type="button"
@@ -614,18 +949,236 @@ export const DashboardView = memo(function DashboardView({
                   title="Open Audit to inspect systemic factory health alerts"
                 >
                   <ShieldAlert size={11} />
-                  {healthAlerts.length} Factory Health {healthAlerts.length === 1 ? 'alert' : 'alerts'}
+                  {healthAlerts.length} Health {healthAlerts.length === 1 ? 'alert' : 'alerts'}
                 </button>
               )}
-              <span className="dash-verdict-scope mono">
-                {scope === 'all' ? 'All repositories' : activeRepo} ·{' '}
-                {days === 0 ? 'All time' : `Last ${days}d`}
-              </span>
             </div>
-            <div className="dash-verdict-headline">{verdict.headline}</div>
-            <p className="dash-verdict-detail">{verdict.detail}</p>
+
+            <div className="cockpit-actions-row">
+              <button
+                type="button"
+                className={`btn btn-sm ${activeDock === 'stories' ? 'btn-primary' : ''}`}
+                onClick={() => toggleDock('stories')}
+                title="Open User Stories effort and ROI ledger"
+              >
+                <History size={12} />
+                <span>Stories</span>
+                <span className="mono">{data?.stories.length ?? 0}</span>
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${activeDock === 'roles' ? 'btn-primary' : ''}`}
+                onClick={() => toggleDock('roles')}
+                title="Open Token & Cost Savings by Role table"
+              >
+                <Activity size={12} />
+                <span>Roles</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void loadDashboard()}
+                disabled={loading}
+                title="Refresh dashboard metrics"
+              >
+                <RefreshCw size={12} className={loading ? 'spin' : ''} />
+                <span>Refresh</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="cockpit-annunciator-row2">
+            <div className="cockpit-status-pills">
+              <div className="dash-segmented" role="group" aria-label="Repository scope">
+                <button
+                  type="button"
+                  className={`dash-seg-btn ${scope === 'repo' ? 'active' : ''}`}
+                  onClick={() => setScope('repo')}
+                >
+                  Active repo
+                </button>
+                <button
+                  type="button"
+                  className={`dash-seg-btn ${scope === 'all' ? 'active' : ''}`}
+                  onClick={() => setScope('all')}
+                >
+                  All repos
+                </button>
+              </div>
+
+              <div className="dash-segmented" role="group" aria-label="Time window">
+                {DAY_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={`dash-seg-btn ${days === preset.value ? 'active' : ''}`}
+                    onClick={() => setDays(preset.value)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+
+              <label className="dash-select-wrap" title="Frontier cloud model pricing baseline">
+                <span className="dash-select-label">vs</span>
+                <select
+                  id="dash-benchmark-select"
+                  className="dash-select"
+                  value={benchmark}
+                  onChange={(e) => setBenchmark(e.target.value)}
+                >
+                  {(
+                    data?.available_benchmarks ?? [
+                      {
+                        id: 'claude-sonnet-4-6',
+                        label: 'Claude Sonnet 4.6',
+                        input_per_1m_usd: 3,
+                        output_per_1m_usd: 15,
+                      },
+                      {
+                        id: 'claude-opus-4-6',
+                        label: 'Claude Opus 4.6',
+                        input_per_1m_usd: 5,
+                        output_per_1m_usd: 25,
+                      },
+                      {
+                        id: 'gpt-5.2',
+                        label: 'GPT-5.2 / Codex',
+                        input_per_1m_usd: 1.75,
+                        output_per_1m_usd: 14,
+                      },
+                      {
+                        id: 'gemini-2.5-pro',
+                        label: 'Gemini 2.5 Pro',
+                        input_per_1m_usd: 1.25,
+                        output_per_1m_usd: 10,
+                      },
+                    ]
+                  ).map((b) => (
+                    <option key={b.id} value={b.id}>
+                      {b.label} (${b.input_per_1m_usd}/${b.output_per_1m_usd})
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              <div
+                className="dash-segmented"
+                role="group"
+                aria-label="Frontier efficiency assumption"
+                title="Adjust how many tokens you expect a direct Frontier cloud model would need compared to VibeFab's hybrid pipeline"
+              >
+                {EFFICIENCY_PRESETS.map((preset) => (
+                  <button
+                    key={preset.value}
+                    type="button"
+                    className={`dash-seg-btn ${Math.abs(frontierEfficiency - preset.value) < 0.01 ? 'active' : ''}`}
+                    title={preset.hint}
+                    onClick={() => setFrontierEfficiency(preset.value)}
+                  >
+                    {preset.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Compact Live Factory Queue Strip */}
+            <div className="cockpit-dash-queue-inline">
+              <button
+                type="button"
+                className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
+                onClick={onNavigateMonitor}
+                title="Open Live Monitor"
+              >
+                {runtime.worker_state === 'running'
+                  ? 'Running'
+                  : runtime.daemon.running
+                    ? 'Auto-run'
+                    : 'Idle'}
+              </button>
+              <button
+                type="button"
+                className="cockpit-kpi-pill"
+                onClick={onNavigateBoard}
+                title="Ready eligible issues"
+              >
+                <span>Ready</span>
+                <strong className="mono">{board.counts.ready_eligible}</strong>
+              </button>
+              <button
+                type="button"
+                className={`cockpit-kpi-pill ${board.counts.changes_requested > 0 ? 'tone-amber' : ''}`}
+                onClick={onNavigateBoard}
+                title="Changes requested / rework"
+              >
+                <span>Rework</span>
+                <strong className="mono">{board.counts.changes_requested}</strong>
+              </button>
+              <button
+                type="button"
+                className={`cockpit-kpi-pill ${board.counts.ready_for_merge > 0 ? 'tone-teal' : ''}`}
+                onClick={onNavigateBoard}
+                title="Ready for merge"
+              >
+                <span>Merge</span>
+                <strong className="mono">{board.counts.ready_for_merge}</strong>
+              </button>
+              <button
+                type="button"
+                className={`cockpit-kpi-pill ${board.counts.needs_human > 0 ? 'tone-crimson' : ''}`}
+                onClick={onNavigateBoard}
+                title="Needs human attention"
+              >
+                <span>Human</span>
+                <strong className="mono">{board.counts.needs_human}</strong>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={onNavigateBoard}
+                title="Open Issue Board"
+              >
+                <KanbanSquare size={12} />
+                <span>Board</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn-sm btn-primary"
+                onClick={onRunNext}
+                disabled={
+                  busyAction ||
+                  runtime.worker_state === 'running' ||
+                  board.totals.eligible_count === 0
+                }
+              >
+                <Sparkles size={12} />
+                <span>Run next</span>
+              </button>
+            </div>
+          </div>
+        </header>
+
+        {error && (
+          <div className="alert-banner error cockpit-inline-alert" role="alert">
+            <span>{error}</span>
+            <button type="button" className="btn btn-sm" onClick={() => void loadDashboard()}>
+              Retry
+            </button>
+          </div>
+        )}
+
+        {/* Slim Verdict Signal Strip */}
+        {verdict && (
+          <div
+            className={`cockpit-dash-verdict-strip tone-${verdict.tone}`}
+            aria-label="Factory effectiveness verdict"
+          >
+            <div className="cockpit-dash-verdict-copy" title={verdict.detail}>
+              <strong className="cockpit-dash-verdict-headline">{verdict.headline}</strong>
+              <span className="cockpit-dash-verdict-detail">{verdict.detail}</span>
+            </div>
             {verdict.signals.length > 0 && (
-              <div className="dash-verdict-signals">
+              <div className="cockpit-dash-verdict-signals">
                 {verdict.signals.map((sig) => (
                   <span key={sig.label} className={`dash-signal-pill tone-${sig.tone}`}>
                     <span className="dash-signal-label">{sig.label}:</span>{' '}
@@ -635,949 +1188,475 @@ export const DashboardView = memo(function DashboardView({
               </div>
             )}
           </div>
+        )}
 
-          <div className="dash-queue-card">
-            <div className="dash-queue-head">
-              <span className="dash-queue-title">Live Factory Queue</span>
-              <button
-                type="button"
-                className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
-                onClick={onNavigateMonitor}
-                title="Open Live monitor"
+        {/* Band 2: Core KPI Strip */}
+        {eff &&
+          cost &&
+          tok &&
+          (() => {
+            const settledCount =
+              eff.delivered_stories +
+              eff.awaiting_merge_stories +
+              eff.needs_human_stories +
+              eff.blocked_stories
+            const onlyInProgress = settledCount === 0 && eff.in_progress_stories > 0
+            return (
+              <section
+                className="cockpit-dash-kpis"
+                aria-label="Core effectiveness and cost KPIs"
               >
-                {runtime.worker_state === 'running'
-                  ? 'Running'
-                  : runtime.daemon.running
-                    ? 'Auto-run on'
-                    : 'Idle'}
-              </button>
-            </div>
-            <div className="dash-queue-grid">
-              <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
-                <span className="dash-queue-num mono">{board.counts.ready_eligible}</span>
-                <span className="dash-queue-lbl">Ready</span>
-              </button>
-              <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
-                <span className="dash-queue-num mono">{board.counts.changes_requested}</span>
-                <span className="dash-queue-lbl">Rework</span>
-              </button>
-              <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
-                <span className="dash-queue-num mono">{board.counts.ready_for_merge}</span>
-                <span className="dash-queue-lbl">Merge</span>
-              </button>
-              <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
-                <span
-                  className={`dash-queue-num mono ${board.counts.needs_human > 0 ? 'dash-text-crimson' : ''}`}
-                >
-                  {board.counts.needs_human}
-                </span>
-                <span className="dash-queue-lbl">Human</span>
-              </button>
-            </div>
-            <div className="dash-queue-actions">
-              <button type="button" className="btn btn-sm" onClick={onNavigateBoard}>
-                <KanbanSquare size={13} />
-                Open Board
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={onRunNext}
-                disabled={busyAction || runtime.worker_state === 'running' || board.totals.eligible_count === 0}
-              >
-                <Sparkles size={13} />
-                Run next
-              </button>
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* Primary KPI Row */}
-      {eff && cost && tok && (() => {
-        const isCliPlan =
-          cost.billing_mode === 'cli_plan' ||
-          (cost.actual_recorded_cost_usd === 0 && cost.unpriced_frontier_events > 0)
-        const settledCount =
-          eff.delivered_stories +
-          eff.awaiting_merge_stories +
-          eff.needs_human_stories +
-          eff.blocked_stories
-        const onlyInProgress = settledCount === 0 && eff.in_progress_stories > 0
-        return (
-        <section className="dash-kpi-grid" aria-label="Core effectiveness and cost KPIs">
-          {/* Card 1: Frontier Quota Saved (CLI Plan) or Net Cloud Savings (API) */}
-          <div className="dash-kpi-card">
-            <div className="dash-kpi-head">
-              <span className="dash-kpi-label">
-                {isCliPlan ? 'Frontier Quota Offloaded (CLI Plan)' : 'Net Cloud Savings vs. Frontier'}
-              </span>
-              <DollarSign size={15} className="dash-kpi-icon" />
-            </div>
-            {isCliPlan ? (
-              <>
-                <div className="dash-kpi-value-row">
-                  <span
-                    className={`dash-kpi-value mono ${
-                      tok.local_share_pct >= 70
-                        ? 'dash-text-emerald'
-                        : tok.local_share_pct >= 45
-                          ? 'dash-text-amber'
-                          : ''
-                    }`}
-                  >
-                    {tok.local_share_pct.toFixed(0)}%
-                  </span>
-                  <span className="dash-kpi-unit">offloaded locally</span>
-                  <span className="badge badge-slate mono">$0 billed</span>
-                </div>
-                <div className="dash-kpi-meta">
-                  <span>
-                    Frontier CLI: <strong className="mono">{tok.frontier_calls} calls</strong> (
-                    {formatTokens(tok.frontier_uncached_tokens)} tok)
-                  </span>
-                </div>
-                <div className="dash-kpi-foot">
-                  {onlyInProgress ? (
-                    <>
-                      API-equiv. value if 100% {data?.benchmark.label}:{' '}
-                      <strong className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</strong>{' '}
-                      (est. {fmtMoney(cost.actual_frontier_cost_usd)} Frontier equiv. in progress)
-                      <span className="dash-kpi-note">
-                        Personal CLI plan ($0.00 API spend). Net ROI settles once active User Stories complete.
-                      </span>
-                    </>
-                  ) : (
-                    <>
-                      Est. API value saved:{' '}
-                      <strong
-                        className={`mono ${
-                          cost.net_savings_usd >= 0 ? 'dash-text-emerald' : 'dash-text-crimson'
-                        }`}
-                      >
-                        {fmtSignedMoney(cost.net_savings_usd)}
-                      </strong>{' '}
-                      ({fmtMoney(cost.settled_actual_cost_usd ?? cost.actual_total_cost_usd)} equiv. vs{' '}
-                      <span className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</span> direct)
-                      <span className="dash-kpi-note">
-                        Personal CLI plan ($0.00 billed) — dollar figures are {data?.benchmark.label} API-equivalent benchmarks.
-                      </span>
-                    </>
-                  )}
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="dash-kpi-value-row">
-                  <span
-                    className={`dash-kpi-value mono ${
-                      onlyInProgress
-                        ? ''
-                        : cost.net_savings_usd > 0
-                          ? 'dash-text-emerald'
-                          : cost.net_savings_usd < 0
-                            ? 'dash-text-crimson'
-                            : ''
-                    }`}
-                  >
-                    {onlyInProgress ? 'Pending' : fmtSignedMoney(cost.net_savings_usd)}
-                  </span>
-                  {!onlyInProgress && cost.frontier_adjusted_cost_usd > 0 && (
-                    <span
-                      className={`badge badge-${cost.net_savings_usd >= 0 ? 'emerald' : 'crimson'} mono`}
-                    >
-                      {cost.net_savings_usd >= 0 ? <ArrowDownRight size={11} /> : <ArrowUpRight size={11} />}
-                      {cost.net_savings_pct >= 0
-                        ? `${cost.net_savings_pct.toFixed(0)}% saved`
-                        : `${Math.abs(cost.net_savings_pct).toFixed(0)}% over`}
+                {/* Card 1: Frontier Quota Saved (CLI Plan) or Net Cloud Savings (API) */}
+                <div className="dash-kpi-card cockpit-dash-kpi">
+                  <div className="dash-kpi-head">
+                    <span className="dash-kpi-label">
+                      {isCliPlan ? 'Frontier Quota Offloaded' : 'Net Cloud Savings'}
                     </span>
-                  )}
-                </div>
-                <div className="dash-kpi-meta">
-                  <span>
-                    Actual: <strong className="mono">{fmtMoney(cost.actual_total_cost_usd)}</strong>
-                  </span>
-                  <span>·</span>
-                  <span>
-                    Est. Frontier ({efficiencyPct}%):{' '}
-                    <strong className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</strong>
-                  </span>
-                </div>
-                <div className="dash-kpi-foot">
-                  {cost.cost_per_delivered_story_usd !== null &&
-                  cost.frontier_cost_per_delivered_story_usd !== null ? (
-                    <>
-                      Per delivered story:{' '}
-                      <strong className="mono">{fmtMoney(cost.cost_per_delivered_story_usd)}</strong> vs{' '}
-                      <span className="mono">{fmtMoney(cost.frontier_cost_per_delivered_story_usd)}</span>{' '}
-                      Frontier
-                    </>
-                  ) : (
-                    <>
-                      Token-parity cloud value:{' '}
-                      <span className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</span>
-                    </>
-                  )}
-                </div>
-              </>
-            )}
-          </div>
-
-          {/* Card 2: User Story Effort — Attempts, Turns, Rounds */}
-          <div className="dash-kpi-card">
-            <div className="dash-kpi-head">
-              <span className="dash-kpi-label">
-                Attempts &amp; Turns / User Story
-              </span>
-              <Repeat size={15} className="dash-kpi-icon" />
-            </div>
-            <div className="dash-kpi-value-row">
-              <span
-                className={`dash-kpi-value mono ${
-                  eff.avg_attempts_per_story === 0
-                    ? ''
-                    : eff.avg_attempts_per_story <= 1.5
-                      ? 'dash-text-emerald'
-                      : eff.avg_attempts_per_story <= 2.5
-                        ? 'dash-text-amber'
-                        : 'dash-text-crimson'
-                }`}
-              >
-                {eff.total_stories > 0 ? eff.avg_attempts_per_story.toFixed(1) : '—'}
-              </span>
-              <span className="dash-kpi-unit">attempts / story</span>
-              {eff.total_stories > 0 && (
-                <span className="badge badge-slate mono">
-                  med {eff.median_attempts_per_story.toFixed(1)} · max {eff.max_attempts_per_story}
-                </span>
-              )}
-            </div>
-            <div className="dash-kpi-meta">
-              <span>
-                <strong className="mono">{eff.avg_turns_per_story.toFixed(1)}</strong> LLM turns
-                ({eff.avg_local_turns_per_story.toFixed(1)}L / {eff.avg_frontier_turns_per_story.toFixed(1)}F)
-              </span>
-            </div>
-            <div className="dash-kpi-foot">
-              <strong className="mono">{eff.avg_rework_rounds_per_story.toFixed(1)}</strong> rework
-              rounds · <strong className="mono">{eff.avg_merge_rounds_per_story.toFixed(1)}</strong>{' '}
-              merge rounds · avg{' '}
-              <strong className="mono">{fmtDurationSecs(eff.avg_duration_seconds_per_story)}</strong>
-              {eff.total_sub_tasks_rolled_up > 0 && (
-                <span className="dash-kpi-note">
-                  {eff.total_sub_tasks_rolled_up} sub-task
-                  {eff.total_sub_tasks_rolled_up === 1 ? '' : 's'} rolled into{' '}
-                  {eff.stories_split_count} split User{' '}
-                  {eff.stories_split_count === 1 ? 'Story' : 'Stories'} (basis:{' '}
-                  {eff.effort_basis === 'delivered' ? 'delivered stories' : 'all stories'}).
-                </span>
-              )}
-            </div>
-          </div>
-
-          {/* Card 3: Delivery Effectiveness vs. Stall Drag */}
-          <div className="dash-kpi-card">
-            <div className="dash-kpi-head">
-              <span className="dash-kpi-label">Story Delivery vs. Stall Rate</span>
-              <CheckCircle2 size={15} className="dash-kpi-icon" />
-            </div>
-            <div className="dash-kpi-value-row">
-              <span
-                className={`dash-kpi-value mono ${
-                  eff.total_stories === 0
-                    ? ''
-                    : eff.story_delivery_rate_pct >= 75
-                      ? 'dash-text-emerald'
-                      : eff.story_delivery_rate_pct >= 50
-                        ? 'dash-text-amber'
-                        : 'dash-text-crimson'
-                }`}
-              >
-                {eff.total_stories > 0 ? `${eff.story_delivery_rate_pct.toFixed(0)}%` : '—'}
-              </span>
-              <span className="dash-kpi-unit">delivered</span>
-              {eff.needs_human_stories + eff.blocked_stories > 0 && (
-                <span className="badge badge-crimson mono">
-                  {eff.needs_human_rate_pct.toFixed(0)}% stalled
-                </span>
-              )}
-            </div>
-            <div className="dash-kpi-meta">
-              <span>
-                1st-pass: <strong className="mono">{eff.first_pass_story_rate_pct.toFixed(0)}%</strong>
-              </span>
-              <span>·</span>
-              <span>
-                Merge 1st-pass:{' '}
-                <strong className="mono">{eff.merge_first_pass_rate_pct.toFixed(0)}%</strong>
-              </span>
-            </div>
-            <div className="dash-kpi-foot">
-              <strong className="mono">{eff.delivered_stories}</strong> merged ·{' '}
-              <strong className="mono">{eff.awaiting_merge_stories + eff.in_progress_stories}</strong>{' '}
-              active · <strong className="mono">{eff.needs_human_stories}</strong> needs human ·{' '}
-              <strong className="mono">{eff.blocked_stories}</strong> blocked
-              <span className="dash-kpi-note">
-                Frontier unblock rescue used on{' '}
-                <strong className="mono">{eff.fallback_unblock_story_rate_pct.toFixed(0)}%</strong> of
-                stories · Autonomous local:{' '}
-                <strong className="mono">{eff.autonomous_local_story_rate_pct.toFixed(0)}%</strong>
-              </span>
-            </div>
-          </div>
-
-          {/* Card 4: Local Offload & Waste Tax */}
-          <div className="dash-kpi-card">
-            <div className="dash-kpi-head">
-              <span className="dash-kpi-label">Local Offload &amp; Waste Tax</span>
-              <Cpu size={15} className="dash-kpi-icon" />
-            </div>
-            <div className="dash-kpi-value-row">
-              <span className="dash-kpi-value mono">{tok.local_share_pct.toFixed(0)}%</span>
-              <span className="dash-kpi-unit">local tokens</span>
-              {cost.wasted_tokens_pct > 0 && (
-                <span
-                  className={`badge badge-${cost.wasted_tokens_pct >= 35 ? 'crimson' : cost.wasted_tokens_pct >= 18 ? 'amber' : 'slate'} mono`}
-                  title="Percentage of uncached tokens burned on stalled runs or rework cycles"
-                >
-                  {cost.wasted_tokens_pct.toFixed(0)}% waste
-                </span>
-              )}
-            </div>
-            <div className="dash-split-bar" title={`Local: ${formatTokens(tok.local_uncached_tokens)} · Frontier: ${formatTokens(tok.frontier_uncached_tokens)}`}>
-              <div
-                className="dash-split-local"
-                style={{ width: `${Math.max(0, Math.min(100, tok.local_share_pct))}%` }}
-              />
-              <div
-                className="dash-split-frontier"
-                style={{ width: `${Math.max(0, Math.min(100, tok.frontier_share_pct))}%` }}
-              />
-            </div>
-            <div className="dash-kpi-foot">
-              <strong className="mono">{formatTokens(tok.local_uncached_tokens)}</strong> local vs{' '}
-              <strong className="mono">{formatTokens(tok.frontier_uncached_tokens)}</strong> frontier
-              uncached
-              <span className="dash-kpi-note">
-                Wasted spend: <strong className="mono">{fmtMoney(cost.wasted_cost_usd)}</strong> (
-                {cost.wasted_cost_pct.toFixed(0)}%) · Cache hit{' '}
-                <strong className="mono">{tok.local_cache_hit_pct.toFixed(0)}%</strong>
-                {eff.avg_tokens_per_second > 0 ? ` · ${formatTps(eff.avg_tokens_per_second)}` : ''}
-              </span>
-            </div>
-          </div>
-        </section>
-        )
-      })()}
-
-      {/* Charts Row: Cumulative Cost Comparison & Story Attempts Distribution */}
-      {data && eff && cost && (() => {
-        const isCliPlan =
-          cost.billing_mode === 'cli_plan' ||
-          (cost.actual_recorded_cost_usd === 0 && cost.unpriced_frontier_events > 0)
-        return (
-        <section className="dash-two-col">
-          <div className="panel">
-            <div className="panel-header">
-              <div className="dash-panel-title-wrap">
-                <DollarSign size={15} />
-                <h3>
-                  {isCliPlan
-                    ? 'Frontier CLI Usage vs. Cloud API Equivalent'
-                    : 'Actual Spend vs. Frontier Cloud Baseline'}
-                </h3>
-              </div>
-              <span className="mono dash-panel-meta">
-                {data.benchmark.label} · {efficiencyPct}% efficiency
-              </span>
-            </div>
-            <div className="panel-body">
-              <SpendComparisonChart
-                timeline={data.timeline}
-                actualTotal={cost.actual_total_cost_usd}
-                frontierAdjustedTotal={cost.frontier_adjusted_cost_usd}
-                frontierParityTotal={cost.frontier_token_parity_cost_usd}
-                benchmarkLabel={data.benchmark.label}
-                efficiencyPct={efficiencyPct}
-                isCliPlan={isCliPlan}
-              />
-              <div className="dash-cost-breakdown-strip">
-                <div>
-                  <span className="dash-mini-label">
-                    {isCliPlan ? 'Billed API spend' : 'Local API spend'}
-                  </span>
-                  <strong className="mono">
-                    {fmtMoney(isCliPlan ? cost.actual_recorded_cost_usd : cost.actual_local_cost_usd)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="dash-mini-label">
-                    {isCliPlan ? 'Frontier CLI (API-equiv.)' : 'Frontier spend'}
-                  </span>
-                  <strong className="mono">{fmtMoney(cost.actual_frontier_cost_usd)}</strong>
-                </div>
-                <div>
-                  <span className="dash-mini-label">
-                    {isCliPlan ? 'Rework / stall equiv.' : 'Stalled / rework waste'}
-                  </span>
-                  <strong className={`mono ${cost.wasted_cost_usd > 0 ? 'dash-text-amber' : ''}`}>
-                    {fmtMoney(cost.wasted_cost_usd)}
-                  </strong>
-                </div>
-                <div>
-                  <span className="dash-mini-label">100% Frontier API value</span>
-                  <strong className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</strong>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div className="panel">
-            <div className="panel-header">
-              <div className="dash-panel-title-wrap">
-                <Layers size={15} />
-                <h3>Attempts to Complete a User Story</h3>
-              </div>
-              <span className="mono dash-panel-meta">
-                {eff.total_stories} User {eff.total_stories === 1 ? 'Story' : 'Stories'} ({eff.total_runs} runs)
-              </span>
-            </div>
-            <div className="panel-body">
-              {eff.total_stories === 0 ? (
-                <div className="dash-chart-empty">
-                  No User Story runs in this window yet.
-                </div>
-              ) : (
-                <>
-                  <div className="dash-dist-list">
-                    {eff.attempt_distribution.map((b) => {
-                      const inFlight = Math.max(0, b.stories - b.delivered - b.stalled)
-                      const totalPct = (b.stories / maxAttemptBucketStories) * 100
-                      const delPct = b.stories > 0 ? (b.delivered / b.stories) * totalPct : 0
-                      const actPct = b.stories > 0 ? (inFlight / b.stories) * totalPct : 0
-                      const stallPct = b.stories > 0 ? (b.stalled / b.stories) * totalPct : 0
-                      return (
-                        <div key={b.bucket} className="dash-dist-row">
-                          <span className="dash-dist-label mono">{b.bucket}</span>
-                          <div className="dash-dist-bar-wrap">
-                            {delPct > 0 && (
-                              <div
-                                className="dash-dist-seg emerald"
-                                style={{ width: `${delPct}%` }}
-                                title={`${b.delivered} delivered`}
-                              />
-                            )}
-                            {actPct > 0 && (
-                              <div
-                                className="dash-dist-seg cobalt"
-                                style={{ width: `${actPct}%` }}
-                                title={`${inFlight} active / awaiting merge`}
-                              />
-                            )}
-                            {stallPct > 0 && (
-                              <div
-                                className="dash-dist-seg crimson"
-                                style={{ width: `${stallPct}%` }}
-                                title={`${b.stalled} stalled (needs human / blocked)`}
-                              />
-                            )}
-                          </div>
-                          <span className="dash-dist-count mono">
-                            {b.stories}
-                            {b.stalled > 0 && (
-                              <span className="dash-text-crimson"> ({b.stalled} stalled)</span>
-                            )}
-                          </span>
-                        </div>
-                      )
-                    })}
+                    <DollarSign size={14} className="dash-kpi-icon" />
                   </div>
-
-                  <div className="dash-dist-legend">
-                    <span>
-                      <i className="dash-dot-swatch emerald" /> Delivered
-                    </span>
-                    <span>
-                      <i className="dash-dot-swatch cobalt" /> Active / Awaiting merge
-                    </span>
-                    <span>
-                      <i className="dash-dot-swatch crimson" /> Stalled (Needs human / Blocked)
-                    </span>
-                  </div>
-
-                  <div className="dash-effort-stats-row">
-                    <div>
-                      <span className="dash-mini-label">Median turns / story</span>
-                      <strong className="mono">{eff.median_turns_per_story.toFixed(1)}</strong>
-                    </div>
-                    <div>
-                      <span className="dash-mini-label">Max turns / story</span>
-                      <strong className="mono">{eff.max_turns_per_story}</strong>
-                    </div>
-                    <div>
-                      <span className="dash-mini-label">Avg sub-tasks / story</span>
-                      <strong className="mono">{eff.avg_sub_tasks_per_story.toFixed(2)}</strong>
-                    </div>
-                    <div>
-                      <span className="dash-mini-label">Median duration</span>
-                      <strong className="mono">{fmtDurationSecs(eff.median_duration_seconds_per_story)}</strong>
-                    </div>
-                  </div>
-                </>
-              )}
-            </div>
-          </div>
-        </section>
-        )
-      })()}
-
-      {/* Stage Friction & Role Economics */}
-      {data && (
-        <section className="dash-two-col">
-          <div className="panel">
-            <div className="panel-header">
-              <div className="dash-panel-title-wrap">
-                <AlertTriangle size={15} />
-                <h3>Stage Friction — Where Stories Loop or Stall</h3>
-              </div>
-              <span className="mono dash-panel-meta">Rejection &amp; failure rate</span>
-            </div>
-            <div className="panel-body">
-              {data.stage_friction.length === 0 ? (
-                <div className="dash-chart-empty">No stage events recorded yet.</div>
-              ) : (
-                <div className="dash-friction-list">
-                  {data.stage_friction.map((st) => {
-                    const tone =
-                      st.fail_rate_pct >= 35
-                        ? 'crimson'
-                        : st.fail_rate_pct >= 15
-                          ? 'amber'
-                          : 'emerald'
-                    return (
-                      <div key={st.stage} className="dash-friction-row">
-                        <div className="dash-friction-meta">
-                          <span className="dash-friction-name">{st.label}</span>
-                          <span
-                            className={`badge badge-${
-                              st.tier_primary === 'frontier'
-                                ? 'cobalt'
-                                : st.tier_primary === 'mixed'
-                                  ? 'teal'
-                                  : 'emerald'
-                            }`}
-                          >
-                            {st.tier_primary}
-                          </span>
-                          <span className="mono dash-friction-calls">
-                            {st.fail_calls}/{st.total_calls} failed
-                          </span>
-                        </div>
-                        <div className="dash-friction-bar-row">
-                          <div className="dash-bar-track compact">
-                            <div
-                              className={`dash-bar-fill tone-${tone}`}
-                              style={{
-                                width: `${Math.max(st.fail_calls > 0 ? 4 : 0, Math.min(100, st.fail_rate_pct))}%`,
-                              }}
-                            />
-                          </div>
-                          <span className={`mono dash-friction-pct dash-text-${tone}`}>
-                            {st.fail_rate_pct.toFixed(0)}%
-                          </span>
-                        </div>
+                  {isCliPlan ? (
+                    <>
+                      <div className="dash-kpi-value-row">
+                        <span
+                          className={`dash-kpi-value mono ${
+                            tok.local_share_pct >= 70
+                              ? 'dash-text-emerald'
+                              : tok.local_share_pct >= 45
+                                ? 'dash-text-amber'
+                                : ''
+                          }`}
+                        >
+                          {tok.local_share_pct.toFixed(0)}%
+                        </span>
+                        <span className="dash-kpi-unit">local</span>
+                        <span className="badge badge-slate mono">$0 billed</span>
                       </div>
-                    )
-                  })}
+                      <div className="dash-kpi-foot">
+                        {onlyInProgress ? (
+                          <>
+                            CLI: <strong className="mono">{tok.frontier_calls} calls</strong> · API
+                            eq.{' '}
+                            <strong className="mono">
+                              {fmtMoney(cost.frontier_token_parity_cost_usd)}
+                            </strong>
+                          </>
+                        ) : (
+                          <>
+                            Est. saved:{' '}
+                            <strong
+                              className={`mono ${
+                                cost.net_savings_usd >= 0
+                                  ? 'dash-text-emerald'
+                                  : 'dash-text-crimson'
+                              }`}
+                            >
+                              {fmtSignedMoney(cost.net_savings_usd)}
+                            </strong>{' '}
+                            · {tok.frontier_calls} CLI calls (
+                            {formatTokens(tok.frontier_uncached_tokens)})
+                          </>
+                        )}
+                      </div>
+                    </>
+                  ) : (
+                    <>
+                      <div className="dash-kpi-value-row">
+                        <span
+                          className={`dash-kpi-value mono ${
+                            onlyInProgress
+                              ? ''
+                              : cost.net_savings_usd > 0
+                                ? 'dash-text-emerald'
+                                : cost.net_savings_usd < 0
+                                  ? 'dash-text-crimson'
+                                  : ''
+                          }`}
+                        >
+                          {onlyInProgress ? 'Pending' : fmtSignedMoney(cost.net_savings_usd)}
+                        </span>
+                        {!onlyInProgress && cost.frontier_adjusted_cost_usd > 0 && (
+                          <span
+                            className={`badge badge-${cost.net_savings_usd >= 0 ? 'emerald' : 'crimson'} mono`}
+                          >
+                            {cost.net_savings_usd >= 0 ? (
+                              <ArrowDownRight size={11} />
+                            ) : (
+                              <ArrowUpRight size={11} />
+                            )}
+                            {cost.net_savings_pct >= 0
+                              ? `${cost.net_savings_pct.toFixed(0)}% saved`
+                              : `${Math.abs(cost.net_savings_pct).toFixed(0)}% over`}
+                          </span>
+                        )}
+                      </div>
+                      <div className="dash-kpi-foot">
+                        Actual <strong className="mono">{fmtMoney(cost.actual_total_cost_usd)}</strong>{' '}
+                        vs Frontier ({efficiencyPct}%){' '}
+                        <strong className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</strong>
+                      </div>
+                    </>
+                  )}
                 </div>
-              )}
-            </div>
-          </div>
 
-          <div className="panel">
-            <div className="panel-header">
-              <div className="dash-panel-title-wrap">
-                <Activity size={15} />
-                <h3>Token &amp; Cost Savings by Role</h3>
+                {/* Card 2: User Story Effort — Attempts, Turns, Rounds */}
+                <div className="dash-kpi-card cockpit-dash-kpi">
+                  <div className="dash-kpi-head">
+                    <span className="dash-kpi-label">Attempts &amp; Turns / Story</span>
+                    <Repeat size={14} className="dash-kpi-icon" />
+                  </div>
+                  <div className="dash-kpi-value-row">
+                    <span
+                      className={`dash-kpi-value mono ${
+                        eff.avg_attempts_per_story === 0
+                          ? ''
+                          : eff.avg_attempts_per_story <= 1.5
+                            ? 'dash-text-emerald'
+                            : eff.avg_attempts_per_story <= 2.5
+                              ? 'dash-text-amber'
+                              : 'dash-text-crimson'
+                      }`}
+                    >
+                      {eff.total_stories > 0 ? eff.avg_attempts_per_story.toFixed(1) : '—'}
+                    </span>
+                    <span className="dash-kpi-unit">attempts</span>
+                    {eff.total_stories > 0 && (
+                      <span className="badge badge-slate mono">
+                        med {eff.median_attempts_per_story.toFixed(1)} · max{' '}
+                        {eff.max_attempts_per_story}
+                      </span>
+                    )}
+                  </div>
+                  <div className="dash-kpi-foot">
+                    <strong className="mono">{eff.avg_turns_per_story.toFixed(1)}</strong> turns (
+                    {eff.avg_local_turns_per_story.toFixed(1)}L/
+                    {eff.avg_frontier_turns_per_story.toFixed(1)}F) ·{' '}
+                    <strong className="mono">{eff.avg_rework_rounds_per_story.toFixed(1)}</strong> rw ·{' '}
+                    <strong className="mono">
+                      {fmtDurationSecs(eff.avg_duration_seconds_per_story)}
+                    </strong>
+                  </div>
+                </div>
+
+                {/* Card 3: Delivery Effectiveness vs. Stall Drag */}
+                <div className="dash-kpi-card cockpit-dash-kpi">
+                  <div className="dash-kpi-head">
+                    <span className="dash-kpi-label">Delivery vs. Stall Rate</span>
+                    <CheckCircle2 size={14} className="dash-kpi-icon" />
+                  </div>
+                  <div className="dash-kpi-value-row">
+                    <span
+                      className={`dash-kpi-value mono ${
+                        eff.total_stories === 0
+                          ? ''
+                          : eff.story_delivery_rate_pct >= 75
+                            ? 'dash-text-emerald'
+                            : eff.story_delivery_rate_pct >= 50
+                              ? 'dash-text-amber'
+                              : 'dash-text-crimson'
+                      }`}
+                    >
+                      {eff.total_stories > 0 ? `${eff.story_delivery_rate_pct.toFixed(0)}%` : '—'}
+                    </span>
+                    <span className="dash-kpi-unit">delivered</span>
+                    {eff.needs_human_stories + eff.blocked_stories > 0 && (
+                      <span className="badge badge-crimson mono">
+                        {eff.needs_human_rate_pct.toFixed(0)}% stalled
+                      </span>
+                    )}
+                  </div>
+                  <div className="dash-kpi-foot">
+                    1st-pass{' '}
+                    <strong className="mono">{eff.first_pass_story_rate_pct.toFixed(0)}%</strong> ·{' '}
+                    <strong className="mono">{eff.delivered_stories}</strong> merged ·{' '}
+                    <strong className="mono">
+                      {eff.awaiting_merge_stories + eff.in_progress_stories}
+                    </strong>{' '}
+                    active ·{' '}
+                    <strong className="mono">
+                      {eff.needs_human_stories + eff.blocked_stories}
+                    </strong>{' '}
+                    stalled
+                  </div>
+                </div>
+
+                {/* Card 4: Local Offload & Waste Tax */}
+                <div className="dash-kpi-card cockpit-dash-kpi">
+                  <div className="dash-kpi-head">
+                    <span className="dash-kpi-label">Local Offload &amp; Waste Tax</span>
+                    <Cpu size={14} className="dash-kpi-icon" />
+                  </div>
+                  <div className="dash-kpi-value-row">
+                    <span className="dash-kpi-value mono">{tok.local_share_pct.toFixed(0)}%</span>
+                    <span className="dash-kpi-unit">local</span>
+                    {cost.wasted_tokens_pct > 0 && (
+                      <span
+                        className={`badge badge-${cost.wasted_tokens_pct >= 35 ? 'crimson' : cost.wasted_tokens_pct >= 18 ? 'amber' : 'slate'} mono`}
+                        title="Percentage of uncached tokens burned on stalled runs or rework cycles"
+                      >
+                        {cost.wasted_tokens_pct.toFixed(0)}% waste
+                      </span>
+                    )}
+                  </div>
+                  <div
+                    className="dash-split-bar"
+                    title={`Local: ${formatTokens(tok.local_uncached_tokens)} · Frontier: ${formatTokens(tok.frontier_uncached_tokens)}`}
+                  >
+                    <div
+                      className="dash-split-local"
+                      style={{ width: `${Math.max(0, Math.min(100, tok.local_share_pct))}%` }}
+                    />
+                    <div
+                      className="dash-split-frontier"
+                      style={{ width: `${Math.max(0, Math.min(100, tok.frontier_share_pct))}%` }}
+                    />
+                  </div>
+                  <div className="dash-kpi-foot">
+                    Cache <strong className="mono">{tok.local_cache_hit_pct.toFixed(0)}%</strong> ·
+                    Waste <strong className="mono">{fmtMoney(cost.wasted_cost_usd)}</strong>
+                    {eff.avg_tokens_per_second > 0
+                      ? ` · ${formatTps(eff.avg_tokens_per_second)}`
+                      : ''}
+                  </div>
+                </div>
+              </section>
+            )
+          })()}
+
+        {/* Band 3: 3-Bay Above-the-Fold Analytics Grid */}
+        {data && eff && cost ? (
+          <section className="cockpit-dash-analytics" aria-label="Analytics instrument bays">
+            {/* Bay 1: Cumulative Spend Comparison */}
+            <div className="cockpit-dash-bay">
+              <div className="cockpit-dash-bay-head">
+                <div className="dash-panel-title-wrap">
+                  <DollarSign size={14} />
+                  <h3>
+                    {isCliPlan
+                      ? 'Frontier CLI vs. Cloud API Equiv.'
+                      : 'Actual Spend vs. Frontier Baseline'}
+                  </h3>
+                </div>
+                <span className="mono dash-panel-meta">
+                  {data.benchmark.label} · {efficiencyPct}%
+                </span>
               </div>
-              <span className="mono dash-panel-meta">
-                {data.tokens.local_calls} local · {data.tokens.frontier_calls} frontier calls
-              </span>
+              <div className="cockpit-dash-bay-body">
+                <SpendComparisonChart
+                  timeline={data.timeline}
+                  actualTotal={cost.actual_total_cost_usd}
+                  frontierAdjustedTotal={cost.frontier_adjusted_cost_usd}
+                  frontierParityTotal={cost.frontier_token_parity_cost_usd}
+                  benchmarkLabel={data.benchmark.label}
+                  efficiencyPct={efficiencyPct}
+                  isCliPlan={isCliPlan}
+                />
+                <div className="dash-cost-breakdown-strip">
+                  <div>
+                    <span className="dash-mini-label">
+                      {isCliPlan ? 'Billed API' : 'Local spend'}
+                    </span>
+                    <strong className="mono">
+                      {fmtMoney(
+                        isCliPlan ? cost.actual_recorded_cost_usd : cost.actual_local_cost_usd,
+                      )}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="dash-mini-label">
+                      {isCliPlan ? 'CLI equiv.' : 'Frontier'}
+                    </span>
+                    <strong className="mono">{fmtMoney(cost.actual_frontier_cost_usd)}</strong>
+                  </div>
+                  <div>
+                    <span className="dash-mini-label">Waste</span>
+                    <strong className={`mono ${cost.wasted_cost_usd > 0 ? 'dash-text-amber' : ''}`}>
+                      {fmtMoney(cost.wasted_cost_usd)}
+                    </strong>
+                  </div>
+                  <div>
+                    <span className="dash-mini-label">100% Cloud eq.</span>
+                    <strong className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</strong>
+                  </div>
+                </div>
+              </div>
             </div>
-            <div className="panel-body dash-table-body">
-              {data.role_breakdown.length === 0 ? (
-                <div className="dash-chart-empty">No role token usage recorded yet.</div>
-              ) : (
-                <div className="dash-table-scroll">
-                  <table className="dash-table">
-                    <thead>
-                      <tr>
-                        <th>Role</th>
-                        <th>Tier</th>
-                        <th className="num">Calls</th>
-                        <th className="num">Uncached</th>
-                        <th className="num">
-                          {cost?.billing_mode === 'cli_plan' ? 'CLI equiv.' : 'Actual'}
-                        </th>
-                        <th className="num">Frontier eq.</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {data.role_breakdown.map((r) => (
-                        <tr key={`${r.role}-${r.tier}`}>
-                          <td>
-                            <strong>{r.label}</strong>
-                          </td>
-                          <td>
+
+            {/* Bay 2: Attempts to Complete a User Story */}
+            <div className="cockpit-dash-bay">
+              <div className="cockpit-dash-bay-head">
+                <div className="dash-panel-title-wrap">
+                  <Layers size={14} />
+                  <h3>Attempts / User Story</h3>
+                </div>
+                <span className="mono dash-panel-meta">
+                  {eff.total_stories} {eff.total_stories === 1 ? 'story' : 'stories'} ({eff.total_runs} runs)
+                </span>
+              </div>
+              <div className="cockpit-dash-bay-body">
+                {eff.total_stories === 0 ? (
+                  <div className="dash-chart-empty">No User Story runs in this window yet.</div>
+                ) : (
+                  <>
+                    <div className="dash-dist-list">
+                      {eff.attempt_distribution.map((b) => {
+                        const inFlight = Math.max(0, b.stories - b.delivered - b.stalled)
+                        const totalPct = (b.stories / maxAttemptBucketStories) * 100
+                        const delPct = b.stories > 0 ? (b.delivered / b.stories) * totalPct : 0
+                        const actPct = b.stories > 0 ? (inFlight / b.stories) * totalPct : 0
+                        const stallPct = b.stories > 0 ? (b.stalled / b.stories) * totalPct : 0
+                        return (
+                          <div key={b.bucket} className="dash-dist-row">
+                            <span className="dash-dist-label mono">{b.bucket}</span>
+                            <div className="dash-dist-bar-wrap">
+                              {delPct > 0 && (
+                                <div
+                                  className="dash-dist-seg emerald"
+                                  style={{ width: `${delPct}%` }}
+                                  title={`${b.delivered} delivered`}
+                                />
+                              )}
+                              {actPct > 0 && (
+                                <div
+                                  className="dash-dist-seg cobalt"
+                                  style={{ width: `${actPct}%` }}
+                                  title={`${inFlight} active / awaiting merge`}
+                                />
+                              )}
+                              {stallPct > 0 && (
+                                <div
+                                  className="dash-dist-seg crimson"
+                                  style={{ width: `${stallPct}%` }}
+                                  title={`${b.stalled} stalled (needs human / blocked)`}
+                                />
+                              )}
+                            </div>
+                            <span className="dash-dist-count mono">
+                              {b.stories}
+                              {b.stalled > 0 && (
+                                <span className="dash-text-crimson"> ({b.stalled}✗)</span>
+                              )}
+                            </span>
+                          </div>
+                        )
+                      })}
+                    </div>
+
+                    <div className="dash-dist-legend">
+                      <span>
+                        <i className="dash-dot-swatch emerald" /> Delivered
+                      </span>
+                      <span>
+                        <i className="dash-dot-swatch cobalt" /> Active
+                      </span>
+                      <span>
+                        <i className="dash-dot-swatch crimson" /> Stalled
+                      </span>
+                    </div>
+
+                    <div className="dash-effort-stats-row">
+                      <div>
+                        <span className="dash-mini-label">Med turns</span>
+                        <strong className="mono">{eff.median_turns_per_story.toFixed(1)}</strong>
+                      </div>
+                      <div>
+                        <span className="dash-mini-label">Max turns</span>
+                        <strong className="mono">{eff.max_turns_per_story}</strong>
+                      </div>
+                      <div>
+                        <span className="dash-mini-label">Sub-tasks</span>
+                        <strong className="mono">{eff.avg_sub_tasks_per_story.toFixed(2)}</strong>
+                      </div>
+                      <div>
+                        <span className="dash-mini-label">Med time</span>
+                        <strong className="mono">
+                          {fmtDurationSecs(eff.median_duration_seconds_per_story)}
+                        </strong>
+                      </div>
+                    </div>
+                  </>
+                )}
+              </div>
+            </div>
+
+            {/* Bay 3: Stage Friction */}
+            <div className="cockpit-dash-bay">
+              <div className="cockpit-dash-bay-head">
+                <div className="dash-panel-title-wrap">
+                  <AlertTriangle size={14} />
+                  <h3>Stage Friction</h3>
+                </div>
+                <span className="mono dash-panel-meta">Loop &amp; fail rate</span>
+              </div>
+              <div className="cockpit-dash-bay-body">
+                {data.stage_friction.length === 0 ? (
+                  <div className="dash-chart-empty">No stage events recorded yet.</div>
+                ) : (
+                  <div className="dash-friction-list">
+                    {data.stage_friction.map((st) => {
+                      const tone =
+                        st.fail_rate_pct >= 35
+                          ? 'crimson'
+                          : st.fail_rate_pct >= 15
+                            ? 'amber'
+                            : 'emerald'
+                      return (
+                        <div key={st.stage} className="dash-friction-row">
+                          <div className="dash-friction-meta">
+                            <span className="dash-friction-name">{st.label}</span>
                             <span
                               className={`badge badge-${
-                                r.tier === 'frontier'
+                                st.tier_primary === 'frontier'
                                   ? 'cobalt'
-                                  : r.tier === 'deterministic'
-                                    ? 'slate'
+                                  : st.tier_primary === 'mixed'
+                                    ? 'teal'
                                     : 'emerald'
                               }`}
                             >
-                              {r.tier}
+                              {st.tier_primary}
                             </span>
-                          </td>
-                          <td className="num mono">
-                            {r.calls}
-                            {r.fail_calls > 0 && (
-                              <span className="dash-text-amber"> ({r.fail_calls}✗)</span>
-                            )}
-                          </td>
-                          <td className="num mono">{formatTokens(r.uncached_tokens)}</td>
-                          <td className="num mono">{fmtMoney(r.actual_cost_usd)}</td>
-                          <td className="num mono">{fmtMoney(r.frontier_parity_cost_usd)}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                </div>
-              )}
-            </div>
-          </div>
-        </section>
-      )}
-
-      {/* User Stories Effectiveness & ROI Ledger (Sub-Tasks Rolled Up) */}
-      {data && (
-        <section className="panel" aria-label="User Stories effort and cost ledger">
-          <div className="panel-header dash-ledger-header">
-            <div className="dash-panel-title-wrap">
-              <History size={15} />
-              <h3>User Stories — Attempts, Turns, Rounds &amp; ROI</h3>
-              <span className="badge badge-slate mono">{filteredStories.length}</span>
-            </div>
-
-            <div className="dash-ledger-controls">
-              <div className="dash-filter-pills" role="group" aria-label="Filter User Stories">
-                {(
-                  [
-                    ['all', 'All'],
-                    ['delivered', 'Delivered'],
-                    ['drag', 'Multi-attempt / Stalled'],
-                    ['split', 'Split stories'],
-                    ['negative_roi', 'Negative ROI'],
-                  ] as const
-                ).map(([key, label]) => (
-                  <button
-                    key={key}
-                    type="button"
-                    className={`dash-pill-btn ${storyFilter === key ? 'active' : ''}`}
-                    onClick={() => setStoryFilter(key)}
-                  >
-                    {label}
-                  </button>
-                ))}
-              </div>
-
-              <label className="dash-select-wrap">
-                <span className="dash-select-label">Sort</span>
-                <select
-                  className="dash-select"
-                  value={storySort}
-                  onChange={(e) => setStorySort(e.target.value as StorySort)}
-                >
-                  <option value="recent">Most recent</option>
-                  <option value="attempts">Most attempts</option>
-                  <option value="turns">Most LLM turns</option>
-                  <option value="savings">Biggest savings</option>
-                  <option value="worst_roi">Worst ROI / drag</option>
-                </select>
-              </label>
-
-              <button type="button" className="btn btn-sm" onClick={onNavigateHistory}>
-                Full Run History
-              </button>
-            </div>
-          </div>
-
-          <div className="panel-body dash-table-body">
-            {filteredStories.length === 0 ? (
-              <div className="dash-chart-empty">
-                {data.stories.length === 0
-                  ? 'No User Story runs recorded in this window yet.'
-                  : 'No User Stories match the current filter.'}
-              </div>
-            ) : (
-              <div className="dash-table-scroll">
-                <table className="dash-table dash-story-table">
-                  <thead>
-                    <tr>
-                      <th>User Story</th>
-                      <th>Outcome</th>
-                      <th className="num">Attempts</th>
-                      <th className="num">Rounds</th>
-                      <th className="num">LLM Turns</th>
-                      <th className="num">Wall Time</th>
-                      <th className="num">Local %</th>
-                      <th className="num">Actual / Frontier</th>
-                      <th className="num">Net Savings</th>
-                      <th className="num">Run</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    {filteredStories.map((story) => {
-                      const rowKey = `${story.target_repo}#${story.story_number}`
-                      const hasSubs = story.sub_tasks.length > 0
-                      const expanded = Boolean(expandedStories[rowKey])
-                      const om = outcomeMeta(story.outcome, story.first_pass)
-                      const provMeta = formatProvenanceBadge(story.provenance_badge)
-                      return (
-                        <Fragment key={rowKey}>
-                          <tr className={story.net_savings_usd < 0 ? 'dash-row-negative' : ''}>
-                            <td>
-                              <div className="dash-story-cell">
-                                {hasSubs ? (
-                                  <button
-                                    type="button"
-                                    className="dash-expand-btn"
-                                    onClick={() => toggleExpandStory(rowKey)}
-                                    aria-expanded={expanded}
-                                    title={expanded ? 'Hide rolled-up sub-tasks' : 'Show rolled-up sub-tasks'}
-                                  >
-                                    {expanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
-                                  </button>
-                                ) : (
-                                  <span className="dash-expand-spacer" />
-                                )}
-                                <div className="dash-story-title-wrap">
-                                  <button
-                                    type="button"
-                                    className="dash-story-link"
-                                    onClick={() => openStoryIssue(story)}
-                                  >
-                                    <span className="mono dash-story-num">#{story.story_number}</span>
-                                    <span>{story.title}</span>
-                                  </button>
-                                  <div className="dash-story-submeta">
-                                    {scope === 'all' && story.target_repo && (
-                                      <span className="mono dash-repo-tag">{story.target_repo}</span>
-                                    )}
-                                    <span className={`badge badge-${provMeta.tone}`} title={provMeta.description}>
-                                      {provMeta.label}
-                                    </span>
-                                    {hasSubs && (
-                                      <button
-                                        type="button"
-                                        className="badge badge-teal dash-clickable-badge mono"
-                                        onClick={() => toggleExpandStory(rowKey)}
-                                      >
-                                        <GitBranch size={10} />
-                                        {story.sub_task_count} sub-task
-                                        {story.sub_task_count === 1 ? '' : 's'} rolled up
-                                      </button>
-                                    )}
-                                    <span className="mono dash-muted-xs">
-                                      {formatRelativeTime(story.last_activity_at)}
-                                    </span>
-                                  </div>
-                                </div>
-                              </div>
-                            </td>
-                            <td>
-                              <span className={`badge badge-${om.tone}`}>
-                                {story.outcome === 'delivered' ? (
-                                  <CheckCircle2 size={11} />
-                                ) : story.outcome === 'needs_human' ? (
-                                  <XCircle size={11} />
-                                ) : (
-                                  <Clock size={11} />
-                                )}
-                                {om.label}
-                              </span>
-                            </td>
-                            <td className="num mono">
-                              <strong>{story.run_attempts}</strong>
-                            </td>
-                            <td className="num mono" title="Rework rounds / Merge gate rounds">
-                              <span>{story.rework_rounds} rw</span>
-                              <span className="dash-muted-xs"> · {story.merge_rounds} mrg</span>
-                            </td>
-                            <td className="num mono" title="Total LLM turns (Local / Frontier)">
-                              <strong>{story.llm_turns}</strong>
-                              <span className="dash-muted-xs">
-                                {' '}
-                                ({story.local_turns}L/{story.frontier_turns}F)
-                              </span>
-                            </td>
-                            <td className="num mono">{fmtDurationSecs(story.duration_seconds)}</td>
-                            <td className="num mono">{story.local_share_pct.toFixed(0)}%</td>
-                            <td className="num mono">
-                              <span>{fmtMoney(story.actual_cost_usd)}</span>
-                              <span className="dash-muted-xs">
-                                {' '}
-                                / {fmtMoney(story.frontier_adjusted_cost_usd)}
-                              </span>
-                            </td>
-                            <td className="num mono">
-                              {story.outcome === 'in_progress' ? (
-                                <span className="dash-muted-xs">In progress</span>
-                              ) : (
-                                <strong
-                                  className={
-                                    story.net_savings_usd > 0
-                                      ? 'dash-text-emerald'
-                                      : story.net_savings_usd < 0
-                                        ? 'dash-text-crimson'
-                                        : ''
-                                  }
-                                >
-                                  {fmtSignedMoney(story.net_savings_usd)}
-                                </strong>
-                              )}
-                            </td>
-                            <td className="num">
-                              <button
-                                type="button"
-                                className="btn btn-sm btn-ghost"
-                                onClick={() => onInspectRun(story.latest_run_id)}
-                                title="Inspect latest run in Run History"
-                              >
-                                <ExternalLink size={12} />
-                              </button>
-                            </td>
-                          </tr>
-
-                          {hasSubs &&
-                            expanded &&
-                            story.sub_tasks.map((sub) => (
-                              <tr key={`${rowKey}-sub-${sub.issue_number}`} className="dash-subtask-row">
-                                <td>
-                                  <div className="dash-subtask-cell">
-                                    <span className="dash-subtask-branch">└</span>
-                                    <button
-                                      type="button"
-                                      className="dash-story-link"
-                                      onClick={() => onSelectIssue(sub.issue_number)}
-                                    >
-                                      <span className="mono dash-story-num">#{sub.issue_number}</span>
-                                      <span>{sub.title}</span>
-                                    </button>
-                                    <span className="badge badge-slate">sub-task</span>
-                                  </div>
-                                </td>
-                                <td>
-                                  <span className="badge badge-slate mono">{sub.latest_status.replace(/^status:/, '')}</span>
-                                </td>
-                                <td className="num mono">{sub.run_attempts}</td>
-                                <td className="num mono">
-                                  {sub.rework_rounds} rw · {sub.merge_rounds} mrg
-                                </td>
-                                <td className="num mono">
-                                  {sub.llm_turns} ({sub.local_turns}L/{sub.frontier_turns}F)
-                                </td>
-                                <td className="num mono">{fmtDurationSecs(sub.duration_seconds)}</td>
-                                <td className="num mono">—</td>
-                                <td className="num mono">{fmtMoney(sub.actual_cost_usd)}</td>
-                                <td className="num mono dash-muted-xs">rolled up</td>
-                                <td className="num">
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm btn-ghost"
-                                    onClick={() => onInspectRun(sub.latest_run_id)}
-                                    title="Inspect sub-task run"
-                                  >
-                                    <ExternalLink size={12} />
-                                  </button>
-                                </td>
-                              </tr>
-                            ))}
-                        </Fragment>
+                            <span className="mono dash-friction-calls">
+                              {st.fail_calls}/{st.total_calls}
+                            </span>
+                          </div>
+                          <div className="dash-friction-bar-row">
+                            <div className="dash-bar-track compact">
+                              <div
+                                className={`dash-bar-fill tone-${tone}`}
+                                style={{
+                                  width: `${Math.max(st.fail_calls > 0 ? 4 : 0, Math.min(100, st.fail_rate_pct))}%`,
+                                }}
+                              />
+                            </div>
+                            <span className={`mono dash-friction-pct dash-text-${tone}`}>
+                              {st.fail_rate_pct.toFixed(0)}%
+                            </span>
+                          </div>
+                        </div>
                       )
                     })}
-                  </tbody>
-                </table>
+                  </div>
+                )}
               </div>
-            )}
+            </div>
+          </section>
+        ) : (
+          <div className="cockpit-audit-center-state">
+            {loading ? 'Loading dashboard metrics…' : 'No dashboard telemetry available.'}
           </div>
-        </section>
-      )}
+        )}
+      </div>
 
-      {/* Multi-Repo Breakdown when viewing All Repos */}
-      {data && scope === 'all' && data.repos.length > 1 && (
-        <section className="panel" aria-label="Per-repository effectiveness breakdown">
-          <div className="panel-header">
-            <div className="dash-panel-title-wrap">
-              <GitBranch size={15} />
-              <h3>Effectiveness &amp; Savings by Repository</h3>
-            </div>
-            <span className="mono dash-panel-meta">{data.repos.length} repositories</span>
-          </div>
-          <div className="panel-body dash-table-body">
-            <div className="dash-table-scroll">
-              <table className="dash-table">
-                <thead>
-                  <tr>
-                    <th>Repository</th>
-                    <th className="num">User Stories</th>
-                    <th className="num">Delivery %</th>
-                    <th className="num">Avg Attempts</th>
-                    <th className="num">Avg Turns</th>
-                    <th className="num">Local %</th>
-                    <th className="num">Actual</th>
-                    <th className="num">Est. Frontier</th>
-                    <th className="num">Net Savings</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {data.repos.map((r) => (
-                    <tr key={r.target_repo}>
-                      <td className="mono">
-                        <strong>{r.target_repo}</strong>
-                      </td>
-                      <td className="num mono">
-                        {r.delivered_stories}/{r.stories}
-                      </td>
-                      <td className="num mono">{r.delivery_rate_pct.toFixed(0)}%</td>
-                      <td className="num mono">{r.avg_attempts_per_story.toFixed(1)}</td>
-                      <td className="num mono">{r.avg_turns_per_story.toFixed(1)}</td>
-                      <td className="num mono">{r.local_share_pct.toFixed(0)}%</td>
-                      <td className="num mono">{fmtMoney(r.actual_cost_usd)}</td>
-                      <td className="num mono">{fmtMoney(r.frontier_adjusted_cost_usd)}</td>
-                      <td className="num mono">
-                        <strong
-                          className={
-                            r.net_savings_usd > 0
-                              ? 'dash-text-emerald'
-                              : r.net_savings_usd < 0
-                                ? 'dash-text-crimson'
-                                : ''
-                          }
-                        >
-                          {fmtSignedMoney(r.net_savings_usd)}
-                        </strong>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          </div>
-        </section>
-      )}
-    </div>
+      {/* Right-Edge Resizable Dock for Verbose Ledgers & Tables */}
+      <EdgeDock<DashDockTab>
+        ariaLabel="Dashboard ledgers"
+        storageKey="vf-dashboard-dock-width"
+        defaultWidth={760}
+        minWidth={380}
+        maxWidth={1120}
+        tabs={dockTabs}
+        activeTab={activeDock}
+        onActiveTabChange={setActiveDock}
+      />
+    </section>
   )
 })
