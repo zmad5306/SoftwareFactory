@@ -59,9 +59,9 @@ type StorySort = 'recent' | 'attempts' | 'turns' | 'savings' | 'worst_roi'
 type DashDockTab = 'stories' | 'roles' | 'repos'
 
 const EFFICIENCY_PRESETS = [
-  { value: 0.65, label: '65% Realistic', hint: 'Assumes Frontier cloud solves delivered stories in 35% fewer tokens than local models, with $0 credit for stalled stories.' },
-  { value: 0.4, label: '40% Strict', hint: 'Stress test: assumes Frontier cloud needs 60% fewer tokens than local models, with $0 credit for stalled stories.' },
-  { value: 1.0, label: '100% Parity', hint: '1:1 token-volume comparison on delivered stories (still $0 credit for stalled/failed stories).' },
+  { value: 0.65, label: '65%', hint: '65% Realistic: assumes Frontier cloud solves delivered stories in 35% fewer tokens than local models, with $0 credit for stalled stories.' },
+  { value: 0.4, label: '40%', hint: '40% Strict stress test: assumes Frontier cloud needs 60% fewer tokens than local models, with $0 credit for stalled stories.' },
+  { value: 1.0, label: '100%', hint: '100% Parity: 1:1 token-volume comparison on delivered stories (still $0 credit for stalled/failed stories).' },
 ] as const
 
 const DAY_PRESETS = [
@@ -923,7 +923,7 @@ export const DashboardView = memo(function DashboardView({
       id="dashboard-view"
       aria-label="Effectiveness and cloud cost savings dashboard"
     >
-      <div className="cockpit-cluster cockpit-viewport-frame">
+      <div className="cockpit-cluster cockpit-dash-frame">
         {/* Band 1: Header, Verdict & Modeling Controls */}
         <header className="cockpit-annunciator-bar">
           <div className="cockpit-annunciator-row1">

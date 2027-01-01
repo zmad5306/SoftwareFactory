@@ -17,7 +17,6 @@ import {
   setAndroidSwipeRefreshEnabled,
 } from './androidBridge'
 import { api, type EventSubscription, subscribeEvents } from './api'
-import { ActiveRunStrip } from './components/ActiveRunStrip'
 import { BoardView } from './components/BoardView'
 import { DashboardView } from './components/DashboardView'
 import { DependencyGraphView } from './components/DependencyGraphView'
@@ -1409,6 +1408,8 @@ export function App() {
         workerBusy={workerBusy}
         daemonRunning={daemonRunning}
         activeRunIssueNumber={activeRunIssueNumber}
+        activeRunStage={runtime?.active_run?.current_stage ?? null}
+        activeRunTitle={runtime?.active_run?.issue_title ?? null}
         activeRunParentIssueNumber={activeParentStory?.number ?? null}
         activeRunParentTitle={activeParentStory?.title ?? null}
         skillsStatus={skillsStatus}
@@ -1534,16 +1535,6 @@ export function App() {
           {overview && <LimitsPopover guardrails={overview.guardrails} />}
         </div>
       </nav>
-
-      {/* Active Run Banner across non-monitor views */}
-      {runtime?.active_run && view !== 'monitor' && (
-        <ActiveRunStrip
-          activeRun={runtime.active_run}
-          parentStory={activeParentStory}
-          onSelectIssue={selectIssue}
-          onOpenMonitor={handleOpenMonitor}
-        />
-      )}
 
       <main className="main-content">
         {banner && (
