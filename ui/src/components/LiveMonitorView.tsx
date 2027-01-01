@@ -52,13 +52,13 @@ import type {
   RuntimeState,
   SystemStatsSnapshot,
 } from '../types'
-import { IssueLifecycleModal } from './IssueLifecycleDiagram'
+import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { ClusterArcDial, ServerTelemetryClusterPod } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
-type MonitorDockTab = 'activity' | 'logs' | 'retries'
+type MonitorDockTab = 'activity' | 'logs' | 'retries' | 'history'
 
 const DOCK_WIDTH_STORAGE_KEY = 'vf-monitor-dock-width'
 const DEFAULT_DOCK_WIDTH = 520
@@ -156,7 +156,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [isResizingDock, setIsResizingDock] = useState(false)
   const [selectedStageKey, setSelectedStageKey] = useState<string | null>(null)
   const [briefingExpanded, setBriefingExpanded] = useState(false)
-  const [historyOpenForIssue, setHistoryOpenForIssue] = useState<number | null>(null)
   const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
   const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
   const [nowMs, setNowMs] = useState(() => Date.now())
@@ -211,19 +210,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const activeRun = runtime.active_run
   const isBusy = runtime.worker_state === 'running'
   const monitoredIssueNumber = activeRun?.issue_number ?? runtime.last_run?.issue_number ?? null
-  const showIssueHistory =
-    monitoredIssueNumber != null && historyOpenForIssue === monitoredIssueNumber
-  const toggleIssueHistory = () => {
-    if (monitoredIssueNumber == null) return
-    setHistoryOpenForIssue((prev) => (prev === monitoredIssueNumber ? null : monitoredIssueNumber))
-  }
   const priorRunsForMonitored = monitoredIssueNumber
     ? runs.filter(
         (r) => r.issue_number === monitoredIssueNumber && r.run_id !== activeRun?.run_id,
       )
     : []
-  const hasPriorHistory =
-    priorRunsForMonitored.length > 0 || Boolean(activeRun?.is_rework)
+  const issueHistoryRunCount =
+    monitoredIssueNumber != null
+      ? priorRunsForMonitored.length + (activeRun ? 1 : 0)
+      : 0
 
   // Live 1-second ticker while a run is active so timers & heartbeat update continuously.
   useEffect(() => {
@@ -544,50 +539,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     ) : null}
                   </div>
 
-                  {(activeRun || runtime.last_run) && (
+                  {!activeRun && runtime.last_run && (
                     <div className="cockpit-header-actions">
-                      {activeRun
-                        ? hasPriorHistory &&
-                          monitoredIssueNumber != null && (
-                            <button
-                              id="btn-live-issue-history"
-                              type="button"
-                              className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
-                              onClick={toggleIssueHistory}
-                              title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
-                            >
-                              <History size={13} />
-                              <span>
-                                History
-                                {priorRunsForMonitored.length > 0
-                                  ? ` (${priorRunsForMonitored.length + 1})`
-                                  : ''}
-                              </span>
-                            </button>
-                          )
-                        : runtime.last_run && (
-                            <>
-                              {monitoredIssueNumber != null && (
-                                <button
-                                  id="btn-live-issue-history"
-                                  type="button"
-                                  className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
-                                  onClick={toggleIssueHistory}
-                                  title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
-                                >
-                                  <History size={13} />
-                                  <span>History</span>
-                                </button>
-                              )}
-                              <button
-                                type="button"
-                                className="btn btn-sm"
-                                onClick={() => onInspectRun(runtime.last_run!.run_id)}
-                              >
-                                View run
-                              </button>
-                            </>
-                          )}
+                      <button
+                        type="button"
+                        className="btn btn-sm"
+                        onClick={() => onInspectRun(runtime.last_run!.run_id)}
+                      >
+                        View run
+                      </button>
                     </div>
                   )}
                 </div>
@@ -690,18 +650,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             )
           })()}
         </div>
-
-        {/* Issue History modal */}
-        {showIssueHistory && monitoredIssueNumber != null && (
-          <IssueLifecycleModal
-            issueNumber={monitoredIssueNumber}
-            highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
-            refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
-            onClose={() => setHistoryOpenForIssue(null)}
-            onInspectRun={onInspectRun}
-            onSelectIssue={onSelectIssue}
-          />
-        )}
 
         {/* Band 2: Interactive Phase Pipeline + Top-Level Step Progress + Pop-Down Overlay */}
         <div className="cockpit-waypoint-band">
@@ -1773,6 +1721,24 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               )}
             </button>
           )}
+
+          {monitoredIssueNumber != null && (
+            <button
+              id="btn-live-issue-history"
+              type="button"
+              role="tab"
+              aria-selected={streamDrawerTab === 'history'}
+              className={`cockpit-edge-tab ${streamDrawerTab === 'history' ? 'is-active' : ''}`}
+              onClick={() => toggleDockTab('history')}
+              title={`Toggle multi-run lifecycle history for issue #${monitoredIssueNumber}`}
+            >
+              <History size={13} className="cockpit-edge-tab-icon" />
+              <span className="cockpit-edge-tab-label">History</span>
+              {issueHistoryRunCount > 0 && (
+                <span className="cockpit-edge-tab-count mono">{issueHistoryRunCount}</span>
+              )}
+            </button>
+          )}
         </div>
 
         {streamDrawerTab && (
@@ -1785,7 +1751,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 ? 'Live activity stream'
                 : streamDrawerTab === 'logs'
                   ? 'Live logs'
-                  : 'Build retries and rework history'
+                  : streamDrawerTab === 'history'
+                    ? 'Issue run history'
+                    : 'Build retries and rework history'
             }
           >
             <div
@@ -1830,6 +1798,16 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     <Terminal size={14} color="var(--tone-cobalt-fg)" />
                     <strong>Logs</strong>
                     <span className="tab-count">{runtime.recent_logs.length}</span>
+                  </>
+                ) : streamDrawerTab === 'history' ? (
+                  <>
+                    <History size={14} color="var(--tone-cobalt-fg)" />
+                    <strong>
+                      History{monitoredIssueNumber != null ? ` · #${monitoredIssueNumber}` : ''}
+                    </strong>
+                    {issueHistoryRunCount > 0 && (
+                      <span className="tab-count">{issueHistoryRunCount}</span>
+                    )}
                   </>
                 ) : (
                   <>
@@ -1949,6 +1927,23 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     ))
                   )}
                 </div>
+              ) : streamDrawerTab === 'history' ? (
+                monitoredIssueNumber != null ? (
+                  <div className="cockpit-history-pane">
+                    <IssueLifecycleDiagram
+                      issueNumber={monitoredIssueNumber}
+                      compact
+                      highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
+                      refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
+                      onInspectRun={onInspectRun}
+                      onSelectIssue={onSelectIssue}
+                    />
+                  </div>
+                ) : (
+                  <div className="cockpit-dock-empty">
+                    No issue selected yet. Start or finish a run to inspect its lifecycle history.
+                  </div>
+                )
               ) : (
                 <div className="cockpit-retry-list">
                   {hasReworkContext && activeRun && (
