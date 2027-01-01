@@ -338,8 +338,15 @@ class GitWorktreeRunner:
             raw_output=merge_output.strip(),
         )
 
-    def _has_resumable_step_checkpoints(self, branch_ref: str, base_ref: str) -> bool:
-        """Return True if `branch_ref` has 1+ commits ahead of `base_ref`, all with `VibeFab-Build-Step:` trailers."""
+    def _has_resumable_step_checkpoints(
+        self,
+        branch_ref: str,
+        base_ref: str,
+        *,
+        include_wip_checkpoints: bool = False,
+    ) -> bool:
+        """Return True if `branch_ref` has 1+ commits ahead of `base_ref`, all with
+        `VibeFab-Build-Step:` trailers (or `wip: checkpoint` when `include_wip_checkpoints=True`)."""
         mb_proc = self._run_git(
             ["merge-base", base_ref, branch_ref],
             cwd=self.base_clone_path,
@@ -359,12 +366,17 @@ class GitWorktreeRunner:
         if not commits:
             return False
         for commit_msg in commits:
+            lines = commit_msg.splitlines()
+            subject = lines[0].strip() if lines else ""
             has_trailer = any(
                 line.strip().lower().startswith("vibefab-build-step:")
                 and line.strip()[len("vibefab-build-step:") :].strip()
-                for line in commit_msg.splitlines()
+                for line in lines
             )
-            if not has_trailer:
+            is_wip_checkpoint = include_wip_checkpoints and subject.startswith(
+                WIP_CHECKPOINT_COMMIT_PREFIX
+            )
+            if not has_trailer and not is_wip_checkpoint:
                 return False
         return True
 
@@ -392,6 +404,7 @@ class GitWorktreeRunner:
         remote_branch = f"refs/remotes/origin/{branch_name}"
         local_branch = f"refs/heads/{branch_name}"
         base_ref = f"origin/{base_branch}"
+        resumed_wip = False
 
         if is_rework and (self._branch_exists(remote_branch) or self._branch_exists(local_branch)):
             if self._branch_exists(remote_branch):
@@ -412,21 +425,22 @@ class GitWorktreeRunner:
                     cwd=self.base_clone_path,
                 )
         elif self._branch_exists(local_branch) and self._has_resumable_step_checkpoints(
-            branch_name, base_ref
+            branch_name, base_ref, include_wip_checkpoints=True
         ):
             logger.info(
-                "Preserving resumable multi-step WIP checkpoints on local branch %s",
+                "Preserving resumable WIP/step checkpoints on local branch %s",
                 branch_name,
             )
             self._run_git(
                 ["worktree", "add", str(worktree_path), branch_name],
                 cwd=self.base_clone_path,
             )
+            resumed_wip = True
         elif self._branch_exists(remote_branch) and self._has_resumable_step_checkpoints(
-            f"origin/{branch_name}", base_ref
+            f"origin/{branch_name}", base_ref, include_wip_checkpoints=True
         ):
             logger.info(
-                "Preserving resumable multi-step WIP checkpoints on remote branch origin/%s",
+                "Preserving resumable WIP/step checkpoints on remote branch origin/%s",
                 branch_name,
             )
             self._run_git(
@@ -440,6 +454,7 @@ class GitWorktreeRunner:
                 ],
                 cwd=self.base_clone_path,
             )
+            resumed_wip = True
         else:
             self._run_git(
                 ["worktree", "add", "-B", branch_name, str(worktree_path), base_ref],
@@ -447,7 +462,25 @@ class GitWorktreeRunner:
             )
 
         conflict_info: MergeConflictInfo | None = None
-        if is_rework:
+        if resumed_wip and not is_rework:
+            # Bring in any non-conflicting base-branch updates (e.g. `.vibefab.yml` or upstream
+            # prerequisite merges). If a conflict occurs, abort and start fresh from `base_ref`
+            # rather than leaving conflict markers in a non-rework build.
+            merge_proc = self._run_git(
+                ["merge", "--no-edit", base_ref],
+                cwd=worktree_path,
+                check=False,
+            )
+            if merge_proc.returncode != 0:
+                logger.warning(
+                    "Resumed WIP branch %s conflicted with %s; resetting cleanly to %s",
+                    branch_name,
+                    base_ref,
+                    base_ref,
+                )
+                self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
+                self._run_git(["reset", "--hard", base_ref], cwd=worktree_path, check=True)
+        elif is_rework:
             # Merge origin/<base_branch> into the rework branch. If conflicts occur, leave
             # conflict markers in place and capture full details for autonomous agent resolution.
             merge_proc = self._run_git(

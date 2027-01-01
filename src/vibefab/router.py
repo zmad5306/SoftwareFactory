@@ -718,7 +718,11 @@ def evaluate_pre_build_route(
         and not is_rework
         and 2 <= step_count <= router_cfg.max_build_steps
         and not epic_oversized_reasons
-        and not invalid_step_reasons
+        and (
+            not invalid_step_reasons
+            or split_depth >= router_cfg.max_split_depth
+            or not router_cfg.auto_split_oversized
+        )
     )
 
     oversized_reasons: list[str] = list(epic_oversized_reasons)
@@ -808,6 +812,11 @@ def evaluate_pre_build_route(
             f"({file_count} files across {subsystem_count} area(s){loc_note})",
             "Keeping the story as a single pull request instead of splitting it into separate issues",
         ]
+        if invalid_step_reasons and split_depth >= router_cfg.max_split_depth:
+            reasons.append(
+                f"Already at maximum split depth ({split_depth}/{router_cfg.max_split_depth}); "
+                f"proceeding with the {step_count}-step local build plan"
+            )
         return PreBuildRouteDecision(
             route="multi_step_local_build",
             complexity_score=complexity_score,
