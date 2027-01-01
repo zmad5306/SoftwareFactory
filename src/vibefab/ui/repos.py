@@ -194,6 +194,9 @@ class UISettingsStore:
             "notifications": data.get("notifications")
             if isinstance(data.get("notifications"), dict)
             else None,
+            "factory_health_dismissals": data.get("factory_health_dismissals")
+            if isinstance(data.get("factory_health_dismissals"), dict)
+            else {},
         }
 
     def save(self, settings: dict[str, Any]) -> None:

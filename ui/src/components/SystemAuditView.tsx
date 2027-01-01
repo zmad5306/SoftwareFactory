@@ -53,6 +53,7 @@ interface SystemAuditViewProps {
   onOpenRefinementSession: (sessionId: string) => void
   onSelectIssue?: (issueNumber: number) => void
   onInspectRun?: (runId: string) => void
+  onFactoryHealthUpdated?: (health: FactoryHealthReport) => void
   reconnectEpoch?: number
 }
 
@@ -125,6 +126,7 @@ export const SystemAuditView = memo(function SystemAuditView({
   onOpenRefinementSession,
   onSelectIssue,
   onInspectRun,
+  onFactoryHealthUpdated,
   reconnectEpoch = 0,
 }: SystemAuditViewProps) {
   const [listPayload, setListPayload] = useState<SystemAuditsListPayload | null>(null)
@@ -465,6 +467,29 @@ export const SystemAuditView = memo(function SystemAuditView({
       setAutoRemediating(false)
     }
   }
+
+  const [dismissingHealthId, setDismissingHealthId] = useState<string | null>(null)
+
+  const handleDismissHealthAlert = useCallback(
+    async (alertId?: string) => {
+      const key = alertId || 'all'
+      setDismissingHealthId(key)
+      try {
+        const res = await api.dismissFactoryHealthAlert(alertId)
+        if (res.factory_health) {
+          onFactoryHealthUpdated?.(res.factory_health)
+        }
+      } catch (err) {
+        setNotice({
+          kind: 'error',
+          message: err instanceof Error ? err.message : 'Failed to dismiss Factory Health alert',
+        })
+      } finally {
+        setDismissingHealthId(null)
+      }
+    },
+    [onFactoryHealthUpdated],
+  )
 
   const healthAlertCount = factoryHealth?.alerts.length ?? 0
 
@@ -1200,9 +1225,22 @@ export const SystemAuditView = memo(function SystemAuditView({
               count: healthAlertCount,
               alert: healthAlertCount > 0,
               headerRight: factoryHealth ? (
-                <span className="cockpit-dock-hint mono">
-                  Last {factoryHealth.analyzed_runs} runs
-                </span>
+                <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                  <span className="cockpit-dock-hint mono">
+                    Last {factoryHealth.analyzed_runs} runs
+                  </span>
+                  {factoryHealth.alerts.length > 0 && (
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-ghost"
+                      disabled={dismissingHealthId !== null}
+                      onClick={() => void handleDismissHealthAlert()}
+                      title="Clear all current Factory Health alerts (future occurrences will re-trigger)"
+                    >
+                      {dismissingHealthId === 'all' ? 'Clearing...' : 'Clear all'}
+                    </button>
+                  )}
+                </div>
               ) : undefined,
               render: () => (
                 <div
@@ -1244,8 +1282,7 @@ export const SystemAuditView = memo(function SystemAuditView({
                           <p className="plain-status-brief-next">
                             <span>Suggested fix:</span> {alert.suggested_fix}
                           </p>
-                          {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
-                            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
                               {alert.affected_issues.map((num) =>
                                 onSelectIssue ? (
                                   <button
@@ -1271,8 +1308,17 @@ export const SystemAuditView = memo(function SystemAuditView({
                                   Inspect latest run
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                className="btn btn-sm btn-ghost"
+                                disabled={dismissingHealthId !== null}
+                                onClick={() => void handleDismissHealthAlert(alert.id)}
+                                title="Dismiss this alert once fixed (new occurrences will re-surface)"
+                              >
+                                <CheckCircle2 size={12} />
+                                {dismissingHealthId === alert.id ? 'Clearing...' : 'Dismiss'}
+                              </button>
                             </div>
-                          )}
                         </div>
                       )
                     })

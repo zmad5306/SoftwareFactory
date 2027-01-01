@@ -562,6 +562,14 @@ export const api = {
       `/api/system-audits/${encodeURIComponent(auditId)}/auto-remediate${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
+  dismissFactoryHealthAlert: (alertId?: string) =>
+    requestJson<{ dismissed: string; cutoff: string; factory_health: import('./types').FactoryHealthReport }>(
+      '/api/factory-health/dismiss',
+      {
+        method: 'POST',
+        body: JSON.stringify({ alert_id: alertId ?? null }),
+      },
+    ),
   lookupSummaries: (items: { text: string; kind: SummaryKind; context?: string }[]) =>
     requestJson<HumanSummaryLookupResponse>('/api/summaries/lookup', {
       method: 'POST',
