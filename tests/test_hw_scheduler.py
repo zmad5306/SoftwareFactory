@@ -220,3 +220,48 @@ def test_cpu_only_host_fallback_and_disabled_serial_mode() -> None:
     assert d_serial.admit_local is False
     assert d_serial.admit_non_gpu is False
     assert d_serial.bottleneck == "disabled"
+
+
+def test_extract_sample_reads_system_stats_memory_usage_percent() -> None:
+    from vibefab.hw_scheduler import _extract_sample_from_stats
+
+    # SystemStatsCollector emits `memory.usage_percent` (and legacy callers may emit `memory.percent`)
+    s_live = _extract_sample_from_stats(
+        {
+            "cpu": {"usage_percent": 31.5},
+            "memory": {"usage_percent": 89.2},
+            "gpus": [{"utilization_percent": 40.0, "vram_percent": 73.4}],
+        },
+        timestamp_mono=10.0,
+    )
+    assert s_live.cpu_pct == 31.5
+    assert s_live.ram_pct == 89.2
+    assert s_live.gpu_util_pct == 40.0
+    assert s_live.gpu_vram_pct == 73.4
+
+    s_legacy = _extract_sample_from_stats(
+        {"cpu": {"usage_percent": 10.0}, "memory": {"percent": 42.0}, "gpus": []},
+        timestamp_mono=12.0,
+    )
+    assert s_legacy.ram_pct == 42.0
+
+    # End-to-end admission gate must block when live SystemStatsCollector reports RAM >= watermark
+    class _FakeCollector:
+        def collect(self, force: bool = False) -> dict[str, object]:
+            del force
+            return {
+                "cpu": {"usage_percent": 20.0},
+                "memory": {"usage_percent": 91.0},
+                "gpus": [{"utilization_percent": 10.0, "vram_percent": 50.0}],
+            }
+
+    ctrl = HardwareAdmissionController(
+        ParallelExecutionConfig(enabled=True, ram_high_watermark_pct=85.0),
+        stats_collector=_FakeCollector(),
+        clock=FakeClock(50.0),
+    )
+    decision = ctrl.evaluate([])
+    assert decision.ram_pct == 91.0
+    assert decision.admit_local is False
+    assert decision.admit_non_gpu is False
+    assert decision.bottleneck == "ram"

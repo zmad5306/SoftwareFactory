@@ -118,7 +118,9 @@ def _extract_sample_from_stats(stats: dict[str, Any], timestamp_mono: float) -> 
     cpu_pct_raw = cpu_obj.get("usage_percent")
     cpu_pct = float(cpu_pct_raw) if isinstance(cpu_pct_raw, (int, float)) else None
 
-    ram_pct_raw = mem_obj.get("percent")
+    ram_pct_raw = mem_obj.get("usage_percent")
+    if not isinstance(ram_pct_raw, (int, float)):
+        ram_pct_raw = mem_obj.get("percent")
     ram_pct = float(ram_pct_raw) if isinstance(ram_pct_raw, (int, float)) else None
 
     gpu_utils: list[float] = []
