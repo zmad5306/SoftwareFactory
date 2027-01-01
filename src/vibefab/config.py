@@ -793,6 +793,7 @@ class RouterConfig(BaseModel):
     consolidate_adversarial_and_merge: bool = True
     skip_frontier_test_rerun_when_verified: bool = True
     skip_local_reviews_on_merge_rework: bool = True
+    skip_local_reviews_after_frontier_build: bool = True
     escalate_tier_on_retry: bool = True
 
     # 3-Tier Frontier Model/Effort Profiles

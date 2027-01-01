@@ -96,6 +96,7 @@ Responsibilities:
 1. Inspect `git_diff` and surrounding files using read-only tools.
 2. Verify code correctness, edge cases, architecture adherence, simplicity, clean conflict resolution, and meaningful test assertions against the Acceptance Criteria.
 3. Reject if there are bugs, brittle design, weak/tautological tests, leftover conflict markers, or unmet Acceptance Criteria. Note: VibeFab automatically stages and commits all modified and new files during the Publish phase, so do NOT reject solely because newly created files appear as untracked (`??`) in `git status`.
+4. Keep blocking findings actionable within Plan's allowed write scope (Build's safety sandbox blocks writes to out-of-scope files with `SAFETY_ERROR`). If a fix can be done inside the allowed files, specify that in-scope fix instead of demanding edits to unrelated crates or files.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
@@ -117,6 +118,7 @@ Responsibilities:
 1. Inspect `git_diff` and surrounding files using read-only tools.
 2. Check for authentication/authorization bypasses, injection (SQL, shell, path traversal, XSS), hardcoded secrets or token leakage, unsafe deserialization, SSRF, broken access control, and unsafe CI/deploy/migration changes.
 3. Reject on any concrete security vulnerability or unsafe default. Approve only when security risks are properly mitigated.
+4. Keep blocking findings actionable within Plan's allowed write scope whenever possible, since Build's safety sandbox blocks writes outside planned files.
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {

@@ -1118,6 +1118,180 @@ def test_fast_rework_track_skips_local_reviews_and_hands_pr_feedback_to_frontier
     assert unblock_prompts and "UNIQUE_MERGE_FINDING_99" in unblock_prompts[0]
 
 
+def test_frontier_assist_build_skips_redundant_local_reviews_when_merge_gate_enabled(
+    factory_config: FactoryConfig,
+) -> None:
+    """When Frontier Assist builds an issue and deterministic Test passes, skip redundant local
+    code/security reviews and go straight to Publish -> Frontier Merge Gate."""
+    from vibefab.config import ExternalUATConfig, FallbackConfig, RouterConfig
+    from vibefab.uat import MockExternalUATProvider
+    from vibefab.uat.base import ExternalUATRequest
+    from vibefab.uat.models import ExternalUATVerdict
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.guardrails.max_build_retries_per_step = 1
+    factory_config.guardrails.max_consecutive_same_local_failures = 1
+    factory_config.router = RouterConfig(
+        enabled=True,
+        frontier_plan_enabled=False,
+        skip_local_reviews_after_frontier_build=True,
+        allow_frontier_build_escape=True,
+    )
+    factory_config.external_uat = ExternalUATConfig(
+        enabled=True,
+        run_inline=True,
+        auto_merge=True,
+        provider="mock",
+    )
+
+    def _apply_unblock(worktree_path: Path, prompt: str) -> None:
+        (worktree_path / "calculator.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+            "def multiply(a: int, b: int) -> int:\n    return a * b\n",
+            encoding="utf-8",
+        )
+
+    factory_config.fallback = FallbackConfig(
+        enabled=True,
+        provider="mock",
+        providers={"mock": {"callback": _apply_unblock, "summary": "Implemented multiply cleanly"}},
+    )
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add multiply helper",
+        body="Add `multiply` to `calculator.py`.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    called_roles: list[RoleName] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        called_roles.append(role)
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add multiply",
+                    "acceptance_criteria": ["multiply works"],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add multiply to calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            # Write broken syntax so local build exhausts retries and triggers Frontier Assist
+            if len(messages) == 2:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="brk1",
+                            name="write_file",
+                            arguments={"path": "calculator.py", "content": "def broken(:\n"},
+                        )
+                    ]
+                )
+            return json_response({"summary": "stuck", "files_changed": ["calculator.py"]})
+        raise AssertionError(f"Unexpected local role after Frontier Assist passed Test: {role}")
+
+    merge_calls = 0
+
+    def uat_handler(req: ExternalUATRequest) -> ExternalUATVerdict:
+        nonlocal merge_calls
+        merge_calls += 1
+        return ExternalUATVerdict(decision="approve", summary="Frontier Merge Gate approved")
+
+    orch = FactoryOrchestrator(
+        factory_config,
+        github=gh,
+        gateway=ScriptedGateway(handler),
+        uat_provider=MockExternalUATProvider(handler=uat_handler),
+    )
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.DONE
+    assert merge_calls == 1
+    assert RoleName.CODE_REVIEW not in called_roles
+    assert RoleName.SECURITY_REVIEW not in called_roles
+    assert RoleName.ACCEPT not in called_roles
+
+
+def test_local_specialist_reviewer_receives_plan_write_scope_boundary(
+    factory_config: FactoryConfig,
+) -> None:
+    """On a 100%-local build, local Code Review receives Plan's allowed write-scope guardrail."""
+    from vibefab.config import ExternalUATConfig, RouterConfig
+
+    factory_config.guardrails.skip_qa_llm_when_deterministic_passes = True
+    factory_config.router = RouterConfig(enabled=False)
+    factory_config.external_uat = ExternalUATConfig(enabled=False)
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="Add square helper",
+        body="Add `square` to `calculator.py`.",
+        labels=[StatusLabel.READY.value, "priority:P2"],
+    )
+
+    review_prompts: list[str] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Add square",
+                    "acceptance_criteria": ["square works"],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Add square to calculator.py",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            if len(messages) == 2:
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="sq1",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                                    "def square(x: int) -> int:\n    return x * x\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response({"summary": "added square", "files_changed": ["calculator.py"]})
+        if role == RoleName.CODE_REVIEW:
+            review_prompts.append(str(messages[-1].get("content", "")))
+            return json_response({"decision": "approve", "summary": "LGTM", "findings": []})
+        return json_response(
+            {"decision": "accept", "summary": "ok", "criteria_results": [], "feedback": ""}
+        )
+
+    orch = FactoryOrchestrator(factory_config, github=gh, gateway=ScriptedGateway(handler))
+    summary = orch.run_issue(issue.number)
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert review_prompts
+    assert "Build Write-Scope Boundary" in review_prompts[0]
+    assert "`calculator.py`" in review_prompts[0]
+    assert "SAFETY_ERROR" in review_prompts[0]
+
+
 def test_target_repo_commands_resolve_format_command_language_generic() -> None:
     """Explicit `commands.format` wins; otherwise check-only formatters in `lint` infer safely."""
     from vibefab.config import TargetRepoCommands

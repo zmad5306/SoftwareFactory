@@ -3435,6 +3435,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     ctx.issue.number,
                 )
                 return "publish"
+            if (
+                ctx.config.router.enabled
+                and ctx.config.router.skip_local_reviews_after_frontier_build
+                and int(state.get("fallback_attempts", 0) or 0) > 0
+                and _inline_merge_gate_enabled()
+            ):
+                logger.info(
+                    "=== Frontier Build Track: Frontier Assist built & deterministic Test passed "
+                    "(issue #%d) — skipping redundant local Review/Accept -> Publish -> Merge ===",
+                    ctx.issue.number,
+                )
+                return "publish"
             return "review"
         return "rework_router"
 
