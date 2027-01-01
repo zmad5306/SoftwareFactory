@@ -46,6 +46,7 @@ __all__ = [
     "PreBuildRouteDecision",
     "PreMergeRouteDecision",
     "RunRouterDecisions",
+    "cap_frontier_tier",
     "compute_split_depth",
     "count_diff_loc",
     "escalate_frontier_tier",
@@ -140,6 +141,23 @@ def escalate_frontier_tier(tier: FrontierTierName, steps: int = 1) -> FrontierTi
     idx = _TIER_ORDER.index(tier)
     next_idx = min(len(_TIER_ORDER) - 1, max(0, idx + max(0, steps)))
     return _TIER_ORDER[next_idx]
+
+
+def cap_frontier_tier(tier: FrontierTierName, ceiling: FrontierTierName) -> FrontierTierName:
+    """Clamp a Frontier tier downward so it does not exceed `ceiling`."""
+    return _TIER_ORDER[min(_TIER_ORDER.index(tier), _TIER_ORDER.index(ceiling))]
+
+
+def _is_child_or_followup_issue(issue: GitHubIssue, metadata: ParsedIssueMetadata) -> bool:
+    """Return True if `issue` is a child sub-issue or parent-acceptance follow-up under a parent story."""
+    raw_followup = metadata.extra.get("parent_acceptance_followup")
+    if isinstance(raw_followup, bool) and raw_followup:
+        return True
+    if isinstance(raw_followup, str) and raw_followup.strip().lower() in {"true", "yes", "1"}:
+        return True
+    if _extract_split_parent_number(issue, metadata) is not None:
+        return True
+    return compute_split_depth(issue, metadata) >= 1
 
 
 def is_sql_migration_path(path: str) -> bool:
@@ -1020,13 +1038,19 @@ def evaluate_pre_merge_route(
     cli_effort: str | None = None,
 ) -> PreMergeRouteDecision:
     """Deterministic 0-token Pre-Merge evaluator called after Test + Local Reviews + Accept."""
-    del issue
     router_cfg = config.router
     norm_files = sorted({_normalize_rel_path(f) for f in changed_files if str(f).strip()})
     file_count = len(norm_files)
     additions, deletions = count_diff_loc(diff_text)
     diff_loc = additions + deletions
     eff_round = max(1, int(merge_round))
+    is_child_issue = _is_child_or_followup_issue(issue, metadata)
+    effective_tier_cap = router_cfg.merge_max_tier
+    if is_child_issue:
+        effective_tier_cap = cap_frontier_tier(
+            effective_tier_cap,
+            router_cfg.child_pr_max_merge_tier,
+        )
 
     provider = (
         provider_override
@@ -1089,10 +1113,12 @@ def evaluate_pre_merge_route(
     ]
     has_hygiene_warnings = len(hygiene_warnings) > 0
 
+    explicit_tier: FrontierTierName | None = metadata.uat.tier
     explicit_model = (cli_model or metadata.uat.model or "").strip()
     explicit_effort = (cli_effort or metadata.uat.effort or "").strip().lower()
     explicit_high_effort = explicit_effort in {"high", "xhigh", "max"}
-    has_explicit_override = bool(explicit_model or explicit_effort)
+    has_explicit_override = bool(explicit_tier or explicit_model or explicit_effort)
+    bypasses_tier_cap = bool(explicit_tier or explicit_model or explicit_high_effort)
 
     high_risk_reasons: list[str] = []
     if adv_paths_hit:
@@ -1166,11 +1192,56 @@ def evaluate_pre_merge_route(
     risk_pts = 30 if high_risk_reasons else (15 if medium_standard_reasons else (5 if medium_fast_reasons else 0))
     complexity_score = min(100, loc_pts + file_pts + rework_pts + risk_pts)
 
+    # Explicit per-issue `merge-tier` override takes precedence over router tier caps and local auto-merge
+    if explicit_tier is not None:
+        consolidated = bool(high_risk_reasons and router_cfg.consolidate_adversarial_and_merge)
+        model, effort = resolve_frontier_tier(
+            explicit_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+            issue_metadata=metadata,
+            model_override=cli_model,
+            effort_override=cli_effort,
+        )
+        reasons = [
+            f"Issue explicitly requested a {explicit_tier} Frontier Merge review",
+            *high_risk_reasons,
+            *medium_standard_reasons,
+            *medium_fast_reasons,
+        ]
+        if consolidated:
+            reasons.append("Running a combined Frontier security audit and Merge gate review")
+        risk_lvl_explicit: RiskLevel = (
+            "high"
+            if high_risk_reasons
+            else ("medium" if (medium_standard_reasons or medium_fast_reasons) else "low")
+        )
+        return PreMergeRouteDecision(
+            route="frontier_merge",
+            complexity_score=complexity_score,
+            risk_level=risk_lvl_explicit,
+            frontier_tier=explicit_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            consolidated_adversarial_security=consolidated,
+            reasons=reasons,
+            diff_loc=diff_loc,
+            changed_files_count=file_count,
+            rework_cycles=rework_cycles,
+            merge_round=eff_round,
+        )
+
     # High Risk -> consolidated Frontier Adversarial Security + Merge at tier `deep`
+    # (respecting `router.merge_max_tier` / `router.child_pr_max_merge_tier` unless overridden per issue)
     if high_risk_reasons:
         consolidated = bool(router_cfg.consolidate_adversarial_and_merge)
+        high_tier: FrontierTierName = (
+            "deep"
+            if bypasses_tier_cap
+            else cap_frontier_tier("deep", effective_tier_cap)
+        )
         model, effort = resolve_frontier_tier(
-            "deep",
+            high_tier,
             provider,
             tiers=router_cfg.frontier_tiers,
             issue_metadata=metadata,
@@ -1178,17 +1249,27 @@ def evaluate_pre_merge_route(
             effort_override=cli_effort,
         )
         reasons = list(high_risk_reasons)
+        if high_tier != "deep":
+            if is_child_issue and router_cfg.child_pr_max_merge_tier == high_tier and router_cfg.merge_max_tier == "deep":
+                reasons.append(
+                    f"Capped child PR Merge review at {high_tier} tier "
+                    "(final User Story review uses deep tier)"
+                )
+            else:
+                reasons.append(
+                    f"Capped per-issue PR Merge review at {high_tier} tier per router config"
+                )
         if consolidated:
             reasons.append(
                 "Running a combined Frontier security audit and Merge gate review"
             )
         else:
-            reasons.append("High-risk pull request routed to a deep Frontier Merge review")
+            reasons.append(f"High-risk pull request routed to a {high_tier} Frontier Merge review")
         return PreMergeRouteDecision(
             route="frontier_merge",
             complexity_score=complexity_score,
             risk_level="high",
-            frontier_tier="deep",
+            frontier_tier=high_tier,
             resolved_model=model,
             resolved_effort=effort,
             consolidated_adversarial_security=consolidated,
@@ -1211,11 +1292,18 @@ def evaluate_pre_merge_route(
         if not router_cfg.local_auto_merge_enabled and not reasons:
             reasons.append("Local auto-merge is disabled, so Frontier is reviewing this PR before merge")
         if eff_round >= 2 and router_cfg.escalate_tier_on_retry:
-            final_tier = escalate_frontier_tier(base_tier, steps=eff_round - 1)
+            escalated = escalate_frontier_tier(base_tier, steps=eff_round - 1)
+            final_tier = (
+                escalated
+                if bypasses_tier_cap
+                else cap_frontier_tier(escalated, effective_tier_cap)
+            )
             if final_tier != base_tier:
                 reasons.append(
                     f"Using a stronger Frontier model ({final_tier}) for Merge round {eff_round}"
                 )
+        elif not bypasses_tier_cap:
+            final_tier = cap_frontier_tier(final_tier, effective_tier_cap)
         model, effort = resolve_frontier_tier(
             final_tier,
             provider,

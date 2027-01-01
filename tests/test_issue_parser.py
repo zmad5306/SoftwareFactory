@@ -68,3 +68,50 @@ def test_branch_name_slugification() -> None:
     assert branch_name_for_issue(42, "Add OAuth2 / PKCE Login Flow!") == (
         "vibefab/issue-42-add-oauth2-pkce-login-flow"
     )
+
+
+def test_parse_merge_tier_override_precedence_and_validation() -> None:
+    # 1. Plain markdown line
+    issue_md = GitHubIssue(
+        number=50,
+        title="Scoped PR",
+        body="Merge Tier: standard\n",
+    )
+    meta_md = parse_issue_metadata(issue_md)
+    assert meta_md.uat.tier == "standard"
+    assert meta_md.uat.has_overrides is True
+
+    # 2. Structured meta overrides plain markdown line; nested `merge.tier` works
+    issue_meta = GitHubIssue(
+        number=51,
+        title="Meta tier",
+        body=(
+            "<!-- vibefab-meta\n"
+            "merge:\n"
+            "  tier: deep\n"
+            "-->\n"
+            "Merge Tier: fast\n"
+        ),
+    )
+    meta_block = parse_issue_metadata(issue_meta)
+    assert meta_block.uat.tier == "deep"
+
+    # 3. GitHub label (`merge-tier:*`) wins over both meta block and markdown line
+    issue_label = GitHubIssue(
+        number=52,
+        title="Label override",
+        labels=["merge-tier:fast"],
+        body="<!-- vibefab-meta\nmerge_tier: deep\n-->\nMerge Tier: standard\n",
+    )
+    meta_label = parse_issue_metadata(issue_label)
+    assert meta_label.uat.tier == "fast"
+
+    # 4. Unknown tier value is ignored safely without raising
+    issue_bad = GitHubIssue(
+        number=53,
+        title="Bad tier",
+        labels=["merge-tier:ultra"],
+        body="Merge Tier: bogus\n",
+    )
+    meta_bad = parse_issue_metadata(issue_bad)
+    assert meta_bad.uat.tier is None

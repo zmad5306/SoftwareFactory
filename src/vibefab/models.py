@@ -182,6 +182,7 @@ class IssueUATConfig(BaseModel):
     """Optional per-issue overrides for the external UAT / acceptance agent."""
 
     provider: str | None = None
+    tier: Literal["fast", "standard", "deep"] | None = None
     model: str | None = None
     effort: str | None = None
     skill: str | None = None
@@ -190,7 +191,7 @@ class IssueUATConfig(BaseModel):
     def has_overrides(self) -> bool:
         return any(
             value is not None and str(value).strip() != ""
-            for value in (self.provider, self.model, self.effort, self.skill)
+            for value in (self.provider, self.tier, self.model, self.effort, self.skill)
         )
 
 

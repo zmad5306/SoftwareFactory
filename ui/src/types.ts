@@ -847,6 +847,8 @@ export interface OverviewPayload {
     consolidate_adversarial_and_merge: boolean
     skip_frontier_test_rerun_when_verified: boolean
     escalate_tier_on_retry: boolean
+    merge_max_tier?: 'fast' | 'standard' | 'deep'
+    child_pr_max_merge_tier?: 'fast' | 'standard' | 'deep'
   }
   external_uat?: ExternalUATOverview
   fallback?: {

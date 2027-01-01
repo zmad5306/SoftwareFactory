@@ -795,6 +795,13 @@ class RouterConfig(BaseModel):
     skip_local_reviews_on_merge_rework: bool = True
     skip_local_reviews_after_frontier_build: bool = True
     escalate_tier_on_retry: bool = True
+    # Maximum Frontier tier for per-issue PR Merge reviews (`fast` / `standard` / `deep`).
+    # Set `merge_max_tier: standard` (or `child_pr_max_merge_tier: standard`) to use Helium
+    # on per-issue PR reviews while reserving `deep` (e.g. Neon) for final User Story
+    # Parent Acceptance reviews. Per-issue overrides (`merge-tier:deep`, `merge-model:*`,
+    # `merge-effort:high`) always take precedence.
+    merge_max_tier: FrontierTierName = "deep"
+    child_pr_max_merge_tier: FrontierTierName = "deep"
 
     # 3-Tier Frontier Model/Effort Profiles
     frontier_tiers: FrontierTiersConfig = Field(default_factory=FrontierTiersConfig)

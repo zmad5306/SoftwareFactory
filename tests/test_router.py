@@ -1101,3 +1101,166 @@ def test_api_exposes_router_decisions_across_overview_runs_and_lifecycle(tmp_pat
     lifecycle = client.get("/api/issues/42/lifecycle").json()
     assert lifecycle["router_decisions"]["pre_merge"]["route"] == "local_auto_merge"
     assert lifecycle["runs"][0]["router_decisions"]["pre_merge"]["route"] == "local_auto_merge"
+    assert ov["router"]["merge_max_tier"] == "deep"
+    assert ov["router"]["child_pr_max_merge_tier"] == "deep"
+
+
+def test_configurable_merge_tier_caps_and_per_issue_overrides() -> None:
+    from vibefab.config import FrontierTiersConfig, FrontierTierSpec
+    from vibefab.router import cap_frontier_tier
+
+    assert cap_frontier_tier("deep", "standard") == "standard"
+    assert cap_frontier_tier("standard", "deep") == "standard"
+    assert cap_frontier_tier("deep", "fast") == "fast"
+
+    tiers = FrontierTiersConfig(
+        fast=FrontierTierSpec(model="gemini-helium", effort="low"),
+        standard=FrontierTierSpec(model="gemini-helium", effort="medium"),
+        deep=FrontierTierSpec(model="gemini-4-neon", effort="high"),
+    )
+    target = TargetRepoConfig(
+        adversarial_security_paths=["crates/veil-crypto/**", "crates/veil-server/**"],
+        protected_paths=["migrations/**"],
+    )
+
+    # 1. `child_pr_max_merge_tier: standard` caps high-risk child PRs & [Fix] follow-ups at Helium
+    #    while keeping unsplit top-level User Stories at Neon (`deep`).
+    cfg_child_cap = FactoryConfig(
+        target_repo="owner/veil",
+        router=RouterConfig(
+            enabled=True,
+            merge_max_tier="deep",
+            child_pr_max_merge_tier="standard",
+            consolidate_adversarial_and_merge=True,
+            frontier_tiers=tiers,
+        ),
+        external_uat=ExternalUATConfig(enabled=True, provider="antigravity"),
+    )
+
+    child_issue = GitHubIssue(
+        number=39,
+        title="[Story] Client Trust Pin Stores",
+        body="<!-- vibefab-meta\nsplit_from: #15\nsplit_depth: 1\n-->\nCrypto verification.",
+    )
+    d_child = evaluate_pre_merge_route(
+        config=cfg_child_cap,
+        target_config=target,
+        issue=child_issue,
+        metadata=parse_issue_metadata(child_issue),
+        changed_files=["crates/veil-crypto/src/verify.rs"],
+        diff_text=_make_diff(additions=80, deletions=10, filename="crates/veil-crypto/src/verify.rs"),
+    )
+    assert d_child.route == "frontier_merge"
+    assert d_child.risk_level == "high"
+    assert d_child.frontier_tier == "standard"
+    assert d_child.resolved_model == "gemini-helium"
+    assert d_child.resolved_effort == "medium"
+    assert d_child.consolidated_adversarial_security is True
+    assert any("Capped child PR Merge review at standard tier" in r for r in d_child.reasons)
+
+    followup_issue = GitHubIssue(
+        number=56,
+        title="[Fix] Wire KeyVault HTTP",
+        body="<!-- vibefab-meta\nparent_acceptance_followup: true\n-->\nFix route.",
+    )
+    d_followup = evaluate_pre_merge_route(
+        config=cfg_child_cap,
+        target_config=target,
+        issue=followup_issue,
+        metadata=parse_issue_metadata(followup_issue),
+        changed_files=["crates/veil-server/src/http.rs"],
+        diff_text=_make_diff(additions=40, deletions=5, filename="crates/veil-server/src/http.rs"),
+    )
+    assert d_followup.frontier_tier == "standard"
+    assert d_followup.resolved_model == "gemini-helium"
+
+    top_level_story = GitHubIssue(
+        number=90,
+        title="[User Story] Standalone Crypto Feature",
+        body="Standalone story with no parent.",
+    )
+    d_top = evaluate_pre_merge_route(
+        config=cfg_child_cap,
+        target_config=target,
+        issue=top_level_story,
+        metadata=parse_issue_metadata(top_level_story),
+        changed_files=["crates/veil-crypto/src/aead.rs"],
+        diff_text=_make_diff(additions=60, deletions=0, filename="crates/veil-crypto/src/aead.rs"),
+    )
+    assert d_top.frontier_tier == "deep"
+    assert d_top.resolved_model == "gemini-4-neon"
+    assert d_top.resolved_effort == "high"
+
+    # 2. Global `merge_max_tier: standard` caps ALL per-issue PRs (including top-level and Round 2 retry)
+    cfg_global_cap = FactoryConfig(
+        target_repo="owner/veil",
+        router=RouterConfig(
+            enabled=True,
+            merge_max_tier="standard",
+            child_pr_max_merge_tier="deep",
+            escalate_tier_on_retry=True,
+            frontier_tiers=tiers,
+        ),
+        external_uat=ExternalUATConfig(enabled=True, provider="antigravity"),
+    )
+    d_global_high = evaluate_pre_merge_route(
+        config=cfg_global_cap,
+        target_config=target,
+        issue=top_level_story,
+        metadata=parse_issue_metadata(top_level_story),
+        changed_files=["crates/veil-crypto/src/aead.rs"],
+        diff_text=_make_diff(additions=60, deletions=0, filename="crates/veil-crypto/src/aead.rs"),
+    )
+    assert d_global_high.frontier_tier == "standard"
+    assert d_global_high.resolved_model == "gemini-helium"
+
+    d_global_retry = evaluate_pre_merge_route(
+        config=cfg_global_cap,
+        target_config=target,
+        issue=top_level_story,
+        metadata=parse_issue_metadata(top_level_story),
+        changed_files=["migrations/0003_keys.sql"],
+        diff_text=_make_diff(additions=20, deletions=0, filename="migrations/0003_keys.sql"),
+        merge_round=2,
+    )
+    assert d_global_retry.frontier_tier == "standard"
+    assert d_global_retry.resolved_model == "gemini-helium"
+
+    # 3. Per-issue `merge-tier:deep` label bypasses both `child_pr_max_merge_tier` and `merge_max_tier`!
+    override_child = GitHubIssue(
+        number=57,
+        title="[Story] Critical Key Rotation",
+        labels=["merge-tier:deep"],
+        body="<!-- vibefab-meta\nsplit_from: #15\n-->\nForce Neon on this child PR.",
+    )
+    d_override_up = evaluate_pre_merge_route(
+        config=cfg_global_cap,
+        target_config=target,
+        issue=override_child,
+        metadata=parse_issue_metadata(override_child),
+        changed_files=["crates/veil-crypto/src/rotate.rs"],
+        diff_text=_make_diff(additions=40, deletions=0, filename="crates/veil-crypto/src/rotate.rs"),
+    )
+    assert d_override_up.route == "frontier_merge"
+    assert d_override_up.frontier_tier == "deep"
+    assert d_override_up.resolved_model == "gemini-4-neon"
+    assert d_override_up.resolved_effort == "high"
+    assert d_override_up.consolidated_adversarial_security is True
+
+    # 4. Per-issue downward override (`Merge Tier: fast` in body) overrides high-risk path down to `fast`
+    downgrade_issue = GitHubIssue(
+        number=58,
+        title="Comment cleanup in crypto",
+        body="Merge Tier: fast\nDocs/comment cleanup only.",
+    )
+    d_override_down = evaluate_pre_merge_route(
+        config=cfg_child_cap,
+        target_config=target,
+        issue=downgrade_issue,
+        metadata=parse_issue_metadata(downgrade_issue),
+        changed_files=["crates/veil-crypto/src/lib.rs"],
+        diff_text=_make_diff(additions=5, deletions=2, filename="crates/veil-crypto/src/lib.rs"),
+    )
+    assert d_override_down.frontier_tier == "fast"
+    assert d_override_down.resolved_model == "gemini-helium"
+    assert d_override_down.resolved_effort == "low"
