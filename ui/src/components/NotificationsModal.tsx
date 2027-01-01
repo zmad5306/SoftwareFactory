@@ -28,6 +28,7 @@ import type {
   NotificationItem,
   NotificationSettings,
 } from '../types'
+import { HumanText } from './HumanText'
 
 interface NotificationsModalProps {
   notifications: NotificationItem[]
@@ -458,7 +459,14 @@ export function NotificationsModal({
                         </div>
 
                         <div className="notif-card-title">{item.title}</div>
-                        <div className="notif-card-message">{item.message}</div>
+                        <div className="notif-card-message">
+                          <HumanText
+                            text={item.message}
+                            kind="notification"
+                            variant="compact"
+                            context={item.title}
+                          />
+                        </div>
 
                         {item.delivery_results && item.delivery_results.length > 0 && (
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 }}>

@@ -48,6 +48,7 @@ from vibefab.github_client import (
     ensure_default_labels_best_effort,
 )
 from vibefab.issue_parser import parse_issue_metadata
+from vibefab.llm import LLMGateway
 from vibefab.models import (
     GitHubIssue,
     RoleName,
@@ -67,6 +68,7 @@ from vibefab.refinement import (
     RefinementStore,
 )
 from vibefab.scheduler import validate_direct_run_eligibility
+from vibefab.summarizer import HumanSummarizerService
 from vibefab.system_audit import SystemAuditEngine
 from vibefab.ui.board import build_board_payload, build_issue_detail_payload
 from vibefab.ui.repos import (
@@ -209,6 +211,7 @@ class FactoryRuntimeManager:
         board_updated_debounce_seconds: float | None = None,
         auth: GitHubAuthProvider | None = None,
         system_audit_registry: FrontierProviderRegistry | None = None,
+        summarizer_gateway: LLMGateway | None = None,
     ) -> None:
         self.config = config
         self.demo_mode = demo_mode
@@ -279,6 +282,13 @@ class FactoryRuntimeManager:
             refinement_engine=self.refinement_engine,
             github_provider=lambda: self.github,
             on_remediation_published=self._on_system_audit_remediation_published,
+            demo_mode=self.demo_mode,
+        )
+        self.summarizer = HumanSummarizerService(
+            audit=self.audit,
+            config_provider=lambda: self.config,
+            worker_busy_provider=self.is_worker_busy,
+            gateway=summarizer_gateway,
             demo_mode=self.demo_mode,
         )
         self._injected_auth = auth is not None
@@ -2019,6 +2029,7 @@ class FactoryRuntimeManager:
                 RoleName.FALLBACK_UNBLOCK,
                 RoleName.ADVERSARIAL_SECURITY,
                 RoleName.RESCOPER,
+                RoleName.SUMMARIZER,
             }
             active_profile = self.config.get_active_profile()
             roles_summary = {
@@ -2139,6 +2150,7 @@ class FactoryRuntimeManager:
                         self.config.target_repo
                     ),
                 },
+                "summarizer": self.summarizer.get_status(),
                 "roles": roles_summary,
                 "factory_health": self._compute_factory_health_unlocked(),
                 "provenance_summary": self.audit.get_aggregate_provenance(
@@ -5504,4 +5516,42 @@ class FactoryRuntimeManager:
             "session": session_dump,
             "audit": report_dump,
         }
+
+    # ------------------------------------------------------------------
+    # Local Plain-English UI Summarizer
+    # ------------------------------------------------------------------
+
+    def is_worker_busy(self) -> bool:
+        """Return True while a factory pipeline build/UAT worker is actively running."""
+        with self._lock:
+            return bool(self._worker_running)
+
+    def lookup_human_summaries(self, items: list[dict[str, Any]]) -> dict[str, Any]:
+        """Batch lookup cached plain-English summaries and clean fallbacks."""
+        return {
+            "items": self.summarizer.lookup_batch(items),
+            "worker_busy": self.is_worker_busy(),
+            "summarizer": self.summarizer.get_status(),
+        }
+
+    def summarize_human_text(
+        self,
+        *,
+        text: str,
+        kind: str = "generic",
+        context: str | None = None,
+        force: bool = False,
+        regenerate: bool = False,
+    ) -> dict[str, Any]:
+        """Summarize a single verbose UI text block using the local model (cached in SQLite)."""
+        result = self.summarizer.summarize(
+            text=text,
+            kind=kind,
+            context=context,
+            force=force,
+            regenerate=regenerate,
+        )
+        result["worker_busy"] = self.is_worker_busy()
+        return result
+
 

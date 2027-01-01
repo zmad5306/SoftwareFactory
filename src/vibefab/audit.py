@@ -735,6 +735,17 @@ class AuditStore:
 
                 CREATE INDEX IF NOT EXISTS idx_system_audits_repo_created
                     ON system_audits(target_repo, created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS human_summaries (
+                    cache_key TEXT PRIMARY KEY,
+                    kind TEXT NOT NULL,
+                    prompt_version TEXT NOT NULL,
+                    model TEXT NOT NULL DEFAULT '',
+                    summary TEXT NOT NULL,
+                    bullets_json TEXT NOT NULL DEFAULT '[]',
+                    source_chars INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL
+                );
                 """
             )
             cols = {row["name"] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
@@ -1945,5 +1956,127 @@ class AuditStore:
                     (RoleName.FALLBACK_UNBLOCK.value, cutoff),
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
+
+    # ------------------------------------------------------------------
+    # Human-readable UI summary cache (content-hashed, persistent)
+    # ------------------------------------------------------------------
+
+    @staticmethod
+    def _row_to_human_summary(row: sqlite3.Row) -> dict[str, Any]:
+        bullets_raw = row["bullets_json"] or "[]"
+        try:
+            parsed = json.loads(bullets_raw)
+            bullets = [str(item).strip() for item in parsed if str(item).strip()] if isinstance(parsed, list) else []
+        except json.JSONDecodeError:
+            bullets = []
+        return {
+            "cache_key": str(row["cache_key"]),
+            "kind": str(row["kind"]),
+            "prompt_version": str(row["prompt_version"]),
+            "model": str(row["model"] or ""),
+            "summary": str(row["summary"] or ""),
+            "bullets": bullets,
+            "source_chars": int(row["source_chars"] or 0),
+            "created_at": str(row["created_at"] or ""),
+        }
+
+    def get_human_summary(self, cache_key: str) -> dict[str, Any] | None:
+        """Fetch a single cached plain-English summary by content hash key."""
+        if not cache_key:
+            return None
+        with self._connect() as conn:
+            row = conn.execute(
+                """
+                SELECT cache_key, kind, prompt_version, model, summary,
+                       bullets_json, source_chars, created_at
+                FROM human_summaries
+                WHERE cache_key = ?
+                """,
+                (cache_key,),
+            ).fetchone()
+        if row is None:
+            return None
+        return self._row_to_human_summary(row)
+
+    def get_human_summaries_batch(self, cache_keys: list[str]) -> dict[str, dict[str, Any]]:
+        """Fetch multiple cached plain-English summaries in one query."""
+        unique_keys = list(dict.fromkeys(k for k in cache_keys if k))
+        if not unique_keys:
+            return {}
+        results: dict[str, dict[str, Any]] = {}
+        # Chunk to stay well within SQLite parameter limits.
+        chunk_size = 200
+        with self._connect() as conn:
+            for start in range(0, len(unique_keys), chunk_size):
+                chunk = unique_keys[start : start + chunk_size]
+                placeholders = ",".join("?" for _ in chunk)
+                rows = conn.execute(
+                    f"""
+                    SELECT cache_key, kind, prompt_version, model, summary,
+                           bullets_json, source_chars, created_at
+                    FROM human_summaries
+                    WHERE cache_key IN ({placeholders})
+                    """,
+                    chunk,
+                ).fetchall()
+                for row in rows:
+                    item = self._row_to_human_summary(row)
+                    results[item["cache_key"]] = item
+        return results
+
+    def save_human_summary(
+        self,
+        cache_key: str,
+        *,
+        kind: str,
+        prompt_version: str,
+        model: str,
+        summary: str,
+        bullets: list[str],
+        source_chars: int,
+    ) -> dict[str, Any]:
+        """Insert or replace a cached plain-English summary."""
+        created_at = datetime.now(UTC).isoformat()
+        clean_bullets = [str(b).strip() for b in bullets if str(b).strip()][:5]
+        bullets_json = json.dumps(clean_bullets, ensure_ascii=False)
+        with self._connect() as conn:
+            conn.execute(
+                """
+                INSERT OR REPLACE INTO human_summaries (
+                    cache_key, kind, prompt_version, model, summary,
+                    bullets_json, source_chars, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    cache_key,
+                    kind,
+                    prompt_version,
+                    model,
+                    summary,
+                    bullets_json,
+                    int(source_chars),
+                    created_at,
+                ),
+            )
+            conn.commit()
+        return {
+            "cache_key": cache_key,
+            "kind": kind,
+            "prompt_version": prompt_version,
+            "model": model,
+            "summary": summary,
+            "bullets": clean_bullets,
+            "source_chars": int(source_chars),
+            "created_at": created_at,
+        }
+
+    def delete_human_summary(self, cache_key: str) -> None:
+        """Delete a cached summary so the next request regenerates it."""
+        if not cache_key:
+            return
+        with self._connect() as conn:
+            conn.execute("DELETE FROM human_summaries WHERE cache_key = ?", (cache_key,))
+            conn.commit()
+
 
 

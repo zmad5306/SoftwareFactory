@@ -4,6 +4,8 @@ import type {
   DashboardPayload,
   GitHubAuthStatus,
   GitHubRepoEntry,
+  HumanSummaryLookupResponse,
+  HumanSummaryResult,
   RefinementContextPayload,
   RefinementLesson,
   RefinementSession,
@@ -25,6 +27,7 @@ import type {
   SkillsOnboardPayload,
   SkillsStatusPayload,
   StreamEvent,
+  SummaryKind,
   SystemAuditDetailPayload,
   SystemAuditRunResponse,
   SystemAuditSendToRefinementResponse,
@@ -551,6 +554,28 @@ export const api = {
       `/api/system-audits/${encodeURIComponent(auditId)}/auto-remediate${asyncRun ? '?async_run=true' : ''}`,
       { method: 'POST' },
     ),
+  lookupSummaries: (items: { text: string; kind: SummaryKind; context?: string }[]) =>
+    requestJson<HumanSummaryLookupResponse>('/api/summaries/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ items }),
+    }),
+  summarizeText: (params: {
+    text: string
+    kind: SummaryKind
+    context?: string
+    force?: boolean
+    regenerate?: boolean
+  }) =>
+    requestJson<HumanSummaryResult>('/api/summaries/summarize', {
+      method: 'POST',
+      body: JSON.stringify({
+        text: params.text,
+        kind: params.kind,
+        context: params.context ?? null,
+        force: params.force ?? false,
+        regenerate: params.regenerate ?? false,
+      }),
+    }),
 }
 
 export type { EventSubscription } from './sseClient'

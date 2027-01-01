@@ -4,9 +4,11 @@ import {
   Check,
   ChevronDown,
   ChevronRight,
+  Code2,
   Cpu,
   GitBranch,
   Lock,
+  MessageSquareText,
   Moon,
   Play,
   Radio,
@@ -20,6 +22,7 @@ import {
 } from 'lucide-react'
 import { memo, useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
+import { useSummaryContext } from '../summaryStore'
 import type { OverviewPayload, SkillsStatusPayload } from '../types'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
@@ -91,6 +94,7 @@ export const TopBar = memo(function TopBar({
 
   const isRunning = workerBusy
   const inAndroidApp = isAndroidApp()
+  const { mode: summaryMode, toggleMode: toggleSummaryMode, summarizerStatus } = useSummaryContext()
   const ghAuth = overview?.github_auth
   const isAppAuth = ghAuth?.mode === 'app' || ghAuth?.mode === 'demo'
   const isTokenAuth = ghAuth?.mode === 'token'
@@ -634,6 +638,31 @@ export const TopBar = memo(function TopBar({
         <span className="topbar-divider" aria-hidden="true" />
 
         <div className="topbar-utils">
+          <button
+            id="btn-summary-mode-toggle"
+            type="button"
+            className={`btn btn-sm topbar-summary-toggle ${
+              summaryMode === 'plain' ? 'is-plain' : 'is-raw'
+            }`}
+            onClick={toggleSummaryMode}
+            title={
+              summaryMode === 'plain'
+                ? `Showing plain-English summaries via local model${
+                    summarizerStatus?.model ? ` (${summarizerStatus.model})` : ''
+                  }. Click to show raw AI output.`
+                : 'Showing raw AI output everywhere. Click to switch back to plain-English summaries.'
+            }
+            aria-label={
+              summaryMode === 'plain'
+                ? 'Plain English summaries enabled — switch to raw AI output'
+                : 'Raw AI output enabled — switch to plain English summaries'
+            }
+            aria-pressed={summaryMode === 'plain'}
+          >
+            {summaryMode === 'plain' ? <MessageSquareText size={13} /> : <Code2 size={13} />}
+            <span>{summaryMode === 'plain' ? 'Plain' : 'Raw'}</span>
+          </button>
+
           <button
             id="btn-notifications"
             type="button"

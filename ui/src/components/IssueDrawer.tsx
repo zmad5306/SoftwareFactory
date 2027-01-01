@@ -22,6 +22,7 @@ import {
   statusTone,
 } from '../format'
 import type { ExternalUATOverview, IssueDetail } from '../types'
+import { HumanText } from './HumanText'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { UIVerificationPanel } from './UIVerificationPanel'
 
@@ -271,10 +272,17 @@ export function IssueDrawer({
                             className="issue-reason"
                             style={{ background: 'var(--bg-surface)' }}
                           >
-                            <div style={{ fontWeight: 600, fontSize: 11.5, marginBottom: 3 }}>
+                            <div style={{ fontWeight: 600, fontSize: 11.5, marginBottom: 4 }}>
                               {c.author}
                             </div>
-                            <div style={{ whiteSpace: 'pre-wrap' }}>{c.body}</div>
+                            <HumanText
+                              text={c.body}
+                              kind="pr_comment"
+                              context={`PR #${detail.existing_pr?.number ?? ''} comment by ${c.author || 'reviewer'}`}
+                              rawRenderer={() => (
+                                <div style={{ whiteSpace: 'pre-wrap', fontSize: 12.5 }}>{c.body}</div>
+                              )}
+                            />
                           </div>
                         ))}
                       </div>
@@ -352,9 +360,18 @@ export function IssueDrawer({
               {detail.body && (
                 <div>
                   <h3 className="drawer-section-title">Description</h3>
-                  <pre className="code-block" style={{ maxHeight: 210 }}>
-                    {detail.body}
-                  </pre>
+                  <HumanText
+                    text={detail.body}
+                    kind="issue_description"
+                    context={`Issue #${detail.number}: ${detail.title}`}
+                    className="human-surface-card"
+                    rawLabel="Show raw markdown"
+                    rawRenderer={() => (
+                      <pre className="code-block" style={{ maxHeight: 240 }}>
+                        {detail.body}
+                      </pre>
+                    )}
+                  />
                 </div>
               )}
 
@@ -389,7 +406,14 @@ export function IssueDrawer({
                           </span>
                           <span>{formatRelativeTime(c.created_at)}</span>
                         </div>
-                        <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>{c.body}</div>
+                        <HumanText
+                          text={c.body}
+                          kind="issue_comment"
+                          context={`Issue #${detail.number} comment by ${c.author || 'comment'}`}
+                          rawRenderer={() => (
+                            <div style={{ fontSize: 12.5, whiteSpace: 'pre-wrap' }}>{c.body}</div>
+                          )}
+                        />
                       </div>
                     ))}
                   </div>

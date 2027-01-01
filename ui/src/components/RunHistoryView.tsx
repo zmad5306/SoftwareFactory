@@ -39,6 +39,7 @@ import type {
   SlowTestEntry,
 } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+import { HumanText } from './HumanText'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
@@ -668,6 +669,16 @@ export const RunHistoryView = memo(function RunHistoryView({
                           </div>
                         )}
                       </div>
+                      {detail.run.reason && (
+                        <div style={{ padding: '0 14px 8px' }}>
+                          <HumanText
+                            text={detail.run.reason}
+                            kind="run_reason"
+                            variant="compact"
+                            context={`Run ${detail.run.run_id} (${detail.run.final_status})`}
+                          />
+                        </div>
+                      )}
                     </div>
                   )
                 })()}
@@ -816,9 +827,18 @@ export const RunHistoryView = memo(function RunHistoryView({
                             <div className="event-accordion-body">
                               <div>
                                 <div className="drawer-section-title">Stage output</div>
-                                <pre className="code-block" style={{ maxHeight: 240 }}>
-                                  {JSON.stringify(ev.structured_output, null, 2)}
-                                </pre>
+                                <HumanText
+                                  text={JSON.stringify(ev.structured_output)}
+                                  kind="stage_output"
+                                  context={`${formatRoleName(displayRole)} stage (${ev.decision})`}
+                                  className="human-surface-card"
+                                  rawLabel="Show raw JSON"
+                                  rawRenderer={() => (
+                                    <pre className="code-block" style={{ maxHeight: 240 }}>
+                                      {JSON.stringify(ev.structured_output, null, 2)}
+                                    </pre>
+                                  )}
+                                />
                               </div>
 
                               <div>
@@ -834,40 +854,54 @@ export const RunHistoryView = memo(function RunHistoryView({
                                     Automated check (no model calls).
                                   </div>
                                 ) : (
-                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                                    {artifact.transcript.map((msg, idx) => (
-                                      <div
-                                        key={idx}
-                                        style={{
-                                          border: '1px solid var(--border-subtle)',
-                                          borderRadius: 'var(--radius-sm)',
-                                          padding: '8px 10px',
-                                          background: 'var(--bg-subtle)',
-                                        }}
-                                      >
-                                        <div
-                                          className="mono"
-                                          style={{
-                                            fontSize: 11,
-                                            fontWeight: 700,
-                                            textTransform: 'uppercase',
-                                            color: 'var(--text-muted)',
-                                            marginBottom: 4,
-                                          }}
-                                        >
-                                          {msg.role || 'message'}
-                                        </div>
-                                        <div
-                                          className="mono"
-                                          style={{ fontSize: 12, whiteSpace: 'pre-wrap' }}
-                                        >
-                                          {typeof msg.content === 'string'
-                                            ? msg.content
-                                            : JSON.stringify(msg.content ?? msg, null, 2)}
-                                        </div>
+                                  <HumanText
+                                    text={JSON.stringify(artifact.transcript)}
+                                    kind="transcript"
+                                    context={`${formatRoleName(displayRole)} turn (${artifact.transcript.length} messages)`}
+                                    className="human-surface-card"
+                                    rawLabel={`Show raw transcript (${artifact.transcript.length} msgs)`}
+                                    rawRenderer={() => (
+                                      <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                        {artifact.transcript.map((msg, idx) => (
+                                          <div
+                                            key={idx}
+                                            style={{
+                                              border: '1px solid var(--border-subtle)',
+                                              borderRadius: 'var(--radius-sm)',
+                                              padding: '8px 10px',
+                                              background: 'var(--bg-subtle)',
+                                            }}
+                                          >
+                                            <div
+                                              className="mono"
+                                              style={{
+                                                fontSize: 11,
+                                                fontWeight: 700,
+                                                textTransform: 'uppercase',
+                                                color: 'var(--text-muted)',
+                                                marginBottom: 4,
+                                              }}
+                                            >
+                                              {msg.role || 'message'}
+                                            </div>
+                                            <div
+                                              className="mono"
+                                              style={{
+                                                fontSize: 12,
+                                                whiteSpace: 'pre-wrap',
+                                                maxHeight: 240,
+                                                overflow: 'auto',
+                                              }}
+                                            >
+                                              {typeof msg.content === 'string'
+                                                ? msg.content
+                                                : JSON.stringify(msg.content ?? msg, null, 2)}
+                                            </div>
+                                          </div>
+                                        ))}
                                       </div>
-                                    ))}
-                                  </div>
+                                    )}
+                                  />
                                 )}
                               </div>
                             </div>
@@ -979,9 +1013,13 @@ export const RunHistoryView = memo(function RunHistoryView({
                             </div>
 
                             {out.summary && (
-                              <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                                {out.summary}
-                              </p>
+                              <div style={{ margin: '0 0 10px' }}>
+                                <HumanText
+                                  text={out.summary}
+                                  kind="qa_output"
+                                  context={`Test step #${ev.iteration} (${ev.decision})`}
+                                />
+                              </div>
                             )}
 
                             {integrity && !integrity.passed && (integrity.violations || []).length > 0 && (
@@ -1095,11 +1133,25 @@ export const RunHistoryView = memo(function RunHistoryView({
                                       )}
                                     </div>
                                   )}
-                                  {(cmd.stdout || cmd.stderr) && (
-                                    <pre className="code-block">
-                                      {[cmd.stdout, cmd.stderr].filter(Boolean).join('\n')}
-                                    </pre>
-                                  )}
+                                  {(cmd.stdout || cmd.stderr) && (() => {
+                                    const combinedOut = [cmd.stdout, cmd.stderr]
+                                      .filter(Boolean)
+                                      .join('\n')
+                                    return (
+                                      <HumanText
+                                        text={combinedOut}
+                                        kind="qa_output"
+                                        context={`${cmd.name} (${cmd.command}, exit ${cmd.exit_code})`}
+                                        className="human-surface-card"
+                                        rawLabel="Show raw command output"
+                                        rawRenderer={() => (
+                                          <pre className="code-block" style={{ maxHeight: 260 }}>
+                                            {combinedOut}
+                                          </pre>
+                                        )}
+                                      />
+                                    )
+                                  })()}
                                 </div>
                               )
                             })}
@@ -1139,6 +1191,17 @@ export const RunHistoryView = memo(function RunHistoryView({
                           suggestion?: string
                         }[]
                       }
+                      const combinedReview = [
+                        out.summary || '',
+                        ...(out.findings || []).map(
+                          (f) =>
+                            `[${f.severity}] ${f.file}${f.line ? `:${f.line}` : ''}: ${f.message}${
+                              f.suggestion ? ` (Suggestion: ${f.suggestion})` : ''
+                            }`,
+                        ),
+                      ]
+                        .filter(Boolean)
+                        .join('\n')
                       return (
                         <div
                           key={ev.id}
@@ -1172,33 +1235,49 @@ export const RunHistoryView = memo(function RunHistoryView({
                               {formatTokens(ev.total_tokens)} tok
                             </span>
                           </div>
-                          {out.summary && (
-                            <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                              {out.summary}
-                            </p>
-                          )}
-                          {(out.findings || []).length > 0 && (
-                            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                              {out.findings!.map((f, idx) => (
-                                <div key={idx} className="issue-reason">
-                                  <div>
-                                    <span className={`badge badge-${f.severity === 'critical' ? 'crimson' : f.severity === 'major' ? 'amber' : 'slate'}`}>
-                                      {f.severity}
-                                    </span>{' '}
-                                    <span className="mono" style={{ fontSize: 12 }}>
-                                      {f.file}
-                                      {f.line ? `:${f.line}` : ''}
-                                    </span>
-                                  </div>
-                                  <div style={{ marginTop: 4 }}>{f.message}</div>
-                                  {f.suggestion && (
-                                    <div style={{ marginTop: 3, color: 'var(--text-muted)' }}>
-                                      Suggestion: {f.suggestion}
+                          {combinedReview && (
+                            <HumanText
+                              text={combinedReview}
+                              kind="review_findings"
+                              context={`${formatRoleName(displayRole)} (${ev.decision})`}
+                              rawLabel={
+                                (out.findings || []).length > 0
+                                  ? `Show raw findings (${out.findings!.length})`
+                                  : 'Show raw review'
+                              }
+                              rawRenderer={() => (
+                                <>
+                                  {out.summary && (
+                                    <p style={{ margin: '0 0 8px', fontSize: 13, color: 'var(--text-secondary)' }}>
+                                      {out.summary}
+                                    </p>
+                                  )}
+                                  {(out.findings || []).length > 0 && (
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                                      {out.findings!.map((f, idx) => (
+                                        <div key={idx} className="issue-reason">
+                                          <div>
+                                            <span className={`badge badge-${f.severity === 'critical' ? 'crimson' : f.severity === 'major' ? 'amber' : 'slate'}`}>
+                                              {f.severity}
+                                            </span>{' '}
+                                            <span className="mono" style={{ fontSize: 12 }}>
+                                              {f.file}
+                                              {f.line ? `:${f.line}` : ''}
+                                            </span>
+                                          </div>
+                                          <div style={{ marginTop: 4 }}>{f.message}</div>
+                                          {f.suggestion && (
+                                            <div style={{ marginTop: 3, color: 'var(--text-muted)' }}>
+                                              Suggestion: {f.suggestion}
+                                            </div>
+                                          )}
+                                        </div>
+                                      ))}
                                     </div>
                                   )}
-                                </div>
-                              ))}
-                            </div>
+                                </>
+                              )}
+                            />
                           )}
                         </div>
                       )
@@ -1209,6 +1288,17 @@ export const RunHistoryView = memo(function RunHistoryView({
                         summary?: string
                         criteria_results?: { criterion: string; passed: boolean; evidence?: string }[]
                       }
+                      const combinedAccept = [
+                        out.summary || '',
+                        ...(out.criteria_results || []).map(
+                          (c) =>
+                            `${c.passed ? 'PASS' : 'FAIL'}: ${c.criterion}${
+                              c.evidence ? ` — ${c.evidence}` : ''
+                            }`,
+                        ),
+                      ]
+                        .filter(Boolean)
+                        .join('\n')
                       return (
                         <div
                           key={ev.id}
@@ -1224,41 +1314,57 @@ export const RunHistoryView = memo(function RunHistoryView({
                               {ev.decision}
                             </span>
                           </div>
-                          {out.summary && (
-                            <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
-                              {out.summary}
-                            </p>
-                          )}
-                          <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
-                            {(out.criteria_results || []).map((c, idx) => (
-                              <div
-                                key={idx}
-                                style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 }}
-                              >
-                                {c.passed ? (
-                                  <CheckCircle2
-                                    size={15}
-                                    color="var(--tone-emerald-fg)"
-                                    style={{ marginTop: 2, flexShrink: 0 }}
-                                  />
-                                ) : (
-                                  <XCircle
-                                    size={15}
-                                    color="var(--tone-crimson-fg)"
-                                    style={{ marginTop: 2, flexShrink: 0 }}
-                                  />
-                                )}
-                                <div>
-                                  <div style={{ fontWeight: 500 }}>{c.criterion}</div>
-                                  {c.evidence && (
-                                    <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                                      {c.evidence}
-                                    </div>
+                          {combinedAccept && (
+                            <HumanText
+                              text={combinedAccept}
+                              kind="review_findings"
+                              context={`Acceptance check (${ev.decision})`}
+                              rawLabel={
+                                (out.criteria_results || []).length > 0
+                                  ? `Show all criteria (${out.criteria_results!.length})`
+                                  : 'Show raw details'
+                              }
+                              rawRenderer={() => (
+                                <>
+                                  {out.summary && (
+                                    <p style={{ margin: '0 0 10px', fontSize: 13, color: 'var(--text-secondary)' }}>
+                                      {out.summary}
+                                    </p>
                                   )}
-                                </div>
-                              </div>
-                            ))}
-                          </div>
+                                  <div style={{ display: 'flex', flexDirection: 'column', gap: 7 }}>
+                                    {(out.criteria_results || []).map((c, idx) => (
+                                      <div
+                                        key={idx}
+                                        style={{ display: 'flex', alignItems: 'flex-start', gap: 8, fontSize: 13 }}
+                                      >
+                                        {c.passed ? (
+                                          <CheckCircle2
+                                            size={15}
+                                            color="var(--tone-emerald-fg)"
+                                            style={{ marginTop: 2, flexShrink: 0 }}
+                                          />
+                                        ) : (
+                                          <XCircle
+                                            size={15}
+                                            color="var(--tone-crimson-fg)"
+                                            style={{ marginTop: 2, flexShrink: 0 }}
+                                          />
+                                        )}
+                                        <div>
+                                          <div style={{ fontWeight: 500 }}>{c.criterion}</div>
+                                          {c.evidence && (
+                                            <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+                                              {c.evidence}
+                                            </div>
+                                          )}
+                                        </div>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </>
+                              )}
+                            />
+                          )}
                         </div>
                       )
                     })}
