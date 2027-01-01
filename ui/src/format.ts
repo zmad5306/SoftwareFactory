@@ -124,6 +124,7 @@ const REJECTING_DECISIONS = new Set(['fail', 'reject', 'blocked', 'error', 'requ
 export function resolvePipelineStageStates(
   activeRun: ActiveRunState | null | undefined,
   lastRun?: RunSummary | null,
+  completed?: { summary?: RunSummary | null; error?: string | null } | null,
 ): Record<string, ResolvedStageState> {
   const result: Record<string, ResolvedStageState> = {}
 
@@ -207,7 +208,39 @@ export function resolvePipelineStageStates(
     const lastStageIdx = latestIndexByStage.get(stage.key) ?? -1
 
     if (currentStageKey === stage.key) {
-      result[stage.key] = { status: 'active', lastDecision }
+      if (completed) {
+        const finalStatus = completed.summary?.final_status
+        if (completed.error) {
+          result[stage.key] = { status: 'failed', lastDecision: lastDecision || 'error' }
+        } else if (finalStatus === 'status:done') {
+          result[stage.key] = {
+            status: 'done',
+            lastDecision: lastDecision || (stage.key === 'merge' ? 'merged' : 'done'),
+          }
+        } else if (
+          finalStatus === 'status:ready-for-merge' ||
+          finalStatus === 'status:ready-for-uat'
+        ) {
+          result[stage.key] = { status: 'done', lastDecision: lastDecision || 'ready' }
+        } else if (finalStatus === 'status:changes-requested') {
+          result[stage.key] = {
+            status: 'failed',
+            lastDecision: lastDecision || 'request_changes',
+          }
+        } else if (
+          finalStatus === 'status:needs-human' ||
+          finalStatus === 'status:blocked' ||
+          finalStatus === 'status:failed'
+        ) {
+          result[stage.key] = { status: 'failed', lastDecision: lastDecision || 'blocked' }
+        } else if (lastDecision && REJECTING_DECISIONS.has(lastDecision)) {
+          result[stage.key] = { status: 'failed', lastDecision }
+        } else {
+          result[stage.key] = { status: 'done', lastDecision: lastDecision || 'done' }
+        }
+      } else {
+        result[stage.key] = { status: 'active', lastDecision }
+      }
       continue
     }
 
@@ -516,6 +549,8 @@ export function formatStageDecision(decision: string | null | undefined): string
     blocked: 'blocked',
     error: 'error',
     published: 'PR open',
+    ready: 'ready',
+    done: 'done',
     merged: 'merged',
   }
   return map[key] || decision.replace(/_/g, ' ')

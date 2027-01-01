@@ -323,25 +323,33 @@ export const LiveMonitorView = memo(function LiveMonitorView({
         ? Math.min(100, Math.round((activeStagnant / maxStagnant) * 100))
         : 0
 
-  const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run)
-  const isFallbackActive = activeRun?.current_stage === 'fallback_unblock'
-  const isAdversarialSecActive = activeRun?.current_stage === 'adversarial_security'
+  const stageStates = resolvePipelineStageStates(activeRun, runtime.last_run, selectedCompleted)
+  const isFallbackActive = isViewingRunning && activeRun?.current_stage === 'fallback_unblock'
+  const isAdversarialSecActive =
+    isViewingRunning && activeRun?.current_stage === 'adversarial_security'
   const liveProvenance = activeRun ? activeRun.provenance : runtime.last_run?.provenance
 
+  // Freeze wall-clock timers on completed tabs so elapsed time stops once a run finishes.
+  const completedEndMs = selectedCompleted
+    ? Date.parse(selectedCompleted.summary?.finished_at || selectedCompleted.finished_at)
+    : Number.NaN
+  const clockNowMs =
+    selectedCompleted && !Number.isNaN(completedEndMs) ? completedEndMs : nowMs
+
   // Heartbeat & forward-progress timers
-  const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, nowMs) : 0
+  const totalRunSecs = activeRun ? secondsSince(activeRun.started_at, clockNowMs) : 0
   const maxWallSecs =
     activeRun?.max_wall_time_seconds ?? overview.guardrails.max_wall_time_seconds ?? 2700
   const timePct =
     maxWallSecs > 0 ? Math.min(100, Math.round((totalRunSecs / maxWallSecs) * 100)) : 0
   const stageSecs = activeRun
-    ? secondsSince(activeRun.stage_started_at || activeRun.started_at, nowMs)
+    ? secondsSince(activeRun.stage_started_at || activeRun.started_at, clockNowMs)
     : 0
   const actionSecs = activeRun
-    ? secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
+    ? secondsSince(activeRun.action_started_at || activeRun.started_at, clockNowMs)
     : 0
   const idleSecs = activeRun
-    ? secondsSince(activeRun.last_activity_at || activeRun.started_at, nowMs)
+    ? secondsSince(activeRun.last_activity_at || activeRun.started_at, clockNowMs)
     : 0
 
   const heartbeatTone = idleSecs >= 180 ? 'crimson' : idleSecs >= 75 ? 'amber' : 'emerald'
@@ -389,13 +397,14 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     monitoredParentStory?.sub_issues && monitoredIssueNumber != null
       ? monitoredParentStory.sub_issues.findIndex((s) => s.number === monitoredIssueNumber) + 1
       : 0
-  const iterationSummary = activeRun
-    ? buildIterationSummary(activeRun, {
-        splitFrom: monitoredParentNumber,
-        isParentAcceptanceFollowup: monitoredBoardIssue?.is_parent_acceptance_followup,
-        priorRunCount: priorRunsForMonitored.length,
-      })
-    : null
+  const iterationSummary =
+    isViewingRunning && activeRun
+      ? buildIterationSummary(activeRun, {
+          splitFrom: monitoredParentNumber,
+          isParentAcceptanceFollowup: monitoredBoardIssue?.is_parent_acceptance_followup,
+          priorRunCount: priorRunsForMonitored.length,
+        })
+      : null
 
   const activeStageKey = activeRun ? normalizeStageKey(activeRun.current_stage) : null
   const buildSteps = activeRun?.build_steps ?? []
@@ -886,8 +895,13 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 id="monitor-completed-banner"
               >
                 <div className="monitor-completed-banner-left">
-                  {selectedCompleted.error ? (
+                  {selectedCompleted.error ||
+                  getRunTabTone(selectedCompleted.run, clockNowMs, selectedCompleted) ===
+                    'crimson' ? (
                     <XCircle size={14} color="var(--tone-crimson-fg)" />
+                  ) : getRunTabTone(selectedCompleted.run, clockNowMs, selectedCompleted) ===
+                    'amber' ? (
+                    <AlertTriangle size={14} color="var(--tone-amber-fg)" />
                   ) : (
                     <CheckCircle2 size={14} color="var(--tone-emerald-fg)" />
                   )}
@@ -1380,7 +1394,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             </div>
 
             {/* Compact Top-Level Current Step Progress Strip */}
-            {activeRun ? (
+            {isViewingRunning && activeRun ? (
               (() => {
                 const barPct =
                   maxSteps > 0
@@ -1560,9 +1574,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   </div>
                 )
               })()
-            ) : runtime.last_run ? (
+            ) : selectedCompleted?.summary || (!selectedCompleted && runtime.last_run) ? (
               (() => {
-                const outcome = buildRunOutcomeBriefing(runtime.last_run)
+                const outcomeSummary = (selectedCompleted?.summary ?? runtime.last_run)!
+                const outcome = buildRunOutcomeBriefing(outcomeSummary)
                 const hasExtraDetail = Boolean(outcome.detail)
                 return (
                   <div className="cockpit-progress-strip" id="last-run-plain-briefing" role="status">
@@ -1630,7 +1645,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             selectedStageMeta &&
             selectedStageKey &&
             (() => {
-              const isSelectedActive = Boolean(activeRun && selectedStageKey === activeStageKey)
+              const isSelectedActive = Boolean(
+                isViewingRunning && activeRun && selectedStageKey === activeStageKey,
+              )
               const briefing = isSelectedActive && activeRun ? buildActiveRunBriefing(activeRun) : null
               const showBuildSteps = selectedStageKey === 'build' && buildSteps.length >= 2
               const showDevChecks =
@@ -2053,59 +2070,63 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               )
             })()}
 
-          {/* Pop-Down Outcome Detail Overlay (when idle & user clicked Details) */}
-          {!activeRun &&
-            runtime.last_run &&
-            briefingExpanded &&
-            (() => {
-              const outcome = buildRunOutcomeBriefing(runtime.last_run)
-              return (
-                <div
-                  className="cockpit-stage-overlay"
-                  role="region"
-                  aria-label="Last run outcome details"
-                >
-                  <div className="cockpit-stage-overlay-head">
-                    <div className="cockpit-stage-overlay-title">
-                      <strong>Run #{runtime.last_run.issue_number} Outcome</strong>
-                      <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
-                        {formatStatusLabel(runtime.last_run.final_status)}
-                      </span>
-                    </div>
-                    <button
-                      type="button"
-                      className="cockpit-pod-action"
-                      onClick={() => setBriefingExpanded(false)}
-                      aria-label="Close outcome details"
-                    >
-                      <span>Close</span>
-                      <X size={12} />
-                    </button>
+          {/* Pop-Down Outcome Detail Overlay (when viewing completed/last run & user clicked Details) */}
+          {(() => {
+            const outcomeSummary = !isViewingRunning
+              ? selectedCompleted?.summary ?? (!activeRun ? runtime.last_run : null)
+              : null
+            if (!outcomeSummary || !briefingExpanded) return null
+            const outcome = buildRunOutcomeBriefing(outcomeSummary)
+            return (
+              <div
+                className="cockpit-stage-overlay"
+                role="region"
+                aria-label="Run outcome details"
+              >
+                <div className="cockpit-stage-overlay-head">
+                  <div className="cockpit-stage-overlay-title">
+                    <strong>Run #{outcomeSummary.issue_number} Outcome</strong>
+                    <span className={`badge badge-${statusTone(outcomeSummary.final_status)}`}>
+                      {formatStatusLabel(outcomeSummary.final_status)}
+                    </span>
                   </div>
-                  <div className="cockpit-stage-overlay-body">
-                    {outcome.detail && (
-                      <div className="cockpit-exec-summary-detail">
-                        <HumanText
-                          text={outcome.detail}
-                          kind="run_reason"
-                          context={`Issue #${runtime.last_run.issue_number} (${runtime.last_run.final_status})`}
-                        />
-                      </div>
-                    )}
-                    {outcome.nextStep && (
-                      <p className="cockpit-exec-summary-next">
-                        <span>Next:</span> {outcome.nextStep}
-                      </p>
-                    )}
-                  </div>
+                  <button
+                    type="button"
+                    className="cockpit-pod-action"
+                    onClick={() => setBriefingExpanded(false)}
+                    aria-label="Close outcome details"
+                  >
+                    <span>Close</span>
+                    <X size={12} />
+                  </button>
                 </div>
-              )
-            })()}
+                <div className="cockpit-stage-overlay-body">
+                  {outcome.detail && (
+                    <div className="cockpit-exec-summary-detail">
+                      <HumanText
+                        text={outcome.detail}
+                        kind="run_reason"
+                        context={`Issue #${outcomeSummary.issue_number} (${outcomeSummary.final_status})`}
+                      />
+                    </div>
+                  )}
+                  {outcome.nextStep && (
+                    <p className="cockpit-exec-summary-next">
+                      <span>Next:</span> {outcome.nextStep}
+                    </p>
+                  )}
+                </div>
+              </div>
+            )
+          })()}
         </div>
 
         {/* Band 3: Primary 3-Bay Instrument Cluster (Tachometer | Run Guardrails | Host Engine) */}
         <div className="cockpit-gauges-wrap">
-          {(isStageOverlayOpen || (!activeRun && Boolean(runtime.last_run) && briefingExpanded)) && (
+          {(isStageOverlayOpen ||
+            (!isViewingRunning &&
+              Boolean(selectedCompleted?.summary ?? (!activeRun ? runtime.last_run : null)) &&
+              briefingExpanded)) && (
             <button
               type="button"
               className="cockpit-gauge-scrim"
