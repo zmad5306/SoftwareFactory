@@ -1013,3 +1013,197 @@ def test_dual_network_connect_failure_cleans_up_container_and_sidecars(
     git_stub.cleanup_workspace.assert_called_once()
 
 
+def test_is_container_exec_exhausted_detection() -> None:
+    from vibefab.workspace.docker_runner import is_container_exec_exhausted
+
+    assert is_container_exec_exhausted(
+        128,
+        "OCI runtime exec failed: exec failed: unable to start container process: "
+        "nsexec-1: unable to spawn stage-2: Resource temporarily unavailable",
+    )
+    assert is_container_exec_exhausted(
+        125,
+        "Error response from daemon: Container abc123 is not running",
+    )
+    assert not is_container_exec_exhausted(101, "error[E0433]: failed to resolve")
+    assert not is_container_exec_exhausted(0, "")
+
+
+def test_recycle_container_preserves_sidecars_and_recovers_from_pid_exhaustion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """When `docker exec` hits exit 128 (`Resource temporarily unavailable`), run_command
+    must recycle ONLY the main sandbox container (preserving sidecars + internal network)
+    and retry the command once."""
+    wt = tmp_path / "wt-recycle"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="rust:1.85-slim",
+        network="bridge",
+        services={
+            "postgres": SandboxServiceConfig(
+                image="postgres:16-alpine",
+                ports=[5432],
+                healthcheck_cmd=["pg_isready"],
+                startup_timeout_seconds=10,
+                expose_env={"DATABASE_URL": "postgres://postgres:test@postgres:5432/test"},
+            ),
+        },
+    )
+
+    calls: list[list[str]] = []
+    run_n = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["network", "create"]:
+            return _completed(cmd, 0, stdout="net-id\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_n["n"] += 1
+            return _completed(cmd, 0, stdout=f"cid-{run_n['n']}\n")
+        if cmd[1] == "exec" and "pg_isready" in cmd:
+            return _completed(cmd, 0)
+        return _completed(cmd, 0)
+
+    exec_calls: list[list[str]] = []
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            exec_calls.append(cmd)
+            self._idx = len(exec_calls)
+            self.returncode = 128 if self._idx == 1 else 0
+
+        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
+            del timeout
+            if self._idx == 1:
+                return (
+                    "",
+                    "OCI runtime exec failed: unable to start container process: "
+                    "unable to spawn stage-2: Resource temporarily unavailable",
+                )
+            return ("tests ok\n", "")
+
+        def poll(self) -> int:
+            return self.returncode
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-recycle",
+    )
+    runner._readiness_poll_interval = 0.001
+
+    handle = runner.prepare_issue_workspace(83, "factory/issue-83")
+    assert handle.service_container_ids == ["cid-1"]
+    assert handle.container_id == "cid-2"
+    orig_net = handle.sandbox_network
+
+    ev = runner.run_command(handle, "cargo test -p veil-sandbox", name="test")
+    assert ev.exit_code == 0
+    assert "tests ok" in ev.stdout
+    assert len(exec_calls) == 2
+    assert "cid-2" in exec_calls[0]
+    assert "cid-3" in exec_calls[1]
+    # Main container recycled to cid-3 while sidecar cid-1 and internal network stayed alive!
+    assert handle.container_id == "cid-3"
+    assert handle.service_container_ids == ["cid-1"]
+    assert handle.sandbox_network == orig_net
+    assert any(c == ["docker", "rm", "-f", "cid-2"] for c in calls)
+    assert not any(c[:3] == ["docker", "rm", "-f"] and "cid-1" in c for c in calls)
+
+
+def test_run_command_recycles_container_on_timeout_and_repeated_pid_exhaustion(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Timeout or repeated PID exhaustion (a fork-bombing command) must recycle the
+    container so subsequent commands start clean, and append a clear sandbox hint."""
+    wt = tmp_path / "wt-bomb"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="rust:1.85-slim",
+        network="none",
+    )
+
+    run_n = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_n["n"] += 1
+            return _completed(cmd, 0, stdout=f"cid-{run_n['n']}\n")
+        return _completed(cmd, 0)
+
+    mode = {"step": "timeout"}
+
+    class _FakePopen:
+        def __init__(self, cmd: list[str], **_kwargs: Any) -> None:
+            self.cmd = cmd
+            self.returncode: int | None = 128
+
+        def communicate(self, timeout: int | None = None) -> tuple[str, str]:
+            if mode["step"] == "timeout":
+                raise subprocess.TimeoutExpired(self.cmd, timeout or 1)
+            return (
+                "",
+                "OCI runtime exec failed: unable to spawn stage-2: Resource temporarily unavailable",
+            )
+
+        def terminate(self) -> None:
+            pass
+
+        def kill(self) -> None:
+            pass
+
+        def poll(self) -> int | None:
+            return self.returncode
+
+        def wait(self, timeout: int | None = None) -> int:
+            del timeout
+            return 0
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+    monkeypatch.setattr("subprocess.Popen", _FakePopen)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-bomb",
+    )
+    handle = runner.prepare_issue_workspace(83, "factory/issue-83")
+    assert handle.container_id == "cid-1"
+
+    # 1. Timeout recycles cid-1 -> cid-2
+    ev_to = runner.run_command(handle, "cargo test", name="test", timeout_seconds=1)
+    assert ev_to.exit_code == 124
+    assert handle.container_id == "cid-2"
+
+    # 2. Repeated PID exhaustion recycles cid-2 -> cid-3 (retry) -> cid-4 (clean post-failure)
+    mode["step"] = "exhaust"
+    ev_ex = runner.run_command(handle, "cargo test", name="test")
+    assert ev_ex.exit_code == 128
+    assert "[VibeFab Sandbox] Container PID/exec limit exhausted" in ev_ex.stderr
+    assert handle.container_id == "cid-4"
+
+

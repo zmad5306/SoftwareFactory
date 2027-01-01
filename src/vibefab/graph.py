@@ -479,6 +479,22 @@ def _snapshot_retry_baseline(
     }
 
 
+def _recycle_sandbox_for_retry(ctx: PipelineContext, *, reason: str) -> None:
+    """Recycle the main sandbox container between retry cycles so leaked PIDs cannot carry over."""
+    recycle_fn = getattr(ctx.workspace, "recycle_container", None)
+    if not callable(recycle_fn):
+        return
+    try:
+        recycle_fn(ctx.handle, reason=reason)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to recycle sandbox container for issue #%d before retry (%s): %s",
+            ctx.issue.number,
+            reason,
+            exc,
+        )
+
+
 def _apply_retry_regression_ratchet(
     ctx: PipelineContext,
     state: FactoryGraphState,
@@ -488,6 +504,7 @@ def _apply_retry_regression_ratchet(
     new_feedback: str,
 ) -> tuple[str, FactoryGraphState]:
     """Track known-good states as git commits; roll back via git reset when a retry regresses."""
+    _recycle_sandbox_for_retry(ctx, reason=f"build retry ({step_key})")
     restore_fn = getattr(ctx.workspace, "restore_worktree", None)
     if not callable(restore_fn):
         return new_feedback, {}

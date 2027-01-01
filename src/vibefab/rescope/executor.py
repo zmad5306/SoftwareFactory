@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
@@ -22,6 +23,7 @@ from vibefab.models import (
 )
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
 from vibefab.rescope.models import (
+    LEGACY_RESCOPE_COMMENT_MARKER,
     PARENT_ACCEPT_COMMENT_MARKER,
     RESCOPE_COMMENT_MARKER,
     ParentAcceptanceGap,
@@ -37,6 +39,52 @@ from vibefab.rescope.models import (
 )
 
 logger = logging.getLogger(__name__)
+
+_rescope_locks_guard = threading.Lock()
+_rescope_locks: dict[tuple[str, int], threading.Lock] = {}
+
+
+def _get_rescope_lock(repo_name: str, issue_number: int) -> threading.Lock:
+    """Return a process-local lock serializing rescope execution per (repo, issue_number)."""
+    key = (repo_name.strip().lower(), int(issue_number))
+    with _rescope_locks_guard:
+        lock = _rescope_locks.get(key)
+        if lock is None:
+            lock = threading.Lock()
+            _rescope_locks[key] = lock
+        return lock
+
+
+def _fetch_fresh_issue(github: GitHubControlPlane, issue: GitHubIssue) -> GitHubIssue:
+    """Re-fetch an issue from GitHub for concurrency/idempotency checks, falling back to `issue`."""
+    get_fn = getattr(github, "get_issue", None)
+    if not callable(get_fn):
+        return issue
+    try:
+        fresh = get_fn(issue.number)
+        if isinstance(fresh, GitHubIssue):
+            return fresh
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not refresh issue #%d before rescope check: %s", issue.number, exc)
+    return issue
+
+
+def _is_issue_already_rescoped(fresh_issue: GitHubIssue) -> tuple[bool, str]:
+    """Return `(True, reason)` when an issue was already rescoped into tracked sub-issues."""
+    if fresh_issue.state != "open":
+        return True, f"issue #{fresh_issue.number} is already {fresh_issue.state}"
+    if fresh_issue.has_label(StatusLabel.TRACKING.value):
+        return True, f"issue #{fresh_issue.number} is already labeled `{StatusLabel.TRACKING.value}`"
+    for comment in fresh_issue.comments:
+        body = comment.body or ""
+        if (
+            RESCOPE_COMMENT_MARKER in body or LEGACY_RESCOPE_COMMENT_MARKER in body
+        ) and (
+            _SUB_ISSUES_MARKER_RE.search(body) is not None
+            or "Rescope — Sub-Issues Linked" in body
+        ):
+            return True, f"issue #{fresh_issue.number} already has linked rescoped sub-issues"
+    return False, ""
 
 DEFAULT_ISSUE_PLANNER_SKILL_PATHS = (
     Path(".agents/skills/vibefab-issue-planner/SKILL.md"),
@@ -1467,6 +1515,50 @@ def execute_rescope(
 ) -> RescopeExecutionOutcome:
     """Run an extensible rescope provider and apply (or propose) the split on GitHub."""
     del target_config
+    with _get_rescope_lock(config.target_repo, issue.number):
+        return _execute_rescope_locked(
+            config=config,
+            github=github,
+            worktree_path=worktree_path,
+            audit=audit,
+            issue=issue,
+            metadata=metadata,
+            run_id=run_id,
+            iteration=iteration,
+            scope_issues=scope_issues,
+            suggested_splits=suggested_splits,
+            registry=registry,
+            provider_override=provider_override,
+            cli_provider=cli_provider,
+            cli_model=cli_model,
+            cli_effort=cli_effort,
+            cli_skill=cli_skill,
+            cli_auto_apply=cli_auto_apply,
+            on_event=on_event,
+        )
+
+
+def _execute_rescope_locked(
+    *,
+    config: FactoryConfig,
+    github: GitHubControlPlane,
+    worktree_path: Path,
+    audit: AuditStore,
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata,
+    run_id: str,
+    iteration: int,
+    scope_issues: list[str] | None = None,
+    suggested_splits: list[str] | None = None,
+    registry: RescopeProviderRegistry | None = None,
+    provider_override: RescopeProvider | None = None,
+    cli_provider: str | None = None,
+    cli_model: str | None = None,
+    cli_effort: str | None = None,
+    cli_skill: str | None = None,
+    cli_auto_apply: bool | None = None,
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> RescopeExecutionOutcome:
     from vibefab.rescope import create_default_rescope_registry
 
     settings = resolve_rescope_settings(
@@ -1478,6 +1570,20 @@ def execute_rescope(
         cli_skill=cli_skill,
         cli_auto_apply=cli_auto_apply,
     )
+
+    # Idempotency guard: if another worker already rescoped this issue (e.g., while we waited
+    # on the per-issue lock or across overlapping scheduler ticks), skip creating duplicates.
+    fresh_before = _fetch_fresh_issue(github, issue)
+    already_done, already_reason = _is_issue_already_rescoped(fresh_before)
+    if already_done:
+        logger.info("Skipping duplicate rescope of #%d: %s", issue.number, already_reason)
+        return RescopeExecutionOutcome(
+            executed=False,
+            decision="skipped",
+            final_status=StatusLabel.TRACKING,
+            reason=f"Skipped duplicate rescope of #{issue.number}: {already_reason}.",
+            settings=settings,
+        )
 
     if provider_override is not None:
         provider = provider_override
@@ -1601,6 +1707,25 @@ def execute_rescope(
                 f"Proposed {len(ordered_children)} atomic child issues for #{issue.number} "
                 "(dry-run; set rescope.auto_apply=true or pass --apply to create)."
             ),
+            result=result,
+            settings=settings,
+        )
+
+    # Re-check GitHub right before creating child issues in case another process/instance
+    # completed rescoping while our provider was running.
+    fresh_before_apply = _fetch_fresh_issue(github, issue)
+    already_done_apply, already_reason_apply = _is_issue_already_rescoped(fresh_before_apply)
+    if already_done_apply:
+        logger.info(
+            "Skipping duplicate rescope child creation for #%d: %s",
+            issue.number,
+            already_reason_apply,
+        )
+        return RescopeExecutionOutcome(
+            executed=False,
+            decision="skipped",
+            final_status=StatusLabel.TRACKING,
+            reason=f"Skipped duplicate rescope of #{issue.number}: {already_reason_apply}.",
             result=result,
             settings=settings,
         )

@@ -267,3 +267,99 @@ def test_ui_api_parallel_launches_capacity_409_and_cancel_endpoint() -> None:
     finally:
         release.set()
         runtime.close()
+
+
+def test_parallel_daemon_rescope_reserves_issue_slot_and_prevents_duplicates() -> None:
+    """start_run_rescope must bind issue_number into in-flight slots so overlapping daemon
+    polls cannot launch duplicate concurrent rescopes for the same issue."""
+    import pytest
+
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    release = threading.Event()
+    started_issues: list[int] = []
+    started_ev = threading.Event()
+
+    try:
+        runtime.config.parallel = ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=3,
+            max_local_llm_workers=2,
+        )
+        runtime._hw_controller.update_config(runtime.config.parallel)
+
+        # Daemon-originated rescope is refused when daemon is not running
+        with pytest.raises(RuntimeError, match="Daemon is not running"):
+            runtime.start_run_rescope(30, from_daemon=True)
+
+        def _fake_rescope_runner(
+            issue_number: int,
+            _provider: Any,
+            _model: Any,
+            _effort: Any,
+            _skill: Any,
+            _auto_apply: Any,
+            on_event: Any,
+        ) -> RunSummary:
+            rid = f"rescope-{issue_number}"
+            on_event(
+                {
+                    "type": "run_started",
+                    "run_id": rid,
+                    "issue_number": issue_number,
+                    "issue_title": f"Story #{issue_number}",
+                    "branch_name": f"vibefab/issue-{issue_number}",
+                    "stage": "rescope",
+                }
+            )
+            started_issues.append(issue_number)
+            started_ev.set()
+            release.wait(timeout=5.0)
+            summary = RunSummary(
+                run_id=rid,
+                target_repo=runtime.config.target_repo,
+                issue_number=issue_number,
+                issue_title=f"Story #{issue_number}",
+                is_rework=False,
+                final_status=StatusLabel.TRACKING.value,
+                branch_name=f"vibefab/issue-{issue_number}",
+            )
+            on_event(
+                {
+                    "type": "run_finished",
+                    "run_id": rid,
+                    "summary": summary.model_dump(mode="json"),
+                }
+            )
+            return summary
+
+        runtime._custom_rescope_runner = _fake_rescope_runner
+        with runtime._lock:
+            runtime._daemon_state["running"] = True
+
+        resp = runtime.start_run_rescope(30, from_daemon=True)
+        assert resp["started"] is True
+        assert resp["mode"] == "rescope"
+        assert resp["issue_number"] == 30
+
+        # Immediately recorded in get_in_flight_issues() before worker even finishes starting
+        assert 30 in runtime.get_in_flight_issues()
+
+        # Duplicate rescope dispatch for the same issue must be rejected
+        with pytest.raises(RuntimeError, match="already running issue #30"):
+            runtime.start_run_rescope(30, from_daemon=True)
+
+        assert started_ev.wait(timeout=3.0)
+        assert started_issues == [30]
+
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            if 30 not in runtime.get_in_flight_issues():
+                break
+            time.sleep(0.02)
+        assert 30 not in runtime.get_in_flight_issues()
+    finally:
+        release.set()
+        with runtime._lock:
+            runtime._daemon_state["running"] = False
+        runtime.close()

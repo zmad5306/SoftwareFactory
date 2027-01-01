@@ -71,6 +71,35 @@ _SHELL_EXEC_SHIM = (
     'else exec sh -c "$1"; fi'
 )
 
+_CONTAINER_EXEC_EXHAUSTION_MARKERS = (
+    "resource temporarily unavailable",
+    "cannot allocate memory",
+    "unable to start container process",
+    "unable to spawn",
+    "pids",
+    "fork",
+)
+
+_CONTAINER_GONE_MARKERS = (
+    "container is not running",
+    "is not running",
+    "no such container",
+    "is restarting",
+    "resource temporarily unavailable",
+)
+
+
+def is_container_exec_exhausted(exit_code: int, stderr: str) -> bool:
+    """Detect container exec failures caused by PID exhaustion, OOM, or crashed sandbox."""
+    low = (stderr or "").lower()
+    if not low:
+        return False
+    if "oci runtime exec failed" in low or "runc exec failed" in low or "crun:" in low:
+        return any(marker in low for marker in _CONTAINER_EXEC_EXHAUSTION_MARKERS)
+    if exit_code in {125, 126, 128, 137}:
+        return any(marker in low for marker in _CONTAINER_GONE_MARKERS)
+    return False
+
 
 def should_wrap_xvfb(command: str, name: str = "shell") -> bool:
     """Determine whether a command should be wrapped with `xvfb-run` when `sandbox.xvfb=true`."""
@@ -788,6 +817,90 @@ class DockerWorkspaceRunner:
         )
         return cmd
 
+    def _start_main_container(
+        self,
+        handle: WorkspaceHandle,
+        image_tag: str,
+        *,
+        network_override: str | None = None,
+        service_env: Mapping[str, str] | None = None,
+    ) -> str:
+        """Start the main sandbox container and attach dual networks when needed."""
+        container_name = (
+            f"sf-sandbox-issue-{handle.issue_number}-{uuid.uuid4().hex[:8]}"
+        )
+        start_cmd = self._build_start_command(
+            handle,
+            image_tag,
+            container_name,
+            network_override=network_override,
+            service_env=service_env,
+        )
+        proc = subprocess.run(
+            start_cmd,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            detail = (proc.stderr or proc.stdout).strip()[:600]
+            raise EnvironmentToolchainError(
+                f"Failed to start sandbox container ({self.runtime_binary} run, exit {proc.returncode}): {detail}"
+            )
+        container_id = (
+            (proc.stdout or "").strip().splitlines()[-1].strip()
+            if proc.stdout.strip()
+            else container_name
+        )
+        handle.container_id = container_id
+        handle.container_name = container_name
+        # Dual-network sidecars: when the configured sandbox network allows outbound access
+        # (e.g. `bridge` for crates.io / npm / PyPI) AND sidecar services are active on the
+        # ephemeral `--internal` network, also attach the main build container to the configured
+        # network so BOTH sidecar hostnames (`postgres`, `minio`) AND package registries work
+        # while sidecar containers remain isolated on `--internal`.
+        configured_network = (self.sandbox_config.network or "none").strip()
+        if (
+            network_override is not None
+            and configured_network
+            and configured_network != "none"
+            and configured_network != network_override
+        ):
+            connect_proc = self._run_runtime(
+                ["network", "connect", configured_network, container_id],
+                timeout=20,
+            )
+            if connect_proc.returncode != 0:
+                detail = (connect_proc.stderr or connect_proc.stdout).strip()[:400]
+                raise EnvironmentToolchainError(
+                    f"Failed to attach sandbox container to configured network "
+                    f"'{configured_network}' ({self.runtime_binary} network connect, "
+                    f"exit {connect_proc.returncode}): {detail}"
+                )
+            logger.info(
+                "Attached sandbox container %s to dual networks (%s + %s)",
+                container_name,
+                network_override,
+                configured_network,
+            )
+        handle.sandbox_backend = self.sandbox_config.backend
+        handle.sandbox_image = image_tag
+        handle.sandbox_services = list(self.sandbox_config.active_service_names)
+        logger.info(
+            "Started sandbox container %s (%s, image=%s, issue=#%d%s)",
+            container_name,
+            self.sandbox_config.backend,
+            image_tag,
+            handle.issue_number,
+            (
+                f", services={','.join(handle.sandbox_services)}"
+                if handle.sandbox_services
+                else ""
+            ),
+        )
+        return container_id
+
     def ensure_container(self, handle: WorkspaceHandle) -> str:
         """Start ephemeral sidecar containers (if configured) and the main sandbox container."""
         if handle.container_id:
@@ -798,89 +911,61 @@ class DockerWorkspaceRunner:
 
         assert self._resolved_image_tag is not None
         image_tag = self._resolved_image_tag
-        container_name = (
-            f"sf-sandbox-issue-{handle.issue_number}-{uuid.uuid4().hex[:8]}"
-        )
         try:
             network_override: str | None = None
             service_env: dict[str, str] = {}
             if self.sandbox_config.services:
                 network_override, service_env = self._start_services(handle)
 
-            start_cmd = self._build_start_command(
+            return self._start_main_container(
                 handle,
                 image_tag,
-                container_name,
                 network_override=network_override,
                 service_env=service_env,
             )
-            proc = subprocess.run(
-                start_cmd,
-                capture_output=True,
-                text=True,
-                check=False,
-                timeout=60,
-            )
-            if proc.returncode != 0:
-                detail = (proc.stderr or proc.stdout).strip()[:600]
-                raise EnvironmentToolchainError(
-                    f"Failed to start sandbox container ({self.runtime_binary} run, exit {proc.returncode}): {detail}"
-                )
-            container_id = (
-                (proc.stdout or "").strip().splitlines()[-1].strip()
-                if proc.stdout.strip()
-                else container_name
-            )
-            handle.container_id = container_id
-            handle.container_name = container_name
-            # Dual-network sidecars: when the configured sandbox network allows outbound access
-            # (e.g. `bridge` for crates.io / npm / PyPI) AND sidecar services are active on the
-            # ephemeral `--internal` network, also attach the main build container to the configured
-            # network so BOTH sidecar hostnames (`postgres`, `minio`) AND package registries work
-            # while sidecar containers remain isolated on `--internal`.
-            configured_network = (self.sandbox_config.network or "none").strip()
-            if (
-                network_override is not None
-                and configured_network
-                and configured_network != "none"
-                and configured_network != network_override
-            ):
-                connect_proc = self._run_runtime(
-                    ["network", "connect", configured_network, container_id],
-                    timeout=20,
-                )
-                if connect_proc.returncode != 0:
-                    detail = (connect_proc.stderr or connect_proc.stdout).strip()[:400]
-                    raise EnvironmentToolchainError(
-                        f"Failed to attach sandbox container to configured network "
-                        f"'{configured_network}' ({self.runtime_binary} network connect, "
-                        f"exit {connect_proc.returncode}): {detail}"
-                    )
-                logger.info(
-                    "Attached sandbox container %s to dual networks (%s + %s)",
-                    container_name,
-                    network_override,
-                    configured_network,
-                )
-            handle.sandbox_backend = self.sandbox_config.backend
-            handle.sandbox_image = image_tag
-            handle.sandbox_services = list(self.sandbox_config.active_service_names)
-            logger.info(
-                "Started sandbox container %s (%s, image=%s, issue=#%d%s)",
-                container_name,
-                self.sandbox_config.backend,
-                image_tag,
-                handle.issue_number,
-                (
-                    f", services={','.join(handle.sandbox_services)}"
-                    if handle.sandbox_services
-                    else ""
-                ),
-            )
-            return container_id
         except Exception:
             self.stop_container(handle)
             raise
+
+    def recycle_container(self, handle: WorkspaceHandle, *, reason: str = "") -> str:
+        """Replace the main sandbox container to kill leaked/runaway PIDs while preserving sidecars & worktree."""
+        old_target = handle.container_id or handle.container_name
+        if old_target:
+            try:
+                self._run_runtime(["rm", "-f", old_target], timeout=30)
+                logger.warning(
+                    "Recycled sandbox container %s%s",
+                    handle.container_name or old_target,
+                    f" ({reason})" if reason else "",
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                logger.warning(
+                    "Failed to remove sandbox container %s during recycle: %s",
+                    old_target,
+                    exc,
+                )
+        handle.container_id = None
+        handle.container_name = None
+
+        if handle.sandbox_network and self._resolved_image_tag:
+            service_env: dict[str, str] = {}
+            for svc_cfg in self.sandbox_config.services.values():
+                service_env.update(svc_cfg.expose_env)
+            try:
+                return self._start_main_container(
+                    handle,
+                    self._resolved_image_tag,
+                    network_override=handle.sandbox_network,
+                    service_env=service_env,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Fast main-container recycle failed (%s); falling back to full sandbox restart.",
+                    exc,
+                )
+                self.stop_container(handle)
+
+        return self.ensure_container(handle)
 
     def stop_container(self, handle: WorkspaceHandle) -> None:
         """Deterministically stop and remove the main container, all sidecars, and ephemeral network."""
@@ -979,29 +1064,16 @@ class DockerWorkspaceRunner:
             raise
         return handle
 
-    def run_command(
+    def _exec_in_container(
         self,
-        handle: WorkspaceHandle,
+        container_id: str,
         command: str,
-        name: str = "shell",
-        timeout_seconds: int = 120,
         *,
-        wrap_xvfb: bool | None = None,
-        extra_env: Mapping[str, str] | None = None,
-    ) -> CommandEvidence:
-        validate_shell_command(
-            command,
-            handle.worktree_path,
-            container_worktree_root="/workspace",
-        )
-        container_id = self.ensure_container(handle)
-
-        use_xvfb = (
-            wrap_xvfb
-            if wrap_xvfb is not None
-            else (self.sandbox_config.xvfb and should_wrap_xvfb(command, name))
-        )
-
+        name: str,
+        timeout_seconds: int,
+        use_xvfb: bool,
+        extra_env: Mapping[str, str] | None,
+    ) -> tuple[CommandEvidence, bool]:
         exec_cmd: list[str] = [self.runtime_binary, "exec", "-w", "/workspace"]
         if extra_env:
             for k, v in extra_env.items():
@@ -1035,13 +1107,16 @@ class DockerWorkspaceRunner:
         try:
             stdout, stderr = proc.communicate(timeout=timeout_seconds)
             elapsed = round(time.monotonic() - started, 3)
-            return CommandEvidence(
-                name=name,
-                command=command,
-                exit_code=proc.returncode if proc.returncode is not None else 1,
-                stdout=(stdout or "")[-12000:],
-                stderr=(stderr or "")[-12000:],
-                duration_seconds=elapsed,
+            return (
+                CommandEvidence(
+                    name=name,
+                    command=command,
+                    exit_code=proc.returncode if proc.returncode is not None else 1,
+                    stdout=(stdout or "")[-12000:],
+                    stderr=(stderr or "")[-12000:],
+                    duration_seconds=elapsed,
+                ),
+                False,
             )
         except subprocess.TimeoutExpired:
             with contextlib.suppress(OSError):
@@ -1054,13 +1129,16 @@ class DockerWorkspaceRunner:
                     proc.kill()
                 partial_stdout = ""
             elapsed = round(time.monotonic() - started, 3)
-            return CommandEvidence(
-                name=name,
-                command=command,
-                exit_code=124,
-                stdout=partial_stdout[-4000:],
-                stderr=f"Command timed out after {timeout_seconds}s",
-                duration_seconds=elapsed,
+            return (
+                CommandEvidence(
+                    name=name,
+                    command=command,
+                    exit_code=124,
+                    stdout=partial_stdout[-4000:],
+                    stderr=f"Command timed out after {timeout_seconds}s",
+                    duration_seconds=elapsed,
+                ),
+                True,
             )
         finally:
             if proc.poll() is None:
@@ -1068,6 +1146,110 @@ class DockerWorkspaceRunner:
                     proc.kill()
                 with contextlib.suppress(OSError, subprocess.TimeoutExpired):
                     proc.wait(timeout=2)
+
+    def run_command(
+        self,
+        handle: WorkspaceHandle,
+        command: str,
+        name: str = "shell",
+        timeout_seconds: int = 120,
+        *,
+        wrap_xvfb: bool | None = None,
+        extra_env: Mapping[str, str] | None = None,
+    ) -> CommandEvidence:
+        validate_shell_command(
+            command,
+            handle.worktree_path,
+            container_worktree_root="/workspace",
+        )
+        container_id = self.ensure_container(handle)
+
+        use_xvfb = (
+            wrap_xvfb
+            if wrap_xvfb is not None
+            else (self.sandbox_config.xvfb and should_wrap_xvfb(command, name))
+        )
+
+        evidence, timed_out = self._exec_in_container(
+            container_id,
+            command,
+            name=name,
+            timeout_seconds=timeout_seconds,
+            use_xvfb=use_xvfb,
+            extra_env=extra_env,
+        )
+
+        if timed_out:
+            # Killing the host `docker exec` client does NOT reap orphaned child processes inside
+            # the container (e.g. hung tests or recursive fork bombs). Recycle the main container
+            # so leftover PIDs cannot exhaust `--pids-limit` on subsequent commands.
+            try:
+                self.recycle_container(
+                    handle,
+                    reason=f"command '{name}' timed out after {timeout_seconds}s",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to recycle sandbox container after timeout: %s", exc)
+            return evidence
+
+        if is_container_exec_exhausted(evidence.exit_code, evidence.stderr):
+            logger.warning(
+                "Sandbox container %s hit exec/PID exhaustion during '%s' (exit=%d); "
+                "recycling main container and retrying once.",
+                handle.container_name or container_id,
+                name,
+                evidence.exit_code,
+            )
+            try:
+                fresh_cid = self.recycle_container(
+                    handle,
+                    reason=f"exec/PID exhaustion during '{name}' (exit={evidence.exit_code})",
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Failed to recycle exhausted sandbox container: %s", exc)
+                return evidence
+
+            retry_evidence, retry_timed_out = self._exec_in_container(
+                fresh_cid,
+                command,
+                name=name,
+                timeout_seconds=timeout_seconds,
+                use_xvfb=use_xvfb,
+                extra_env=extra_env,
+            )
+            if retry_timed_out or is_container_exec_exhausted(
+                retry_evidence.exit_code, retry_evidence.stderr
+            ):
+                # The command itself triggered PID exhaustion or hung; recycle again so the
+                # container is left clean for the next step and surface a clear diagnostic.
+                try:
+                    self.recycle_container(
+                        handle,
+                        reason=f"command '{name}' re-exhausted sandbox container on retry",
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to recycle sandbox container after retry exhaustion: %s", exc
+                    )
+                hint = (
+                    "[VibeFab Sandbox] Container PID/exec limit exhausted "
+                    "(likely runaway or recursively spawning child processes); "
+                    "sandbox container was recycled so subsequent commands start clean."
+                )
+                combined_stderr = (
+                    f"{retry_evidence.stderr}\n{hint}" if retry_evidence.stderr else hint
+                )
+                return CommandEvidence(
+                    name=retry_evidence.name,
+                    command=retry_evidence.command,
+                    exit_code=retry_evidence.exit_code,
+                    stdout=retry_evidence.stdout,
+                    stderr=combined_stderr[-12000:],
+                    duration_seconds=retry_evidence.duration_seconds,
+                )
+            return retry_evidence
+
+        return evidence
 
     def get_diff(self, handle: WorkspaceHandle, against_base: bool = True) -> str:
         return self._git.get_diff(handle, against_base=against_base)
