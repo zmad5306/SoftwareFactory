@@ -1775,8 +1775,171 @@ body {
 .monitor-grid {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  gap: 16px;
+  gap: 14px;
   align-items: start;
+}
+
+.monitor-run-header {
+  padding: 11px 16px;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px 16px;
+}
+
+.monitor-run-title-group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+  flex: 1 1 320px;
+}
+
+.monitor-run-title-row {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  min-width: 0;
+}
+
+.monitor-run-title {
+  font-family: var(--font-display);
+  font-size: 16px;
+  font-weight: 700;
+  letter-spacing: -0.015em;
+  line-height: 1.3;
+  margin: 0;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.monitor-parent-story-ref {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  padding-left: 25px;
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.monitor-run-meta {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.monitor-alert-jump {
+  cursor: pointer;
+  transition: filter 0.15s ease, transform 0.15s ease;
+}
+
+.monitor-alert-jump:hover {
+  filter: brightness(0.95);
+}
+
+.monitor-hero-body {
+  padding: 12px 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.monitor-hero-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(350px, 1fr);
+  gap: 14px;
+  align-items: start;
+}
+
+.monitor-hero-main,
+.monitor-hero-metrics {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  min-width: 0;
+}
+
+.monitor-inline-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: auto;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 600;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
+}
+
+.monitor-inline-toggle:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-subtle);
+}
+
+.monitor-activity-feed {
+  max-height: 260px;
+}
+
+.monitor-section-divider {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  padding: 6px 2px 0;
+  border-top: 1px solid var(--border-subtle);
+  margin-top: 4px;
+}
+
+.monitor-section-label {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+}
+
+.monitor-section-jumps {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.monitor-jump-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 9px;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.monitor-jump-pill:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-subtle);
+}
+
+.monitor-jump-pill.is-alert {
+  border-color: var(--tone-amber-bd);
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
 }
 
 .panel {
@@ -1813,6 +1976,16 @@ body {
   grid-template-columns: repeat(var(--stage-count, 8), minmax(0, 1fr));
   gap: 8px;
   margin-bottom: 16px;
+}
+
+.stage-stepper.is-compact {
+  gap: 6px;
+  margin-bottom: 0;
+}
+
+.stage-stepper.is-compact .stage-node {
+  padding: 7px 6px;
+  gap: 3px;
 }
 
 .stage-node {
@@ -1984,6 +2157,22 @@ body {
   margin-bottom: 16px;
 }
 
+.budget-grid.is-compact {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+  margin-bottom: 0;
+}
+
+.budget-grid.is-compact .meter-box {
+  padding: 8px 10px;
+}
+
+.budget-grid.is-compact .meter-head {
+  font-size: 11.5px;
+  margin-bottom: 5px;
+  gap: 6px;
+}
+
 .meter-box {
   background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
@@ -2042,6 +2231,11 @@ body {
   padding: 12px 14px;
   height: 320px;
   overflow-y: auto;
+  transition: height 0.2s ease;
+}
+
+.log-terminal.is-expanded {
+  height: 560px;
 }
 
 .log-line {
@@ -2690,6 +2884,15 @@ body {
   }
 }
 
+@media (max-width: 1080px) {
+  .monitor-hero-grid {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .monitor-run-meta {
+    justify-content: flex-start;
+  }
+}
+
 @media (max-width: 1180px) {
   .topbar {
     padding: 0 16px;
@@ -3080,7 +3283,8 @@ body {
   .repo-item-row {
     flex-wrap: wrap;
   }
-  .budget-grid {
+  .budget-grid,
+  .budget-grid.is-compact {
     grid-template-columns: 1fr;
   }
   .stage-stepper {
@@ -4506,6 +4710,11 @@ body {
   gap: 5px;
 }
 
+.plain-status-brief.is-compact {
+  padding: 8px 12px;
+  margin-bottom: 0;
+}
+
 .plain-status-brief.tone-amber {
   background: var(--tone-amber-bg);
   border-color: var(--tone-amber-bd);
@@ -4707,6 +4916,11 @@ body {
   gap: 6px;
 }
 
+.live-provenance-row.is-compact {
+  padding: 8px 10px;
+  margin-bottom: 0;
+}
+
 .live-provenance-head {
   display: flex;
   align-items: center;
@@ -4736,6 +4950,46 @@ body {
 
 .tps-gauge-card.is-generating {
   border-color: var(--tone-emerald-bd);
+}
+
+.tps-gauge-card.is-compact {
+  gap: 12px;
+  padding: 10px 12px;
+  margin-bottom: 0;
+}
+
+.tps-gauge-card.is-compact .tps-gauge-dial-wrap {
+  width: 124px;
+}
+
+.tps-gauge-card.is-compact .tps-gauge-svg {
+  width: 124px;
+  height: 90px;
+}
+
+.tps-gauge-card.is-compact .tps-gauge-details {
+  gap: 7px;
+}
+
+.tps-gauge-card.is-compact .tps-stat-grid {
+  gap: 6px;
+}
+
+.tps-gauge-card.is-compact .tps-stat-cell {
+  padding: 5px 8px;
+}
+
+.tps-gauge-card.is-compact .tps-stat-value {
+  font-size: 14px;
+}
+
+.tps-gauge-card.is-compact .tps-sparkline-wrap {
+  min-width: 90px;
+  height: 22px;
+}
+
+.tps-gauge-card.is-compact .tps-sparkline-svg {
+  height: 22px;
 }
 
 .tps-gauge-dial-wrap {
@@ -5049,7 +5303,8 @@ body {
     align-items: stretch;
   }
 
-  .tps-gauge-dial-wrap {
+  .tps-gauge-dial-wrap,
+  .tps-gauge-card.is-compact .tps-gauge-dial-wrap {
     width: 100%;
   }
 

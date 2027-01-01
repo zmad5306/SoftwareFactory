@@ -8,6 +8,7 @@ interface ThroughputGaugeProps {
   isActive: boolean
   issueNumber?: number | null
   modelName?: string
+  compact?: boolean
 }
 
 const SCALE_STEPS = [40, 60, 100, 150, 200, 300, 500, 1000]
@@ -55,6 +56,7 @@ export function ThroughputGauge({
   isActive,
   issueNumber,
   modelName,
+  compact = false,
 }: ThroughputGaugeProps) {
   const streamingState = isActive ? live?.streaming_state ?? 'idle' : 'idle'
   const currentTps = isActive ? live?.current_tps ?? 0 : 0
@@ -138,7 +140,9 @@ export function ThroughputGauge({
 
   return (
     <div
-      className={`tps-gauge-card ${streamingState === 'generating' ? 'is-generating' : ''}`}
+      className={`tps-gauge-card ${streamingState === 'generating' ? 'is-generating' : ''} ${
+        compact ? 'is-compact' : ''
+      }`}
       id="live-throughput-gauge"
       aria-label="Tokens per second gauge"
     >
@@ -258,7 +262,7 @@ export function ThroughputGauge({
           <div style={{ display: 'flex', alignItems: 'center', gap: 7, flexWrap: 'wrap' }}>
             <Gauge size={14} color="var(--tone-emerald-fg)" />
             <strong style={{ fontSize: 13 }}>Inference speed</strong>
-            {issueNumber != null && (
+            {!compact && issueNumber != null && (
               <span className="badge badge-slate mono">Issue #{issueNumber}</span>
             )}
           </div>
