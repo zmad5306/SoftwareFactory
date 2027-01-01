@@ -170,6 +170,20 @@ def create_app(
     def api_overview() -> dict[str, Any]:
         return runtime.get_overview()
 
+    @app.get("/api/dashboard")
+    def api_dashboard(
+        scope: str = Query(default="repo"),
+        days: int = Query(default=30, ge=0, le=3650),
+        benchmark: str | None = Query(default=None),
+        frontier_efficiency: float = Query(default=0.65, ge=0.1, le=1.0),
+    ) -> dict[str, Any]:
+        return runtime.get_dashboard(
+            scope=scope,
+            days=days,
+            benchmark=benchmark,
+            frontier_efficiency=frontier_efficiency,
+        )
+
     @app.get("/api/system/stats")
     def api_system_stats(refresh: bool = Query(default=False)) -> dict[str, Any]:
         return runtime.get_system_stats(force=refresh)

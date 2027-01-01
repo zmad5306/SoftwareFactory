@@ -1,4 +1,4 @@
-export type ActiveView = 'refine' | 'audit' | 'board' | 'dag' | 'monitor' | 'history'
+export type ActiveView = 'dashboard' | 'refine' | 'audit' | 'board' | 'dag' | 'monitor' | 'history'
 
 export type ActiveModal = 'repos' | 'github' | 'skills' | 'notifications' | null
 
@@ -61,6 +61,7 @@ export interface HistoryNavigator {
 }
 
 const VALID_VIEWS: ReadonlySet<string> = new Set<ActiveView>([
+  'dashboard',
   'refine',
   'audit',
   'board',
@@ -96,11 +97,11 @@ function parseNonEmptyString(raw: unknown): string | null {
 }
 
 export function parseActiveView(raw: unknown): ActiveView {
-  if (typeof raw !== 'string') return 'board'
+  if (typeof raw !== 'string') return 'dashboard'
   const normalized = raw.trim().toLowerCase()
   if (normalized === 'dependencies') return 'dag'
   if (VALID_VIEWS.has(normalized)) return normalized as ActiveView
-  return 'board'
+  return 'dashboard'
 }
 
 export function parseActiveModal(raw: unknown): ActiveModal {
@@ -150,10 +151,10 @@ export function parseRouteFromLocation(
   const trimmedPath = pathname.replace(/\/+$/, '') || '/'
   const firstSegment = trimmedPath.split('/').filter(Boolean)[0]?.toLowerCase() ?? ''
 
-  let view: ActiveView = 'board'
-  if (firstSegment === '' || firstSegment === 'board') {
+  let view: ActiveView = 'dashboard'
+  if (firstSegment === '' || firstSegment === 'dashboard') {
     const queryView = params.get('view')
-    view = queryView ? parseActiveView(queryView) : 'board'
+    view = queryView ? parseActiveView(queryView) : 'dashboard'
   } else {
     view = parseActiveView(firstSegment)
   }
@@ -171,7 +172,7 @@ export function parseRouteFromLocation(
 
 export function formatRouteUrl(route: AppRoute): string {
   const normalized = normalizeRoute(route)
-  const pathname = normalized.view === 'board' ? '/' : `/${normalized.view}`
+  const pathname = normalized.view === 'dashboard' ? '/' : `/${normalized.view}`
   const params = new URLSearchParams()
 
   if (normalized.view === 'history' && normalized.runId) {
@@ -351,10 +352,10 @@ export function createHistoryNavigator(
       navigate({ issue: null }, { replace: true, ephemeralModal: false })
       return true
     }
-    if (currentRoute.view !== 'board') {
+    if (currentRoute.view !== 'dashboard') {
       navigate(
         {
-          view: 'board',
+          view: 'dashboard',
           issue: null,
           runId: null,
           eventId: null,

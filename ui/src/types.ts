@@ -1696,3 +1696,235 @@ export interface SystemAuditSendToRefinementResponse {
   audit: SystemAuditReport
 }
 
+export interface FrontierBenchmark {
+  id: string
+  label: string
+  provider: string
+  input_per_1m_usd: number
+  cached_input_per_1m_usd: number
+  output_per_1m_usd: number
+}
+
+export type DashboardTone = 'emerald' | 'amber' | 'crimson' | 'slate'
+
+export interface VerdictSignal {
+  tone: DashboardTone
+  label: string
+  value: string
+}
+
+export interface EffectivenessVerdict {
+  tone: DashboardTone
+  label: string
+  headline: string
+  detail: string
+  signals: VerdictSignal[]
+}
+
+export interface CostComparisonMetrics {
+  actual_total_cost_usd: number
+  actual_recorded_cost_usd: number
+  actual_local_cost_usd: number
+  actual_frontier_cost_usd: number
+  estimated_unpriced_frontier_cost_usd: number
+  unpriced_frontier_events: number
+  frontier_token_parity_cost_usd: number
+  frontier_adjusted_cost_usd: number
+  gross_savings_usd: number
+  gross_savings_pct: number
+  net_savings_usd: number
+  net_savings_pct: number
+  cost_per_delivered_story_usd: number | null
+  frontier_cost_per_delivered_story_usd: number | null
+  wasted_cost_usd: number
+  wasted_cost_pct: number
+  wasted_uncached_tokens: number
+  wasted_tokens_pct: number
+}
+
+export interface TokenTierMetrics {
+  local_prompt_tokens: number
+  local_cached_tokens: number
+  local_completion_tokens: number
+  local_uncached_tokens: number
+  frontier_prompt_tokens: number
+  frontier_cached_tokens: number
+  frontier_completion_tokens: number
+  frontier_uncached_tokens: number
+  local_share_pct: number
+  frontier_share_pct: number
+  local_cache_hit_pct: number
+  frontier_cache_hit_pct: number
+  local_calls: number
+  frontier_calls: number
+  deterministic_calls: number
+}
+
+export interface AttemptBucket {
+  bucket: string
+  stories: number
+  delivered: number
+  stalled: number
+}
+
+export interface EffectivenessMetrics {
+  total_stories: number
+  delivered_stories: number
+  awaiting_merge_stories: number
+  in_progress_stories: number
+  needs_human_stories: number
+  blocked_stories: number
+  total_runs: number
+  total_sub_tasks_rolled_up: number
+  stories_split_count: number
+  story_delivery_rate_pct: number
+  first_pass_story_rate_pct: number
+  autonomous_local_story_rate_pct: number
+  local_only_story_rate_pct: number
+  needs_human_rate_pct: number
+  fallback_unblock_story_rate_pct: number
+  rescope_story_rate_pct: number
+  merge_first_pass_rate_pct: number
+  effort_basis: 'delivered' | 'all'
+  avg_attempts_per_story: number
+  median_attempts_per_story: number
+  max_attempts_per_story: number
+  avg_turns_per_story: number
+  median_turns_per_story: number
+  max_turns_per_story: number
+  avg_local_turns_per_story: number
+  avg_frontier_turns_per_story: number
+  avg_rework_rounds_per_story: number
+  avg_merge_rounds_per_story: number
+  avg_sub_tasks_per_story: number
+  avg_duration_seconds_per_story: number
+  median_duration_seconds_per_story: number
+  avg_tokens_per_second: number
+  max_tokens_per_second: number
+  attempt_distribution: AttemptBucket[]
+}
+
+export interface StageFrictionEntry {
+  stage: string
+  label: string
+  tier_primary: 'local' | 'frontier' | 'mixed'
+  total_calls: number
+  pass_calls: number
+  fail_calls: number
+  fail_rate_pct: number
+  uncached_tokens: number
+  actual_cost_usd: number
+  frontier_parity_cost_usd: number
+}
+
+export interface RoleBreakdownEntry {
+  role: string
+  label: string
+  tier: 'local' | 'frontier' | 'deterministic'
+  calls: number
+  fail_calls: number
+  prompt_tokens: number
+  cached_tokens: number
+  completion_tokens: number
+  uncached_tokens: number
+  actual_cost_usd: number
+  frontier_parity_cost_usd: number
+}
+
+export interface TimelinePoint {
+  date: string
+  runs: number
+  merged_runs: number
+  rework_runs: number
+  failed_runs: number
+  actual_cost_usd: number
+  frontier_adjusted_cost_usd: number
+  frontier_parity_cost_usd: number
+  cumulative_actual_cost_usd: number
+  cumulative_frontier_adjusted_cost_usd: number
+  local_uncached_tokens: number
+  frontier_uncached_tokens: number
+}
+
+export interface StorySubTaskRow {
+  issue_number: number
+  title: string
+  latest_status: string
+  run_attempts: number
+  rework_rounds: number
+  merge_rounds: number
+  llm_turns: number
+  local_turns: number
+  frontier_turns: number
+  duration_seconds: number
+  actual_cost_usd: number
+  latest_run_id: string
+}
+
+export type StoryOutcome = 'delivered' | 'awaiting_merge' | 'in_progress' | 'needs_human' | 'blocked'
+
+export interface UserStoryRow {
+  story_number: number
+  target_repo: string
+  title: string
+  outcome: StoryOutcome
+  latest_status: string
+  first_pass: boolean
+  sub_task_count: number
+  sub_tasks: StorySubTaskRow[]
+  run_attempts: number
+  rework_rounds: number
+  merge_rounds: number
+  llm_turns: number
+  local_turns: number
+  frontier_turns: number
+  fallback_unblocks: number
+  rescopes: number
+  duration_seconds: number
+  local_uncached_tokens: number
+  frontier_uncached_tokens: number
+  local_share_pct: number
+  actual_cost_usd: number
+  frontier_parity_cost_usd: number
+  frontier_adjusted_cost_usd: number
+  net_savings_usd: number
+  provenance_badge: string
+  latest_run_id: string
+  last_activity_at: string
+  pr_number: number | null
+  pr_url: string
+}
+
+export interface RepoSummaryRow {
+  target_repo: string
+  stories: number
+  delivered_stories: number
+  delivery_rate_pct: number
+  avg_attempts_per_story: number
+  avg_turns_per_story: number
+  actual_cost_usd: number
+  frontier_adjusted_cost_usd: number
+  net_savings_usd: number
+  local_share_pct: number
+}
+
+export interface DashboardPayload {
+  generated_at: string
+  scope: 'repo' | 'all'
+  target_repo: string
+  days: number
+  benchmark: FrontierBenchmark
+  available_benchmarks: FrontierBenchmark[]
+  frontier_efficiency: number
+  verdict: EffectivenessVerdict
+  cost_comparison: CostComparisonMetrics
+  tokens: TokenTierMetrics
+  effectiveness: EffectivenessMetrics
+  stage_friction: StageFrictionEntry[]
+  role_breakdown: RoleBreakdownEntry[]
+  timeline: TimelinePoint[]
+  stories: UserStoryRow[]
+  repos: RepoSummaryRow[]
+}
+
+

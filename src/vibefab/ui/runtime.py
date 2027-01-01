@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -2148,6 +2148,42 @@ class FactoryRuntimeManager:
                 "notifications": sanitize_notifications_config(self.config.notifications),
                 "runtime": self.get_runtime_state(),
             }
+
+    def get_dashboard(
+        self,
+        *,
+        scope: str = "repo",
+        days: int = 30,
+        benchmark: str | None = None,
+        frontier_efficiency: float = 0.65,
+    ) -> dict[str, Any]:
+        from vibefab.dashboard import compute_dashboard
+
+        normalized_scope: Literal["repo", "all"] = "all" if scope == "all" else "repo"
+        with self._lock:
+            target_repo = self.config.target_repo
+            cached_board = self._board_cache or self._board_stale_cache
+
+        board_issues: list[dict[str, Any]] | None = None
+        if isinstance(cached_board, dict) and isinstance(cached_board.get("issues"), list):
+            board_issues = cached_board["issues"]
+        else:
+            try:
+                live_board = self.get_board(force_refresh=False)
+                if isinstance(live_board, dict) and isinstance(live_board.get("issues"), list):
+                    board_issues = live_board["issues"]
+            except Exception:  # noqa: BLE001
+                board_issues = None
+
+        return compute_dashboard(
+            self.audit,
+            scope=normalized_scope,
+            target_repo=target_repo,
+            days=days,
+            benchmark_id=benchmark,
+            frontier_efficiency=frontier_efficiency,
+            board_issues=board_issues,
+        ).model_dump()
 
     def get_runtime_state(self) -> dict[str, Any]:
         with self._lock:
@@ -5435,8 +5471,6 @@ class FactoryRuntimeManager:
         mode: str | None = None,
         title: str | None = None,
     ) -> dict[str, Any]:
-        from typing import Literal
-
         normalized_ids: list[str] | Literal["all_high_critical"]
         if isinstance(finding_ids, str):
             if finding_ids.strip().lower() == "all_high_critical":
