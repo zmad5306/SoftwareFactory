@@ -70,6 +70,7 @@ def build_unblock_prompt(
     stall_reason: str,
     rework_feedback: str,
     repo_instructions: str = "",
+    parent_story_context: str = "",
 ) -> str:
     """Construct a focused unblock prompt for a stronger CLI agent inside the live worktree."""
     sections: list[str] = [
@@ -93,6 +94,8 @@ def build_unblock_prompt(
             sections.append("Planned files: " + ", ".join(architect_output.files_to_modify))
     if repo_instructions.strip():
         sections.append("\n## Repository Instructions\n" + repo_instructions.strip()[:3000])
+    if parent_story_context.strip():
+        sections.append("\n" + parent_story_context.strip())
 
     sections.append("\n## Why Local Build Stalled")
     sections.append(stall_reason.strip() or "Repeated Build verification failures.")
@@ -505,6 +508,7 @@ def run_fallback_unblock(
     stall_reason: str,
     rework_feedback: str,
     repo_instructions: str = "",
+    parent_story_context: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> FallbackUnblockResult:
     """Execute one stronger-model/CLI unblock pass inside the live worktree."""
@@ -521,6 +525,7 @@ def run_fallback_unblock(
         stall_reason=stall_reason,
         rework_feedback=rework_feedback,
         repo_instructions=repo_instructions,
+        parent_story_context=parent_story_context,
     )
 
     if on_event is not None:

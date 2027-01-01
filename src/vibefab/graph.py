@@ -493,11 +493,18 @@ def _format_plain_fallback_reason(
     *,
     is_rework: bool,
     prior_failed_local_runs: int = 0,
+    prior_merge_rejections: int = 0,
 ) -> str:
     """Produce a plain-English explanation of why Frontier assist stepped in before local Build."""
     files_note = (
         f"{pre_build.planned_files} file(s)" if pre_build.planned_files > 0 else "this task"
     )
+    if is_rework and prior_merge_rejections >= 1:
+        round_word = "time" if prior_merge_rejections == 1 else "times"
+        return (
+            f"Merge gate requested changes {prior_merge_rejections} {round_word} on earlier local "
+            f"builds, so Frontier assist is stepping in to resolve the remaining findings cleanly."
+        )
     if prior_failed_local_runs >= 1:
         return (
             f"Local AI struggled on this task in {prior_failed_local_runs} earlier attempt(s), so Frontier "
@@ -915,6 +922,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 ctx.issue.number,
                 target_repo=ctx.config.target_repo,
             )
+            prior_merge_rejections = (
+                count_prior_uat_rejections(ctx.issue, ctx.existing_pr)
+                if is_rework_run
+                else 0
+            )
             plan_route = evaluate_plan_route(
                 config=ctx.config,
                 target_config=ctx.target_config,
@@ -924,6 +936,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 is_rework=is_rework_run,
                 prior_failed_local_runs=prior_failed,
                 prior_local_cap_exhausted=prior_cap,
+                prior_merge_rejections=prior_merge_rejections,
             )
             logger.info(
                 "=== Plan Router: route=%s tier=%s risk=%s (%s) ===",
@@ -1184,6 +1197,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     split_depth=split_depth,
                     prior_failed_local_runs=prior_failed,
                     prior_local_cap_exhausted=prior_cap,
+                    prior_merge_rejections=prior_merge_rejections,
                     frontier_builds_today=frontier_builds_today,
                 )
                 updates["pre_build_route"] = pre_build.model_dump()
@@ -1240,6 +1254,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         pre_build,
                         is_rework=bool(state.get("is_rework", False)),
                         prior_failed_local_runs=prior_failed,
+                        prior_merge_rejections=prior_merge_rejections,
                     )
                     updates["router_escape_model"] = pre_build.resolved_model
                     updates["router_escape_effort"] = pre_build.resolved_effort
@@ -2460,6 +2475,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if state.get("architect_output")
             else None
         )
+        effective_feedback = (state.get("rework_feedback") or "").strip()
+        if not effective_feedback and state.get("is_rework"):
+            _, pr_rework_detail = _extract_rework_context(ctx.issue, ctx.existing_pr)
+            effective_feedback = pr_rework_detail
         try:
             result = run_fallback_unblock(
                 config=fallback_cfg,
@@ -2469,8 +2488,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 target_config=ctx.target_config,
                 worktree_path=ctx.handle.worktree_path,
                 stall_reason=stall_reason,
-                rework_feedback=state.get("rework_feedback", ""),
+                rework_feedback=effective_feedback,
                 repo_instructions=ctx.repo_instructions,
+                parent_story_context=ctx.parent_story_context,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
             )
         except FallbackUnblockError as exc:
@@ -2680,7 +2700,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 status=StatusLabel.READY_FOR_MERGE,
                 rework_cycles=rework_cycles,
                 pr_url=pr.html_url,
-                detail="Test, Review, and Accept phases all passed. PR published and ready for Merge.",
+                detail=(
+                    "Deterministic tests and integrity checks passed on rework. "
+                    "PR updated and sent straight to the Merge gate."
+                    if rev_bundle is None and uat_out is None
+                    else "Test, Review, and Accept phases all passed. PR published and ready for Merge."
+                ),
             )
             _emit_event(
                 ctx,
@@ -3201,6 +3226,20 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         if state.get("escalation_reason"):
             return "mark_needs_human"
         if (state.get("qa_output") or {}).get("decision") == "pass":
+            if (
+                ctx.config.router.enabled
+                and ctx.config.router.skip_local_reviews_on_merge_rework
+                and bool(state.get("is_rework", False))
+                and ctx.existing_pr is not None
+                and _inline_merge_gate_enabled()
+                and count_prior_uat_rejections(ctx.issue, ctx.existing_pr) >= 1
+            ):
+                logger.info(
+                    "=== Fast Rework Track: Test & Integrity passed on Merge rework (issue #%d) "
+                    "— skipping redundant local Review/Accept -> Publish -> Merge ===",
+                    ctx.issue.number,
+                )
+                return "publish"
             return "review"
         return "rework_router"
 
@@ -3252,7 +3291,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     graph.add_conditional_edges(
         "test",
         route_after_test,
-        ["review", "rework_router", "mark_needs_human"],
+        ["review", "publish", "rework_router", "mark_needs_human"],
     )
     graph.add_conditional_edges(
         "review",
