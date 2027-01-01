@@ -466,3 +466,58 @@ def test_api_dashboard_endpoint_in_demo_mode() -> None:
         assert len(body["available_benchmarks"]) == 4
     finally:
         runtime.close()
+
+
+def test_dashboard_in_progress_cli_plan_is_not_negative_roi(tmp_path: Path) -> None:
+    """In-progress stories on a personal CLI plan must not show crimson negative ROI."""
+    store = AuditStore(tmp_path / "audit.db", tmp_path / "artifacts")
+    store.start_run(
+        run_id="run-ip-1",
+        issue_number=15,
+        issue_title="[User Story] Zero-Knowledge Privacy",
+        is_rework=False,
+        branch_name="vibefab/issue-15",
+        target_repo="acme/veil",
+    )
+    store.record_role_event(
+        run_id="run-ip-1",
+        role=RoleName.BUILD,
+        model="openai/qwen4:latest",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=500_000, cached_tokens=400_000, completion_tokens=20_000),
+        transcript=[],
+        structured_output={},
+    )
+    store.record_role_event(
+        run_id="run-ip-1",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon (high)",
+        iteration=2,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=100_000, cached_tokens=50_000, completion_tokens=5_000),
+        transcript=[],
+        structured_output={},
+    )
+    store.finish_run(
+        RunSummary(
+            run_id="run-ip-1",
+            target_repo="acme/veil",
+            issue_number=15,
+            issue_title="[User Story] Zero-Knowledge Privacy",
+            is_rework=False,
+            branch_name="vibefab/issue-15",
+            final_status=StatusLabel.IN_PROGRESS,
+            reason="Still running sub-tasks",
+        )
+    )
+
+    payload = compute_dashboard(store, scope="repo", target_repo="acme/veil", days=30)
+    assert payload.cost_comparison.billing_mode == "cli_plan"
+    assert payload.cost_comparison.actual_recorded_cost_usd == 0.0
+    assert payload.cost_comparison.settled_actual_cost_usd == 0.0
+    assert payload.cost_comparison.in_progress_frontier_equiv_cost_usd > 0.0
+    assert payload.cost_comparison.net_savings_usd == 0.0
+    assert payload.verdict.tone == "slate"
+    assert "In Progress" in payload.verdict.label
+    assert payload.stories[0].net_savings_usd == 0.0

@@ -1722,7 +1722,10 @@ export interface EffectivenessVerdict {
 }
 
 export interface CostComparisonMetrics {
+  billing_mode?: 'cli_plan' | 'api' | 'hybrid'
   actual_total_cost_usd: number
+  settled_actual_cost_usd?: number
+  in_progress_frontier_equiv_cost_usd?: number
   actual_recorded_cost_usd: number
   actual_local_cost_usd: number
   actual_frontier_cost_usd: number

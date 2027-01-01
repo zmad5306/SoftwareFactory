@@ -120,6 +120,7 @@ function SpendComparisonChart({
   frontierParityTotal,
   benchmarkLabel,
   efficiencyPct,
+  isCliPlan,
 }: {
   timeline: TimelinePoint[]
   actualTotal: number
@@ -127,13 +128,14 @@ function SpendComparisonChart({
   frontierParityTotal: number
   benchmarkLabel: string
   efficiencyPct: number
+  isCliPlan: boolean
 }) {
   const [hoverIdx, setHoverIdx] = useState<number | null>(null)
 
   if (timeline.length === 0) {
     return (
       <div className="dash-chart-empty">
-        No run spend recorded in this window yet.
+        No run usage recorded in this window yet.
       </div>
     )
   }
@@ -144,25 +146,32 @@ function SpendComparisonChart({
     const maxVal = Math.max(actualTotal, frontierAdjustedTotal, frontierParityTotal, 0.0001)
     const rows = [
       {
-        label: 'VibeFab actual spend',
+        label: isCliPlan ? 'Frontier CLI usage (API-equiv.)' : 'VibeFab actual spend',
         value: actualTotal,
         pct: Math.min(100, (actualTotal / maxVal) * 100),
-        tone: actualTotal > frontierAdjustedTotal ? 'crimson' : 'emerald',
-        sub: 'Local + Frontier cloud spend',
+        tone:
+          frontierAdjustedTotal > 0 && actualTotal > frontierAdjustedTotal
+            ? 'crimson'
+            : isCliPlan
+              ? 'amber'
+              : 'emerald',
+        sub: isCliPlan
+          ? '$0.00 billed (personal CLI plan) — API-equivalent estimate of Frontier calls'
+          : 'Local + Frontier cloud spend',
       },
       {
         label: `${benchmarkLabel} (${efficiencyPct}% realistic)`,
         value: frontierAdjustedTotal,
         pct: Math.min(100, (frontierAdjustedTotal / maxVal) * 100),
         tone: 'cobalt',
-        sub: 'Delivered stories only, efficiency-adjusted',
+        sub: 'Settled delivered stories only, efficiency-adjusted',
       },
       {
         label: `${benchmarkLabel} (100% token parity)`,
         value: frontierParityTotal,
         pct: Math.min(100, (frontierParityTotal / maxVal) * 100),
         tone: 'slate',
-        sub: 'Same total token volume billed to cloud',
+        sub: 'If all local + Frontier tokens ran on cloud API',
       },
     ]
 
@@ -240,7 +249,7 @@ function SpendComparisonChart({
         </span>
         <span className="dash-legend-item">
           <i className={`dash-legend-swatch solid ${savingOverall ? 'emerald' : 'crimson'}`} />
-          VibeFab actual spend
+          {isCliPlan ? 'Frontier CLI (API-equiv.)' : 'VibeFab actual spend'}
         </span>
         <span className="dash-legend-readout mono">
           {activePoint.date}: {fmtMoney(activePoint.cumulative_actual_cost_usd)} vs{' '}
@@ -678,73 +687,133 @@ export const DashboardView = memo(function DashboardView({
       )}
 
       {/* Primary KPI Row */}
-      {eff && cost && tok && (
+      {eff && cost && tok && (() => {
+        const isCliPlan =
+          cost.billing_mode === 'cli_plan' ||
+          (cost.actual_recorded_cost_usd === 0 && cost.unpriced_frontier_events > 0)
+        const settledCount =
+          eff.delivered_stories +
+          eff.awaiting_merge_stories +
+          eff.needs_human_stories +
+          eff.blocked_stories
+        const onlyInProgress = settledCount === 0 && eff.in_progress_stories > 0
+        return (
         <section className="dash-kpi-grid" aria-label="Core effectiveness and cost KPIs">
-          {/* Card 1: Net Cloud Savings */}
+          {/* Card 1: Frontier Quota Saved (CLI Plan) or Net Cloud Savings (API) */}
           <div className="dash-kpi-card">
             <div className="dash-kpi-head">
-              <span className="dash-kpi-label">Net Cloud Savings vs. Frontier</span>
+              <span className="dash-kpi-label">
+                {isCliPlan ? 'Frontier Quota Offloaded (CLI Plan)' : 'Net Cloud Savings vs. Frontier'}
+              </span>
               <DollarSign size={15} className="dash-kpi-icon" />
             </div>
-            <div className="dash-kpi-value-row">
-              <span
-                className={`dash-kpi-value mono ${
-                  cost.net_savings_usd > 0
-                    ? 'dash-text-emerald'
-                    : cost.net_savings_usd < 0
-                      ? 'dash-text-crimson'
-                      : ''
-                }`}
-              >
-                {fmtSignedMoney(cost.net_savings_usd)}
-              </span>
-              {cost.frontier_adjusted_cost_usd > 0 && (
-                <span
-                  className={`badge badge-${cost.net_savings_usd >= 0 ? 'emerald' : 'crimson'} mono`}
-                >
-                  {cost.net_savings_usd >= 0 ? <ArrowDownRight size={11} /> : <ArrowUpRight size={11} />}
-                  {cost.net_savings_pct >= 0
-                    ? `${cost.net_savings_pct.toFixed(0)}% saved`
-                    : `${Math.abs(cost.net_savings_pct).toFixed(0)}% over`}
-                </span>
-              )}
-            </div>
-            <div className="dash-kpi-meta">
-              <span>
-                Actual: <strong className="mono">{fmtMoney(cost.actual_total_cost_usd)}</strong>
-              </span>
-              <span>·</span>
-              <span>
-                Est. Frontier ({efficiencyPct}%):{' '}
-                <strong className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</strong>
-              </span>
-            </div>
-            <div className="dash-kpi-foot">
-              {cost.cost_per_delivered_story_usd !== null &&
-              cost.frontier_cost_per_delivered_story_usd !== null ? (
-                <>
-                  Per delivered story:{' '}
-                  <strong className="mono">{fmtMoney(cost.cost_per_delivered_story_usd)}</strong> vs{' '}
-                  <span className="mono">{fmtMoney(cost.frontier_cost_per_delivered_story_usd)}</span>{' '}
-                  Frontier
-                </>
-              ) : (
-                <>
-                  Token-parity cloud value:{' '}
-                  <span className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</span>
-                </>
-              )}
-              {cost.unpriced_frontier_events > 0 && (
-                <span
-                  className="dash-kpi-note"
-                  title="Frontier CLI calls that logged $0 cost were honestly priced from their token counts using the selected benchmark."
-                >
-                  Includes {fmtMoney(cost.estimated_unpriced_frontier_cost_usd)} estimated for{' '}
-                  {cost.unpriced_frontier_events} unpriced Frontier call
-                  {cost.unpriced_frontier_events === 1 ? '' : 's'}.
-                </span>
-              )}
-            </div>
+            {isCliPlan ? (
+              <>
+                <div className="dash-kpi-value-row">
+                  <span
+                    className={`dash-kpi-value mono ${
+                      tok.local_share_pct >= 70
+                        ? 'dash-text-emerald'
+                        : tok.local_share_pct >= 45
+                          ? 'dash-text-amber'
+                          : ''
+                    }`}
+                  >
+                    {tok.local_share_pct.toFixed(0)}%
+                  </span>
+                  <span className="dash-kpi-unit">offloaded locally</span>
+                  <span className="badge badge-slate mono">$0 billed</span>
+                </div>
+                <div className="dash-kpi-meta">
+                  <span>
+                    Frontier CLI: <strong className="mono">{tok.frontier_calls} calls</strong> (
+                    {formatTokens(tok.frontier_uncached_tokens)} tok)
+                  </span>
+                </div>
+                <div className="dash-kpi-foot">
+                  {onlyInProgress ? (
+                    <>
+                      API-equiv. value if 100% {data?.benchmark.label}:{' '}
+                      <strong className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</strong>{' '}
+                      (est. {fmtMoney(cost.actual_frontier_cost_usd)} Frontier equiv. in progress)
+                      <span className="dash-kpi-note">
+                        Personal CLI plan ($0.00 API spend). Net ROI settles once active User Stories complete.
+                      </span>
+                    </>
+                  ) : (
+                    <>
+                      Est. API value saved:{' '}
+                      <strong
+                        className={`mono ${
+                          cost.net_savings_usd >= 0 ? 'dash-text-emerald' : 'dash-text-crimson'
+                        }`}
+                      >
+                        {fmtSignedMoney(cost.net_savings_usd)}
+                      </strong>{' '}
+                      ({fmtMoney(cost.settled_actual_cost_usd ?? cost.actual_total_cost_usd)} equiv. vs{' '}
+                      <span className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</span> direct)
+                      <span className="dash-kpi-note">
+                        Personal CLI plan ($0.00 billed) — dollar figures are {data?.benchmark.label} API-equivalent benchmarks.
+                      </span>
+                    </>
+                  )}
+                </div>
+              </>
+            ) : (
+              <>
+                <div className="dash-kpi-value-row">
+                  <span
+                    className={`dash-kpi-value mono ${
+                      onlyInProgress
+                        ? ''
+                        : cost.net_savings_usd > 0
+                          ? 'dash-text-emerald'
+                          : cost.net_savings_usd < 0
+                            ? 'dash-text-crimson'
+                            : ''
+                    }`}
+                  >
+                    {onlyInProgress ? 'Pending' : fmtSignedMoney(cost.net_savings_usd)}
+                  </span>
+                  {!onlyInProgress && cost.frontier_adjusted_cost_usd > 0 && (
+                    <span
+                      className={`badge badge-${cost.net_savings_usd >= 0 ? 'emerald' : 'crimson'} mono`}
+                    >
+                      {cost.net_savings_usd >= 0 ? <ArrowDownRight size={11} /> : <ArrowUpRight size={11} />}
+                      {cost.net_savings_pct >= 0
+                        ? `${cost.net_savings_pct.toFixed(0)}% saved`
+                        : `${Math.abs(cost.net_savings_pct).toFixed(0)}% over`}
+                    </span>
+                  )}
+                </div>
+                <div className="dash-kpi-meta">
+                  <span>
+                    Actual: <strong className="mono">{fmtMoney(cost.actual_total_cost_usd)}</strong>
+                  </span>
+                  <span>·</span>
+                  <span>
+                    Est. Frontier ({efficiencyPct}%):{' '}
+                    <strong className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</strong>
+                  </span>
+                </div>
+                <div className="dash-kpi-foot">
+                  {cost.cost_per_delivered_story_usd !== null &&
+                  cost.frontier_cost_per_delivered_story_usd !== null ? (
+                    <>
+                      Per delivered story:{' '}
+                      <strong className="mono">{fmtMoney(cost.cost_per_delivered_story_usd)}</strong> vs{' '}
+                      <span className="mono">{fmtMoney(cost.frontier_cost_per_delivered_story_usd)}</span>{' '}
+                      Frontier
+                    </>
+                  ) : (
+                    <>
+                      Token-parity cloud value:{' '}
+                      <span className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</span>
+                    </>
+                  )}
+                </div>
+              </>
+            )}
           </div>
 
           {/* Card 2: User Story Effort — Attempts, Turns, Rounds */}
@@ -891,16 +960,25 @@ export const DashboardView = memo(function DashboardView({
             </div>
           </div>
         </section>
-      )}
+        )
+      })()}
 
       {/* Charts Row: Cumulative Cost Comparison & Story Attempts Distribution */}
-      {data && eff && cost && (
+      {data && eff && cost && (() => {
+        const isCliPlan =
+          cost.billing_mode === 'cli_plan' ||
+          (cost.actual_recorded_cost_usd === 0 && cost.unpriced_frontier_events > 0)
+        return (
         <section className="dash-two-col">
           <div className="panel">
             <div className="panel-header">
               <div className="dash-panel-title-wrap">
                 <DollarSign size={15} />
-                <h3>Actual Spend vs. Frontier Cloud Baseline</h3>
+                <h3>
+                  {isCliPlan
+                    ? 'Frontier CLI Usage vs. Cloud API Equivalent'
+                    : 'Actual Spend vs. Frontier Cloud Baseline'}
+                </h3>
               </div>
               <span className="mono dash-panel-meta">
                 {data.benchmark.label} · {efficiencyPct}% efficiency
@@ -914,24 +992,33 @@ export const DashboardView = memo(function DashboardView({
                 frontierParityTotal={cost.frontier_token_parity_cost_usd}
                 benchmarkLabel={data.benchmark.label}
                 efficiencyPct={efficiencyPct}
+                isCliPlan={isCliPlan}
               />
               <div className="dash-cost-breakdown-strip">
                 <div>
-                  <span className="dash-mini-label">Local API spend</span>
-                  <strong className="mono">{fmtMoney(cost.actual_local_cost_usd)}</strong>
+                  <span className="dash-mini-label">
+                    {isCliPlan ? 'Billed API spend' : 'Local API spend'}
+                  </span>
+                  <strong className="mono">
+                    {fmtMoney(isCliPlan ? cost.actual_recorded_cost_usd : cost.actual_local_cost_usd)}
+                  </strong>
                 </div>
                 <div>
-                  <span className="dash-mini-label">Frontier spend</span>
+                  <span className="dash-mini-label">
+                    {isCliPlan ? 'Frontier CLI (API-equiv.)' : 'Frontier spend'}
+                  </span>
                   <strong className="mono">{fmtMoney(cost.actual_frontier_cost_usd)}</strong>
                 </div>
                 <div>
-                  <span className="dash-mini-label">Stalled / rework waste</span>
+                  <span className="dash-mini-label">
+                    {isCliPlan ? 'Rework / stall equiv.' : 'Stalled / rework waste'}
+                  </span>
                   <strong className={`mono ${cost.wasted_cost_usd > 0 ? 'dash-text-amber' : ''}`}>
                     {fmtMoney(cost.wasted_cost_usd)}
                   </strong>
                 </div>
                 <div>
-                  <span className="dash-mini-label">Gross parity value</span>
+                  <span className="dash-mini-label">100% Frontier API value</span>
                   <strong className="mono">{fmtMoney(cost.frontier_token_parity_cost_usd)}</strong>
                 </div>
               </div>
@@ -1034,7 +1121,8 @@ export const DashboardView = memo(function DashboardView({
             </div>
           </div>
         </section>
-      )}
+        )
+      })()}
 
       {/* Stage Friction & Role Economics */}
       {data && (
@@ -1121,7 +1209,9 @@ export const DashboardView = memo(function DashboardView({
                         <th>Tier</th>
                         <th className="num">Calls</th>
                         <th className="num">Uncached</th>
-                        <th className="num">Actual</th>
+                        <th className="num">
+                          {cost?.billing_mode === 'cli_plan' ? 'CLI equiv.' : 'Actual'}
+                        </th>
                         <th className="num">Frontier eq.</th>
                       </tr>
                     </thead>
@@ -1336,17 +1426,21 @@ export const DashboardView = memo(function DashboardView({
                               </span>
                             </td>
                             <td className="num mono">
-                              <strong
-                                className={
-                                  story.net_savings_usd > 0
-                                    ? 'dash-text-emerald'
-                                    : story.net_savings_usd < 0
-                                      ? 'dash-text-crimson'
-                                      : ''
-                                }
-                              >
-                                {fmtSignedMoney(story.net_savings_usd)}
-                              </strong>
+                              {story.outcome === 'in_progress' ? (
+                                <span className="dash-muted-xs">In progress</span>
+                              ) : (
+                                <strong
+                                  className={
+                                    story.net_savings_usd > 0
+                                      ? 'dash-text-emerald'
+                                      : story.net_savings_usd < 0
+                                        ? 'dash-text-crimson'
+                                        : ''
+                                  }
+                                >
+                                  {fmtSignedMoney(story.net_savings_usd)}
+                                </strong>
+                              )}
                             </td>
                             <td className="num">
                               <button
