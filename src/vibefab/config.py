@@ -362,6 +362,7 @@ class BlockResolverConfig(BaseModel):
     timeout_seconds: int = Field(default=900, ge=60, le=3600)
     max_prerequisite_issues: int = Field(default=3, ge=0, le=8)
     allow_code_fix: bool = True
+    allow_protected_paths: bool = False
     allow_issue_updates: bool = True
     allow_create_prerequisites: bool = True
     allow_close_already_done: bool = True

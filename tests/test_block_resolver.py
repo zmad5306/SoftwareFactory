@@ -613,3 +613,237 @@ def test_cli_resolve_block_list_providers() -> None:
 
 def test_block_resolver_marker_constant_present() -> None:
     assert BLOCK_RESOLVER_COMMENT_MARKER == "<!-- vibefab-block-resolver -->"
+
+
+def test_merge_depends_on_preserves_yaml_meta_and_frontmatter() -> None:
+    from vibefab.issue_parser import parse_issue_metadata
+    from vibefab.models import GitHubIssue
+
+    # Case 1: <!-- vibefab-meta --> with bracketed YAML list + merge_tier override
+    body_meta = (
+        "<!-- vibefab-meta\n"
+        "depends_on: [#15]\n"
+        "merge_tier: deep\n"
+        "-->\n\n"
+        "Implement feature.\n"
+    )
+    updated = merge_depends_on_into_body(body_meta, [8, 15], self_number=13)
+    assert 'depends_on: ["#15", "#8"]' in updated
+    meta = parse_issue_metadata(GitHubIssue(number=13, title="Test", body=updated))
+    assert meta.depends_on == [8, 15]
+    assert meta.uat.tier == "deep"
+
+    # Case 2: <!-- factory-meta --> with scalar YAML value -> becomes valid YAML list
+    body_factory = "<!-- factory-meta\ndepends_on: #4\nmerge_effort: xhigh\n-->\nBody."
+    updated_factory = merge_depends_on_into_body(body_factory, [9], self_number=20)
+    meta_factory = parse_issue_metadata(GitHubIssue(number=20, title="Test", body=updated_factory))
+    assert meta_factory.depends_on == [4, 9]
+    assert meta_factory.uat.effort == "xhigh"
+
+    # Case 3: YAML frontmatter with integer list
+    body_fm = "---\ndepends_on: [3]\npriority: P0\n---\n\nStory body."
+    updated_fm = merge_depends_on_into_body(body_fm, [7], self_number=10)
+    meta_fm = parse_issue_metadata(GitHubIssue(number=10, title="Test", body=updated_fm))
+    assert meta_fm.depends_on == [3, 7]
+
+
+def test_code_fix_fails_closed_on_production_stubs_and_protected_paths(
+    disposable_repo: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    origin, _seed = disposable_repo
+    cfg = _make_config(origin, tmp_path)
+    gh = InMemoryGitHubControlPlane(repo="acme/calc")
+
+    # 1. Production stub (raise NotImplementedError) must fail diff integrity guard
+    iss_stub = gh.create_issue(
+        title="Add multiply with stub",
+        body="Implement multiply.",
+        labels=[StatusLabel.NEEDS_HUMAN.value],
+    )
+
+    def _apply_stub(req: FrontierTurnRequest) -> None:
+        (req.worktree_path / "calculator.py").write_text(
+            "def add(a: int, b: int) -> int:\n    return a + b\n\n\n"
+            'def multiply(a: int, b: int) -> int:\n    raise NotImplementedError("TODO")\n',
+            encoding="utf-8",
+        )
+
+    orch_stub = FactoryOrchestrator(
+        config=cfg,
+        github=gh,
+        block_resolver_provider=_ScriptedFrontierProvider(payload=_base_payload(), on_turn=_apply_stub),
+    )
+    s_stub = orch_stub.run_block_resolver(iss_stub.number)
+    assert s_stub.final_status == StatusLabel.NEEDS_HUMAN
+    assert s_stub.pr_number is None
+    assert "integrity" in s_stub.reason.lower()
+    assert gh.find_open_pr_for_issue(iss_stub.number) is None
+
+    # 2. Modifying a protected/frozen path (.github/workflows/ci.yml) must fail closed
+    iss_prot = gh.create_issue(
+        title="Touches workflow",
+        body="Should not modify CI workflows.",
+        labels=[StatusLabel.NEEDS_HUMAN.value],
+    )
+
+    def _touch_protected(req: FrontierTurnRequest) -> None:
+        wf = req.worktree_path / ".github" / "workflows" / "ci.yml"
+        wf.parent.mkdir(parents=True, exist_ok=True)
+        wf.write_text("name: hacked\n", encoding="utf-8")
+
+    orch_prot = FactoryOrchestrator(
+        config=cfg,
+        github=gh,
+        block_resolver_provider=_ScriptedFrontierProvider(
+            payload=_base_payload(), on_turn=_touch_protected
+        ),
+    )
+    s_prot = orch_prot.run_block_resolver(iss_prot.number)
+    assert s_prot.final_status == StatusLabel.NEEDS_HUMAN
+    assert s_prot.pr_number is None
+    assert "frozen/protected" in s_prot.reason.lower()
+    assert gh.find_open_pr_for_issue(iss_prot.number) is None
+
+
+def test_create_prerequisites_blocks_direct_and_transitive_cycles(
+    disposable_repo: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    origin, _seed = disposable_repo
+    cfg = _make_config(origin, tmp_path)
+    gh = InMemoryGitHubControlPlane(repo="acme/calc")
+
+    iss_a = gh.create_issue(title="Issue A", body="Root story.", labels=[StatusLabel.BLOCKED.value])
+    iss_b = gh.create_issue(
+        title="Issue B",
+        body=f"Depends on: #{iss_a.number}\n",
+        labels=[StatusLabel.READY.value],
+    )
+    iss_c = gh.create_issue(
+        title="Issue C",
+        body=f"Depends on: #{iss_b.number}\n",
+        labels=[StatusLabel.READY.value],
+    )
+
+    # Linking iss_c (transitive cycle C -> B -> A) or iss_b (direct cycle B -> A) must fail closed
+    orch = FactoryOrchestrator(
+        config=cfg,
+        github=gh,
+        block_resolver_provider=_ScriptedFrontierProvider(
+            payload=_base_payload(
+                category="missing_prerequisite",
+                action="create_prerequisites_and_requeue",
+                existing_prerequisite_numbers=[iss_b.number, iss_c.number],
+                prerequisites_to_create=[],
+            )
+        ),
+    )
+    summary = orch.run_block_resolver(iss_a.number)
+    assert summary.final_status == StatusLabel.NEEDS_HUMAN
+    assert "cycle" in summary.reason.lower()
+    assert f"#{iss_b.number}" not in gh.get_issue(iss_a.number).body
+    assert f"#{iss_c.number}" not in gh.get_issue(iss_a.number).body
+
+
+def test_run_block_resolver_cleans_up_docker_workspace_and_records_finish_on_crash(
+    disposable_repo: tuple[Path, Path],
+    tmp_path: Path,
+) -> None:
+    import pytest
+
+    from vibefab.config import ResolvedSandboxConfig
+    from vibefab.workspace.base import WorkspaceHandle
+    from vibefab.workspace.docker_runner import DockerWorkspaceRunner
+
+    origin, _seed = disposable_repo
+    gh = InMemoryGitHubControlPlane(repo="acme/calc")
+    iss1 = gh.create_issue(title="Docker cleanup test", body="Body.", labels=[StatusLabel.BLOCKED.value])
+    iss2 = gh.create_issue(title="Keep worktree stop test", body="Body.", labels=[StatusLabel.BLOCKED.value])
+    iss3 = gh.create_issue(title="Crash audit finish test", body="Body.", labels=[StatusLabel.BLOCKED.value])
+
+    class _FakeDockerRunner(DockerWorkspaceRunner):
+        def __init__(self, inner: Any) -> None:
+            self._inner = inner
+            self.cleaned: list[int] = []
+            self.stopped: list[int] = []
+
+        def cleanup_workspace(self, handle: WorkspaceHandle) -> None:
+            self.cleaned.append(handle.issue_number)
+            self._inner.cleanup_workspace(handle)
+
+        def stop_container(self, handle: WorkspaceHandle) -> None:
+            self.stopped.append(handle.issue_number)
+
+        def __getattr__(self, name: str) -> Any:
+            return getattr(self._inner, name)
+
+    # 1. keep_worktree=False must call active_workspace.cleanup_workspace(handle)
+    cfg1 = _make_config(origin, tmp_path / "docker_clean")
+    orch1 = FactoryOrchestrator(
+        config=cfg1,
+        github=gh,
+        keep_worktree=False,
+        block_resolver_provider=_ScriptedFrontierProvider(
+            payload=_base_payload(
+                category="human_decision_required",
+                action="escalate_needs_human",
+                human_action_required="Needs review.",
+            )
+        ),
+    )
+    fake_docker1 = _FakeDockerRunner(orch1.workspace)
+    orch1._resolve_workspace_for_run = lambda h, tc, *, run_id: (  # type: ignore[method-assign]
+        fake_docker1,
+        ResolvedSandboxConfig(backend="docker"),
+    )
+    orch1.run_block_resolver(iss1.number)
+    assert fake_docker1.cleaned == [iss1.number]
+    assert fake_docker1.stopped == []
+
+    # 2. keep_worktree=True must call active_workspace.stop_container(handle)
+    cfg2 = _make_config(origin, tmp_path / "docker_keep")
+    orch2 = FactoryOrchestrator(
+        config=cfg2,
+        github=gh,
+        keep_worktree=True,
+        block_resolver_provider=_ScriptedFrontierProvider(
+            payload=_base_payload(
+                category="human_decision_required",
+                action="escalate_needs_human",
+                human_action_required="Needs review.",
+            )
+        ),
+    )
+    fake_docker2 = _FakeDockerRunner(orch2.workspace)
+    orch2._resolve_workspace_for_run = lambda h, tc, *, run_id: (  # type: ignore[method-assign]
+        fake_docker2,
+        ResolvedSandboxConfig(backend="docker"),
+    )
+    orch2.run_block_resolver(iss2.number)
+    assert fake_docker2.cleaned == []
+    assert fake_docker2.stopped == [iss2.number]
+
+    # 3. Uncaught exception in _resolve_workspace_for_run must finish audit run & emit run_finished
+    cfg3 = _make_config(origin, tmp_path / "crash")
+    events: list[dict[str, Any]] = []
+    orch3 = FactoryOrchestrator(
+        config=cfg3,
+        github=gh,
+        on_event=events.append,
+        block_resolver_provider=_ScriptedFrontierProvider(payload=_base_payload()),
+    )
+
+    def _boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("docker daemon unavailable")
+
+    orch3._resolve_workspace_for_run = _boom  # type: ignore[method-assign]
+    with pytest.raises(RuntimeError, match="docker daemon unavailable"):
+        orch3.run_block_resolver(iss3.number)
+
+    runs = orch3.audit.list_runs_for_issue(iss3.number, target_repo=cfg3.target_repo)
+    assert len(runs) == 1
+    assert runs[0].final_status == StatusLabel.NEEDS_HUMAN
+    assert "docker daemon unavailable" in runs[0].reason
+    assert any(ev.get("type") == "run_finished" for ev in events)
+

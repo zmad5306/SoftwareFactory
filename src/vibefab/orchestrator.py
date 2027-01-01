@@ -1269,18 +1269,21 @@ class FactoryOrchestrator:
             branch_name=branch_name,
             stage="block_resolver",
         )
-        handle = self.workspace.prepare_issue_workspace(
-            issue_number=issue.number,
-            branch_name=branch_name,
-            base_branch=self.config.default_branch,
-            is_rework=True,
-        )
+        handle: WorkspaceHandle | None = None
+        active_workspace: WorkspaceRunner = self.workspace
+        finished_recorded = False
         try:
+            handle = self.workspace.prepare_issue_workspace(
+                issue_number=issue.number,
+                branch_name=branch_name,
+                base_branch=self.config.default_branch,
+                is_rework=True,
+            )
             target_config = TargetRepoConfig.load_or_detect(
                 handle.worktree_path,
                 override_path=self.config.target_repo_config_override,
             )
-            eff_workspace, _ = self._resolve_workspace_for_run(
+            active_workspace, _ = self._resolve_workspace_for_run(
                 handle,
                 target_config,
                 run_id=eff_run_id,
@@ -1289,7 +1292,7 @@ class FactoryOrchestrator:
                 config=self.config,
                 target_config=target_config,
                 github=self.github,
-                workspace=eff_workspace,
+                workspace=active_workspace,
                 handle=handle,
                 audit=self.audit,
                 issue=issue,
@@ -1335,19 +1338,58 @@ class FactoryOrchestrator:
                 finished_at=datetime.now(UTC).isoformat(),
             )
             self.audit.finish_run(summary)
+            finished_recorded = True
             self._emit("run_finished", run_id=eff_run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
-        finally:
-            if not self.keep_worktree:
+        except Exception as exc:
+            if not finished_recorded:
+                err_summary = RunSummary(
+                    run_id=eff_run_id,
+                    target_repo=self.config.target_repo,
+                    issue_number=issue.number,
+                    issue_title=issue.title,
+                    is_rework=existing_pr is not None,
+                    final_status=StatusLabel.NEEDS_HUMAN,
+                    branch_name=branch_name,
+                    pr_number=existing_pr.number if existing_pr is not None else None,
+                    pr_url=existing_pr.html_url if existing_pr is not None else "",
+                    rework_cycles=0,
+                    usage=TokenUsage(),
+                    reason=f"Block resolver failed before completion: {exc}",
+                    started_at=started_at,
+                    finished_at=datetime.now(UTC).isoformat(),
+                )
                 try:
-                    self.workspace.cleanup_workspace(handle)
-                except Exception as exc:  # noqa: BLE001
+                    self.audit.finish_run(err_summary)
+                except Exception as finish_exc:  # noqa: BLE001
                     logger.warning(
-                        "Failed to clean up block resolver worktree %s: %s",
-                        handle.worktree_path,
-                        exc,
+                        "Failed to record failed block resolver run %s: %s",
+                        eff_run_id,
+                        finish_exc,
                     )
+                self._emit("run_finished", run_id=eff_run_id, summary=err_summary.model_dump())
+            raise
+        finally:
+            if handle is not None:
+                if not self.keep_worktree:
+                    try:
+                        active_workspace.cleanup_workspace(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to clean up block resolver worktree %s: %s",
+                            handle.worktree_path,
+                            exc,
+                        )
+                elif isinstance(active_workspace, DockerWorkspaceRunner):
+                    try:
+                        active_workspace.stop_container(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to stop block resolver sandbox container for issue #%d: %s",
+                            issue.number,
+                            exc,
+                        )
 
     def run_next_block_resolver(
         self,

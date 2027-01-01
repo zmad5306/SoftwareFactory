@@ -35,6 +35,7 @@ from vibefab.frontier import (
     discover_agent_files,
 )
 from vibefab.github_client import GitHubControlPlane, ensure_default_labels_best_effort
+from vibefab.integrity import format_integrity_violations, run_diff_integrity_guards
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import (
     GitHubIssue,
@@ -45,16 +46,23 @@ from vibefab.models import (
     TokenUsage,
 )
 from vibefab.plan_cache import invalidate_cached_plan
+from vibefab.routing import find_matching_paths
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
 
 logger = logging.getLogger(__name__)
 
 BLOCK_RESOLVER_COMMENT_MARKER = "<!-- vibefab-block-resolver -->"
 
+_META_BLOCK_RE = re.compile(
+    r"<!--\s*(?:vibefab|factory)-meta\b.*?-->",
+    re.DOTALL | re.IGNORECASE,
+)
+_FRONTMATTER_RE = re.compile(r"\A---\s*\n.*?\n---\s*(?:\n|\Z)", re.DOTALL)
 _DEPENDS_LINE_RE = re.compile(
     r"(?im)^([\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*)(.+)$"
 )
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
+_ANY_INT_REF_RE = re.compile(r"#?(\d+)")
 
 BlockCategory = Literal[
     "code_or_test_failure",
@@ -240,29 +248,90 @@ def _normalize_title_key(title: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", title.lower())).strip()
 
 
+def _offset_inside_yaml_meta(body: str, offset: int) -> bool:
+    """Return True if `offset` falls inside a `<!-- vibefab-meta -->`, `<!-- factory-meta -->`, or YAML frontmatter block."""
+    for pattern in (_META_BLOCK_RE, _FRONTMATTER_RE):
+        for m in pattern.finditer(body):
+            if m.start() <= offset < m.end():
+                return True
+    return False
+
+
 def merge_depends_on_into_body(body: str, dep_numbers: list[int], *, self_number: int) -> str:
-    """Add `dep_numbers` to the issue body's `Depends on:` line (preserving existing dependencies)."""
+    """Add `dep_numbers` to the issue body's `Depends on:` / `depends_on:` line safely.
+
+    Preserves valid YAML list syntax (`["#15", "#8"]`) whenever the matched value uses
+    bracketed list notation or lives inside a `<!-- vibefab-meta -->` / `<!-- factory-meta -->`
+    or YAML frontmatter block so `issue_parser.py` never hits `yaml.YAMLError`.
+    """
     cleaned_new = [n for n in dep_numbers if n > 0 and n != self_number]
     if not cleaned_new:
         return body
 
-    match = _DEPENDS_LINE_RE.search(body or "")
+    text = body or ""
+    match = _DEPENDS_LINE_RE.search(text)
     if match:
         prefix = match.group(1)
         existing_str = match.group(2)
-        existing_nums = [int(m) for m in _ISSUE_REF_RE.findall(existing_str)]
+        in_yaml_meta = _offset_inside_yaml_meta(text, match.start())
+        is_bracketed = existing_str.strip().startswith("[")
+        use_yaml_list = in_yaml_meta or is_bracketed
+
+        existing_nums = [
+            int(m)
+            for m in (
+                _ANY_INT_REF_RE.findall(existing_str)
+                if use_yaml_list
+                else _ISSUE_REF_RE.findall(existing_str)
+            )
+        ]
         merged: list[int] = []
         for num in [*existing_nums, *cleaned_new]:
             if num != self_number and num not in merged:
                 merged.append(num)
-        replacement_line = f"{prefix}" + ", ".join(f"#{n}" for n in merged)
-        return body[: match.start()] + replacement_line + body[match.end() :]
+
+        if use_yaml_list:
+            # Quote `#N` items so the list is valid both under raw yaml.safe_load and issue_parser.py.
+            formatted = "[" + ", ".join(f'"#{n}"' for n in merged) + "]"
+        else:
+            formatted = ", ".join(f"#{n}" for n in merged)
+        replacement_line = f"{prefix}{formatted}"
+        return text[: match.start()] + replacement_line + text[match.end() :]
 
     deps_line = "Depends on: " + ", ".join(f"#{n}" for n in dict.fromkeys(cleaned_new))
-    stripped = (body or "").rstrip()
+    stripped = text.rstrip()
     if not stripped:
         return deps_line + "\n"
     return f"{stripped}\n\n{deps_line}\n"
+
+
+def _would_create_dependency_cycle(
+    issue_number: int,
+    candidate_dep: int,
+    all_issues: list[GitHubIssue],
+) -> bool:
+    """Return True if adding `issue_number -> candidate_dep` introduces a cycle in the issue DAG."""
+    if candidate_dep == issue_number:
+        return True
+    deps_by_issue: dict[int, list[int]] = {}
+    for iss in all_issues:
+        if iss.is_pull_request:
+            continue
+        deps_by_issue[iss.number] = list(parse_issue_metadata(iss).depends_on)
+
+    visited: set[int] = set()
+    stack: list[int] = [candidate_dep]
+    while stack:
+        cur = stack.pop()
+        if cur == issue_number:
+            return True
+        if cur in visited:
+            continue
+        visited.add(cur)
+        for nxt in deps_by_issue.get(cur, ()):
+            if nxt not in visited:
+                stack.append(nxt)
+    return False
 
 
 def _emit(
@@ -422,6 +491,20 @@ def build_block_resolver_prompt(
         sections.append(
             "\n### Required Verification Commands (Must ALL Exit 0 for `code_fix_applied`)\n"
             + "\n".join(f"- `{name}`: `{cmd}`" for name, cmd in verify_steps)
+        )
+
+    restricted_paths = list(
+        dict.fromkeys(
+            [
+                *target_config.refinement.frozen_boundaries,
+                *target_config.protected_paths,
+            ]
+        )
+    )
+    if restricted_paths:
+        sections.append(
+            "\n### Frozen / Protected Paths (Do NOT Modify)\n"
+            + "\n".join(f"- `{p}`" for p in restricted_paths[:20])
         )
 
     allowed_actions: list[str] = []
@@ -764,6 +847,19 @@ def execute_block_resolution(
     verification_note = ""
     reason = f"[{diagnosis.category}] {diagnosis.resolution_summary}"
 
+    def _checkpoint_failed_wip() -> None:
+        if config.guardrails.preserve_wip_on_escalation:
+            try:
+                workspace.commit_all(
+                    handle,
+                    f"wip(resolver): unverified fix attempt for #{issue.number}",
+                )
+                handle.preserve_branch = True
+                if config.guardrails.push_checkpoints_to_remote:
+                    workspace.push_branch(handle, force_with_lease=True)
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("Could not checkpoint failed resolver WIP: %s", exc)
+
     # ------------------------------------------------------------------
     # Deterministic Execution of Diagnosed Action
     # ------------------------------------------------------------------
@@ -771,6 +867,16 @@ def execute_block_resolution(
         unresolved = workspace.find_unresolved_conflicts(handle)
         diff_text = workspace.get_diff(handle, against_base=True)
         changed_files = workspace.get_changed_files(handle)
+
+        frozen_hits = find_matching_paths(
+            changed_files, list(target_config.refinement.frozen_boundaries)
+        )
+        protected_hits = (
+            []
+            if br_cfg.allow_protected_paths
+            else find_matching_paths(changed_files, list(target_config.protected_paths))
+        )
+        restricted_hits = list(dict.fromkeys([*frozen_hits, *protected_hits]))
 
         if unresolved:
             verification_passed = False
@@ -789,88 +895,133 @@ def execute_block_resolution(
             action_taken = "code_fix_empty_diff"
             final_status = StatusLabel.NEEDS_HUMAN
             reason = verification_note
-        else:
-            ok, verify_results, verify_msg = _run_deterministic_verification(
-                workspace=workspace,
-                handle=handle,
-                target_config=target_config,
-                timeout_seconds=config.guardrails.command_timeout_seconds,
+        elif restricted_hits:
+            if diff_text.strip():
+                try:
+                    audit.save_diff_artifact(run_id, diff_text)
+                except Exception as exc:  # noqa: BLE001
+                    logger.debug("Failed saving resolver diff artifact: %s", exc)
+            _checkpoint_failed_wip()
+            verification_passed = False
+            verification_note = (
+                "Failed closed: Frontier code fix modified frozen/protected path(s): "
+                + ", ".join(f"`{p}`" for p in restricted_hits)
             )
-            verification_passed = ok
-            verification_note = verify_msg
             _emit(
                 on_event,
                 "block_resolver_verification",
                 run_id=run_id,
                 issue_number=issue.number,
-                passed=ok,
-                summary=verify_msg[:500],
-                steps=verify_results,
+                passed=False,
+                summary=verification_note[:500],
+                steps=[],
             )
+            action_taken = "code_fix_protected_path_violation"
+            final_status = StatusLabel.NEEDS_HUMAN
+            reason = verification_note
+        else:
             if diff_text.strip():
                 try:
                     audit.save_diff_artifact(run_id, diff_text)
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Failed saving resolver diff artifact: %s", exc)
 
-            if not ok:
-                # Preserve WIP checkpoint so edits are never lost, then fail closed
-                if config.guardrails.preserve_wip_on_escalation:
-                    try:
-                        workspace.commit_all(
-                            handle,
-                            f"wip(resolver): unverified fix attempt for #{issue.number}",
-                        )
-                        handle.preserve_branch = True
-                        if config.guardrails.push_checkpoints_to_remote:
-                            workspace.push_branch(handle, force_with_lease=True)
-                    except Exception as exc:  # noqa: BLE001
-                        logger.debug("Could not checkpoint failed resolver WIP: %s", exc)
-                action_taken = "code_fix_verification_failed"
-                final_status = StatusLabel.NEEDS_HUMAN
-                reason = f"Frontier code fix failed deterministic verification: {verify_msg[:400]}"
-            else:
-                commit_msg = (
-                    diagnosis.commit_message.strip()
-                    or f"fix: resolve blocked issue #{issue.number} ({diagnosis.category})"
+            integrity_report = run_diff_integrity_guards(
+                diff_text,
+                conformance_suites=target_config.conformance_suites,
+                ban_production_stubs=target_config.ban_production_stubs,
+                worktree_path=handle.worktree_path,
+            )
+            if not integrity_report.passed:
+                violation_lines = format_integrity_violations(integrity_report)
+                integrity_detail = "\n".join(f"- {line}" for line in violation_lines)
+                verification_passed = False
+                verification_note = (
+                    f"{integrity_report.summary}\n{integrity_detail}"
+                    if integrity_detail
+                    else integrity_report.summary
                 )
-                workspace.commit_all(handle, commit_msg)
-                workspace.push_branch(handle, force_with_lease=True)
-
-                pr_title = (
-                    diagnosis.pr_title.strip()
-                    or (existing_pr.title if existing_pr is not None else "")
-                    or f"fix(#{issue.number}): {issue.title}"
-                )
-                pr_body_lines = [
-                    f"Closes #{issue.number}",
-                    "",
-                    "## Frontier Block Resolution",
-                    f"- **Category:** `{diagnosis.category}`",
-                    f"- **Root cause:** {diagnosis.root_cause.strip()}",
-                    f"- **Fix:** {diagnosis.resolution_summary.strip()}",
-                    f"- **Verification:** {verify_msg}",
-                ]
-                pr_info = github.open_or_update_pr(
-                    head_branch=handle.branch_name,
-                    base_branch=config.default_branch,
-                    title=pr_title,
-                    body="\n".join(pr_body_lines),
-                )
-                pr_number = pr_info.number
-                pr_url = pr_info.html_url
-                invalidate_cached_plan(
-                    config.plan_cache_dir,
-                    target_repo=config.target_repo,
+                _emit(
+                    on_event,
+                    "block_resolver_verification",
+                    run_id=run_id,
                     issue_number=issue.number,
+                    passed=False,
+                    summary=verification_note[:500],
+                    steps=[],
                 )
-                github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
-                final_status = StatusLabel.READY_FOR_MERGE
-                resolved = True
-                reason = (
-                    f"Frontier resolved `{diagnosis.category}` on PR #{pr_info.number} "
-                    f"({verify_msg}); moved to {StatusLabel.READY_FOR_MERGE.value}."
+                _checkpoint_failed_wip()
+                action_taken = "code_fix_integrity_failed"
+                final_status = StatusLabel.NEEDS_HUMAN
+                reason = f"Frontier code fix failed diff integrity guards: {verification_note[:400]}"
+            else:
+                ok, verify_results, verify_msg = _run_deterministic_verification(
+                    workspace=workspace,
+                    handle=handle,
+                    target_config=target_config,
+                    timeout_seconds=config.guardrails.command_timeout_seconds,
                 )
+                verification_passed = ok
+                verification_note = verify_msg
+                _emit(
+                    on_event,
+                    "block_resolver_verification",
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    passed=ok,
+                    summary=verify_msg[:500],
+                    steps=verify_results,
+                )
+
+                if not ok:
+                    _checkpoint_failed_wip()
+                    action_taken = "code_fix_verification_failed"
+                    final_status = StatusLabel.NEEDS_HUMAN
+                    reason = (
+                        f"Frontier code fix failed deterministic verification: {verify_msg[:400]}"
+                    )
+                else:
+                    commit_msg = (
+                        diagnosis.commit_message.strip()
+                        or f"fix: resolve blocked issue #{issue.number} ({diagnosis.category})"
+                    )
+                    workspace.commit_all(handle, commit_msg)
+                    workspace.push_branch(handle, force_with_lease=True)
+
+                    pr_title = (
+                        diagnosis.pr_title.strip()
+                        or (existing_pr.title if existing_pr is not None else "")
+                        or f"fix(#{issue.number}): {issue.title}"
+                    )
+                    pr_body_lines = [
+                        f"Closes #{issue.number}",
+                        "",
+                        "## Frontier Block Resolution",
+                        f"- **Category:** `{diagnosis.category}`",
+                        f"- **Root cause:** {diagnosis.root_cause.strip()}",
+                        f"- **Fix:** {diagnosis.resolution_summary.strip()}",
+                        f"- **Verification:** {verify_msg}",
+                    ]
+                    pr_info = github.open_or_update_pr(
+                        head_branch=handle.branch_name,
+                        base_branch=config.default_branch,
+                        title=pr_title,
+                        body="\n".join(pr_body_lines),
+                    )
+                    pr_number = pr_info.number
+                    pr_url = pr_info.html_url
+                    invalidate_cached_plan(
+                        config.plan_cache_dir,
+                        target_repo=config.target_repo,
+                        issue_number=issue.number,
+                    )
+                    github.set_status_label(issue.number, StatusLabel.READY_FOR_MERGE)
+                    final_status = StatusLabel.READY_FOR_MERGE
+                    resolved = True
+                    reason = (
+                        f"Frontier resolved `{diagnosis.category}` on PR #{pr_info.number} "
+                        f"({verify_msg}); moved to {StatusLabel.READY_FOR_MERGE.value}."
+                    )
 
     elif action == "update_issue_and_requeue" and br_cfg.allow_issue_updates:
         new_title = diagnosis.updated_issue_title.strip() or None
@@ -911,9 +1062,17 @@ def execute_block_resolution(
         }
 
         dep_numbers: list[int] = []
+        skipped_cyclic_deps: list[int] = []
         for num in diagnosis.existing_prerequisite_numbers:
-            if num in existing_open_nums and num not in dep_numbers:
-                dep_numbers.append(num)
+            if num not in existing_open_nums or num in dep_numbers:
+                continue
+            if _would_create_dependency_cycle(issue.number, num, all_issues):
+                logger.warning(
+                    "Skipping cyclic prerequisite #%d for issue #%d", num, issue.number
+                )
+                skipped_cyclic_deps.append(num)
+                continue
+            dep_numbers.append(num)
 
         for spec in diagnosis.prerequisites_to_create[: br_cfg.max_prerequisite_issues]:
             title_clean = spec.title.strip()
@@ -923,7 +1082,15 @@ def execute_block_resolution(
             if norm in existing_open_by_title:
                 matched_num = existing_open_by_title[norm]
                 if matched_num not in dep_numbers:
-                    dep_numbers.append(matched_num)
+                    if _would_create_dependency_cycle(issue.number, matched_num, all_issues):
+                        logger.warning(
+                            "Skipping cyclic deduplicated prerequisite #%d for issue #%d",
+                            matched_num,
+                            issue.number,
+                        )
+                        skipped_cyclic_deps.append(matched_num)
+                    else:
+                        dep_numbers.append(matched_num)
                 continue
             prio_label = f"priority:{spec.priority}"
             prereq_body = spec.body.strip() or (
@@ -960,14 +1127,31 @@ def execute_block_resolution(
                 f"Linked prerequisite issue(s) {dep_str} and moved #{issue.number} to "
                 f"`{StatusLabel.READY.value}` (waiting on dependencies)."
             )
+            if skipped_cyclic_deps:
+                verification_note = (
+                    "Skipped cyclic prerequisite reference(s): "
+                    + ", ".join(f"#{n}" for n in skipped_cyclic_deps)
+                )
         else:
-            action_taken = "escalate_no_prerequisites"
+            action_taken = (
+                "escalate_cyclic_prerequisites"
+                if skipped_cyclic_deps
+                else "escalate_no_prerequisites"
+            )
             github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
             final_status = StatusLabel.NEEDS_HUMAN
-            reason = (
-                "Resolver selected `create_prerequisites_and_requeue` but supplied no valid "
-                "prerequisite issues; failing closed to `status:needs-human`."
-            )
+            if skipped_cyclic_deps:
+                cycle_str = ", ".join(f"#{n}" for n in skipped_cyclic_deps)
+                reason = (
+                    f"Skipped prerequisite(s) {cycle_str} because linking them would create a "
+                    f"dependency cycle with #{issue.number}; failing closed to `status:needs-human`."
+                )
+                verification_note = reason
+            else:
+                reason = (
+                    "Resolver selected `create_prerequisites_and_requeue` but supplied no valid "
+                    "prerequisite issues; failing closed to `status:needs-human`."
+                )
 
     elif action == "route_to_rescope":
         invalidate_cached_plan(
