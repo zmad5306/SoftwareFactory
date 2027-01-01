@@ -1061,13 +1061,23 @@ class FactoryOrchestrator:
             branch_name=branch_name,
             target_repo=self.config.target_repo,
         )
-        handle = self.workspace.prepare_issue_workspace(
+        self._emit(
+            "run_started",
+            run_id=run_id,
             issue_number=issue.number,
+            issue_title=issue.title,
             branch_name=branch_name,
-            base_branch=self.config.default_branch,
-            is_rework=False,
+            stage="rescope",
         )
+        handle: WorkspaceHandle | None = None
+        finished_recorded = False
         try:
+            handle = self.workspace.prepare_issue_workspace(
+                issue_number=issue.number,
+                branch_name=branch_name,
+                base_branch=self.config.default_branch,
+                is_rework=False,
+            )
             target_config = TargetRepoConfig.load_or_detect(
                 handle.worktree_path,
                 override_path=self.config.target_repo_config_override,
@@ -1094,18 +1104,19 @@ class FactoryOrchestrator:
                 on_event=self.on_event,
             )
             usage = outcome.result.usage if outcome.result is not None else TokenUsage()
-            self.github.upsert_status_comment(
-                issue.number,
-                render_status_comment(
-                    run_id=run_id,
-                    stage="rescope",
-                    status=outcome.final_status,
-                    branch_name=branch_name,
-                    rework_cycles=0,
-                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
-                    detail=outcome.reason,
-                ),
-            )
+            if outcome.decision != "skipped":
+                self.github.upsert_status_comment(
+                    issue.number,
+                    render_status_comment(
+                        run_id=run_id,
+                        stage="rescope",
+                        status=outcome.final_status,
+                        branch_name=branch_name,
+                        rework_cycles=0,
+                        max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                        detail=outcome.reason,
+                    ),
+                )
             summary = RunSummary(
                 run_id=run_id,
                 target_repo=self.config.target_repo,
@@ -1121,11 +1132,34 @@ class FactoryOrchestrator:
                 finished_at=datetime.now(UTC).isoformat(),
             )
             self.audit.finish_run(summary)
+            finished_recorded = True
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
+        except Exception as exc:
+            if not finished_recorded:
+                err_summary = RunSummary(
+                    run_id=run_id,
+                    target_repo=self.config.target_repo,
+                    issue_number=issue.number,
+                    issue_title=issue.title,
+                    is_rework=False,
+                    final_status=StatusLabel.NEEDS_RESCOPE,
+                    branch_name=branch_name,
+                    rework_cycles=0,
+                    usage=TokenUsage(),
+                    reason=f"Rescope failed before completion: {exc}",
+                    started_at=started_at,
+                    finished_at=datetime.now(UTC).isoformat(),
+                )
+                try:
+                    self.audit.finish_run(err_summary)
+                except Exception as finish_exc:  # noqa: BLE001
+                    logger.warning("Failed to record failed rescope run %s: %s", run_id, finish_exc)
+                self._emit("run_finished", run_id=run_id, summary=err_summary.model_dump())
+            raise
         finally:
-            if not self.keep_worktree:
+            if handle is not None and not self.keep_worktree:
                 try:
                     self.workspace.cleanup_workspace(handle)
                 except Exception as exc:  # noqa: BLE001

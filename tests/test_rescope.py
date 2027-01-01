@@ -650,3 +650,96 @@ def test_plan_needs_rescope_routes_to_rescope_instead_of_blocked(
     assert issue30.has_label(StatusLabel.NEEDS_RESCOPE.value)
     assert not issue30.has_label(StatusLabel.BLOCKED.value)
     assert any("veil-sandbox core + OS isolation" in c.body for c in issue30.comments)
+
+
+def test_execute_rescope_concurrent_lock_and_idempotency_prevents_duplicate_children(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    """Two overlapping execute_rescope calls for the same issue must serialize on the
+    per-issue lock and skip the second split once the issue is labeled status:tracking."""
+    import threading
+    from concurrent.futures import ThreadPoolExecutor
+
+    from vibefab.audit import AuditStore
+    from vibefab.issue_parser import parse_issue_metadata
+    from vibefab.rescope.base import RescopeProvider
+    from vibefab.rescope.executor import execute_rescope
+
+    github = InMemoryGitHubControlPlane("sandbox/veil")
+    issue30 = github.create_issue(
+        number=30,
+        title="[User Story] Isolated Document Processing",
+        body="Large multi-platform sandbox story.",
+        labels=[StatusLabel.NEEDS_RESCOPE.value, "priority:P1"],
+    )
+    audit = AuditStore(tmp_path / "audit.db", tmp_path / "artifacts")
+
+    entered = threading.Event()
+    release = threading.Event()
+    provider_calls = {"count": 0}
+
+    class _SlowRescopeProvider(RescopeProvider):
+        name = "slow-mock"
+
+        def is_available(self) -> tuple[bool, str]:
+            return True, "ok"
+
+        def run_rescope(self, request: Any, on_event: Any = None) -> RescopeRunResult:
+            del on_event
+            provider_calls["count"] += 1
+            entered.set()
+            release.wait(timeout=3.0)
+            return RescopeRunResult(
+                provider="slow-mock",
+                model="test-model",
+                effort="medium",
+                plan=RescopePlan(
+                    decision="split",
+                    rationale="Split into core and platform backend.",
+                    children=[
+                        RescopedChildIssue(key="core", title="[Story] Core Sandbox"),
+                        RescopedChildIssue(
+                            key="linux",
+                            title="[Story] Linux Sandbox",
+                            depends_on_keys=["core"],
+                        ),
+                    ],
+                ),
+            )
+
+    provider = _SlowRescopeProvider()
+    metadata = parse_issue_metadata(issue30)
+
+    def _call(run_suffix: str) -> Any:
+        return execute_rescope(
+            config=factory_config,
+            target_config=None,
+            github=github,
+            worktree_path=tmp_path,
+            audit=audit,
+            issue=issue30,
+            metadata=metadata,
+            run_id=f"rescope-30-{run_suffix}",
+            iteration=1,
+            provider_override=provider,
+            cli_auto_apply=True,
+        )
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        fut1 = pool.submit(_call, "a")
+        assert entered.wait(timeout=2.0)
+        fut2 = pool.submit(_call, "b")
+        # Give thread 2 a moment to block on the per-issue lock before releasing thread 1
+        release.set()
+        outcomes = [fut1.result(timeout=5.0), fut2.result(timeout=5.0)]
+
+    decisions = sorted(o.decision for o in outcomes)
+    assert decisions == ["skipped", "split_applied"]
+    assert provider_calls["count"] == 1
+
+    # Exactly 2 child issues created (plus original parent #30 = 3 total issues)
+    all_issues = github.list_issues(state="all")
+    child_issues = [i for i in all_issues if i.number != 30]
+    assert len(child_issues) == 2
+    assert github.get_issue(30).has_label(StatusLabel.TRACKING.value)

@@ -519,6 +519,7 @@ class FactoryRuntimeManager:
         | None = None,
         custom_runner: CustomRunnerFn | None = None,
         custom_uat_runner: CustomUATRunnerFn | None = None,
+        custom_rescope_runner: Callable[..., RunSummary] | None = None,
         custom_block_resolver_runner: Callable[..., RunSummary] | None = None,
         demo_mode: bool = False,
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
@@ -532,6 +533,7 @@ class FactoryRuntimeManager:
         self.demo_mode = demo_mode
         self._custom_runner = custom_runner
         self._custom_uat_runner = custom_uat_runner
+        self._custom_rescope_runner = custom_rescope_runner
         self._custom_block_resolver_runner = custom_block_resolver_runner
         self._demo_merge_fn = demo_merge_fn
         self._orchestrator_factory = orchestrator_factory
@@ -4682,6 +4684,178 @@ class FactoryRuntimeManager:
             "effort": effort or self.config.external_uat.effort,
         }
 
+    def start_run_rescope(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        skill: str | None = None,
+        auto_apply: bool | None = None,
+        from_daemon: bool = False,
+    ) -> dict[str, Any]:
+        """Launch an isolated Frontier rescope worker bound to a specific issue_number."""
+        slot_id = f"rescope-slot-{uuid.uuid4().hex[:8]}"
+        cancel_ev = threading.Event()
+        max_parallel = self.config.parallel.effective_max_parallel
+
+        with self._lock:
+            daemon_running = bool(self._daemon_state.get("running"))
+            if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
+                raise RuntimeError("Daemon is not running; refusing scheduled rescope dispatch.")
+            for slot in self._active_worker_slots.values():
+                if slot.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            for run_obj in self._active_runs.values():
+                if run_obj.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            active_slot_count = len(self._active_worker_slots)
+            if active_slot_count >= max_parallel:
+                if max_parallel == 1 and self._active_run is not None:
+                    msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
+                else:
+                    msg = (
+                        f"Factory worker pool is at capacity "
+                        f"({active_slot_count}/{max_parallel} active runs)"
+                    )
+                raise RuntimeError(msg)
+            self._active_worker_slots[slot_id] = {
+                "slot_id": slot_id,
+                "issue_number": issue_number,
+                "run_id": None,
+                "cancel_event": cancel_ev,
+                "initial_stage": "rescope",
+                "initial_tier": "frontier",
+                "from_daemon": from_daemon,
+            }
+            self._worker_running = True
+            self._last_error = None
+            if daemon_running:
+                self._ensure_stats_sampler_unlocked()
+
+        if daemon_running:
+            self._hw_controller.record_dispatch(is_local_llm=False)
+        self._broadcast_worker_state()
+
+        def _rescope_worker() -> None:
+            try:
+                cfg = self.config.model_copy(deep=True)
+
+                def _event_wrapper(ev: dict[str, Any]) -> None:
+                    if ev.get("type") == "run_started" and ev.get("run_id"):
+                        with self._lock:
+                            slot = self._active_worker_slots.get(slot_id)
+                            if slot is not None:
+                                slot["run_id"] = str(ev["run_id"])
+                    self.handle_pipeline_event(ev)
+
+                with run_log_context(issue_number=issue_number):
+                    if self._custom_rescope_runner is not None:
+                        summary = self._custom_rescope_runner(
+                            issue_number,
+                            provider,
+                            model,
+                            effort,
+                            skill,
+                            auto_apply,
+                            _event_wrapper,
+                        )
+                    else:
+                        if self._orchestrator_factory is not None:
+                            orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                        else:
+                            orchestrator = FactoryOrchestrator(
+                                config=cfg,
+                                github=self.github,
+                                audit=self.audit,
+                                on_event=_event_wrapper,
+                                auth=self.github_auth,
+                                notifications=self.notifications,
+                                coordinator=self._coordinator,
+                                hw_controller=self._hw_controller,
+                                in_flight_issues_provider=self.get_in_flight_issues,
+                            )
+                        summary = orchestrator.run_rescope(
+                            issue_number,
+                            provider=provider,
+                            model=model,
+                            effort=effort,
+                            skill=skill,
+                            auto_apply=auto_apply,
+                        )
+                if from_daemon and isinstance(summary, RunSummary):
+                    with self._lock:
+                        self._daemon_state["completed_runs"] += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Automated rescope run failed for issue #%d: %s", issue_number, exc)
+                failed_run_id = ""
+                prev_active: dict[str, Any] = {}
+                with self._lock:
+                    slot_info = self._active_worker_slots.get(slot_id) or {}
+                    failed_run_id = str(slot_info.get("run_id") or "")
+                    if failed_run_id and failed_run_id in self._active_runs:
+                        prev_active = dict(self._active_runs.pop(failed_run_id))
+                        self._run_metrics.pop(failed_run_id, None)
+                    else:
+                        for rid, run_obj in list(self._active_runs.items()):
+                            if run_obj.get("issue_number") == issue_number:
+                                failed_run_id = rid
+                                prev_active = dict(self._active_runs.pop(rid))
+                                self._run_metrics.pop(rid, None)
+                                break
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._last_error = str(exc)
+                self.broadcast(
+                    {
+                        "type": "run_error",
+                        "run_id": failed_run_id or None,
+                        "issue_number": issue_number,
+                        "error": str(exc),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=issue_number,
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=failed_run_id,
+                )
+            finally:
+                with self._lock:
+                    slot_info = self._active_worker_slots.pop(slot_id, {})
+                    stale_rid = str(slot_info.get("run_id") or "")
+                    if stale_rid and stale_rid in self._active_runs:
+                        self._active_runs.pop(stale_rid, None)
+                        self._run_metrics.pop(stale_rid, None)
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._worker_running = bool(self._active_worker_slots or self._active_runs)
+                    self._invalidate_board_cache_unlocked()
+                self._broadcast_worker_state()
+                self._broadcast_board_updated()
+                self._daemon_wake.set()
+
+        thread = threading.Thread(
+            target=_rescope_worker,
+            name=f"factory-ui-rescope-worker-{issue_number}",
+            daemon=True,
+        )
+        self._worker_thread = thread
+        thread.start()
+        return {
+            "started": True,
+            "mode": "rescope",
+            "issue_number": issue_number,
+            "provider": provider or self.config.rescope.provider,
+            "model": model or self.config.rescope.model,
+            "effort": effort or self.config.rescope.effort,
+        }
+
     def start_run_resolve_block(
         self,
         issue_number: int,
@@ -5017,14 +5191,9 @@ class FactoryRuntimeManager:
                                         )
                                         dispatched += 1
                                     elif cand.kind == "rescope":
-                                        # Fallback to run_next slot for rescope
-                                        self._launch_single_run(
-                                            issue_number=None,
-                                            force_rework=False,
-                                            profile=poll_profile,
+                                        self.start_run_rescope(
+                                            cand.issue_number,
                                             from_daemon=True,
-                                            initial_stage="rescope",
-                                            initial_tier="frontier",
                                         )
                                         dispatched += 1
                                     elif cand.kind == "resolve_block":
