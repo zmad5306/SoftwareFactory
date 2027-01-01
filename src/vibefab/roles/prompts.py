@@ -40,8 +40,8 @@ Responsibilities:
 6. Synthesize `build_brief`: 3-6 concise, issue-specific implementation directives for the Build phase (exact existing helpers/patterns to reuse, fast targeted test command to iterate with, and concrete invariants or pitfalls relevant ONLY to the files touched by this issue). Keep Build focused without repeating unrelated repo rules.
 7. Populate `targeted_test_command` with a fast, safe, crate/module-scoped test command for Build's inner verification loop when applicable (e.g., `cargo test -p <crate> <module_or_filter>`, `pytest tests/test_<module>.py -q`, `go test ./pkg/...`, or `npx vitest run <file>`). Leave it as `""` if the configured full test suite is already fast or no scoped subset applies.
 8. **Multi-Step Seam Decomposition (`build_steps`):**
-   - For **small stories** (~≤400 LOC, 1–3 files), leave `build_steps` empty (`[]`) or a single step so simple stories run in a single Build pass with zero extra overhead.
-   - For **larger cohesive human stories** (~400–2,000 LOC), decompose into **2–6 sequential, seam-aligned `build_steps`** (~150–400 LOC each, ≤6 files per step), ordered from foundational types/helpers → core logic → wiring & conformance/integration tests.
+   - For **small stories or small reworks** (~≤400 LOC, 1–3 files, or 1–3 localized review findings), leave `build_steps` empty (`[]`) or a single step so simple work runs in a single Build pass with zero extra overhead.
+   - For **larger cohesive human stories** (~400–2,000 LOC) **OR large PR reworks (`status:changes-requested`) with 4+ review findings or 4+ files across distinct layers**, decompose into **2–6 sequential, seam-aligned `build_steps`** (~150–400 LOC each, ≤6 files per step), ordered from foundational schema/types/helpers → core logic/backends → wiring & conformance/integration tests.
    - Every `BuildStep` MUST leave the workspace compiling and pass its `targeted_test_command` so Build can checkpoint each step cleanly on the branch in a fresh local LLM context.
    - Every file listed in any step's `files_to_modify` MUST also appear in the top-level `files_to_modify`.
 

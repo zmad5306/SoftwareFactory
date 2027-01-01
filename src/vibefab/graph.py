@@ -212,15 +212,22 @@ def detect_checkpointed_build_steps(
         return []
 
     raw_commits = [rec.strip() for rec in (log_proc.stdout or "").split("\x1e") if rec.strip()]
-    if not raw_commits or len(raw_commits) > len(expected_step_ids):
+    if not raw_commits:
         return []
 
-    found_ids: list[str] = []
-    for commit_msg in raw_commits:
+    # Collect the trailing contiguous suffix of commits carrying `VibeFab-Build-Step:` trailers.
+    # On initial builds all commits are step checkpoints; on PR reworks (`is_rework=True`) or after
+    # an escalation checkpoint, earlier non-step PR commits precede the active step checkpoints.
+    trailing_rev: list[str] = []
+    for commit_msg in reversed(raw_commits):
         step_id = _extract_build_step_trailer(commit_msg)
         if not step_id:
-            return []
-        found_ids.append(step_id)
+            break
+        trailing_rev.append(step_id)
+
+    found_ids = list(reversed(trailing_rev))
+    if not found_ids or len(found_ids) > len(expected_step_ids):
+        return []
 
     for idx, step_id in enumerate(found_ids):
         if step_id != expected_step_ids[idx]:
@@ -228,8 +235,19 @@ def detect_checkpointed_build_steps(
     return found_ids
 
 
-def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> bool:
-    """Soft-reset local unpushed `wip(step-...)` checkpoint commits so Publish creates one clean commit."""
+def _squash_local_step_checkpoints(
+    worktree_path: Path,
+    base_branch: str,
+    *,
+    only_trailing_step_commits: bool = False,
+) -> bool:
+    """Soft-reset local unpushed `wip(step-...)` checkpoint commits so Publish creates one clean commit.
+
+    On initial builds (`only_trailing_step_commits=False`), squashes all commits since `merge_base`
+    when every commit is a step checkpoint. On PR reworks (`only_trailing_step_commits=True`),
+    squashes ONLY the trailing contiguous `wip(step-...)` commits so prior PR commits stay intact
+    without requiring a force-push.
+    """
     merge_base = _resolve_branch_merge_base(worktree_path, base_branch)
     if not merge_base:
         return False
@@ -253,10 +271,23 @@ def _squash_local_step_checkpoints(worktree_path: Path, base_branch: str) -> boo
             first_line = msg.splitlines()[0].strip() if msg.splitlines() else ""
             return first_line.startswith("wip(step-") or bool(_extract_build_step_trailer(msg))
 
-        if not all(_is_wip_checkpoint(msg) for msg in commits):
-            return False
+        if only_trailing_step_commits:
+            trailing_count = 0
+            for msg in commits:
+                if _is_wip_checkpoint(msg):
+                    trailing_count += 1
+                else:
+                    break
+            if trailing_count <= 0:
+                return False
+            reset_target = merge_base if trailing_count == len(commits) else f"HEAD~{trailing_count}"
+        else:
+            if not all(_is_wip_checkpoint(msg) for msg in commits):
+                return False
+            reset_target = merge_base
+
         reset_proc = subprocess.run(
-            ["git", "reset", "--soft", merge_base],
+            ["git", "reset", "--soft", reset_target],
             cwd=str(worktree_path),
             capture_output=True,
             text=True,
@@ -1324,7 +1355,6 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         use_multi_step = (
             ctx.config.router.multi_step_build_enabled
             and len(arch_out.build_steps) >= 2
-            and not state.get("is_rework", False)
             and rework_cycles == 0
         )
 
@@ -1425,10 +1455,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 detail=f"Multi-step local Build ({len(completed_ids)}/{total_steps} completed)...",
             )
 
+            # On PR reworks (`is_rework=True`), seed base PR Merge Gate feedback so every rework
+            # step has the authoritative review comments even after earlier step retry errors clear.
+            base_pr_feedback = ""
+            if state.get("is_rework", False) and (ctx.existing_pr is not None or ctx.issue.comments):
+                _, base_pr_feedback = _extract_rework_context(ctx.issue, ctx.existing_pr)
+                base_pr_feedback = base_pr_feedback.strip()
+
             # Retry feedback and dev_retry_cycle apply ONLY to the currently failing step being
             # resumed; once that step succeeds, subsequent steps start fresh at retry 0.
             current_step_retry = dev_retry_cycles
-            current_feedback = state.get("rework_feedback", "")
+            current_feedback = (state.get("rework_feedback") or "").strip() or base_pr_feedback
             current_prev_dev = prev_dev_out if dev_retry_cycles > 0 else None
             step_summaries: list[str] = []
             accumulated_files: set[str] = set()
@@ -1588,7 +1625,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         )
                         # Advance cleanly with zero stale retry state carried into the next step.
                         current_step_retry = 0
-                        current_feedback = ""
+                        current_feedback = base_pr_feedback
                         current_prev_dev = None
                     else:
                         step_output.completed_step_ids = list(completed_ids)
@@ -2657,11 +2694,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 if state.get("is_rework")
                 else f"feat: implement #{ctx.issue.number} - {ctx.issue.title}"
             )
-            if not state.get("is_rework"):
-                _squash_local_step_checkpoints(
-                    ctx.handle.worktree_path,
-                    ctx.handle.base_branch,
-                )
+            _squash_local_step_checkpoints(
+                ctx.handle.worktree_path,
+                ctx.handle.base_branch,
+                only_trailing_step_commits=bool(state.get("is_rework")),
+            )
             ctx.workspace.commit_all(ctx.handle, commit_msg)
             final_diff = ctx.workspace.get_diff(ctx.handle, against_base=True)
             ctx.audit.save_diff_artifact(state["run_id"], final_diff)

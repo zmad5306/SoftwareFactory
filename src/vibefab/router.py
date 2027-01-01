@@ -715,11 +715,11 @@ def evaluate_pre_build_route(
 
     can_multi_step_build = bool(
         router_cfg.multi_step_build_enabled
-        and not is_rework
         and 2 <= step_count <= router_cfg.max_build_steps
         and not epic_oversized_reasons
         and (
             not invalid_step_reasons
+            or is_rework
             or split_depth >= router_cfg.max_split_depth
             or not router_cfg.auto_split_oversized
         )
@@ -804,63 +804,8 @@ def evaluate_pre_build_route(
                 build_steps_count=step_count,
             )
 
-    # 2. Valid Multi-Step Local Build on ONE branch (preferred over GitHub auto-splitting for cohesive stories)
-    if can_multi_step_build:
-        loc_note = f", ~{effective_loc} lines" if effective_loc > 0 else ""
-        reasons = [
-            f"Building locally in {step_count} focused steps on one branch "
-            f"({file_count} files across {subsystem_count} area(s){loc_note})",
-            "Keeping the story as a single pull request instead of splitting it into separate issues",
-        ]
-        if invalid_step_reasons and split_depth >= router_cfg.max_split_depth:
-            reasons.append(
-                f"Already at maximum split depth ({split_depth}/{router_cfg.max_split_depth}); "
-                f"proceeding with the {step_count}-step local build plan"
-            )
-        return PreBuildRouteDecision(
-            route="multi_step_local_build",
-            complexity_score=complexity_score,
-            risk_level=risk_level,
-            frontier_tier="none",
-            reasons=reasons,
-            planned_files=file_count,
-            subsystems=subsystems,
-            estimated_loc=effective_loc,
-            split_depth=split_depth,
-            build_steps_count=step_count,
-        )
-
-    # 3. Truly epic-sized or undecomposed oversized story -> autonomous GitHub split
-    if oversized_reasons and router_cfg.auto_split_oversized and split_depth < router_cfg.max_split_depth:
-        split_tier: FrontierTierName = (
-            "standard" if subsystem_count > router_cfg.local_max_subsystems else "fast"
-        )
-        provider = config.rescope.provider or DEFAULT_UAT_PROVIDER
-        model, effort = resolve_frontier_tier(
-            split_tier,
-            provider,
-            tiers=router_cfg.frontier_tiers,
-        )
-        reasons = [
-            *oversized_reasons,
-            "Breaking this story into smaller tasks so each piece can be built reliably",
-        ]
-        return PreBuildRouteDecision(
-            route="auto_split",
-            complexity_score=complexity_score,
-            risk_level=risk_level,
-            frontier_tier=split_tier,
-            resolved_model=model,
-            resolved_effort=effort,
-            reasons=reasons,
-            planned_files=file_count,
-            subsystems=subsystems,
-            estimated_loc=effective_loc,
-            split_depth=split_depth,
-            build_steps_count=step_count,
-        )
-
-    # 4. Repeated Merge-gate rejections on local rework -> escalate to Frontier assist before hitting max_uat_rounds
+    # 2. Repeated Merge-gate rejections on local rework -> escalate to Frontier assist before hitting max_uat_rounds
+    # (Evaluated before multi-step local build so 2x+ rejected PRs escalate rather than looping locally.)
     merge_esc_threshold = router_cfg.escalate_to_frontier_after_merge_rejections
     if (
         is_rework
@@ -889,6 +834,69 @@ def evaluate_pre_build_route(
             complexity_score=complexity_score,
             risk_level=risk_level,
             frontier_tier=escape_tier,
+            resolved_model=model,
+            resolved_effort=effort,
+            reasons=reasons,
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=effective_loc,
+            split_depth=split_depth,
+            build_steps_count=step_count,
+        )
+
+    # 3. Valid Multi-Step Local Build on ONE branch (works for cohesive stories AND large PR reworks)
+    if can_multi_step_build:
+        loc_note = f", ~{effective_loc} lines" if effective_loc > 0 else ""
+        if is_rework:
+            reasons = [
+                f"Applying PR rework in {step_count} focused local steps on the PR branch "
+                f"({file_count} files across {subsystem_count} area(s){loc_note})",
+                "Checkpointing each group of review fixes cleanly in a fresh local context",
+            ]
+        else:
+            reasons = [
+                f"Building locally in {step_count} focused steps on one branch "
+                f"({file_count} files across {subsystem_count} area(s){loc_note})",
+                "Keeping the story as a single pull request instead of splitting it into separate issues",
+            ]
+            if invalid_step_reasons and split_depth >= router_cfg.max_split_depth:
+                reasons.append(
+                    f"Already at maximum split depth ({split_depth}/{router_cfg.max_split_depth}); "
+                    f"proceeding with the {step_count}-step local build plan"
+                )
+        return PreBuildRouteDecision(
+            route="multi_step_local_build",
+            complexity_score=complexity_score,
+            risk_level=risk_level,
+            frontier_tier="none",
+            reasons=reasons,
+            planned_files=file_count,
+            subsystems=subsystems,
+            estimated_loc=effective_loc,
+            split_depth=split_depth,
+            build_steps_count=step_count,
+        )
+
+    # 4. Truly epic-sized or undecomposed oversized story -> autonomous GitHub split
+    if oversized_reasons and router_cfg.auto_split_oversized and split_depth < router_cfg.max_split_depth:
+        split_tier: FrontierTierName = (
+            "standard" if subsystem_count > router_cfg.local_max_subsystems else "fast"
+        )
+        provider = config.rescope.provider or DEFAULT_UAT_PROVIDER
+        model, effort = resolve_frontier_tier(
+            split_tier,
+            provider,
+            tiers=router_cfg.frontier_tiers,
+        )
+        reasons = [
+            *oversized_reasons,
+            "Breaking this story into smaller tasks so each piece can be built reliably",
+        ]
+        return PreBuildRouteDecision(
+            route="auto_split",
+            complexity_score=complexity_score,
+            risk_level=risk_level,
+            frontier_tier=split_tier,
             resolved_model=model,
             resolved_effort=effort,
             reasons=reasons,
