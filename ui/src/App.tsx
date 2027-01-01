@@ -1470,6 +1470,14 @@ export function App() {
             <ShieldCheck size={15} />
             <span>Audit</span>
             {hasRunningAudit && <span className="conn-dot running" />}
+            {(overview?.factory_health?.alerts?.length ?? 0) > 0 && (
+              <span
+                className="tab-count alert"
+                title={`${overview?.factory_health?.alerts?.length} Factory Health alert(s)`}
+              >
+                {overview?.factory_health?.alerts?.length}
+              </span>
+            )}
           </button>
 
           <button
@@ -1586,6 +1594,7 @@ export function App() {
                 onInspectRun={handleInspectRun}
                 onNavigateBoard={handleOpenBoard}
                 onNavigateMonitor={handleOpenMonitor}
+                onNavigateAudit={handleOpenAudit}
                 onNavigateHistory={handleOpenHistory}
                 onRunNext={handleRunNext}
                 busyAction={busyAction}
@@ -1614,11 +1623,14 @@ export function App() {
               <SystemAuditView
                 activeRepo={overview.target_repo}
                 demoMode={overview.demo_mode}
+                factoryHealth={overview.factory_health}
                 liveAuditsById={liveAuditsById}
                 liveActivitiesById={liveAuditActivitiesById}
                 selectedAuditId={selectedAuditId}
                 onSelectAudit={handleSelectAudit}
                 onOpenRefinementSession={handleOpenRefinementSession}
+                onSelectIssue={selectIssue}
+                onInspectRun={handleInspectRun}
                 reconnectEpoch={reconnectEpoch}
               />
             )}

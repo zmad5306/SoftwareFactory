@@ -29,6 +29,7 @@ import { api } from '../api'
 import { formatRelativeTime } from '../format'
 import type {
   ComponentScorecard,
+  FactoryHealthReport,
   SystemAuditActivity,
   SystemAuditCategory,
   SystemAuditFinding,
@@ -40,11 +41,14 @@ import type {
 interface SystemAuditViewProps {
   activeRepo: string
   demoMode: boolean
+  factoryHealth?: FactoryHealthReport
   liveAuditsById: Record<string, SystemAuditReport>
   liveActivitiesById: Record<string, SystemAuditActivity[]>
   selectedAuditId?: string | null
   onSelectAudit?: (auditId: string | null) => void
   onOpenRefinementSession: (sessionId: string) => void
+  onSelectIssue?: (issueNumber: number) => void
+  onInspectRun?: (runId: string) => void
   reconnectEpoch?: number
 }
 
@@ -109,11 +113,14 @@ function formatTriggerLabel(trigger: SystemAuditReport['trigger']): string {
 export const SystemAuditView = memo(function SystemAuditView({
   activeRepo,
   demoMode,
+  factoryHealth,
   liveAuditsById,
   liveActivitiesById,
   selectedAuditId: routeAuditId = null,
   onSelectAudit,
   onOpenRefinementSession,
+  onSelectIssue,
+  onInspectRun,
   reconnectEpoch = 0,
 }: SystemAuditViewProps) {
   const [listPayload, setListPayload] = useState<SystemAuditsListPayload | null>(null)
@@ -657,6 +664,99 @@ export const SystemAuditView = memo(function SystemAuditView({
             <X size={14} />
           </button>
         </div>
+      )}
+
+      {/* Factory Health & Bug Watch (systemic cross-run pipeline alerts) */}
+      {factoryHealth && factoryHealth.alerts.length > 0 && (
+        <section className="panel" id="factory-health-panel" aria-label="Factory health and bug watch">
+          <div className="panel-header">
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <ShieldAlert
+                size={15}
+                color={
+                  factoryHealth.status === 'critical'
+                    ? 'var(--tone-crimson-fg)'
+                    : 'var(--tone-amber-fg)'
+                }
+              />
+              <h2 className="panel-title">Factory health &amp; bug watch</h2>
+              <span
+                className={`badge badge-${
+                  factoryHealth.status === 'critical' ? 'crimson' : 'amber'
+                }`}
+              >
+                {factoryHealth.alerts.length}{' '}
+                {factoryHealth.alerts.length === 1 ? 'alert' : 'alerts'}
+              </span>
+            </div>
+            <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
+              Last {factoryHealth.analyzed_runs} runs
+            </span>
+          </div>
+          <div className="panel-body" style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            {factoryHealth.alerts.map((alert) => {
+              const catLabel =
+                alert.category === 'factory_bug'
+                  ? 'Factory bug'
+                  : alert.category === 'efficiency'
+                    ? 'Efficiency'
+                    : 'Infra'
+              return (
+                <div
+                  key={alert.id}
+                  className={`plain-status-brief tone-${
+                    alert.severity === 'critical' ? 'crimson' : 'amber'
+                  }`}
+                  style={{ marginBottom: 0 }}
+                >
+                  <div className="plain-status-brief-head">
+                    <span
+                      className={`badge badge-${
+                        alert.category === 'factory_bug' ? 'crimson' : 'amber'
+                      }`}
+                    >
+                      {catLabel}
+                    </span>
+                    <strong>{alert.title}</strong>
+                  </div>
+                  <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
+                  <p className="plain-status-brief-next">
+                    <span>Suggested fix:</span> {alert.suggested_fix}
+                  </p>
+                  {(alert.affected_issues.length > 0 || alert.run_ids.length > 0) && (
+                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                      {alert.affected_issues.map((num) =>
+                        onSelectIssue ? (
+                          <button
+                            key={`fh-iss-${num}`}
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onSelectIssue(num)}
+                          >
+                            <span className="mono">#{num}</span>
+                          </button>
+                        ) : (
+                          <span key={`fh-iss-${num}`} className="badge badge-slate mono">
+                            #{num}
+                          </span>
+                        ),
+                      )}
+                      {alert.run_ids[0] && onInspectRun && (
+                        <button
+                          type="button"
+                          className="btn btn-sm btn-ghost"
+                          onClick={() => onInspectRun(alert.run_ids[0])}
+                        >
+                          Inspect latest run
+                        </button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+        </section>
       )}
 
       {loading ? (
