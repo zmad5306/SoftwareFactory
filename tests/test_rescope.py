@@ -585,3 +585,68 @@ def test_frontier_parent_acceptance_gate_approves_followups_and_fails_closed(
     assert parent_err.state == "open"
     assert parent_err.has_label(StatusLabel.NEEDS_HUMAN.value)
     assert any("ESCALATED (Verification Error)" in c.body for c in parent_err.comments)
+
+
+def test_plan_needs_rescope_routes_to_rescope_instead_of_blocked(
+    factory_config: FactoryConfig,
+) -> None:
+    """When Plan identifies an oversized multi-crate greenfield User Story, returning
+    decision='needs_rescope' routes directly into Rescope (forwarding Plan's scope_issues &
+    suggested_splits) instead of dead-ending the issue in status:blocked."""
+    from vibefab.models import RoleName
+    from vibefab.roles.runner import architect_output_json_schema
+
+    schema = architect_output_json_schema()
+    assert "needs_rescope" in schema["properties"]["decision"]["enum"]
+    assert "scope_issues" in schema["properties"]
+    assert "suggested_splits" in schema["properties"]
+
+    factory_config.rescope.enabled = False  # mark status:needs-rescope cleanly with splits comment
+    factory_config.router.frontier_plan_enabled = False
+    github = InMemoryGitHubControlPlane("sandbox/veil")
+    github.create_issue(
+        number=30,
+        title="[User Story] Isolated Document Processing",
+        body="Bootstrap veil-sandbox, veil-lok-worker, and veil-desktop.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    def _handler(role: RoleName, _messages: list[dict[str, Any]], _idx: int) -> Any:
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Isolated doc processing",
+                    "acceptance_criteria": ["Sandbox + worker + desktop"],
+                    "out_of_scope": [],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "needs_rescope",
+                    "plan_summary": "Spans 3 unbuilt crates; decompose into ordered child stories.",
+                    "files_to_modify": [],
+                    "test_plan": [],
+                    "blocked_reason": "Requires bootstrapping veil-sandbox, veil-lok-worker, and veil-desktop.",
+                    "scope_issues": ["Spans 3 new workspace crates and protected CI config"],
+                    "suggested_splits": [
+                        "[Story] veil-sandbox core + OS isolation",
+                        "[Story] veil-lok-worker ephemeral worker",
+                        "[Story] veil-desktop Office tab lifecycle",
+                    ],
+                }
+            )
+        raise AssertionError(f"Should not advance past Plan into {role}")
+
+    orch = FactoryOrchestrator(
+        config=factory_config,
+        github=github,
+        gateway=ScriptedGateway(_handler),
+    )
+    summary = orch.run_issue(30)
+    assert summary.final_status == StatusLabel.NEEDS_RESCOPE
+    issue30 = github.get_issue(30)
+    assert issue30.has_label(StatusLabel.NEEDS_RESCOPE.value)
+    assert not issue30.has_label(StatusLabel.BLOCKED.value)
+    assert any("veil-sandbox core + OS isolation" in c.body for c in issue30.comments)

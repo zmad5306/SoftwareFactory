@@ -426,9 +426,11 @@ def architect_output_json_schema() -> dict[str, Any]:
             "conflict_resolution_strategy",
             "blocked_reason",
             "missing_prerequisites",
+            "scope_issues",
+            "suggested_splits",
         ],
         "properties": {
-            "decision": {"type": "string", "enum": ["proceed", "blocked"]},
+            "decision": {"type": "string", "enum": ["proceed", "blocked", "needs_rescope"]},
             "plan_summary": {"type": "string"},
             "files_to_modify": {"type": "array", "items": {"type": "string"}},
             "test_plan": {"type": "array", "items": {"type": "string"}},
@@ -463,6 +465,8 @@ def architect_output_json_schema() -> dict[str, Any]:
             "conflict_resolution_strategy": {"type": "string"},
             "blocked_reason": {"type": "string"},
             "missing_prerequisites": {"type": "array", "items": {"type": "string"}},
+            "scope_issues": {"type": "array", "items": {"type": "string"}},
+            "suggested_splits": {"type": "array", "items": {"type": "string"}},
         },
     }
 
@@ -544,8 +548,14 @@ def build_frontier_plan_prompt(
         "its `targeted_test_command`, and every step file MUST appear in top-level `files_to_modify`.\n"
         "5. Tag `risk_surfaces` accurately (e.g. `security`, `crypto`, `auth`, `keystore`, `protocol`, "
         "`session`, `concurrency`, `ui`).\n"
-        "6. Return `decision: \"blocked\"` ONLY if internal repository modules/symbols assumed by the issue "
-        "do not exist yet (not for missing third-party packages).\n\n"
+        "6. **Rescope vs Blocked (Critical):**\n"
+        "   - Return `decision: \"needs_rescope\"` (with `scope_issues` and 2-6 ordered `suggested_splits`) "
+        "when this User Story spans multiple unbuilt crates/subsystems or protected CI/config surfaces that "
+        "belong to this story itself and need to be sliced into ordered child `[Story]` PRs (instead of "
+        "dead-ending it in `blocked`).\n"
+        "   - Return `decision: \"blocked\"` ONLY when this issue genuinely depends on a separate open "
+        "prerequisite issue outside its scope, missing external credentials, or contradictory requirements "
+        "(never for missing third-party packages).\n\n"
         "Respond ONLY with a single JSON object conforming to this schema:\n"
         f"```json\n{schema_json}\n```"
     )

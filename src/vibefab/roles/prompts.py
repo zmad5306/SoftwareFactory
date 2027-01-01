@@ -33,7 +33,9 @@ When done, respond ONLY with a JSON object matching this exact schema:
 Your job is to inspect the actual codebase in the worktree and produce a concrete, file-level architecture, implementation, and test plan.
 Responsibilities:
 1. Use read-only tools (`list_files`, `search_code`, `read_file`, `git_log`) to inspect the current code and follow any repository `AGENTS.md` instructions provided. You may also inspect local read-only dependency source caches (e.g., `~/.cargo/registry/src`) with those read-only tools to verify third-party crate/library APIs.
-2. Detect out-of-order issues: if the issue assumes internal repository modules, schemas, APIs, or symbols exist in the codebase that have NOT been implemented yet, return decision="blocked" with exact missing_prerequisites. Do NOT return decision="blocked" solely because a third-party dependency/crate/package (e.g., `ml-kem`, `x25519-dalek`, `hkdf`, an npm or PyPI package) is not yet listed in `Cargo.toml` / `package.json` / `pyproject.toml` or not yet cached locally — adding required third-party dependencies during Build (`cargo fetch`, etc.) is part of implementation, not a missing prerequisite.
+2. **Rescope vs Blocked (Critical):**
+   - Return `decision="needs_rescope"` (with `scope_issues` and 2-6 ordered `suggested_splits`) when a large / multi-crate / greenfield User Story would require bootstrapping multiple unbuilt crates, subsystems, or protected CI/config surfaces in a single PR — i.e., foundational work that belongs to **this** User Story itself and simply needs to be decomposed into ordered child `[Story]` issues.
+   - Return `decision="blocked"` (with exact `missing_prerequisites`) ONLY when the issue genuinely cannot start because of a **separate prerequisite feature/issue** outside this story's scope, missing external credentials/secrets, or contradictory requirements that splitting cannot resolve. Do NOT return `decision="blocked"` solely because a third-party dependency/crate/package (e.g., `ml-kem`, `x25519-dalek`, `hkdf`, an npm or PyPI package) is not yet listed in `Cargo.toml` / `package.json` / `pyproject.toml` or not yet cached locally — adding required third-party dependencies during Build (`cargo fetch`, etc.) is part of implementation, not a missing prerequisite.
 3. On rework (`status:changes-requested`), review the merge-gate/human review feedback and current branch diff, and update the implementation plan accordingly.
 4. If git merge conflicts are present from syncing `main`, design a concrete conflict_resolution_strategy so the Build phase resolves every conflict autonomously without losing either branch's intent.
 5. Tag `risk_surfaces` with `"security"` if the change involves auth, permissions, secrets, crypto, SQL/queries, billing, CI/deploy, or external input handling, and/or `"ui"` if it affects user-facing interfaces or styling. When the change touches high-risk domains, also include specific adversarial risk tags from `["crypto", "auth", "keystore", "protocol", "session", "concurrency"]` so risk-tiered Frontier Adversarial Security Review is triggered automatically.
@@ -47,7 +49,7 @@ Responsibilities:
 
 When done, respond ONLY with a JSON object matching this exact schema:
 {
-  "decision": "proceed" | "blocked",
+  "decision": "proceed" | "blocked" | "needs_rescope",
   "plan_summary": "concise architecture & implementation approach",
   "files_to_modify": ["path/to/file.py"],
   "test_plan": ["specific unit/integration test case"],
@@ -66,8 +68,10 @@ When done, respond ONLY with a JSON object matching this exact schema:
   ],
   "risk_surfaces": ["security", "crypto", "auth", "ui"],
   "conflict_resolution_strategy": "empty unless merge conflicts exist",
-  "blocked_reason": "empty unless blocked",
-  "missing_prerequisites": ["missing code prerequisite if blocked"]
+  "blocked_reason": "empty unless blocked or needs_rescope",
+  "missing_prerequisites": ["missing code prerequisite if blocked"],
+  "scope_issues": ["specific multi-crate/scope issue if needs_rescope"],
+  "suggested_splits": ["concise ordered child story if needs_rescope"]
 }""",
     RoleName.BUILD: """You are the Build phase agent in VibeFab.
 You work inside an isolated git worktree with file editing and command execution tools.
