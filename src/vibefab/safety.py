@@ -1542,6 +1542,11 @@ _VOLATILE_DURATION_RE = re.compile(r"\b\d+(?:\.\d+)?\s*(?:ms|s|sec|secs|seconds)
 _VOLATILE_TIMESTAMP_RE = re.compile(
     r"\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b"
 )
+_VOLATILE_DIFF_HUNK_RE = re.compile(r"@@\s*-\d+(?:,\d+)?\s+\+\d+(?:,\d+)?\s*@@")
+_VOLATILE_FILE_LINE_COL_RE = re.compile(
+    r"(?<=[\w./\\-])(?:\.[A-Za-z0-9]{1,8}):\d+(?::\d+)?\b"
+)
+_VOLATILE_LINE_NUM_RE = re.compile(r"\bline\s+\d+\b", re.IGNORECASE)
 _VOLATILE_WS_RE = re.compile(r"\s+")
 
 
@@ -1550,7 +1555,7 @@ def _normalize_diagnostic_text(
     *,
     worktree_root: Path | str | None = None,
 ) -> str:
-    """Strip volatile addresses, Cargo artifact hashes, parallel progress chatter, worktree paths, timestamps, and durations."""
+    """Strip volatile addresses, Cargo artifact hashes, parallel progress chatter, worktree paths, timestamps, durations, and shifting line numbers."""
     cleaned = text
     if worktree_root is not None:
         raw_root = str(worktree_root).rstrip("/\\")
@@ -1564,6 +1569,9 @@ def _normalize_diagnostic_text(
     cleaned = _VOLATILE_HEX_RE.sub("<hex>", cleaned)
     cleaned = _VOLATILE_CARGO_HASH_RE.sub("-<hash>", cleaned)
     cleaned = _VOLATILE_DURATION_RE.sub("<dur>", cleaned)
+    cleaned = _VOLATILE_DIFF_HUNK_RE.sub("@@ <hunk> @@", cleaned)
+    cleaned = _VOLATILE_FILE_LINE_COL_RE.sub(lambda m: f"{m.group(0).split(':', 1)[0]}:<line>", cleaned)
+    cleaned = _VOLATILE_LINE_NUM_RE.sub("line <n>", cleaned)
     cleaned = _VOLATILE_WS_RE.sub(" ", cleaned).strip().lower()
     return cleaned[:2000]
 

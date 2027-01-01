@@ -2398,11 +2398,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             updates["escalation_reason"] = str(exc)
             return updates
 
+        max_build_retries = ctx.config.guardrails.max_build_retries_per_step
         stall_escalation = ""
         if max_stagnant > 0 and next_stagnant >= max_stagnant:
             stall_escalation = (
                 f"Pipeline stalled: {next_stagnant} consecutive cycle(s) without forward "
                 f"progress at `{gate}` (rework cycles: {next_cycles}, build retries: {next_dev_retries}).\n\n"
+                f"Last feedback:\n{feedback}"
+            )
+        elif is_dev_retry and max_build_retries > 0 and next_dev_retries >= max_build_retries:
+            stall_escalation = (
+                f"Exceeded maximum local Build retries ({max_build_retries}) for this step "
+                f"at `{gate}`.\n\n"
                 f"Last feedback:\n{feedback}"
             )
         elif not is_dev_retry and max_cycles > 0 and next_cycles > max_cycles:
