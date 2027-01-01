@@ -488,11 +488,13 @@ class QATestOutput(BaseModel):
 
 
 class UATCriterionResult(BaseModel):
-    """Per-criterion acceptance check from Internal UAT Simulator."""
+    """Per-criterion or alignment check from the Accept phase."""
 
     criterion: str
     passed: bool
     evidence: str = ""
+    file_path: str = ""
+    required_fix: str = ""
 
 
 class InternalUATOutput(BaseModel):
@@ -501,6 +503,7 @@ class InternalUATOutput(BaseModel):
     decision: Literal["accept", "reject"] = "accept"
     summary: str = ""
     criteria_results: list[UATCriterionResult] = Field(default_factory=list)
+    alignment_checks: list[UATCriterionResult] = Field(default_factory=list)
     feedback: str = ""
 
 
