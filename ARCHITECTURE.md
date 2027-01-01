@@ -22,7 +22,25 @@ Because natural language is inherently ambiguous and LLMs are probabilistic, Vib
 | **Compiler Errors** | Deterministic `.vibefab.yml` build, lint, test, sandbox/sidecar, and audit gates + scope/budget guardrails | Forces probabilistic local/frontier workers to converge on a valid, green artifact. |
 | **Verification & Sign-off** | Fresh-context **Review** (Code / Security / UX), **Accept**, **Router Merge** gates, and **Periodic Holistic Audit** | Verifies that the compiled diff actually fulfills the stated English intent and prevents system-level drift. |
 
-### 1.2 Hybrid Local + Frontier Model Strategy
+### 1.2 Core Design Paradigm: Deterministic State Machine + Stateless Local Workers
+
+VibeFab is **not** an open-ended autonomous chat agent — it is a **durable, deterministic state machine** that drives **stateless, narrow local-model workers** from an initial issue to a verified, merged Pull Request.
+
+Local models are fast and free, but they are **stateless and limited in working memory and discipline**: they cannot reliably hold whole-story state, track multi-step progress across restarts, avoid drifting into aimless re-reads, or refrain from breaking passing code while fixing a single test. **VibeFab's job is to own 100% of that state outside the model and actively steer the model through small, verified state transitions toward a finished state:**
+
+| Responsibility | Owned By | Concrete Mechanism |
+|---|---|---|
+| **Durable State & Plan Stability** | **VibeFab (State Machine)** | Content-addressed `plan-cache` reused across retries/restarts (`0` tokens, stable `build_steps` IDs — never a moving target), LangGraph SQLite checkpoints, and GitHub Issue/PR labels. |
+| **Durable Code Checkpoints** | **VibeFab (Git)** | Every passing multi-step Build step, Frontier unblock, and escalation WIP is **committed and pushed** to `origin/vibefab/issue-N-...` (`guardrails.push_checkpoints_to_remote`); Publish squashes and pushes cleanly via `--force-with-lease`. |
+| **Monotonic Progress Ratchet** | **VibeFab (Git + Deterministic Checks)** | Before Build retries, VibeFab captures a git tree snapshot and language-generic compile/test score. Forward progress advances the snapshot; regressions (broken compilation or fewer passing tests) **automatically roll back via git** to the last best snapshot with a `[Regression Reverted]` note so bad attempts never snowball. |
+| **Focused, Minimal-Context Transitions** | **VibeFab (Prompting & Scope)** | Hands the local worker **one** narrow transition at a time: a single seam-aligned `BuildStep` with a file write allowlist, or a compact **Targeted Verification Repair** prompt (~5 KB) placing the exact failing check at the very top while omitting bulky greenfield plan boilerplate and stale resolved errors. |
+| **Active Anti-Drift Guardrails** | **VibeFab (Tool Loop)** | Initial reconnaissance cap, repeating post-edit **Focus Guard** (caps consecutive read/search streaks even after edit #1), duplicate-call loop detector, per-step zero-edit guards, and in-context truncated/narration turn recovery actively steer the model into concrete edits. |
+| **Stateless Code/Review Execution** | **Local Model (`qwen4`, etc.)** | Executes one bounded, focused transition at a time — never trusted to hold long-horizon state or self-police without deterministic verification. |
+| **Boundary Oversight** | **Frontier Model (Helium / Neon)** | High-leverage boundaries only: complex upfront `Plan`, rare `fallback_unblock` on true stalls, scoped `standard`-tier child PR Merge checks (`router.child_pr_max_merge_tier`), and `deep`-tier final User Story Parent Acceptance & Holistic Audits. |
+
+> **Architectural Litmus Test:** Whenever designing a VibeFab feature or diagnosing a failure, ask: *"Is VibeFab storing and enforcing this state deterministically, or are we hoping the local model keeps it in its head?"* **Always move state out of the model and into the state machine.**
+
+### 1.3 Hybrid Local + Frontier Model Strategy
 
 VibeFab separates **high-leverage reasoning, decomposition, unblocking & merge sign-off** from **autonomous local implementation & verification**:
 

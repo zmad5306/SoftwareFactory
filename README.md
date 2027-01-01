@@ -18,6 +18,14 @@ Unlike traditional compilers, however, LLMs are probabilistic and natural langua
 - **Deterministic checks** (`.vibefab.yml` builds, linters, tests, and security audits) act as **compiler errors**, forcing probabilistic generation to converge on a deterministic artifact.
 - **Fresh-context Review, Accept, and Merge gates** act as **intent verification**, confirming the compiled code faithfully satisfies the original specification.
 
+### Core Design Paradigm: Deterministic State Machine + Stateless Local Workers
+
+VibeFab is built as a **durable state machine** around **stateless, narrow local-model workers** (see [`ARCHITECTURE.md` §1.2](./ARCHITECTURE.md#12-core-design-paradigm-deterministic-state-machine--stateless-local-workers)):
+
+- **VibeFab owns all durable state** — persisted Plans (no moving targets across retries), git step & WIP checkpoints committed and pushed to `origin`, file write allowlists, and monotonic test/compile high-water marks with automatic **git regression rollback** when a retry makes things worse.
+- **Local models execute narrow transitions** — one focused `BuildStep` or compact **Targeted Verification Repair** prompt at a time, actively steered by reconnaissance caps, repeating post-edit Focus Guards, and loop/truncation recovery rather than relying on the model to hold massive state in its head.
+- **Frontier models sit at boundaries** — complex upfront planning, rare unblocks, scoped child-PR Merge checks (`standard`), and final User Story Parent Acceptance (`deep`).
+
 ## Key Highlights
 
 - **Clean Division of Responsibilities:**
