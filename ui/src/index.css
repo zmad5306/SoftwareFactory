@@ -1771,10 +1771,11 @@ body {
   gap: 14px;
 }
 
-/* Live Pipeline Monitor — Glass-Cockpit Instrument Cluster */
+/* Live Pipeline Monitor — Zero-Scroll Glass-Cockpit Instrument Cluster */
 .cockpit-shell {
   width: 100%;
   min-width: 0;
+  padding-right: 38px;
 }
 
 .cockpit-cluster {
@@ -1782,44 +1783,45 @@ body {
   border: 1px solid var(--border-strong);
   border-radius: var(--radius-lg, 12px);
   box-shadow: var(--shadow-sm);
-  overflow: hidden;
+  overflow: visible;
   display: flex;
   flex-direction: column;
 }
 
 /* Band 1: Flight Mode Annunciator Bar */
 .cockpit-annunciator-bar {
-  padding: 10px 16px;
+  padding: 9px 14px;
   background: var(--bg-subtle);
   border-bottom: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 12px) var(--radius-lg, 12px) 0 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px 16px;
+  gap: 8px 14px;
   flex-wrap: wrap;
 }
 
 .monitor-run-title-group {
   display: flex;
   flex-direction: column;
-  gap: 3px;
+  gap: 2px;
   min-width: 0;
-  flex: 1 1 300px;
+  flex: 1 1 280px;
 }
 
 .monitor-run-title-row {
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: 8px;
   min-width: 0;
 }
 
 .monitor-run-title {
   font-family: var(--font-display);
-  font-size: 15.5px;
+  font-size: 15px;
   font-weight: 700;
   letter-spacing: -0.015em;
-  line-height: 1.3;
+  line-height: 1.28;
   margin: 0;
   color: var(--text-primary);
   min-width: 0;
@@ -1831,15 +1833,15 @@ body {
   align-items: center;
   gap: 7px;
   flex-wrap: wrap;
-  padding-left: 25px;
-  font-size: 12px;
+  padding-left: 24px;
+  font-size: 11.5px;
   color: var(--text-secondary);
 }
 
 .monitor-run-meta {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 6px;
   flex-wrap: wrap;
   justify-content: flex-end;
 }
@@ -1855,16 +1857,11 @@ body {
   font-variant-numeric: tabular-nums;
 }
 
-.monitor-header-sep {
-  width: 1px;
-  height: 18px;
-  background: var(--border-subtle);
-  margin: 0 2px;
-}
-
-/* Band 2: Avionics Waypoint Ribbon */
+/* Band 2: Interactive Phase Pipeline + Top-Level Step Progress + Pop-Down Overlay */
 .cockpit-waypoint-band {
-  padding: 10px 16px;
+  position: relative;
+  z-index: 20;
+  padding: 8px 14px 10px;
   border-bottom: 1px solid var(--border-subtle);
   background: var(--bg-surface);
 }
@@ -1872,7 +1869,66 @@ body {
 .monitor-stepper-wrap {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 7px;
+}
+
+.stage-node {
+  position: relative;
+  overflow: hidden;
+}
+
+.stage-node-top {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  position: relative;
+  min-height: 13px;
+}
+
+.stage-node-caret {
+  position: absolute;
+  right: 2px;
+  top: 50%;
+  transform: translateY(-50%);
+  color: var(--text-muted);
+  opacity: 0.72;
+  transition: transform 0.16s ease, opacity 0.16s ease, color 0.16s ease;
+}
+
+.stage-node.is-interactive:hover .stage-node-caret {
+  opacity: 1;
+  color: var(--text-primary);
+}
+
+.stage-node-caret.is-open {
+  transform: translateY(-50%) rotate(180deg);
+  opacity: 1;
+  color: var(--tone-cobalt-fg);
+}
+
+.stage-node-progress {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2.5px;
+  background: color-mix(in srgb, var(--tone-cobalt-fg) 18%, transparent);
+}
+
+.stage-node-progress-fill {
+  display: block;
+  height: 100%;
+  background: var(--tone-cobalt-fg);
+  transition: width 0.28s ease;
+}
+
+.stage-node.fallback .stage-node-progress {
+  background: color-mix(in srgb, var(--tone-amber-fg) 20%, transparent);
+}
+
+.stage-node.fallback .stage-node-progress-fill {
+  background: var(--tone-amber-fg);
 }
 
 .stage-node.is-interactive {
@@ -1892,33 +1948,445 @@ body {
   box-shadow: 0 0 0 2px var(--tone-cobalt-bg);
 }
 
-.monitor-stage-popover {
+/* Compact Top-Level Current Step Progress Strip */
+.cockpit-progress-strip {
   background: var(--bg-subtle);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
-  padding: 10px 12px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
+  overflow: hidden;
 }
 
-.monitor-stage-popover-head {
+.cockpit-progress-strip.is-fallback {
+  border-color: var(--tone-amber-bd);
+}
+
+.cockpit-progress-row {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
+  padding: 5px 10px;
+  min-height: 32px;
+}
+
+.cockpit-progress-left {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+  overflow: hidden;
+}
+
+.cockpit-progress-right {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.cockpit-exec-stage {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12.5px;
+  color: var(--text-primary);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.cockpit-exec-model {
+  font-size: 11px;
+  color: var(--text-muted);
+  max-width: 175px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex-shrink: 1;
+}
+
+.cockpit-exec-sep {
+  width: 1px;
+  height: 14px;
+  background: var(--border-subtle);
+  flex-shrink: 0;
+}
+
+.cockpit-progress-action {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 auto;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  overflow: hidden;
+}
+
+.cockpit-exec-action-text {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-exec-headline {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-exec-headline.tone-amber {
+  color: var(--tone-amber-fg);
+}
+
+.cockpit-exec-headline.tone-crimson {
+  color: var(--tone-crimson-fg);
+}
+
+.cockpit-exec-headline.tone-emerald {
+  color: var(--tone-emerald-fg);
+}
+
+.cockpit-progress-next {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-progress-next strong {
+  color: var(--text-muted);
+  font-weight: 600;
+}
+
+.cockpit-exec-standby-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-step-pill-btn {
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: filter 0.14s ease, border-color 0.14s ease;
+}
+
+.cockpit-step-pill-btn:hover {
+  border-color: var(--tone-cobalt-fg);
+  filter: brightness(1.05);
+}
+
+.cockpit-exec-progress-rail {
+  height: 3px;
+  width: 100%;
+  background: color-mix(in srgb, var(--border-strong) 45%, transparent);
+}
+
+.cockpit-exec-progress-fill {
+  height: 100%;
+  background: var(--tone-cobalt-fg);
+  transition: width 0.28s ease;
+}
+
+.cockpit-progress-strip.is-fallback .cockpit-exec-progress-fill {
+  background: var(--tone-amber-fg);
+}
+
+/* Muted second-class Retries chip (no loud gold banner noise) */
+.cockpit-retry-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color 0.15s ease, color 0.15s ease, background 0.15s ease;
+}
+
+.cockpit-retry-chip:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+  background: var(--bg-hover);
+}
+
+.cockpit-retry-chip.is-active {
+  border-color: var(--tone-cobalt-fg);
+  color: var(--tone-cobalt-fg);
+  background: var(--tone-cobalt-bg);
+}
+
+/* Pop-Down Stage Details Overlay (floats over Band 3 gauges; zero layout shift) */
+@keyframes cockpitOverlayDrop {
+  from {
+    opacity: 0;
+    transform: translateY(-5px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.cockpit-stage-overlay {
+  position: absolute;
+  top: calc(100% + 4px);
+  left: 10px;
+  right: 10px;
+  z-index: 25;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  box-shadow: 0 14px 36px rgba(0, 0, 0, 0.22);
+  max-height: min(440px, calc(100vh - 230px));
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  animation: cockpitOverlayDrop 0.14s ease-out;
+}
+
+.cockpit-stage-overlay-head {
+  padding: 8px 12px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-shrink: 0;
+}
+
+.cockpit-stage-overlay-title {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.cockpit-stage-overlay-body {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow-y: auto;
+  min-height: 0;
+}
+
+.cockpit-overlay-live-block {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cockpit-overlay-status-line {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.cockpit-overlay-action {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  font-size: 11.5px;
+  color: var(--text-primary);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.cockpit-exec-why {
+  margin: 2px 0 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.cockpit-exec-subgrid {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: 10px;
+}
+
+.cockpit-exec-subgrid.has-both {
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.15fr);
+}
+
+.cockpit-exec-subcol {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 8px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  min-width: 0;
+}
+
+.cockpit-exec-subhead {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.cockpit-step-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.cockpit-step-item {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 4px 8px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.cockpit-step-item.is-active {
+  border-color: var(--tone-cobalt-fg);
+  background: var(--tone-cobalt-bg);
+  color: var(--text-primary);
+}
+
+.cockpit-step-item.is-completed {
+  border-color: var(--tone-emerald-bd);
+  color: var(--text-primary);
+}
+
+.cockpit-step-item.is-completed .cockpit-step-mark {
+  color: var(--tone-emerald-fg);
+}
+
+.cockpit-step-item.is-active .cockpit-step-mark {
+  color: var(--tone-cobalt-fg);
+}
+
+.cockpit-step-item.is-failed {
+  border-color: var(--tone-crimson-bd);
+  background: var(--tone-crimson-bg);
+  color: var(--tone-crimson-fg);
+}
+
+.cockpit-step-mark {
+  width: 12px;
+  text-align: center;
+  flex-shrink: 0;
+  font-weight: 700;
+}
+
+.cockpit-step-idx {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.cockpit-step-title {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.cockpit-gate-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.cockpit-gate-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.cockpit-gate-row.is-wrap {
+  flex-wrap: wrap;
+}
+
+.cockpit-gate-label {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--text-muted);
+  width: 66px;
+  flex-shrink: 0;
+}
+
+.cockpit-gate-pills {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-wrap: wrap;
+  min-width: 0;
+  flex: 1;
+}
+
+.cockpit-integrity-violations {
+  flex: 1 0 100%;
+  margin-top: 2px;
+  font-size: 11.5px;
+}
+
+.cockpit-exec-summary-detail {
+  margin: 0;
+  font-size: 12.5px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  white-space: pre-wrap;
+}
+
+.cockpit-exec-summary-next {
+  margin: 0;
+  font-size: 12px;
+  color: var(--text-primary);
+}
+
+.cockpit-exec-summary-next span {
+  font-weight: 700;
+  color: var(--text-muted);
 }
 
 .monitor-stage-popover-list {
   display: flex;
   flex-direction: column;
   gap: 6px;
-  max-height: 220px;
-  overflow-y: auto;
 }
 
 .monitor-stage-record {
-  background: var(--bg-surface);
+  background: var(--bg-subtle);
   border: 1px solid var(--border-subtle);
   border-radius: var(--radius-sm);
   padding: 8px 10px;
@@ -1936,26 +2404,43 @@ body {
 
 .monitor-stage-record-summary {
   margin: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   color: var(--text-secondary);
   line-height: 1.45;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
 
-/* Band 3: Primary 3-Bay Instrument Cluster */
+/* Band 3: Primary 3-Bay Instrument Cluster + Overlay Dismiss Scrim */
+.cockpit-gauges-wrap {
+  position: relative;
+  border-radius: 0 0 var(--radius-lg, 12px) var(--radius-lg, 12px);
+  overflow: hidden;
+}
+
+.cockpit-gauge-scrim {
+  position: absolute;
+  inset: 0;
+  z-index: 15;
+  border: none;
+  padding: 0;
+  margin: 0;
+  background: color-mix(in srgb, var(--bg-canvas) 54%, transparent);
+  backdrop-filter: blur(1.5px);
+  cursor: pointer;
+}
+
 .cockpit-gauge-bank {
   display: grid;
-  grid-template-columns: minmax(320px, 1.08fr) minmax(300px, 1fr) minmax(300px, 1fr);
-  border-bottom: 1px solid var(--border-subtle);
+  grid-template-columns: minmax(310px, 1.08fr) minmax(290px, 1fr) minmax(290px, 1fr);
   background: var(--bg-surface);
 }
 
 .cockpit-bay {
-  padding: 12px 14px;
+  padding: 11px 14px;
   display: flex;
   flex-direction: column;
-  gap: 10px;
+  gap: 9px;
   min-width: 0;
   border-right: 1px solid var(--border-subtle);
 }
@@ -1973,7 +2458,7 @@ body {
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  min-height: 22px;
+  min-height: 20px;
 }
 
 .cockpit-bay-kicker {
@@ -2030,7 +2515,7 @@ body {
   padding: 2px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
-  background: var(--bg-subtle);
+  background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: 11px;
   font-weight: 600;
@@ -2043,6 +2528,12 @@ body {
   border-color: var(--border-strong);
   color: var(--text-primary);
   background: var(--bg-hover);
+}
+
+.cockpit-pod-action.is-active {
+  border-color: var(--tone-cobalt-fg);
+  color: var(--tone-cobalt-fg);
+  background: var(--tone-cobalt-bg);
 }
 
 /* Tachometer bay body */
@@ -2194,137 +2685,292 @@ body {
   flex-wrap: wrap;
 }
 
-/* Band 4: Lower Multi-Function Display (Active Execution | Live Tape) */
-.cockpit-mfd-band {
-  display: grid;
-  grid-template-columns: minmax(0, 1.38fr) minmax(320px, 1fr);
-  background: var(--bg-surface);
+/* Right-Edge Anchored Vertical Pop-Out Tabs & User-Resizable Dock Panel */
+.cockpit-edge-dock {
+  position: fixed;
+  top: 56px;
+  right: 0;
+  bottom: 0;
+  z-index: 40;
+  display: flex;
+  align-items: stretch;
+  pointer-events: none;
 }
 
-.cockpit-mfd-exec,
-.cockpit-mfd-comms {
-  padding: 12px 16px 14px;
+.cockpit-edge-tabs {
+  pointer-events: auto;
+  align-self: flex-start;
+  margin-top: 76px;
   display: flex;
   flex-direction: column;
+  gap: 4px;
+}
+
+.cockpit-edge-tab {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 11px 7px;
+  border-radius: 8px 0 0 8px;
+  border: 1px solid var(--border-strong);
+  border-right: none;
+  background: var(--bg-surface);
+  color: var(--text-secondary);
+  font-family: inherit;
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  cursor: pointer;
+  box-shadow: -2px 2px 8px rgba(0, 0, 0, 0.09);
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+}
+
+.cockpit-edge-tab:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.cockpit-edge-tab.is-muted-tab {
+  color: var(--text-muted);
+}
+
+.cockpit-edge-tab.is-active {
+  background: var(--bg-surface);
+  color: var(--tone-cobalt-fg);
+  border-color: var(--tone-cobalt-fg);
+  box-shadow: -3px 2px 12px rgba(0, 0, 0, 0.14);
+  position: relative;
+  z-index: 2;
+  margin-right: -1px;
+}
+
+.cockpit-edge-tab-icon {
+  transform: rotate(90deg);
+  flex-shrink: 0;
+}
+
+.cockpit-edge-tab-label {
+  line-height: 1;
+}
+
+.cockpit-edge-tab-count {
+  writing-mode: horizontal-tb;
+  font-size: 10px;
+  font-weight: 700;
+  padding: 1px 4px;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  line-height: 1.3;
+  min-width: 18px;
+  text-align: center;
+}
+
+.cockpit-edge-tab.is-active .cockpit-edge-tab-count {
+  background: var(--tone-cobalt-bg);
+  color: var(--tone-cobalt-fg);
+}
+
+.cockpit-dock-panel {
+  pointer-events: auto;
+  position: relative;
+  height: 100%;
+  min-width: 320px;
+  max-width: calc(100vw - 44px);
+  background: var(--bg-surface);
+  border-left: 1px solid var(--border-strong);
+  box-shadow: -10px 0 32px rgba(0, 0, 0, 0.18);
+  display: flex;
+  flex-direction: column;
+}
+
+.cockpit-dock-resizer {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: -5px;
+  width: 10px;
+  cursor: col-resize;
+  z-index: 6;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  touch-action: none;
+}
+
+.cockpit-dock-resizer::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 4px;
+  width: 2px;
+  background: transparent;
+  transition: background 0.14s ease;
+}
+
+.cockpit-dock-resizer:hover::before,
+.cockpit-dock-resizer:focus-visible::before,
+.cockpit-dock-resizer.is-dragging::before {
+  background: var(--tone-cobalt-fg);
+}
+
+.cockpit-dock-resizer-grip {
+  width: 4px;
+  height: 36px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.55;
+  transition: opacity 0.14s ease, background 0.14s ease;
+}
+
+.cockpit-dock-resizer:hover .cockpit-dock-resizer-grip,
+.cockpit-dock-resizer.is-dragging .cockpit-dock-resizer-grip {
+  opacity: 1;
+  background: var(--tone-cobalt-fg);
+}
+
+.cockpit-dock-header {
+  padding: 10px 14px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 10px;
+  flex-shrink: 0;
+}
+
+.cockpit-dock-title-group {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-primary);
   min-width: 0;
 }
 
-.cockpit-mfd-exec {
-  border-right: 1px solid var(--border-subtle);
+.cockpit-dock-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-shrink: 0;
 }
 
-.cockpit-exec-card {
-  margin-bottom: 0;
-}
-
-.cockpit-standby-box {
-  background: var(--bg-subtle);
-  border: 1px dashed var(--border-strong);
+.cockpit-dock-width-readout {
+  font-size: 11px;
+  color: var(--tone-cobalt-fg);
+  padding: 1px 6px;
   border-radius: var(--radius-sm);
-  padding: 12px 14px;
-  font-size: 12.5px;
-  color: var(--text-secondary);
-  line-height: 1.45;
+  background: var(--tone-cobalt-bg);
 }
 
-.monitor-inline-toggle {
+.cockpit-dock-hint {
+  font-size: 11.5px;
+  color: var(--text-muted);
+}
+
+.cockpit-dock-body {
+  padding: 10px 12px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex: 1;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.cockpit-dock-empty {
+  color: var(--text-muted);
+  font-size: 12.5px;
+  padding: 12px 4px;
+}
+
+/* Second-class muted Retries & Rework list inside the right-edge dock */
+.cockpit-retry-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.cockpit-retry-card {
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  overflow: hidden;
+}
+
+.cockpit-retry-card.is-context {
+  border-left: 2.5px solid var(--tone-amber-fg);
+}
+
+.cockpit-retry-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  padding: 7px 10px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.cockpit-retry-toggle:disabled {
+  cursor: default;
+}
+
+.cockpit-retry-toggle:not(:disabled):hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.cockpit-retry-tag {
+  flex-shrink: 0;
+  white-space: nowrap;
+  color: var(--text-primary);
+  font-weight: 600;
+}
+
+.cockpit-retry-summary {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--text-secondary);
+}
+
+.cockpit-retry-chevron {
   display: inline-flex;
   align-items: center;
   gap: 3px;
-  margin-left: auto;
-  padding: 2px 7px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-subtle);
-  background: var(--bg-surface);
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.cockpit-retry-details {
+  margin: 0;
+  padding: 9px 11px;
+  border-top: 1px solid var(--border-subtle);
+  background: var(--bg-canvas);
   color: var(--text-secondary);
   font-size: 11.5px;
-  font-weight: 600;
-  cursor: pointer;
-  flex-shrink: 0;
-  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease;
-}
-
-.monitor-inline-toggle:hover {
-  color: var(--text-primary);
-  border-color: var(--border-strong);
-  background: var(--bg-subtle);
-}
-
-.monitor-pulse-list {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-}
-
-.activity-row.is-clickable {
-  width: 100%;
-  text-align: left;
-  font: inherit;
-  cursor: pointer;
-  transition: border-color 0.15s ease, background 0.15s ease;
-}
-
-.activity-row.is-clickable:hover {
-  border-color: var(--border-strong);
-  background: var(--bg-hover);
-}
-
-.activity-row.is-compact {
-  padding: 5px 8px;
-  font-size: 11.5px;
-}
-
-.monitor-pulse-logs {
-  display: block;
-  width: 100%;
-  text-align: left;
-  border: 1px solid var(--border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--bg-code);
-  color: var(--text-code);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  line-height: 1.5;
-  padding: 8px 10px;
-  cursor: pointer;
-  overflow: hidden;
-  transition: border-color 0.15s ease;
-}
-
-.monitor-pulse-logs:hover {
-  border-color: var(--border-strong);
-}
-
-.monitor-pulse-empty {
-  font-size: 12.5px;
-  color: var(--text-muted);
-  padding: 8px 2px;
-}
-
-/* Slide-over Live Streams Drawer (Activity & Logs) */
-.monitor-stream-drawer {
-  width: 760px;
-  max-width: 96vw;
-}
-
-.monitor-stream-drawer-header {
-  align-items: center;
-  padding: 12px 16px;
-}
-
-.monitor-stream-tabs {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.monitor-stream-drawer-body {
-  padding: 12px 14px 16px;
-  display: flex;
-  flex-direction: column;
-  gap: 10px;
-  min-height: 0;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 240px;
+  overflow-y: auto;
 }
 
 /* Cockpit responsive geometry */
@@ -2342,17 +2988,19 @@ body {
   }
 }
 
-@media (max-width: 960px) {
-  .cockpit-mfd-band {
+@media (max-width: 900px) {
+  .cockpit-exec-subgrid.has-both {
     grid-template-columns: minmax(0, 1fr);
   }
-  .cockpit-mfd-exec {
-    border-right: none;
-    border-bottom: 1px solid var(--border-subtle);
+  .cockpit-progress-row {
+    flex-wrap: wrap;
   }
 }
 
 @media (max-width: 780px) {
+  .cockpit-shell {
+    padding-right: 0;
+  }
   .cockpit-gauge-bank {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -2369,6 +3017,10 @@ body {
   }
   .tps-cluster-body .tps-gauge-dial-wrap {
     width: 100%;
+  }
+  .cockpit-dock-panel {
+    width: calc(100vw - 36px) !important;
+    min-width: 0;
   }
 }
 
