@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import re
+import threading
 from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
@@ -827,6 +828,7 @@ class InMemoryGitHubControlPlane:
 
     def __init__(self, repo: str = "sandbox/demo") -> None:
         self.repo = repo
+        self._lock = threading.RLock()
         self._issues: dict[int, GitHubIssue] = {}
         self._prs: dict[int, PullRequestInfo] = {}
         self._pr_files: dict[int, list[str]] = {}
@@ -849,22 +851,24 @@ class InMemoryGitHubControlPlane:
         milestone: int | None = None,
     ) -> GitHubIssue:
         del milestone
-        issue_num = number if number is not None else self._next_issue_number
-        self._next_issue_number = max(self._next_issue_number, issue_num + 1)
-        issue = GitHubIssue(
-            number=issue_num,
-            title=title,
-            body=body,
-            state="closed" if state == "closed" else "open",
-            labels=list(labels or []),
-            html_url=f"https://github.com/{self.repo}/issues/{issue_num}",
-            database_id=100_000 + issue_num,
-        )
-        self._issues[issue_num] = issue
-        return issue.model_copy(deep=True)
+        with self._lock:
+            issue_num = number if number is not None else self._next_issue_number
+            self._next_issue_number = max(self._next_issue_number, issue_num + 1)
+            issue = GitHubIssue(
+                number=issue_num,
+                title=title,
+                body=body,
+                state="closed" if state == "closed" else "open",
+                labels=list(labels or []),
+                html_url=f"https://github.com/{self.repo}/issues/{issue_num}",
+                database_id=100_000 + issue_num,
+            )
+            self._issues[issue_num] = issue
+            return issue.model_copy(deep=True)
 
     def close_issue(self, issue_number: int) -> None:
-        self._issues[issue_number].state = "closed"
+        with self._lock:
+            self._issues[issue_number].state = "closed"
 
     def update_issue(
         self,
@@ -875,16 +879,17 @@ class InMemoryGitHubControlPlane:
         state: str | None = None,
         labels: list[str] | None = None,
     ) -> GitHubIssue:
-        issue = self._issues[issue_number]
-        if title is not None:
-            issue.title = title
-        if body is not None:
-            issue.body = body
-        if state is not None:
-            issue.state = "closed" if state == "closed" else "open"
-        if labels is not None:
-            issue.labels = list(labels)
-        return issue.model_copy(deep=True)
+        with self._lock:
+            issue = self._issues[issue_number]
+            if title is not None:
+                issue.title = title
+            if body is not None:
+                issue.body = body
+            if state is not None:
+                issue.state = "closed" if state == "closed" else "open"
+            if labels is not None:
+                issue.labels = list(labels)
+            return issue.model_copy(deep=True)
 
     def add_issue_comment(
         self,
@@ -892,15 +897,16 @@ class InMemoryGitHubControlPlane:
         body: str,
         author: str = "upstream-reviewer",
     ) -> IssueComment:
-        comment = IssueComment(
-            id=self._next_comment_id,
-            author=author,
-            body=body,
-            created_at=datetime.now(UTC).isoformat(),
-        )
-        self._next_comment_id += 1
-        self._issues[issue_number].comments.append(comment)
-        return comment
+        with self._lock:
+            comment = IssueComment(
+                id=self._next_comment_id,
+                author=author,
+                body=body,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            self._next_comment_id += 1
+            self._issues[issue_number].comments.append(comment)
+            return comment
 
     def add_pr_comment(
         self,
@@ -908,61 +914,68 @@ class InMemoryGitHubControlPlane:
         body: str,
         author: str = "upstream-reviewer",
     ) -> IssueComment:
-        comment = IssueComment(
-            id=self._next_comment_id,
-            author=author,
-            body=body,
-            created_at=datetime.now(UTC).isoformat(),
-        )
-        self._next_comment_id += 1
-        self._prs[pr_number].comments.append(comment)
-        return comment
+        with self._lock:
+            comment = IssueComment(
+                id=self._next_comment_id,
+                author=author,
+                body=body,
+                created_at=datetime.now(UTC).isoformat(),
+            )
+            self._next_comment_id += 1
+            self._prs[pr_number].comments.append(comment)
+            return comment
 
     def list_issues(self, state: str = "all") -> list[GitHubIssue]:
-        results: list[GitHubIssue] = []
-        for issue in sorted(self._issues.values(), key=lambda i: i.number):
-            if state != "all" and issue.state != state:
-                continue
-            results.append(issue.model_copy(deep=True))
-        return results
+        with self._lock:
+            results: list[GitHubIssue] = []
+            for issue in sorted(self._issues.values(), key=lambda i: i.number):
+                if state != "all" and issue.state != state:
+                    continue
+                results.append(issue.model_copy(deep=True))
+            return results
 
     def get_issue(self, issue_number: int) -> GitHubIssue:
-        if issue_number not in self._issues:
-            raise KeyError(f"Issue #{issue_number} not found")
-        return self._issues[issue_number].model_copy(deep=True)
+        with self._lock:
+            if issue_number not in self._issues:
+                raise KeyError(f"Issue #{issue_number} not found")
+            return self._issues[issue_number].model_copy(deep=True)
 
     def list_open_prs(self) -> list[PullRequestInfo]:
-        return [
-            pr.model_copy(deep=True)
-            for pr in sorted(self._prs.values(), key=lambda p: p.number)
-            if pr.state == "open"
-        ]
+        with self._lock:
+            return [
+                pr.model_copy(deep=True)
+                for pr in sorted(self._prs.values(), key=lambda p: p.number)
+                if pr.state == "open"
+            ]
 
     def find_open_pr_for_issue(self, issue_number: int) -> PullRequestInfo | None:
-        for pr in self.list_open_prs():
-            if _pr_matches_issue(pr, issue_number):
-                return pr
-        return None
+        with self._lock:
+            for pr in self.list_open_prs():
+                if _pr_matches_issue(pr, issue_number):
+                    return pr
+            return None
 
     def set_status_label(self, issue_number: int, new_status: StatusLabel) -> None:
-        issue = self._issues[issue_number]
-        status_values = StatusLabel.all_managed_values()
-        issue.labels = [lbl for lbl in issue.labels if lbl.lower() not in status_values]
-        issue.labels.append(new_status.value)
+        with self._lock:
+            issue = self._issues[issue_number]
+            status_values = StatusLabel.all_managed_values()
+            issue.labels = [lbl for lbl in issue.labels if lbl.lower() not in status_values]
+            issue.labels.append(new_status.value)
 
     def upsert_status_comment(self, issue_number: int, body: str) -> int:
-        marked_body = (
-            body
-            if any(marker in body for marker in STATUS_COMMENT_MARKERS)
-            else f"{STATUS_COMMENT_MARKER}\n{body}"
-        )
-        issue = self._issues[issue_number]
-        for comment in reversed(issue.comments):
-            if any(marker in comment.body for marker in STATUS_COMMENT_MARKERS):
-                comment.body = marked_body
-                return comment.id
-        new_comment = self.add_issue_comment(issue_number, marked_body, author="vibefab")
-        return new_comment.id
+        with self._lock:
+            marked_body = (
+                body
+                if any(marker in body for marker in STATUS_COMMENT_MARKERS)
+                else f"{STATUS_COMMENT_MARKER}\n{body}"
+            )
+            issue = self._issues[issue_number]
+            for comment in reversed(issue.comments):
+                if any(marker in comment.body for marker in STATUS_COMMENT_MARKERS):
+                    comment.body = marked_body
+                    return comment.id
+            new_comment = self.add_issue_comment(issue_number, marked_body, author="vibefab")
+            return new_comment.id
 
     def open_or_update_pr(
         self,
@@ -971,25 +984,26 @@ class InMemoryGitHubControlPlane:
         title: str,
         body: str,
     ) -> PullRequestInfo:
-        for pr in self._prs.values():
-            if pr.state == "open" and pr.head_branch == head_branch:
-                pr.title = title
-                pr.body = body
-                return pr.model_copy(deep=True)
+        with self._lock:
+            for pr in self._prs.values():
+                if pr.state == "open" and pr.head_branch == head_branch:
+                    pr.title = title
+                    pr.body = body
+                    return pr.model_copy(deep=True)
 
-        pr_num = self._next_pr_number
-        self._next_pr_number += 1
-        pr = PullRequestInfo(
-            number=pr_num,
-            title=title,
-            body=body,
-            head_branch=head_branch,
-            base_branch=base_branch,
-            html_url=f"https://github.com/{self.repo}/pull/{pr_num}",
-            state="open",
-        )
-        self._prs[pr_num] = pr
-        return pr.model_copy(deep=True)
+            pr_num = self._next_pr_number
+            self._next_pr_number += 1
+            pr = PullRequestInfo(
+                number=pr_num,
+                title=title,
+                body=body,
+                head_branch=head_branch,
+                base_branch=base_branch,
+                html_url=f"https://github.com/{self.repo}/pull/{pr_num}",
+                state="open",
+            )
+            self._prs[pr_num] = pr
+            return pr.model_copy(deep=True)
 
     def merge_pr(
         self,
@@ -1000,65 +1014,73 @@ class InMemoryGitHubControlPlane:
         delete_branch: bool = True,
     ) -> bool:
         del merge_method, commit_title, delete_branch
-        if pr_number not in self._prs:
-            raise KeyError(f"Pull Request #{pr_number} not found")
-        pr = self._prs[pr_number]
-        pr.state = "merged"
-        for issue_num, issue in self._issues.items():
-            if _pr_matches_issue(pr, issue_num):
-                issue.state = "closed"
-        return True
+        with self._lock:
+            if pr_number not in self._prs:
+                raise KeyError(f"Pull Request #{pr_number} not found")
+            pr = self._prs[pr_number]
+            pr.state = "merged"
+            for issue_num, issue in self._issues.items():
+                if _pr_matches_issue(pr, issue_num):
+                    issue.state = "closed"
+            return True
 
     def get_pr_ci_status(self, pr_number: int) -> PRCIStatus:
-        queue = self._pr_ci_statuses.get(pr_number)
-        if not queue:
-            return PRCIStatus(mergeable=True, mergeable_state="clean", state="none")
-        if len(queue) > 1:
-            return queue.pop(0).model_copy(deep=True)
-        return queue[0].model_copy(deep=True)
+        with self._lock:
+            queue = self._pr_ci_statuses.get(pr_number)
+            if not queue:
+                return PRCIStatus(mergeable=True, mergeable_state="clean", state="none")
+            if len(queue) > 1:
+                return queue.pop(0).model_copy(deep=True)
+            return queue[0].model_copy(deep=True)
 
     def set_pr_ci_status(
         self,
         pr_number: int,
         status: PRCIStatus | Sequence[PRCIStatus],
     ) -> None:
-        if isinstance(status, PRCIStatus):
-            self._pr_ci_statuses[pr_number] = [status.model_copy(deep=True)]
-        else:
-            self._pr_ci_statuses[pr_number] = [item.model_copy(deep=True) for item in status]
+        with self._lock:
+            if isinstance(status, PRCIStatus):
+                self._pr_ci_statuses[pr_number] = [status.model_copy(deep=True)]
+            else:
+                self._pr_ci_statuses[pr_number] = [item.model_copy(deep=True) for item in status]
 
     def ensure_factory_labels(self) -> list[str]:
         return self.ensure_labels(default_vibefab_label_specs())
 
     def ensure_labels(self, specs: dict[str, tuple[str, str]]) -> list[str]:
-        created: list[str] = []
-        existing = {k.lower() for k in self.labels}
-        for name, spec in specs.items():
-            if name.lower() not in existing:
-                self.labels[name] = spec
-                existing.add(name.lower())
-                created.append(name)
-        return created
+        with self._lock:
+            created: list[str] = []
+            existing = {k.lower() for k in self.labels}
+            for name, spec in specs.items():
+                if name.lower() not in existing:
+                    self.labels[name] = spec
+                    existing.add(name.lower())
+                    created.append(name)
+            return created
 
     def list_pr_files(self, pr_number: int) -> list[str]:
-        return list(self._pr_files.get(pr_number, []))
+        with self._lock:
+            return list(self._pr_files.get(pr_number, []))
 
     def set_pr_files(self, pr_number: int, files: list[str]) -> None:
-        self._pr_files[pr_number] = list(files)
+        with self._lock:
+            self._pr_files[pr_number] = list(files)
 
     def ensure_milestone(self, title: str, description: str = "") -> int:
         del description
-        key = title.strip().lower()
-        if key not in self._milestones:
-            self._milestones[key] = self._next_milestone_number
-            self._next_milestone_number += 1
-        return self._milestones[key]
+        with self._lock:
+            key = title.strip().lower()
+            if key not in self._milestones:
+                self._milestones[key] = self._next_milestone_number
+                self._next_milestone_number += 1
+            return self._milestones[key]
 
     def link_sub_issue(self, parent_issue_number: int, child_issue_id: int) -> bool:
-        bucket = self._sub_issues.setdefault(parent_issue_number, [])
-        if child_issue_id not in bucket:
-            bucket.append(child_issue_id)
-        return True
+        with self._lock:
+            bucket = self._sub_issues.setdefault(parent_issue_number, [])
+            if child_issue_id not in bucket:
+                bucket.append(child_issue_id)
+            return True
 
     def create_file_pr(
         self,
@@ -1072,11 +1094,12 @@ class InMemoryGitHubControlPlane:
         pr_body: str,
     ) -> PullRequestInfo:
         del content, commit_message
-        pr = self.open_or_update_pr(
-            head_branch=branch_name,
-            base_branch=base_branch,
-            title=pr_title,
-            body=pr_body,
-        )
-        self._pr_files[pr.number] = [file_path]
-        return pr
+        with self._lock:
+            pr = self.open_or_update_pr(
+                head_branch=branch_name,
+                base_branch=base_branch,
+                title=pr_title,
+                body=pr_body,
+            )
+            self._pr_files[pr.number] = [file_path]
+            return pr

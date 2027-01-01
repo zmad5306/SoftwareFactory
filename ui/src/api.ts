@@ -167,19 +167,27 @@ export const api = {
   getIssueLifecycle: (issueNumber: number) =>
     requestJson<IssueLifecyclePayload>(`/api/issues/${issueNumber}/lifecycle`),
   runNext: (profile?: string) =>
-    requestJson<{ started: boolean; profile: string }>('/api/actions/run-next', {
+    requestJson<{ started: boolean; profile: string; run_id?: string | null }>('/api/actions/run-next', {
       method: 'POST',
       body: JSON.stringify({ profile: profile || null }),
     }),
   runIssue: (issueNumber: number, forceRework = false, profile?: string) =>
-    requestJson<{ started: boolean; issue_number: number }>('/api/actions/run-issue', {
-      method: 'POST',
-      body: JSON.stringify({
-        issue_number: issueNumber,
-        force_rework: forceRework,
-        profile: profile || null,
-      }),
-    }),
+    requestJson<{ started: boolean; issue_number: number; run_id?: string | null }>(
+      '/api/actions/run-issue',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          issue_number: issueNumber,
+          force_rework: forceRework,
+          profile: profile || null,
+        }),
+      },
+    ),
+  cancelRun: (runId: string) =>
+    requestJson<{ cancelled: boolean; run_id: string; issue_number?: number | null }>(
+      `/api/runs/${encodeURIComponent(runId)}/cancel`,
+      { method: 'POST' },
+    ),
   runUat: (
     issueNumber: number,
     opts?: {

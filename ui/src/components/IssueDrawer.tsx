@@ -30,6 +30,8 @@ interface IssueDrawerProps {
   issueNumber: number
   demoMode: boolean
   workerBusy: boolean
+  activeRunId?: string | null
+  onOpenRunInMonitor?: (runId: string) => void
   externalUatDefaults?: ExternalUATOverview
   onClose: () => void
   onSelectIssue: (issueNumber: number) => void
@@ -46,6 +48,8 @@ export function IssueDrawer({
   issueNumber,
   demoMode,
   workerBusy,
+  activeRunId = null,
+  onOpenRunInMonitor,
   externalUatDefaults,
   onClose,
   onSelectIssue,
@@ -572,12 +576,26 @@ export function IssueDrawer({
                       <span>{markingReady ? 'Marking ready...' : 'Mark ready'}</span>
                     </button>
                   )}
+                  {activeRunId && onOpenRunInMonitor && (
+                    <button
+                      id="drawer-btn-open-live-run"
+                      type="button"
+                      className="btn btn-primary"
+                      onClick={() => {
+                        onOpenRunInMonitor(activeRunId)
+                        onClose()
+                      }}
+                    >
+                      <span className="conn-dot running" />
+                      <span>Open in Live monitor</span>
+                    </button>
+                  )}
                   {detail.state === 'open' && detail.existing_pr && (
                     <button
                       id="drawer-btn-run-uat"
                       type="button"
                       className="btn btn-emerald"
-                      disabled={workerBusy}
+                      disabled={workerBusy || Boolean(activeRunId)}
                       title={`Run merge gate (${
                         detail.uat_overrides?.provider || externalUatDefaults?.provider || 'antigravity'
                       } / ${
@@ -616,13 +634,15 @@ export function IssueDrawer({
                       id="drawer-btn-run-issue"
                       type="button"
                       className="btn btn-primary"
-                      disabled={workerBusy || isUnready || markingReady}
+                      disabled={workerBusy || Boolean(activeRunId) || isUnready || markingReady}
                       title={
-                        isUnready
-                          ? isBacklog
-                            ? 'Mark this backlog story as status:ready before running'
-                            : 'Add status:ready (or click Mark ready) before running'
-                          : undefined
+                        activeRunId
+                          ? 'This issue is already running'
+                          : isUnready
+                            ? isBacklog
+                              ? 'Mark this backlog story as status:ready before running'
+                              : 'Add status:ready (or click Mark ready) before running'
+                            : undefined
                       }
                       onClick={() => {
                         onRunIssue(detail.number, forceRework)

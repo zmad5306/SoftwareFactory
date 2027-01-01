@@ -474,6 +474,13 @@ def create_app(
     def api_daemon_stop() -> dict[str, Any]:
         return runtime.stop_daemon()
 
+    @app.post("/api/runs/{run_id}/cancel")
+    def api_cancel_run(run_id: str) -> dict[str, Any]:
+        try:
+            return runtime.cancel_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+
     @app.post("/api/actions/refresh")
     def api_refresh() -> dict[str, Any]:
         runtime.invalidate_board_cache()

@@ -113,7 +113,7 @@ export function parseActiveModal(raw: unknown): ActiveModal {
 export function normalizeRoute(input: Partial<AppRoute> | null | undefined): AppRoute {
   const view = parseActiveView(input?.view)
   const issue = parsePositiveInt(input?.issue)
-  const runId = view === 'history' ? parseNonEmptyString(input?.runId) : null
+  const runId = view === 'history' || view === 'monitor' ? parseNonEmptyString(input?.runId) : null
   const eventId = view === 'history' && runId !== null ? parsePositiveInt(input?.eventId) : null
   const sessionId = view === 'refine' ? parseNonEmptyString(input?.sessionId) : null
   const auditId = view === 'audit' ? parseNonEmptyString(input?.auditId) : null
@@ -180,6 +180,8 @@ export function formatRouteUrl(route: AppRoute): string {
     if (normalized.eventId !== null) {
       params.set('event', String(normalized.eventId))
     }
+  } else if (normalized.view === 'monitor' && normalized.runId) {
+    params.set('run', normalized.runId)
   } else if (normalized.view === 'refine' && normalized.sessionId) {
     params.set('session', normalized.sessionId)
   } else if (normalized.view === 'audit' && normalized.auditId) {

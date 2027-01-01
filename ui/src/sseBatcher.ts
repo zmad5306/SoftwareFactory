@@ -2,6 +2,7 @@ import type {
   ActiveRunState,
   LogEntry,
   RefinementActivity,
+  SchedulerStatus,
   StreamEvent,
   SystemAuditActivity,
   SystemStatsSnapshot,
@@ -9,9 +10,13 @@ import type {
 
 export interface SseBatchFlush {
   logs: LogEntry[]
+  /** Coalesced active run snapshots keyed by `run_id` so concurrent runs never overwrite one another. */
+  activeRunsById: Record<string, ActiveRunState>
+  /** Backward-compatible pointer to the most recently updated active run in this flush. */
   latestActiveRun: ActiveRunState | null
   hasActiveRunUpdate: boolean
   latestSystemStats: SystemStatsSnapshot | null
+  latestSchedulerStatus: SchedulerStatus | null
   refinementEventsById: Record<string, RefinementActivity[]>
   auditEventsById: Record<string, SystemAuditActivity[]>
 }
@@ -75,9 +80,11 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
   let disposed = false
 
   let pendingLogs: LogEntry[] = []
-  let pendingActiveRun: ActiveRunState | null = null
+  let pendingActiveRunsById: Record<string, ActiveRunState> = {}
+  let pendingLatestActiveRun: ActiveRunState | null = null
   let hasPendingActiveRun = false
   let pendingSystemStats: SystemStatsSnapshot | null = null
+  let pendingSchedulerStatus: SchedulerStatus | null = null
   let pendingRefinementEvents: Record<string, RefinementActivity[]> = {}
   let pendingAuditEvents: Record<string, SystemAuditActivity[]> = {}
 
@@ -86,6 +93,7 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       pendingLogs.length > 0 ||
       hasPendingActiveRun ||
       pendingSystemStats !== null ||
+      pendingSchedulerStatus !== null ||
       Object.keys(pendingRefinementEvents).length > 0 ||
       Object.keys(pendingAuditEvents).length > 0
     )
@@ -101,9 +109,11 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
   function clear(): void {
     clearTimer()
     pendingLogs = []
-    pendingActiveRun = null
+    pendingActiveRunsById = {}
+    pendingLatestActiveRun = null
     hasPendingActiveRun = false
     pendingSystemStats = null
+    pendingSchedulerStatus = null
     pendingRefinementEvents = {}
     pendingAuditEvents = {}
   }
@@ -113,16 +123,20 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
     if (disposed || !hasPending()) return
     const batch: SseBatchFlush = {
       logs: pendingLogs,
-      latestActiveRun: pendingActiveRun,
+      activeRunsById: pendingActiveRunsById,
+      latestActiveRun: pendingLatestActiveRun,
       hasActiveRunUpdate: hasPendingActiveRun,
       latestSystemStats: pendingSystemStats,
+      latestSchedulerStatus: pendingSchedulerStatus,
       refinementEventsById: pendingRefinementEvents,
       auditEventsById: pendingAuditEvents,
     }
     pendingLogs = []
-    pendingActiveRun = null
+    pendingActiveRunsById = {}
+    pendingLatestActiveRun = null
     hasPendingActiveRun = false
     pendingSystemStats = null
+    pendingSchedulerStatus = null
     pendingRefinementEvents = {}
     pendingAuditEvents = {}
     options.onFlushBatch(batch)
@@ -175,6 +189,16 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       return
     }
 
+    if (
+      type === 'scheduler_status' &&
+      ev.scheduler_status &&
+      typeof ev.scheduler_status === 'object'
+    ) {
+      pendingSchedulerStatus = ev.scheduler_status as SchedulerStatus
+      scheduleFlush()
+      return
+    }
+
     if (type === 'refinement_event') {
       const sid = typeof ev.session_id === 'string' ? ev.session_id : ''
       if (sid) {
@@ -218,7 +242,13 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
     }
 
     if (ev.active_run && typeof ev.active_run === 'object') {
-      pendingActiveRun = ev.active_run as ActiveRunState
+      const runObj = ev.active_run as ActiveRunState
+      const key =
+        (typeof runObj.run_id === 'string' && runObj.run_id.trim()) ||
+        (typeof ev.run_id === 'string' && ev.run_id.trim()) ||
+        (typeof runObj.issue_number === 'number' ? `issue-${runObj.issue_number}` : '__default__')
+      pendingActiveRunsById[key] = runObj
+      pendingLatestActiveRun = runObj
       hasPendingActiveRun = true
       scheduleFlush()
       return

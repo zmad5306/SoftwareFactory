@@ -282,3 +282,104 @@ test('dispose cancels pending timer and ignores subsequent events', () => {
   assert.equal(batches.length, 0)
   assert.equal(immediates.length, 0)
 })
+
+test('coalesces concurrent updates per run_id without overwriting other active runs', () => {
+  const clock = new FakeTimerClock()
+  const batches: SseBatchFlush[] = []
+  const immediates: StreamEvent[] = []
+
+  const batcher = createSseEventBatcher({
+    flushIntervalMs: 150,
+    onFlushBatch: (b) => batches.push(b),
+    onImmediateEvent: (ev) => immediates.push(ev),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+  })
+
+  batcher.push({
+    type: 'tool_call',
+    active_run: { run_id: 'run-a', issue_number: 10, current_step: 1 },
+  })
+  batcher.push({
+    type: 'tool_call',
+    active_run: { run_id: 'run-b', issue_number: 20, current_step: 2 },
+  })
+  batcher.push({
+    type: 'tool_call',
+    active_run: { run_id: 'run-a', issue_number: 10, current_step: 5 },
+  })
+  batcher.push({
+    type: 'scheduler_status',
+    scheduler_status: {
+      admit_local: false,
+      admit_non_gpu: true,
+      available_slots: 2,
+      available_local_slots: 0,
+      bottleneck: 'gpu_util',
+      reason: 'GPU rolling avg 84% > 80%',
+      rolling_gpu_pct: 84,
+      gpu_vram_pct: 62,
+      rolling_cpu_pct: 35,
+      ram_pct: 48,
+      sample_count: 12,
+      window_seconds: 30,
+      active_runs: 2,
+      active_local_llm_workers: 2,
+      max_parallel_issues: 4,
+      max_local_llm_workers: 2,
+      cooldown_remaining_seconds: 0,
+      has_gpu: true,
+    },
+  })
+
+  clock.advanceBy(150)
+  assert.equal(batches.length, 1)
+  const [batch] = batches
+  assert.equal(batch.hasActiveRunUpdate, true)
+  assert.deepEqual(Object.keys(batch.activeRunsById).sort(), ['run-a', 'run-b'])
+  assert.equal(
+    (batch.activeRunsById['run-a'] as unknown as { current_step: number }).current_step,
+    5,
+  )
+  assert.equal(
+    (batch.activeRunsById['run-b'] as unknown as { current_step: number }).current_step,
+    2,
+  )
+  assert.equal(batch.latestSchedulerStatus?.bottleneck, 'gpu_util')
+  assert.equal(batch.latestSchedulerStatus?.admit_non_gpu, true)
+  assert.equal(immediates.length, 0)
+})
+
+test('run_finished flushes all pending per-run_id updates before firing immediately', () => {
+  const clock = new FakeTimerClock()
+  const events: string[] = []
+
+  const batcher = createSseEventBatcher({
+    flushIntervalMs: 150,
+    onFlushBatch: (b) => {
+      events.push(`flush:${Object.keys(b.activeRunsById).sort().join(',')}`)
+    },
+    onImmediateEvent: (ev) => {
+      events.push(`immediate:${ev.type}:${ev.run_id ?? ''}`)
+    },
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+  })
+
+  batcher.push({
+    type: 'tool_call',
+    active_run: { run_id: 'run-1', issue_number: 101, current_step: 3 },
+  })
+  batcher.push({
+    type: 'tool_call',
+    active_run: { run_id: 'run-2', issue_number: 102, current_step: 7 },
+  })
+  batcher.push({
+    type: 'run_finished',
+    run_id: 'run-1',
+    summary: { run_id: 'run-1', issue_number: 101 },
+  })
+
+  assert.deepEqual(events, ['flush:run-1,run-2', 'immediate:run_finished:run-1'])
+})
+

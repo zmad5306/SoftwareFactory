@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import concurrent.futures
+import contextlib
 import logging
 import re
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -15,11 +17,13 @@ from typing import Any
 from vibefab.audit import AuditStore
 from vibefab.config import (
     FactoryConfig,
+    ParallelExecutionConfig,
     ResolvedSandboxConfig,
     TargetRepoConfig,
     load_repo_agent_instructions,
     resolve_sandbox_config,
 )
+from vibefab.coordination import RepoCoordinator, default_coordinator, run_log_context
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAuthProvider,
@@ -31,6 +35,7 @@ from vibefab.graph import (
     execute_issue_pipeline,
     render_status_comment,
 )
+from vibefab.hw_scheduler import ActiveWorkerSnapshot, HardwareAdmissionController
 from vibefab.integrity import run_diff_integrity_guards
 from vibefab.issue_parser import branch_name_for_issue, parse_issue_metadata
 from vibefab.llm import LiteLLMGateway, LLMGateway
@@ -55,7 +60,9 @@ from vibefab.router import evaluate_pre_merge_route
 from vibefab.safety import CostBudgetTracker
 from vibefab.scheduler import (
     QueueSnapshot,
+    ScheduledCandidate,
     build_queue_snapshot,
+    select_next_work_items,
     validate_direct_run_eligibility,
 )
 from vibefab.skills import (
@@ -117,8 +124,17 @@ class FactoryOrchestrator:
         system_audit_registry: FrontierProviderRegistry | None = None,
         system_audit_engine: SystemAuditEngine | None = None,
         refinement_engine: RefinementEngine | None = None,
+        coordinator: RepoCoordinator | None = None,
+        hw_controller: HardwareAdmissionController | None = None,
+        in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
     ) -> None:
         self.config = config
+        self.coordinator: RepoCoordinator = coordinator or default_coordinator()
+        self.hw_controller: HardwareAdmissionController | None = hw_controller
+        self._external_in_flight_provider = in_flight_issues_provider
+        self._pool_lock = threading.RLock()
+        self._active_workers: dict[str, dict[str, Any]] = {}
+        self._cancel_events: dict[str, threading.Event] = {}
         self.auth: GitHubAuthProvider | None = auth
         if self.auth is None and github is None:
             self.auth = create_github_auth_provider(config)
@@ -238,7 +254,79 @@ class FactoryOrchestrator:
         handle.sandbox_services = []
         return self.workspace, sandbox_cfg
 
+    def _parallel_config(self) -> ParallelExecutionConfig:
+        parallel = getattr(self.config, "parallel", None)
+        if isinstance(parallel, ParallelExecutionConfig):
+            return parallel
+        return ParallelExecutionConfig()
+
+    def get_in_flight_issues(self) -> set[int]:
+        """Return issue numbers currently executing in this orchestrator (plus any external pool)."""
+        with self._pool_lock:
+            result = {
+                int(slot["issue_number"])
+                for slot in self._active_workers.values()
+                if slot.get("issue_number") is not None
+            }
+        ext_provider = getattr(self, "_external_in_flight_provider", None)
+        if ext_provider is not None:
+            with contextlib.suppress(Exception):
+                result.update(int(n) for n in ext_provider())
+        return result
+
+    def get_active_worker_snapshots(self) -> list[ActiveWorkerSnapshot]:
+        """Return lightweight snapshots of active workers for hardware admission."""
+        with self._pool_lock:
+            return [
+                ActiveWorkerSnapshot(
+                    run_id=rid,
+                    issue_number=int(slot["issue_number"]),
+                    current_stage=str(slot.get("current_stage") or "starting"),
+                    active_tier=(
+                        str(slot["active_tier"]) if slot.get("active_tier") is not None else None
+                    ),
+                )
+                for rid, slot in self._active_workers.items()
+            ]
+
+    def cancel_run(self, run_id: str) -> bool:
+        """Request cooperative cancellation of an active run by `run_id`."""
+        with self._pool_lock:
+            ev = self._cancel_events.get(run_id)
+            if ev is None:
+                return False
+            ev.set()
+            return True
+
     def _emit(self, event_type: str, **payload: Any) -> None:
+        rid = payload.get("run_id")
+        if isinstance(rid, str) and rid:
+            pool_lock = getattr(self, "_pool_lock", None)
+            if pool_lock is not None:
+                with pool_lock:
+                    slot = self._active_workers.get(rid)
+                    if slot is not None:
+                        if event_type == "stage_started" and payload.get("stage"):
+                            slot["current_stage"] = str(payload["stage"])
+                            if payload.get("tier"):
+                                slot["active_tier"] = str(payload["tier"])
+                        elif event_type == "stage_completed" and payload.get("stage"):
+                            slot["current_stage"] = str(payload["stage"])
+                        elif event_type == "workspace_prep" and payload.get("phase"):
+                            slot["current_stage"] = "workspace_prep"
+                        elif event_type == "parent_acceptance_started":
+                            slot["current_stage"] = "parent_accept"
+                            slot["active_tier"] = "frontier"
+                        elif event_type == "router_decision":
+                            decision = payload.get("decision")
+                            if isinstance(decision, dict):
+                                route = str(decision.get("route") or "")
+                                if route.startswith("frontier_"):
+                                    slot["active_tier"] = "frontier"
+                                elif route == "local_auto_merge":
+                                    slot["active_tier"] = "deterministic"
+                                elif route.startswith("local_") or route == "multi_step_local_build":
+                                    slot["active_tier"] = "local"
         if self.on_event is None:
             return
         try:
@@ -255,7 +343,86 @@ class FactoryOrchestrator:
     def queue_status(self) -> QueueSnapshot:
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
-        return build_queue_snapshot(issues, open_prs=open_prs)
+        return build_queue_snapshot(
+            issues,
+            open_prs=open_prs,
+            in_flight_issues=self.get_in_flight_issues(),
+            story_affinity=self._parallel_config().story_affinity_enabled,
+        )
+
+    def _make_worker_event_callback(self, run_id: str) -> Callable[[dict[str, Any]], None]:
+        """Wrap `self.on_event` so active worker stage/tier tracking stays up to date."""
+        parent_cb = self.on_event
+
+        def _cb(event: dict[str, Any]) -> None:
+            ev_type = str(event.get("type") or "")
+            pool_lock = getattr(self, "_pool_lock", None)
+            if pool_lock is not None:
+                with pool_lock:
+                    slot = self._active_workers.get(run_id)
+                    if slot is not None:
+                        if ev_type == "stage_started" and event.get("stage"):
+                            slot["current_stage"] = str(event["stage"])
+                            if event.get("tier"):
+                                slot["active_tier"] = str(event["tier"])
+                        elif ev_type == "stage_completed" and event.get("stage"):
+                            slot["current_stage"] = str(event["stage"])
+                        elif ev_type == "workspace_prep" and event.get("phase"):
+                            slot["current_stage"] = "workspace_prep"
+                        elif ev_type == "parent_acceptance_started":
+                            slot["current_stage"] = "parent_accept"
+                            slot["active_tier"] = "frontier"
+                        elif ev_type == "router_decision":
+                            decision = event.get("decision")
+                            if isinstance(decision, dict):
+                                route = str(decision.get("route") or "")
+                                if route.startswith("frontier_"):
+                                    slot["active_tier"] = "frontier"
+                                elif route == "local_auto_merge":
+                                    slot["active_tier"] = "deterministic"
+                                elif (
+                                    route.startswith("local_")
+                                    or route == "multi_step_local_build"
+                                ):
+                                    slot["active_tier"] = "local"
+            if parent_cb is not None:
+                try:
+                    parent_cb(event)
+                except Exception:  # noqa: BLE001
+                    logger.debug(
+                        "Ignoring orchestrator event listener error for %s", ev_type, exc_info=True
+                    )
+
+        return _cb
+
+    def _register_active_worker(
+        self,
+        *,
+        run_id: str,
+        issue_number: int,
+        current_stage: str,
+        active_tier: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> threading.Event:
+        ev = cancel_event or threading.Event()
+        pool_lock = getattr(self, "_pool_lock", None)
+        if pool_lock is not None:
+            with pool_lock:
+                self._active_workers[run_id] = {
+                    "run_id": run_id,
+                    "issue_number": issue_number,
+                    "current_stage": current_stage,
+                    "active_tier": active_tier,
+                }
+                self._cancel_events[run_id] = ev
+        return ev
+
+    def _unregister_active_worker(self, run_id: str) -> None:
+        pool_lock = getattr(self, "_pool_lock", None)
+        if pool_lock is not None:
+            with pool_lock:
+                self._active_workers.pop(run_id, None)
+                self._cancel_events.pop(run_id, None)
 
     def _execute_work_item(
         self,
@@ -267,6 +434,8 @@ class FactoryOrchestrator:
         uat_effort: str | None = None,
         uat_skill: str | None = None,
         bypass_plan_cache: bool = False,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunSummary:
         # Refresh full issue (including comments) and open PR review comments.
         issue = self.github.get_issue(work_item.issue.number)
@@ -279,11 +448,19 @@ class FactoryOrchestrator:
             if existing_pr is not None
             else branch_name_for_issue(issue.number, issue.title)
         )
-        run_id = (
+        run_id = run_id or (
             f"issue-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
         )
+        eff_cancel_event = self._register_active_worker(
+            run_id=run_id,
+            issue_number=issue.number,
+            current_stage="workspace_prep",
+            active_tier=None,
+            cancel_event=cancel_event,
+        )
+        worker_on_event = self._make_worker_event_callback(run_id)
 
         split_from = parse_split_from(issue)
         parent_followup = is_parent_acceptance_followup(issue)
@@ -298,214 +475,225 @@ class FactoryOrchestrator:
         except Exception:  # noqa: BLE001
             prior_run_count = 0
 
-        self._emit(
-            "workspace_prep",
-            run_id=run_id,
-            issue_number=issue.number,
-            issue_title=issue.title,
-            branch_name=branch_name,
-            is_rework=is_rework,
-            existing_pr_number=(existing_pr.number if existing_pr is not None else None),
-            split_from=split_from,
-            is_parent_acceptance_followup=parent_followup,
-            prior_run_count=prior_run_count,
-            profile=self.config.active_profile,
-            max_rework_cycles=self.config.guardrails.max_rework_cycles,
-            max_stagnant_cycles=self.config.guardrails.max_stagnant_cycles,
-            max_wall_time_seconds=self.config.guardrails.max_wall_time_seconds,
-            max_tokens=self.config.guardrails.max_tokens_per_issue,
-            max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
-            phase="preparing_worktree",
-            message=f"Preparing isolated git worktree ({branch_name})...",
-        )
-
-        handle = self.workspace.prepare_issue_workspace(
-            issue_number=issue.number,
-            branch_name=branch_name,
-            base_branch=self.config.default_branch,
-            is_rework=is_rework,
-        )
-
-        active_workspace: WorkspaceRunner = self.workspace
         try:
-            target_config = TargetRepoConfig.load_or_detect(
-                handle.worktree_path,
-                override_path=self.config.target_repo_config_override,
-            )
-            active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
-                handle,
-                target_config,
-                run_id=run_id,
-            )
-            instructions_source, instructions_text = load_repo_agent_instructions(
-                handle.worktree_path
-            )
-            skill_report = validate_repo_skills(
-                handle.worktree_path,
-                target_config,
-                factory_config=self.config,
-            )
-            phase_skills = dict(skill_report.resolved_skills)
-            gate_mode = self.config.skills.gate_mode
-            if not skill_report.ready:
-                missing_list = skill_report.missing_required + skill_report.invalid_required
-                if gate_mode == "strict":
-                    raise SkillGateError(
-                        f"Repository '{self.config.target_repo}' failed the Phase Skill Gate "
-                        f"({skill_report.summary_line()}; missing/invalid: {', '.join(missing_list)}). "
-                        "Run `vibefab skills onboard` (or use the Web UI Onboarding Wizard) to create them.",
-                        report=skill_report,
+            with run_log_context(run_id=run_id, issue_number=issue.number):
+                self._emit(
+                    "workspace_prep",
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    issue_title=issue.title,
+                    branch_name=branch_name,
+                    is_rework=is_rework,
+                    existing_pr_number=(existing_pr.number if existing_pr is not None else None),
+                    split_from=split_from,
+                    is_parent_acceptance_followup=parent_followup,
+                    prior_run_count=prior_run_count,
+                    profile=self.config.active_profile,
+                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                    max_stagnant_cycles=self.config.guardrails.max_stagnant_cycles,
+                    max_wall_time_seconds=self.config.guardrails.max_wall_time_seconds,
+                    max_tokens=self.config.guardrails.max_tokens_per_issue,
+                    max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
+                    phase="preparing_worktree",
+                    message=f"Preparing isolated git worktree ({branch_name})...",
+                )
+
+                handle = self.workspace.prepare_issue_workspace(
+                    issue_number=issue.number,
+                    branch_name=branch_name,
+                    base_branch=self.config.default_branch,
+                    is_rework=is_rework,
+                )
+
+                active_workspace: WorkspaceRunner = self.workspace
+                try:
+                    target_config = TargetRepoConfig.load_or_detect(
+                        handle.worktree_path,
+                        override_path=self.config.target_repo_config_override,
                     )
-                if gate_mode == "auto_onboard":
-                    logger.info(
-                        "Auto-onboarding missing phase skills (%s) for %s via frontier provider '%s'...",
-                        ", ".join(missing_list),
-                        self.config.target_repo,
-                        self.config.skills.onboard_provider,
+                    active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
+                        handle,
+                        target_config,
+                        run_id=run_id,
                     )
+                    instructions_source, instructions_text = load_repo_agent_instructions(
+                        handle.worktree_path
+                    )
+                    skill_report = validate_repo_skills(
+                        handle.worktree_path,
+                        target_config,
+                        factory_config=self.config,
+                    )
+                    phase_skills = dict(skill_report.resolved_skills)
+                    gate_mode = self.config.skills.gate_mode
+                    if not skill_report.ready:
+                        missing_list = skill_report.missing_required + skill_report.invalid_required
+                        if gate_mode == "strict":
+                            raise SkillGateError(
+                                f"Repository '{self.config.target_repo}' failed the Phase Skill Gate "
+                                f"({skill_report.summary_line()}; missing/invalid: {', '.join(missing_list)}). "
+                                "Run `vibefab skills onboard` (or use the Web UI Onboarding Wizard) to create them.",
+                                report=skill_report,
+                            )
+                        if gate_mode == "auto_onboard":
+                            logger.info(
+                                "Auto-onboarding missing phase skills (%s) for %s via frontier provider '%s'...",
+                                ", ".join(missing_list),
+                                self.config.target_repo,
+                                self.config.skills.onboard_provider,
+                            )
+                            self._emit(
+                                "workspace_prep",
+                                run_id=run_id,
+                                issue_number=issue.number,
+                                issue_title=issue.title,
+                                branch_name=branch_name,
+                                phase="onboarding_skills",
+                                message=(
+                                    f"Onboarding missing phase skills ({', '.join(missing_list)}) "
+                                    f"with {self.config.skills.onboard_provider}..."
+                                ),
+                            )
+                            try:
+                                onboard_res = onboard_repo_skills(
+                                    handle.worktree_path,
+                                    target_config=target_config,
+                                    factory_config=self.config,
+                                    write_files=False,
+                                )
+                                phase_skills.update(onboard_res.generated_skills)
+                                skill_report = onboard_res.validation_after
+                                if onboard_res.generated_agents_md and not instructions_text:
+                                    instructions_source = "AGENTS.md (auto-onboarded)"
+                                    instructions_text = onboard_res.generated_agents_md
+                                if self.config.skills.auto_onboard_open_pr:
+                                    try:
+                                        already_open = any(
+                                            pr.head_branch == ONBOARD_BRANCH_NAME
+                                            for pr in self.github.list_open_prs()
+                                        )
+                                        if not already_open:
+                                            onboard_repo_and_open_pr(
+                                                config=self.config,
+                                                workspace=self.workspace,
+                                                github=self.github,
+                                            )
+                                    except Exception as pr_exc:  # noqa: BLE001
+                                        logger.warning(
+                                            "Could not open background onboarding PR for %s: %s",
+                                            self.config.target_repo,
+                                            pr_exc,
+                                        )
+                            except Exception as onboard_exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Auto-onboarding skills failed (%s); continuing with core phase prompts.",
+                                    onboard_exc,
+                                )
+                        else:
+                            logger.warning(
+                                "Phase skills not fully onboarded for %s (%s). "
+                                "Run `vibefab skills onboard` to generate tailored skills.",
+                                self.config.target_repo,
+                                skill_report.summary_line(),
+                            )
+
+                    active_services = list(sandbox_cfg.active_service_names)
                     self._emit(
                         "workspace_prep",
                         run_id=run_id,
                         issue_number=issue.number,
                         issue_title=issue.title,
                         branch_name=branch_name,
-                        phase="onboarding_skills",
+                        is_rework=is_rework,
+                        sandbox_backend=sandbox_cfg.backend,
+                        sandbox_services=active_services,
+                        skills_ready=skill_report.ready,
+                        skills_loaded=sorted(phase_skills.keys()),
+                        phase="workspace_ready",
                         message=(
-                            f"Onboarding missing phase skills ({', '.join(missing_list)}) "
-                            f"with {self.config.skills.onboard_provider}..."
+                            f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}"
+                            + (
+                                f"+{','.join(active_services)}"
+                                if active_services
+                                else ""
+                            )
+                            + f", skills={len(phase_skills)}/{len(skill_report.phases)}"
+                            + (
+                                f", instructions={instructions_source}"
+                                if instructions_source
+                                else ""
+                            )
+                            + ")"
                         ),
                     )
+                    budget = CostBudgetTracker(self.config.guardrails)
+                    parent_story_context = ""
                     try:
-                        onboard_res = onboard_repo_skills(
-                            handle.worktree_path,
-                            target_config=target_config,
-                            factory_config=self.config,
-                            write_files=False,
-                        )
-                        phase_skills.update(onboard_res.generated_skills)
-                        skill_report = onboard_res.validation_after
-                        if onboard_res.generated_agents_md and not instructions_text:
-                            instructions_source = "AGENTS.md (auto-onboarded)"
-                            instructions_text = onboard_res.generated_agents_md
-                        if self.config.skills.auto_onboard_open_pr:
-                            try:
-                                already_open = any(
-                                    pr.head_branch == ONBOARD_BRANCH_NAME
-                                    for pr in self.github.list_open_prs()
-                                )
-                                if not already_open:
-                                    onboard_repo_and_open_pr(
-                                        config=self.config,
-                                        workspace=self.workspace,
-                                        github=self.github,
-                                    )
-                            except Exception as pr_exc:  # noqa: BLE001
-                                logger.warning(
-                                    "Could not open background onboarding PR for %s: %s",
-                                    self.config.target_repo,
-                                    pr_exc,
-                                )
-                    except Exception as onboard_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Auto-onboarding skills failed (%s); continuing with core phase prompts.",
-                            onboard_exc,
-                        )
-                else:
-                    logger.warning(
-                        "Phase skills not fully onboarded for %s (%s). "
-                        "Run `vibefab skills onboard` to generate tailored skills.",
-                        self.config.target_repo,
-                        skill_report.summary_line(),
-                    )
+                        from vibefab.rescope.executor import build_parent_story_context
 
-            active_services = list(sandbox_cfg.active_service_names)
-            self._emit(
-                "workspace_prep",
-                run_id=run_id,
-                issue_number=issue.number,
-                issue_title=issue.title,
-                branch_name=branch_name,
-                is_rework=is_rework,
-                sandbox_backend=sandbox_cfg.backend,
-                sandbox_services=active_services,
-                skills_ready=skill_report.ready,
-                skills_loaded=sorted(phase_skills.keys()),
-                phase="workspace_ready",
-                message=(
-                    f"Workspace ready (stack={target_config.stack}, sandbox={sandbox_cfg.backend}"
-                    + (
-                        f"+{','.join(active_services)}"
-                        if active_services
-                        else ""
+                        parent_story_context = build_parent_story_context(self.github, issue)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "Skipping parent story context lookup for #%d: %s", issue.number, exc
+                        )
+                    ctx = PipelineContext(
+                        config=self.config,
+                        target_config=target_config,
+                        github=self.github,
+                        workspace=active_workspace,
+                        handle=handle,
+                        gateway=self.gateway,
+                        audit=self.audit,
+                        budget=budget,
+                        issue=issue,
+                        metadata=metadata,
+                        existing_pr=existing_pr,
+                        repo_instructions_source=instructions_source,
+                        repo_instructions=instructions_text,
+                        parent_story_context=parent_story_context,
+                        on_event=worker_on_event,
+                        uat_registry=self.uat_registry,
+                        uat_provider=self.uat_provider,
+                        rescope_registry=self.rescope_registry,
+                        rescope_provider=self.rescope_provider,
+                        frontier_registry=self.frontier_registry,
+                        adversarial_security_provider=self.adversarial_security_provider,
+                        plan_provider=self.plan_provider,
+                        skip_external_uat=skip_external_uat,
+                        uat_provider_name=uat_provider_name,
+                        uat_model=uat_model,
+                        uat_effort=uat_effort,
+                        uat_skill=uat_skill,
+                        sandbox_config=sandbox_cfg,
+                        phase_skills=phase_skills,
+                        skill_report=skill_report,
+                        bypass_plan_cache=bypass_plan_cache,
+                        coordinator=getattr(self, "coordinator", None),
+                        in_flight_issues_provider=self.get_in_flight_issues,
+                        cancel_event=eff_cancel_event,
                     )
-                    + f", skills={len(phase_skills)}/{len(skill_report.phases)}"
-                    + (
-                        f", instructions={instructions_source}"
-                        if instructions_source
-                        else ""
-                    )
-                    + ")"
-                ),
-            )
-            budget = CostBudgetTracker(self.config.guardrails)
-            parent_story_context = ""
-            try:
-                from vibefab.rescope.executor import build_parent_story_context
-
-                parent_story_context = build_parent_story_context(self.github, issue)
-            except Exception as exc:  # noqa: BLE001
-                logger.debug("Skipping parent story context lookup for #%d: %s", issue.number, exc)
-            ctx = PipelineContext(
-                config=self.config,
-                target_config=target_config,
-                github=self.github,
-                workspace=active_workspace,
-                handle=handle,
-                gateway=self.gateway,
-                audit=self.audit,
-                budget=budget,
-                issue=issue,
-                metadata=metadata,
-                existing_pr=existing_pr,
-                repo_instructions_source=instructions_source,
-                repo_instructions=instructions_text,
-                parent_story_context=parent_story_context,
-                on_event=self.on_event,
-                uat_registry=self.uat_registry,
-                uat_provider=self.uat_provider,
-                rescope_registry=self.rescope_registry,
-                rescope_provider=self.rescope_provider,
-                frontier_registry=self.frontier_registry,
-                adversarial_security_provider=self.adversarial_security_provider,
-                plan_provider=self.plan_provider,
-                skip_external_uat=skip_external_uat,
-                uat_provider_name=uat_provider_name,
-                uat_model=uat_model,
-                uat_effort=uat_effort,
-                uat_skill=uat_skill,
-                sandbox_config=sandbox_cfg,
-                phase_skills=phase_skills,
-                skill_report=skill_report,
-                bypass_plan_cache=bypass_plan_cache,
-            )
-            summary = execute_issue_pipeline(ctx, run_id=run_id)
-            self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
-            return summary
+                    summary = execute_issue_pipeline(ctx, run_id=run_id)
+                    self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
+                    return summary
+                finally:
+                    if not self.keep_worktree:
+                        try:
+                            active_workspace.cleanup_workspace(handle)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed to clean up worktree %s: %s", handle.worktree_path, exc
+                            )
+                    elif isinstance(active_workspace, DockerWorkspaceRunner):
+                        try:
+                            active_workspace.stop_container(handle)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed to stop sandbox container for issue #%d: %s",
+                                issue.number,
+                                exc,
+                            )
         finally:
-            if not self.keep_worktree:
-                try:
-                    active_workspace.cleanup_workspace(handle)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to clean up worktree %s: %s", handle.worktree_path, exc
-                    )
-            elif isinstance(active_workspace, DockerWorkspaceRunner):
-                try:
-                    active_workspace.stop_container(handle)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to stop sandbox container for issue #%d: %s", issue.number, exc
-                    )
+            self._unregister_active_worker(run_id)
 
     def run_issue(
         self,
@@ -518,6 +706,8 @@ class FactoryOrchestrator:
         uat_model: str | None = None,
         uat_effort: str | None = None,
         uat_skill: str | None = None,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunSummary:
         """Execute the pipeline directly for a specific GitHub issue."""
         issue = self.github.get_issue(issue_number)
@@ -539,6 +729,8 @@ class FactoryOrchestrator:
             uat_effort=uat_effort,
             uat_skill=uat_skill,
             bypass_plan_cache=force_rework,
+            run_id=run_id,
+            cancel_event=cancel_event,
         )
 
     def run_uat(
@@ -704,6 +896,8 @@ class FactoryOrchestrator:
                     run_id=run_id,
                     iteration=1,
                     pre_merge_decision=pre_merge,
+                    coordinator=getattr(self, "coordinator", None),
+                    in_flight_issues_provider=self.get_in_flight_issues,
                 )
             else:
                 outcome = execute_external_uat(
@@ -727,6 +921,8 @@ class FactoryOrchestrator:
                     force_enabled=True,
                     pre_merge_decision=pre_merge,
                     on_event=self.on_event,
+                    coordinator=getattr(self, "coordinator", None),
+                    in_flight_issues_provider=self.get_in_flight_issues,
                 )
             usage = outcome.result.usage if outcome.result is not None else TokenUsage()
             if outcome.local_auto_merged or use_local_auto_merge:
@@ -951,28 +1147,56 @@ class FactoryOrchestrator:
             )
         return None
 
+    def _execute_candidate(
+        self,
+        candidate: ScheduledCandidate,
+        *,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RunSummary:
+        if candidate.kind in {"rework", "ready"} and candidate.work_item is not None:
+            return self._execute_work_item(
+                candidate.work_item,
+                run_id=run_id,
+                cancel_event=cancel_event,
+            )
+        if candidate.kind == "merge":
+            return self.run_uat(candidate.issue_number)
+        if candidate.kind == "rescope":
+            return self.run_rescope(candidate.issue_number)
+        raise ValueError(f"Unsupported candidate kind: {candidate.kind}")
+
     def run_next(self) -> RunSummary | None:
         """Select the highest-priority eligible work item (rework > Merge gate > rescope > ready)."""
         issues = self.github.list_issues(state="all")
         open_prs = self.github.list_open_prs()
-        snapshot = build_queue_snapshot(issues, open_prs=open_prs)
-
-        if snapshot.changes_requested:
-            return self._execute_work_item(snapshot.changes_requested[0])
-
-        if self.config.external_uat.enabled and self.config.external_uat.run_in_daemon:
-            for issue_num in snapshot.ready_for_merge:
-                if self.github.find_open_pr_for_issue(issue_num) is not None:
-                    return self.run_uat(issue_num)
-
-        if self.config.rescope.enabled and self.config.rescope.run_in_daemon:
-            for issue_num in snapshot.needs_rescope:
-                return self.run_rescope(issue_num)
-
-        if snapshot.ready_eligible:
-            return self._execute_work_item(snapshot.ready_eligible[0])
-
-        return None
+        parallel_cfg = self._parallel_config()
+        in_flight = (
+            self.get_in_flight_issues() if hasattr(self, "_pool_lock") else set()
+        )
+        include_merge = bool(
+            getattr(self.config.external_uat, "enabled", False)
+            and getattr(self.config.external_uat, "run_in_daemon", False)
+        )
+        include_rescope = bool(
+            getattr(self.config.rescope, "enabled", False)
+            and getattr(self.config.rescope, "run_in_daemon", False)
+        )
+        candidates = select_next_work_items(
+            issues,
+            open_prs=open_prs,
+            in_flight_issues=in_flight,
+            max_items=1,
+            include_merge=include_merge,
+            include_rescope=include_rescope,
+            story_affinity=parallel_cfg.story_affinity_enabled,
+        )
+        if not candidates:
+            return None
+        cand = candidates[0]
+        if cand.kind == "merge" and self.github.find_open_pr_for_issue(cand.issue_number) is None:
+            return None
+        return self._execute_candidate(cand)
 
     def evaluate_system_audit_trigger(self, summary: RunSummary) -> AuditTrigger | None:
         """Determine whether a merged run should auto-trigger a background holistic system audit."""
@@ -1077,7 +1301,7 @@ class FactoryOrchestrator:
         on_summary: Callable[[RunSummary], None] | None = None,
         stop_event: threading.Event | None = None,
     ) -> list[RunSummary]:
-        """Continuously poll GitHub for eligible work one issue at a time."""
+        """Continuously poll GitHub and dispatch issues in parallel up to local hardware headroom."""
         if not self.keep_worktree:
             try:
                 prune_orphaned_worktrees(self.config.workspaces_dir)
@@ -1102,49 +1326,200 @@ class FactoryOrchestrator:
                             exc,
                         )
 
-        completed: list[RunSummary] = []
-        polls = 0
-        while (max_polls is None or polls < max_polls) and (
-            stop_event is None or not stop_event.is_set()
-        ):
-            polls += 1
-            try:
-                summary = self.run_next()
-                if summary is not None:
-                    completed.append(summary)
-                    if on_summary is not None:
-                        on_summary(summary)
-                    # Non-blocking background holistic system audit when merge/epic threshold fires.
-                    try:
-                        self.maybe_auto_trigger_system_audit(summary, blocking=False)
-                    except Exception as audit_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Failed to auto-trigger holistic system audit: %s", audit_exc
-                        )
-                    # Avoid tight-looping if a standalone Merge or rescope run left the issue in the same state.
-                    if not (
-                        (
-                            summary.run_id.startswith("uat-")
-                            and summary.final_status == StatusLabel.READY_FOR_MERGE
-                        )
-                        or (
-                            summary.run_id.startswith("rescope-")
-                            and summary.final_status == StatusLabel.NEEDS_RESCOPE
-                        )
-                    ):
-                        continue
-            except KeyboardInterrupt:
-                logger.info("VibeFab daemon interrupted; shutting down cleanly.")
-                break
-            except Exception as exc:  # noqa: BLE001
-                logger.exception("Error during daemon poll cycle: %s", exc)
+        parallel_cfg = self._parallel_config()
+        max_parallel = max(1, parallel_cfg.effective_max_parallel)
+        created_hw_controller = False
+        hw = self.hw_controller
+        if hw is None:
+            from vibefab.ui.system_stats import SystemStatsCollector
 
-            if max_polls is not None and polls >= max_polls:
-                break
-            if stop_event is not None:
-                if stop_event.wait(self.config.poll_interval_seconds):
-                    break
+            hw = HardwareAdmissionController(
+                config=parallel_cfg,
+                stats_collector=SystemStatsCollector(
+                    is_busy_fn=lambda: bool(self.get_in_flight_issues())
+                ),
+            )
+            created_hw_controller = True
+        hw.start_sampling()
+
+        completed: list[RunSummary] = []
+        # Map of Future -> (run_id, issue_number, kind)
+        active_futures: dict[
+            concurrent.futures.Future[RunSummary], tuple[str, int, str]
+        ] = {}
+        # Issues whose standalone merge/rescope made no state transition; suppress until next full poll.
+        deferred_until_mono: dict[int, float] = {}
+        polls = 0
+
+        def _reap_finished(wait_all: bool = False) -> bool:
+            nonlocal active_futures
+            reaped_any = False
+            if not active_futures:
+                return False
+            if wait_all:
+                done, _ = concurrent.futures.wait(list(active_futures.keys()))
             else:
-                sleep_fn(self.config.poll_interval_seconds)
+                done = {f for f in active_futures if f.done()}
+            for fut in done:
+                rid, issue_num, _kind = active_futures.pop(fut)
+                self._unregister_active_worker(rid)
+                reaped_any = True
+                try:
+                    summary = fut.result()
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception(
+                        "Parallel worker for issue #%d (%s) failed: %s", issue_num, rid, exc
+                    )
+                    continue
+                completed.append(summary)
+                if on_summary is not None:
+                    on_summary(summary)
+                try:
+                    self.maybe_auto_trigger_system_audit(summary, blocking=False)
+                except Exception as audit_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Failed to auto-trigger holistic system audit: %s", audit_exc
+                    )
+                if (
+                    summary.run_id.startswith("uat-")
+                    and summary.final_status == StatusLabel.READY_FOR_MERGE
+                ) or (
+                    summary.run_id.startswith("rescope-")
+                    and summary.final_status == StatusLabel.NEEDS_RESCOPE
+                ):
+                    deferred_until_mono[summary.issue_number] = (
+                        time.monotonic() + float(self.config.poll_interval_seconds)
+                    )
+            return reaped_any
+
+        include_merge = bool(
+            getattr(self.config.external_uat, "enabled", False)
+            and getattr(self.config.external_uat, "run_in_daemon", False)
+        )
+        include_rescope = bool(
+            getattr(self.config.rescope, "enabled", False)
+            and getattr(self.config.rescope, "run_in_daemon", False)
+        )
+
+        try:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=max_parallel,
+                thread_name_prefix="vibefab-worker",
+            ) as executor:
+                while (max_polls is None or polls < max_polls) and (
+                    stop_event is None or not stop_event.is_set()
+                ):
+                    polls += 1
+                    dispatched_any = False
+                    decision_bottleneck: str | None = None
+                    try:
+                        _reap_finished(wait_all=False)
+                        now_mono = time.monotonic()
+                        deferred_until_mono = {
+                            k: v for k, v in deferred_until_mono.items() if v > now_mono
+                        }
+
+                        decision = hw.evaluate(self.get_active_worker_snapshots())
+                        decision_bottleneck = decision.bottleneck
+                        self._emit("scheduler_decision", decision=decision.model_dump())
+
+                        if decision.available_slots > 0 and (
+                            decision.admit_local or decision.admit_non_gpu
+                        ):
+                            issues = self.github.list_issues(state="all")
+                            open_prs = self.github.list_open_prs()
+                            excluded = self.get_in_flight_issues() | set(
+                                deferred_until_mono.keys()
+                            )
+                            candidates = select_next_work_items(
+                                issues,
+                                open_prs=open_prs,
+                                in_flight_issues=excluded,
+                                max_items=decision.available_slots,
+                                include_merge=include_merge,
+                                include_rescope=include_rescope,
+                                allow_local_llm=decision.admit_local,
+                                allow_non_gpu=decision.admit_non_gpu,
+                                max_local_llm_items=decision.available_local_slots,
+                                story_affinity=parallel_cfg.story_affinity_enabled,
+                            )
+                            for cand in candidates:
+                                if stop_event is not None and stop_event.is_set():
+                                    break
+                                prefix = (
+                                    "uat"
+                                    if cand.kind == "merge"
+                                    else ("rescope" if cand.kind == "rescope" else "issue")
+                                )
+                                pre_run_id = (
+                                    f"{prefix}-{cand.issue_number}-"
+                                    f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+                                    f"{uuid.uuid4().hex[:6]}"
+                                )
+                                cancel_ev = self._register_active_worker(
+                                    run_id=pre_run_id,
+                                    issue_number=cand.issue_number,
+                                    current_stage=(
+                                        "merge"
+                                        if cand.kind == "merge"
+                                        else (
+                                            "rescope"
+                                            if cand.kind == "rescope"
+                                            else "workspace_prep"
+                                        )
+                                    ),
+                                    active_tier=(
+                                        "frontier" if not cand.requires_local_llm else None
+                                    ),
+                                )
+                                hw.record_dispatch(is_local_llm=cand.requires_local_llm)
+                                fut = executor.submit(
+                                    self._execute_candidate,
+                                    cand,
+                                    run_id=pre_run_id,
+                                    cancel_event=cancel_ev,
+                                )
+                                active_futures[fut] = (pre_run_id, cand.issue_number, cand.kind)
+                                dispatched_any = True
+                    except KeyboardInterrupt:
+                        logger.info("VibeFab daemon interrupted; shutting down cleanly.")
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        logger.exception("Error during daemon poll cycle: %s", exc)
+
+                    if max_polls is not None and polls >= max_polls:
+                        break
+
+                    # Wait briefly when work is actively running or in cooldown so newly freed
+                    # slots refill promptly; otherwise wait the full poll_interval_seconds.
+                    wait_seconds: float = float(self.config.poll_interval_seconds)
+                    if active_futures:
+                        wait_seconds = min(wait_seconds, 2.5)
+                        done_set, _ = concurrent.futures.wait(
+                            list(active_futures.keys()),
+                            timeout=wait_seconds,
+                            return_when=concurrent.futures.FIRST_COMPLETED,
+                        )
+                        if done_set:
+                            _reap_finished(wait_all=False)
+                            continue
+                        if stop_event is not None and stop_event.is_set():
+                            break
+                        continue
+
+                    if decision_bottleneck == "cooldown" and not dispatched_any:
+                        wait_seconds = min(wait_seconds, 3.0)
+
+                    if stop_event is not None:
+                        if stop_event.wait(wait_seconds):
+                            break
+                    else:
+                        sleep_fn(wait_seconds)
+
+                # Drain any still-running parallel workers cleanly before exiting.
+                _reap_finished(wait_all=True)
+        finally:
+            if created_hw_controller:
+                hw.stop_sampling()
 
         return completed

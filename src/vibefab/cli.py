@@ -435,19 +435,34 @@ def cmd_daemon(
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Override active model profile")
     ] = None,
+    max_parallel: Annotated[
+        int | None,
+        typer.Option(
+            "--max-parallel",
+            "-j",
+            min=1,
+            max=16,
+            help="Override max concurrently running issues (1 = serial mode)",
+        ),
+    ] = None,
     max_polls: Annotated[
         int | None, typer.Option("--max-polls", help="Optional cap on poll iterations")
     ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
-    """Continuously poll GitHub and execute eligible issues one at a time."""
+    """Continuously poll GitHub and execute eligible issues in parallel up to HW headroom."""
     _configure_logging(verbose=verbose)
     cfg = _load_config(config, profile=profile)
     if interval is not None:
         cfg.poll_interval_seconds = interval
+    if max_parallel is not None:
+        cfg.parallel.max_parallel_issues = max_parallel
+        cfg.parallel.enabled = max_parallel > 1
+    eff_parallel = cfg.parallel.effective_max_parallel
     console.print(
         f"[green]Starting VibeFab daemon[/green] for [bold]{cfg.target_repo}[/bold] "
         f"(profile={cfg.active_profile}, poll={cfg.poll_interval_seconds}s, "
+        f"max_parallel={eff_parallel}, local_llm_slots={min(cfg.parallel.max_local_llm_workers, eff_parallel)}, "
         f"merge_gate={'on' if cfg.external_uat.enabled else 'off'})"
     )
     orchestrator = FactoryOrchestrator(cfg)
@@ -466,7 +481,13 @@ def cmd_status(
     orchestrator = FactoryOrchestrator(cfg)
     snap = orchestrator.queue_status()
 
-    table = Table(title=f"VibeFab Queue — {cfg.target_repo}")
+    table = Table(
+        title=(
+            f"VibeFab Queue — {cfg.target_repo} "
+            f"(max_parallel={cfg.parallel.effective_max_parallel}, "
+            f"story_affinity={'on' if cfg.parallel.story_affinity_enabled else 'off'})"
+        )
+    )
     table.add_column("Bucket", style="cyan")
     table.add_column("Count", justify="right")
     table.add_column("Issues")
@@ -507,6 +528,21 @@ def cmd_status(
         str(len(snap.needs_human)),
         ", ".join(f"#{n}" for n in snap.needs_human) or "-",
     )
+    if snap.active_parent_stories or snap.partial_parent_stories:
+        story_parts: list[str] = []
+        if snap.active_parent_stories:
+            story_parts.append(
+                "active: " + ", ".join(f"#{n}" for n in snap.active_parent_stories)
+            )
+        if snap.partial_parent_stories:
+            story_parts.append(
+                "in-flight: " + ", ".join(f"#{n}" for n in snap.partial_parent_stories)
+            )
+        table.add_row(
+            "story affinity parents",
+            str(len(snap.active_parent_stories) + len(snap.partial_parent_stories)),
+            " | ".join(story_parts),
+        )
     console.print(table)
 
 
@@ -1044,6 +1080,16 @@ def cmd_ui(
     profile: Annotated[
         str | None, typer.Option("--profile", "-p", help="Override active model profile")
     ] = None,
+    max_parallel: Annotated[
+        int | None,
+        typer.Option(
+            "--max-parallel",
+            "-j",
+            min=1,
+            max=16,
+            help="Override max concurrently running issues (1 = serial mode)",
+        ),
+    ] = None,
     demo: Annotated[
         bool,
         typer.Option(
@@ -1071,16 +1117,24 @@ def cmd_ui(
     _configure_logging(verbose=verbose)
     if demo:
         runtime = create_demo_runtime()
+        if max_parallel is not None:
+            runtime.config.parallel.max_parallel_issues = max_parallel
+            runtime.config.parallel.enabled = max_parallel > 1
         console.print(
             f"[green]VibeFab UI (DEMO sandbox)[/green] running at "
-            f"[bold]http://{host}:{port}[/bold] (repo={runtime.config.target_repo})"
+            f"[bold]http://{host}:{port}[/bold] (repo={runtime.config.target_repo}, "
+            f"max_parallel={runtime.config.parallel.effective_max_parallel})"
         )
     else:
         cfg = _load_config(config, profile=profile)
+        if max_parallel is not None:
+            cfg.parallel.max_parallel_issues = max_parallel
+            cfg.parallel.enabled = max_parallel > 1
         runtime = FactoryRuntimeManager(config=cfg)
         console.print(
             f"[green]VibeFab UI[/green] running at [bold]http://{host}:{port}[/bold] "
-            f"(repo={cfg.target_repo}, profile={cfg.active_profile})"
+            f"(repo={cfg.target_repo}, profile={cfg.active_profile}, "
+            f"max_parallel={cfg.parallel.effective_max_parallel})"
         )
 
     web_app = create_app(runtime)

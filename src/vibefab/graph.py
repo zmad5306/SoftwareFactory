@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import logging
 import re
+import sqlite3
 import subprocess
-from collections.abc import Callable
+import threading
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Literal, TypedDict
+from typing import Any, Literal, TypedDict, cast
 
 from langgraph.checkpoint.sqlite import SqliteSaver
 from langgraph.graph import END, START, StateGraph
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
+from vibefab.coordination import RepoCoordinator, RunCancelledError, run_log_context
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, STATUS_COMMENT_MARKERS, GitHubControlPlane
 from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
@@ -400,6 +403,9 @@ class PipelineContext:
     phase_skills: dict[str, ResolvedPhaseSkill] = field(default_factory=dict)
     skill_report: RepoSkillValidationReport | None = None
     bypass_plan_cache: bool = False
+    coordinator: RepoCoordinator | None = None
+    in_flight_issues_provider: Callable[[], Collection[int]] | None = None
+    cancel_event: threading.Event | None = None
 
 
 _REWORK_CMD_LINE_RE = re.compile(
@@ -3215,6 +3221,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 iteration=step,
                 pre_merge_decision=pre_merge,
                 qa_command_evidence=(qa_out.command_evidence if qa_out is not None else None),
+                coordinator=ctx.coordinator,
+                in_flight_issues_provider=ctx.in_flight_issues_provider,
             )
         else:
             adv_paths_hit = (
@@ -3267,6 +3275,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     else 0
                 ),
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                coordinator=ctx.coordinator,
+                in_flight_issues_provider=ctx.in_flight_issues_provider,
             )
 
         if outcome.result is not None:
@@ -3493,20 +3503,30 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "rescope_reason": outcome.reason,
         }
 
+    def _guard_cancel(fn: Callable[[FactoryGraphState], FactoryGraphState]) -> Any:
+        def _wrapped(state: FactoryGraphState) -> FactoryGraphState:
+            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
+                raise RunCancelledError(
+                    f"Run {state.get('run_id', '')} for issue #{ctx.issue.number} was cancelled."
+                )
+            return fn(state)
+
+        return _wrapped
+
     # Register nodes (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
-    graph.add_node("spec", node_spec)
-    graph.add_node("plan", node_plan)
-    graph.add_node("build", node_build)
-    graph.add_node("test", node_test)
-    graph.add_node("review", node_review)
-    graph.add_node("accept", node_accept)
-    graph.add_node("rework_router", node_rework_router)
-    graph.add_node("fallback_unblock", node_fallback_unblock)
-    graph.add_node("publish", node_publish)
-    graph.add_node("merge", node_merge)
-    graph.add_node("rescope", node_rescope)
-    graph.add_node("mark_blocked", node_mark_blocked)
-    graph.add_node("mark_needs_human", node_mark_needs_human)
+    graph.add_node("spec", _guard_cancel(node_spec))
+    graph.add_node("plan", _guard_cancel(node_plan))
+    graph.add_node("build", _guard_cancel(node_build))
+    graph.add_node("test", _guard_cancel(node_test))
+    graph.add_node("review", _guard_cancel(node_review))
+    graph.add_node("accept", _guard_cancel(node_accept))
+    graph.add_node("rework_router", _guard_cancel(node_rework_router))
+    graph.add_node("fallback_unblock", _guard_cancel(node_fallback_unblock))
+    graph.add_node("publish", _guard_cancel(node_publish))
+    graph.add_node("merge", _guard_cancel(node_merge))
+    graph.add_node("rescope", _guard_cancel(node_rescope))
+    graph.add_node("mark_blocked", _guard_cancel(node_mark_blocked))
+    graph.add_node("mark_needs_human", _guard_cancel(node_mark_needs_human))
 
     # Conditional edges
     def route_entry(state: FactoryGraphState) -> str:
@@ -3787,23 +3807,62 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
     }
 
     builder = _build_graph(ctx)
-    with SqliteSaver.from_conn_string(str(ctx.config.checkpoint_db_path)) as checkpointer:
-        compiled = builder.compile(checkpointer=checkpointer)
-        final_state = compiled.invoke(
-            initial_state,
-            config={"configurable": {"thread_id": run_id}, "recursion_limit": 200},
+    cancelled = False
+    cancel_reason = ""
+    final_state: FactoryGraphState = initial_state
+    with run_log_context(run_id=run_id, issue_number=ctx.issue.number):
+        checkpoint_conn = sqlite3.connect(
+            str(ctx.config.checkpoint_db_path),
+            timeout=15.0,
+            check_same_thread=False,
         )
+        try:
+            try:
+                checkpoint_conn.execute("PRAGMA busy_timeout=15000")
+                checkpoint_conn.execute("PRAGMA journal_mode=WAL")
+            except sqlite3.OperationalError:
+                pass
+            checkpointer = SqliteSaver(checkpoint_conn)
+            compiled = builder.compile(checkpointer=checkpointer)
+            try:
+                final_state = cast(
+                    FactoryGraphState,
+                    compiled.invoke(
+                        initial_state,
+                        config={"configurable": {"thread_id": run_id}, "recursion_limit": 200},
+                    ),
+                )
+            except RunCancelledError as exc:
+                cancelled = True
+                cancel_reason = str(exc) or f"Run {run_id} cancelled by user."
+        finally:
+            checkpoint_conn.close()
 
-    final_status = StatusLabel.from_value(
-        final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value
-    )
-    reason = (
-        final_state.get("blocked_reason")
-        or final_state.get("escalation_reason")
-        or final_state.get("rescope_reason")
-        or final_state.get("external_uat_reason")
-        or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
-    )
+    if cancelled:
+        restore_status = (
+            StatusLabel.CHANGES_REQUESTED if ctx.handle.is_rework else StatusLabel.READY
+        )
+        try:
+            ctx.github.set_status_label(ctx.issue.number, restore_status)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Could not restore status label on cancelled issue #%d: %s",
+                ctx.issue.number,
+                exc,
+            )
+        final_status = restore_status
+        reason = cancel_reason
+    else:
+        final_status = StatusLabel.from_value(
+            final_state.get("final_status") or StatusLabel.NEEDS_HUMAN.value
+        )
+        reason = (
+            final_state.get("blocked_reason")
+            or final_state.get("escalation_reason")
+            or final_state.get("rescope_reason")
+            or final_state.get("external_uat_reason")
+            or ("Ready for Merge" if final_status == StatusLabel.READY_FOR_MERGE else "")
+        )
     router_decisions: RunRouterDecisions | None = None
     plan_route_raw = final_state.get("plan_route")
     pre_build_raw = final_state.get("pre_build_route")
@@ -3841,5 +3900,12 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         finished_at=datetime.now(UTC).isoformat(),
     )
     ctx.audit.finish_run(summary)
-    _emit_event(ctx, "run_finished", run_id=run_id, summary=summary.model_dump())
+    _emit_event(
+        ctx,
+        "run_finished",
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        cancelled=cancelled,
+        summary=summary.model_dump(),
+    )
     return summary

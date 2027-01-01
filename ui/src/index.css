@@ -11312,5 +11312,598 @@ button.cockpit-kpi-pill:hover {
   background: var(--bg-subtle);
 }
 
+/* ==========================================================================
+   Multi-Run Tabbed Live Monitor (Glass-Cockpit Fleet Summary & Issue Tabs)
+   ========================================================================== */
+
+.monitor-tabbar {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 6px 10px 0;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+  border-radius: var(--radius-lg, 12px) var(--radius-lg, 12px) 0 0;
+  overflow-x: auto;
+  scrollbar-width: thin;
+}
+
+.cockpit-cluster > .cockpit-annunciator-bar {
+  border-radius: 0;
+}
+
+.monitor-tab,
+.monitor-tab-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid transparent;
+  border-bottom: none;
+  border-radius: 8px 8px 0 0;
+  background: transparent;
+  color: var(--text-secondary);
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition: background 0.14s ease, color 0.14s ease, border-color 0.14s ease;
+  margin-bottom: -1px;
+}
+
+.monitor-tab {
+  padding: 6px 10px;
+  cursor: pointer;
+}
+
+.monitor-tab:hover,
+.monitor-tab-item:hover {
+  background: color-mix(in srgb, var(--bg-surface) 65%, transparent);
+  color: var(--text-primary);
+}
+
+.monitor-tab.is-active,
+.monitor-tab-item.is-active {
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
+  box-shadow: inset 0 2px 0 var(--tone-cobalt-fg);
+}
+
+.monitor-tab-item.is-completed:not(.is-active) {
+  opacity: 0.85;
+}
+
+.monitor-tab-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 9px;
+  background: transparent;
+  border: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.monitor-tab-item.is-completed .monitor-tab-trigger {
+  padding-right: 4px;
+}
+
+.monitor-tab-close {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  margin-right: 5px;
+  border-radius: 4px;
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  cursor: pointer;
+  padding: 0;
+}
+
+.monitor-tab-close:hover {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.monitor-tab-count {
+  font-size: 10.5px;
+  padding: 1px 5px;
+  border-radius: 999px;
+  background: var(--bg-surface);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.monitor-tab.is-active .monitor-tab-count {
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+}
+
+.monitor-tab-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+}
+
+.monitor-tab-dot.tone-running {
+  background: var(--tone-cobalt-fg);
+  box-shadow: 0 0 0 2px color-mix(in srgb, var(--tone-cobalt-fg) 22%, transparent);
+}
+
+.monitor-tab-dot.tone-amber {
+  background: var(--tone-amber-fg);
+}
+
+.monitor-tab-dot.tone-crimson {
+  background: var(--tone-crimson-fg);
+}
+
+.monitor-tab-dot.tone-emerald {
+  background: var(--tone-emerald-fg);
+}
+
+.monitor-tab-issue {
+  font-weight: 700;
+  font-size: 11.5px;
+}
+
+.monitor-tab-title {
+  font-weight: 500;
+  color: var(--text-secondary);
+  max-width: 150px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.monitor-tab-item.is-active .monitor-tab-title {
+  color: var(--text-primary);
+}
+
+/* Completed Run Banner inside per-issue tab */
+.monitor-completed-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  background: color-mix(in srgb, var(--tone-emerald-fg) 8%, var(--bg-surface));
+  font-size: 12.5px;
+}
+
+.monitor-completed-banner.tone-amber {
+  background: color-mix(in srgb, var(--tone-amber-fg) 10%, var(--bg-surface));
+}
+
+.monitor-completed-banner.tone-crimson {
+  background: color-mix(in srgb, var(--tone-crimson-fg) 10%, var(--bg-surface));
+}
+
+.monitor-completed-banner-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.monitor-completed-reason {
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-completed-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+/* Fleet Summary Tab Body */
+.monitor-summary-body {
+  display: flex;
+  flex-direction: column;
+}
+
+.monitor-fleet-kpi-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 16px;
+  padding: 10px 16px;
+  background: var(--bg-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.monitor-kpi-cell {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 115px;
+}
+
+.monitor-kpi-hw {
+  margin-left: auto;
+  align-items: flex-end;
+}
+
+.monitor-kpi-label {
+  font-size: 9.5px;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  color: var(--text-muted);
+  text-transform: uppercase;
+}
+
+.monitor-kpi-value {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.monitor-kpi-sub {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+.kpi-accent-cobalt {
+  color: var(--tone-cobalt-fg);
+}
+
+.kpi-accent-emerald {
+  color: var(--tone-emerald-fg);
+}
+
+.kpi-accent-amber {
+  color: var(--tone-amber-fg);
+}
+
+.monitor-hw-pill {
+  font-size: 11px;
+  gap: 5px;
+}
+
+/* Summary Main Split: Active Runs Grid + Shared Host Telemetry */
+.monitor-summary-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(260px, 320px);
+  gap: 14px;
+  padding: 14px 16px;
+  align-items: start;
+}
+
+@media (max-width: 980px) {
+  .monitor-summary-main {
+    grid-template-columns: 1fr;
+  }
+  .monitor-kpi-hw {
+    margin-left: 0;
+    align-items: flex-start;
+  }
+}
+
+.monitor-fleet-section {
+  min-width: 0;
+}
+
+.monitor-summary-telemetry {
+  min-width: 0;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-subtle);
+  overflow: hidden;
+}
+
+.monitor-standby-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border: 1px dashed var(--border-strong);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-subtle);
+}
+
+.monitor-standby-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+}
+
+.monitor-standby-title {
+  font-size: 14px;
+  font-weight: 700;
+  color: var(--text-primary);
+}
+
+.monitor-standby-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  margin-top: 2px;
+}
+
+.monitor-last-run-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 12px;
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm, 8px);
+  background: var(--bg-surface);
+}
+
+.monitor-last-run-left {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.monitor-last-run-title {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-last-run-right {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+/* Active Runs Grid */
+.monitor-fleet-grid {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.monitor-fleet-card {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 11px 13px;
+  border: 1px solid var(--border-subtle);
+  border-left: 3px solid var(--tone-cobalt-fg);
+  border-radius: var(--radius-md, 10px);
+  background: var(--bg-surface);
+  cursor: pointer;
+  transition: border-color 0.14s ease, box-shadow 0.14s ease, background 0.14s ease;
+}
+
+.monitor-fleet-card:hover,
+.monitor-fleet-card:focus-visible {
+  border-color: var(--border-strong);
+  box-shadow: var(--shadow-sm);
+  outline: none;
+}
+
+.monitor-fleet-card.tone-amber {
+  border-left-color: var(--tone-amber-fg);
+}
+
+.monitor-fleet-card.tone-crimson {
+  border-left-color: var(--tone-crimson-fg);
+}
+
+.monitor-fleet-card.tone-emerald {
+  border-left-color: var(--tone-emerald-fg);
+}
+
+.monitor-fleet-card.is-completed {
+  background: var(--bg-subtle);
+}
+
+.monitor-fleet-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.monitor-fleet-card-id {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.monitor-fleet-issue {
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.monitor-fleet-title {
+  font-size: 13.5px;
+  font-weight: 700;
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-fleet-card-actions {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  flex-shrink: 0;
+}
+
+.monitor-cancel-btn {
+  color: var(--tone-crimson-fg);
+  border-color: color-mix(in srgb, var(--tone-crimson-fg) 35%, var(--border-subtle));
+}
+
+.monitor-cancel-btn:hover {
+  background: color-mix(in srgb, var(--tone-crimson-fg) 10%, var(--bg-surface));
+}
+
+/* Mini Pipeline Stepper inside Fleet Card */
+.monitor-mini-stepper {
+  display: grid;
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 4px;
+}
+
+.monitor-mini-step {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.monitor-mini-step-bar {
+  height: 4px;
+  border-radius: 999px;
+  background: var(--border-subtle);
+}
+
+.monitor-mini-step.is-done .monitor-mini-step-bar {
+  background: var(--tone-emerald-fg);
+}
+
+.monitor-mini-step.is-active .monitor-mini-step-bar {
+  background: var(--tone-cobalt-fg);
+}
+
+.monitor-mini-step.is-failed .monitor-mini-step-bar {
+  background: var(--tone-crimson-fg);
+}
+
+.monitor-mini-step.is-skipped .monitor-mini-step-bar {
+  background: repeating-linear-gradient(
+    90deg,
+    var(--border-strong) 0 3px,
+    transparent 3px 6px
+  );
+}
+
+.monitor-mini-step-label {
+  font-size: 9.5px;
+  color: var(--text-muted);
+  text-align: center;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-mini-step.is-active .monitor-mini-step-label {
+  color: var(--tone-cobalt-fg);
+  font-weight: 700;
+}
+
+.monitor-fleet-card-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.monitor-fleet-status {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  flex: 1 1 200px;
+}
+
+.monitor-fleet-action {
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.monitor-fleet-metrics {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}
+
+.monitor-fleet-metrics > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+
+.monitor-fleet-hb.tone-emerald {
+  color: var(--tone-emerald-fg);
+}
+
+.monitor-fleet-hb.tone-amber {
+  color: var(--tone-amber-fg);
+}
+
+.monitor-fleet-hb.tone-crimson {
+  color: var(--tone-crimson-fg);
+}
+
+.monitor-fleet-tps {
+  color: var(--tone-emerald-fg);
+  font-weight: 600;
+}
+
+/* Summary EdgeDock #issue badges */
+.monitor-issue-chip {
+  display: inline-flex;
+  align-items: center;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--tone-cobalt-fg);
+  font-size: 10.5px;
+  font-weight: 700;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.monitor-issue-chip:hover {
+  border-color: var(--tone-cobalt-fg);
+  background: color-mix(in srgb, var(--tone-cobalt-fg) 10%, var(--bg-surface));
+}
+
+.monitor-log-issue-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 4px;
+  margin-right: 4px;
+  border-radius: 3px;
+  background: rgba(96, 165, 250, 0.18);
+  color: #93c5fd;
+  font-size: 10.5px;
+  font-weight: 700;
+  flex-shrink: 0;
+}
+
+
 
 

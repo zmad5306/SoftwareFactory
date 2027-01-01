@@ -1561,6 +1561,30 @@ def _default_state_dir() -> Path:
     return vibefab_state
 
 
+class ParallelExecutionConfig(BaseModel):
+    """Settings for concurrent hardware-aware & story-affinity issue execution."""
+
+    enabled: bool = True
+    max_parallel_issues: int = Field(default=4, ge=1, le=16)
+    max_local_llm_workers: int = Field(default=2, ge=1, le=16)
+    gpu_util_high_watermark_pct: float = Field(default=80.0, ge=10.0, le=100.0)
+    gpu_util_low_watermark_pct: float = Field(default=55.0, ge=0.0, le=100.0)
+    gpu_vram_high_watermark_pct: float = Field(default=85.0, ge=10.0, le=100.0)
+    cpu_high_watermark_pct: float = Field(default=85.0, ge=10.0, le=100.0)
+    ram_high_watermark_pct: float = Field(default=85.0, ge=10.0, le=100.0)
+    telemetry_window_seconds: float = Field(default=30.0, ge=5.0, le=300.0)
+    telemetry_sample_interval_seconds: float = Field(default=2.5, ge=0.5, le=30.0)
+    spawn_cooldown_seconds: float = Field(default=20.0, ge=0.0, le=300.0)
+    story_affinity_enabled: bool = True
+    serialize_merges: bool = True
+    reverify_on_main_drift: bool = True
+
+    @property
+    def effective_max_parallel(self) -> int:
+        """Return effective concurrency ceiling (1 when parallel execution is disabled)."""
+        return self.max_parallel_issues if self.enabled else 1
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration loaded from `vibefab.yml` (or legacy `factory.yml`)."""
 
@@ -1572,6 +1596,7 @@ class FactoryConfig(BaseModel):
     active_profile: str = "local"
     profiles: dict[str, ModelProfile] = Field(default_factory=_default_profiles)
     guardrails: GuardrailsConfig = Field(default_factory=GuardrailsConfig)
+    parallel: ParallelExecutionConfig = Field(default_factory=ParallelExecutionConfig)
     sandbox: SandboxConfig = Field(default_factory=SandboxConfig)
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
