@@ -515,7 +515,12 @@ function LifecycleDiagramBody({
                   </div>
                 </div>
 
-                {/* Live action subtitle */}
+                {/* Live iteration summary & action subtitle */}
+                {run.is_live && run.iteration_summary && (
+                  <div className="lifecycle-live-summary" title={run.iteration_summary}>
+                    {run.iteration_summary}
+                  </div>
+                )}
                 {run.is_live && run.current_action && (
                   <div className="lifecycle-live-action mono">
                     <Loader2 size={12} className="spin" />

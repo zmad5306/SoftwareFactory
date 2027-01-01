@@ -49,7 +49,11 @@ from vibefab.plan_cache import (
     save_cached_plan,
 )
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
-from vibefab.rescope.executor import execute_rescope
+from vibefab.rescope.executor import (
+    execute_rescope,
+    is_parent_acceptance_followup,
+    parse_split_from,
+)
 from vibefab.roles.runner import (
     _run_deterministic_checks,
     format_verification_failures,
@@ -475,14 +479,34 @@ def _summarize_rework_feedback(gate: str, feedback: str) -> str:
     return _truncate_word_boundary(first_para, 165)
 
 
-def _extract_rework_context(
+def _classify_rework_comment_source(raw: str) -> str:
+    """Classify the source of a PR/issue rework comment for plain-English iteration summaries."""
+    text = raw or ""
+    lower = text.lower()
+    if "local auto-merge blocked" in lower and ("ci failed" in lower or "github ci check" in lower):
+        return "ci_failed"
+    if (
+        "<!-- vibefab-external-uat -->" in text
+        or "<!-- vibefab-uat-rejected -->" in text
+        or "<!-- factory-external-uat -->" in text
+        or "<!-- factory-uat-rejected -->" in text
+        or "### external uat verdict" in lower
+        or "### local auto-merge blocked" in lower
+    ):
+        return "merge_gate"
+    if "<!-- vibefab-parent-accept -->" in text or "vibefab parent acceptance" in lower:
+        return "parent_acceptance"
+    return "human_review" if text.strip() else ""
+
+
+def _extract_rework_context_with_source(
     issue: GitHubIssue,
     existing_pr: PullRequestInfo | None,
-) -> tuple[str, str]:
-    """Return `(plain_english_summary, full_detail)` from the latest PR/issue review comment.
+) -> tuple[str, str, str]:
+    """Return `(plain_english_summary, full_detail, rework_source)` from the latest PR/issue comment.
 
     Ignores VibeFab's own automated status progress comments so the Live Monitor shows the actual
-    Merge Gate / human reviewer reason explaining why this rework is running and what needs to change.
+    Merge Gate / CI / human reviewer reason explaining why this rework is running and what needs to change.
     """
     candidates: list[str] = []
     if existing_pr is not None:
@@ -498,12 +522,13 @@ def _extract_rework_context(
                 candidates.append(body)
                 break
     if not candidates:
-        return "", ""
+        return "", "", ""
 
     raw = candidates[0]
+    source = _classify_rework_comment_source(raw)
     cleaned_detail = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL).strip()
     if not cleaned_detail:
-        return "", ""
+        return "", "", source
 
     # Prefer the structured Merge Gate `#### Summary` paragraph if present.
     summary_match = re.search(
@@ -523,7 +548,16 @@ def _extract_rework_context(
             non_heading[0] if non_heading else cleaned_detail, 240
         )
 
-    return summary_text, cleaned_detail[:3500]
+    return summary_text, cleaned_detail[:3500], source
+
+
+def _extract_rework_context(
+    issue: GitHubIssue,
+    existing_pr: PullRequestInfo | None,
+) -> tuple[str, str]:
+    """Return `(plain_english_summary, full_detail)` from the latest PR/issue review comment."""
+    summary_text, detail_text, _ = _extract_rework_context_with_source(issue, existing_pr)
+    return summary_text, detail_text
 
 
 def _format_plain_fallback_reason(
@@ -3686,10 +3720,21 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         sandbox_services=sandbox_services,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
-    rework_reason_summary, rework_reason_detail = (
-        _extract_rework_context(ctx.issue, ctx.existing_pr)
+    split_from = parse_split_from(ctx.issue)
+    parent_followup = is_parent_acceptance_followup(ctx.issue)
+    try:
+        prior_runs = ctx.audit.list_runs_for_issue_chronological(
+            ctx.issue.number,
+            limit=50,
+            target_repo=ctx.config.target_repo,
+        )
+        prior_run_count = sum(1 for r in prior_runs if r.run_id != run_id)
+    except Exception:  # noqa: BLE001
+        prior_run_count = 0
+    rework_reason_summary, rework_reason_detail, rework_source = (
+        _extract_rework_context_with_source(ctx.issue, ctx.existing_pr)
         if ctx.handle.is_rework
-        else ("", "")
+        else ("", "", "")
     )
     _emit_event(
         ctx,
@@ -3700,6 +3745,10 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
         existing_pr_number=(ctx.existing_pr.number if ctx.existing_pr is not None else None),
+        split_from=split_from,
+        is_parent_acceptance_followup=parent_followup,
+        prior_run_count=prior_run_count,
+        rework_source=rework_source,
         rework_reason_summary=rework_reason_summary,
         rework_reason_detail=rework_reason_detail,
         branch_name=ctx.handle.branch_name,

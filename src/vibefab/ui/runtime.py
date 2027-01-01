@@ -218,7 +218,7 @@ def _extract_issue_status_label(issue: GitHubIssue | None) -> str | None:
 
 
 def _parse_split_from_value(raw: Any) -> int | None:
-    if isinstance(raw, int) and raw > 0:
+    if isinstance(raw, int) and not isinstance(raw, bool) and raw > 0:
         return raw
     if isinstance(raw, str):
         m = _ISSUE_NUM_REF_RE.search(raw.strip())
@@ -226,6 +226,230 @@ def _parse_split_from_value(raw: Any) -> int | None:
             num = int(m.group(1))
             return num if num > 0 else None
     return None
+
+
+def _clip_sentence_snippet(text: str, max_chars: int = 115) -> str:
+    clean = " ".join((text or "").split()).strip()
+    clean = re.sub(
+        r"^(?:External UAT requested changes|Merge gate requested changes)\s*\([^)]*\):\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    clean = re.sub(
+        r"^Requesting changes on PR #\d+\s*\(Issue #\d+\):\s*",
+        "",
+        clean,
+        flags=re.IGNORECASE,
+    )
+    clean = re.sub(r"^\[[^\]]+\]\s*", "", clean).strip().rstrip(".")
+    if len(clean) <= max_chars:
+        return clean
+    clipped = clean[: max_chars - 1]
+    if " " in clipped:
+        clipped = clipped.rsplit(" ", 1)[0]
+    return clipped.rstrip(" ,;:-") + "…"
+
+
+def _describe_gate_failure_plain(rw: dict[str, Any]) -> tuple[str, str]:
+    """Return `(plain_reason, short_detail)` for an in-run rework or build-retry event."""
+    gate = str(rw.get("rejecting_gate") or "").strip().lower()
+    summary = str(rw.get("summary") or "").strip()
+    feedback = str(rw.get("feedback") or "").strip()
+    combined = f"{summary} {feedback}".lower()
+
+    if gate in {"accept", "internal_uat"}:
+        reason = "it didn't meet acceptance criteria"
+    elif gate in {"test", "qa_tester", "qa_gate"}:
+        if any(tok in combined for tok in ("integrity", "carve_out", "conformance", "stub")):
+            reason = "integrity checks flagged a stub or test carve-out"
+        elif any(tok in combined for tok in ("ui verification", "console error", "page error")):
+            reason = "UI verification checks failed"
+        else:
+            reason = "the automated tests failed"
+    elif gate in {"build_verification", "developer_verification"}:
+        if "zero file modifications" in combined:
+            reason = "the build made no file changes"
+        elif any(tok in combined for tok in ("lint", "ruff", "oxlint", "eslint")):
+            reason = "local lint checks failed"
+        elif any(tok in combined for tok in ("typecheck", "mypy", "tsc", "type error")):
+            reason = "type checking failed"
+        else:
+            reason = "local build checks failed"
+    elif gate == "adversarial_security" or "adversarial security" in combined or "frontier security" in combined:
+        reason = "Frontier security audit requested changes"
+    elif gate in {"security_review", "security_reviewer"} or "[security" in combined or "security_review" in combined:
+        reason = "security review requested changes"
+    elif gate in {"ux_ui_review", "ux_ui_reviewer"} or "[ux" in combined or "ux_ui" in combined:
+        reason = "UX/UI review requested changes"
+    elif gate in {"review", "code_review", "code_reviewer"} or "review" in gate:
+        reason = "code review requested changes"
+    else:
+        gate_label = gate.replace("_", " ") if gate else "a verification gate"
+        reason = f"{gate_label} requested changes"
+
+    detail = _clip_sentence_snippet(summary, 110) if summary else ""
+    if detail.lower().startswith("rejected at "):
+        detail = ""
+    return reason, detail
+
+
+def _describe_initial_stage_phrase(active_run: dict[str, Any]) -> str:
+    stage = str(active_run.get("current_stage") or "").strip().lower()
+    is_frontier = str(active_run.get("active_tier") or "").strip().lower() == "frontier"
+    pr_num = active_run.get("pr_number") or active_run.get("existing_pr_number")
+    pr_tag = f"PR #{pr_num}" if pr_num else "the pull request"
+    if stage in {"workspace_prep", "init"}:
+        return "setting up the isolated workspace"
+    if stage in {"spec", "product_owner"}:
+        return "checking requirements and scope"
+    if stage in {"plan", "architect"}:
+        return (
+            "designing the implementation plan with Frontier"
+            if is_frontier
+            else "creating the implementation plan locally"
+        )
+    if stage in {"build", "developer"}:
+        active_step = active_run.get("active_build_step")
+        if isinstance(active_step, dict) and int(active_step.get("total_steps") or 0) >= 2:
+            return (
+                f"building step {active_step.get('step_index')}/{active_step.get('total_steps')} locally"
+            )
+        return "implementing the changes locally"
+    if stage in {"test", "qa_tester", "qa_gate"}:
+        return "running automated tests and lint checks"
+    if stage in {"adversarial_security", "adversarial_security_review"}:
+        return "running a Frontier security audit"
+    if stage in {
+        "review",
+        "code_review",
+        "security_review",
+        "ux_ui_review",
+        "code_reviewer",
+        "security_reviewer",
+        "ux_ui_reviewer",
+    }:
+        return "reviewing the changes before opening a PR"
+    if stage in {"accept", "internal_uat"}:
+        return "verifying the changes against acceptance criteria"
+    if stage in {"publish", "publish_pr"}:
+        return f"pushing the branch and updating {pr_tag}"
+    if stage in {"merge", "external_uat"}:
+        rd = active_run.get("router_decisions")
+        pre_merge = rd.get("pre_merge") if isinstance(rd, dict) else None
+        if isinstance(pre_merge, dict) and pre_merge.get("route") == "local_auto_merge":
+            return f"auto-merging {pr_tag} locally after all checks passed"
+        return f"running final Merge gate checks on {pr_tag}"
+    return ""
+
+
+def build_iteration_summary(active_run: dict[str, Any]) -> str:
+    """Return a single plain-English sentence explaining what the current iteration is doing and why."""
+    issue_num = active_run.get("issue_number")
+    issue_ref = f"#{issue_num}" if issue_num is not None else "this issue"
+    split_from = _parse_split_from_value(active_run.get("split_from"))
+    is_followup = bool(active_run.get("is_parent_acceptance_followup", False))
+    is_rework = bool(active_run.get("is_rework", False))
+    is_standalone_uat = bool(active_run.get("is_standalone_uat", False)) or str(
+        active_run.get("run_id") or ""
+    ).startswith("uat-")
+    prior_runs = max(0, int(active_run.get("prior_run_count") or 0))
+    stage = str(active_run.get("current_stage") or "").strip().lower()
+    pr_num = active_run.get("pr_number") or active_run.get("existing_pr_number")
+    pr_ref = f"PR #{pr_num}" if pr_num else None
+
+    if is_followup:
+        issue_subject = (
+            f"new issue {issue_ref} (from final Frontier story checks on #{split_from})"
+            if split_from is not None
+            else f"new follow-up issue {issue_ref} (from final Frontier story checks)"
+        )
+    elif split_from is not None:
+        issue_subject = f"issue {issue_ref} (sub-task split from story #{split_from})"
+    else:
+        issue_subject = f"issue {issue_ref}"
+
+    # 1. Parent story final Frontier checks
+    if stage == "parent_accept":
+        target_parent = _parse_split_from_value(active_run.get("parent_accept_issue_number")) or split_from
+        if target_parent is not None:
+            return f"Running final Frontier story checks on parent story #{target_parent} after completing {issue_ref}."
+        return f"Running final Frontier story checks on the parent story after completing {issue_ref}."
+
+    # 2. Rescope / breakdown
+    if stage in {"rescope", "rescoper"}:
+        return f"Breaking {issue_subject} into smaller, focused sub-tasks so it can be built cleanly."
+
+    # 3. Standalone Merge gate check
+    if is_standalone_uat:
+        pr_part = f"{pr_ref} for " if pr_ref else ""
+        return f"Running final Merge gate checks on {pr_part}{issue_subject}."
+
+    rework_events = active_run.get("rework_events") or []
+    latest_rw = rework_events[-1] if isinstance(rework_events, list) and rework_events else None
+
+    # 4. Frontier assist active
+    if stage == "fallback_unblock":
+        if isinstance(latest_rw, dict):
+            reason, detail = _describe_gate_failure_plain(latest_rw)
+            detail_part = f" ({detail})" if detail else ""
+            return f"Frontier assist stepped in on {issue_subject} because {reason}{detail_part}."
+        fb_reason = _clip_sentence_snippet(str(active_run.get("fallback_reason") or ""), 130)
+        if fb_reason:
+            return f"Frontier assist stepped in on {issue_subject} — {fb_reason}."
+        return f"Frontier assist stepped in to finish building {issue_subject}."
+
+    # 5. In-run rework or build retry
+    if isinstance(latest_rw, dict):
+        reason, detail = _describe_gate_failure_plain(latest_rw)
+        detail_part = f" ({detail})" if detail else ""
+        if stage in {"test", "qa_tester", "qa_gate"}:
+            return f"Re-running tests for {issue_subject} after reworking because {reason}{detail_part}."
+        if stage in {
+            "review",
+            "code_review",
+            "security_review",
+            "adversarial_security",
+            "adversarial_security_review",
+            "ux_ui_review",
+            "code_reviewer",
+            "security_reviewer",
+            "ux_ui_reviewer",
+        }:
+            return f"Re-reviewing {issue_subject} after reworking because {reason}{detail_part}."
+        if stage in {"accept", "internal_uat"}:
+            return f"Re-checking acceptance criteria for {issue_subject} after reworking because {reason}{detail_part}."
+        if stage in {"publish", "publish_pr", "merge", "external_uat"}:
+            return f"Publishing reworked changes for {issue_subject} after fixing why {reason}."
+        return f"Reworking {issue_subject} because {reason}{detail_part}."
+
+    # 6. Cross-run PR rework (`status:changes-requested`)
+    if is_rework:
+        rework_source = str(active_run.get("rework_source") or "").strip().lower()
+        rework_summary = _clip_sentence_snippet(
+            str(active_run.get("rework_reason_summary") or ""), 115
+        )
+        pr_suffix = f" ({pr_ref})" if pr_ref and not is_followup and split_from is None else ""
+        pr_target = pr_ref or "the pull request"
+        if rework_source == "ci_failed":
+            why = f"GitHub CI checks failed on {pr_target}"
+        elif rework_source == "merge_gate":
+            why = f"final Merge gate requested changes on {pr_target}"
+        elif rework_source == "human_review":
+            why = f"a reviewer requested changes on {pr_target}"
+        else:
+            why = f"changes were requested on {pr_target}"
+        if rework_summary:
+            return f"Reworking {issue_subject}{pr_suffix} because {why}: {rework_summary}."
+        return f"Reworking {issue_subject}{pr_suffix} because {why}."
+
+    # 7. Initial pass or retry pass
+    stage_phrase = _describe_initial_stage_phrase(active_run)
+    stage_suffix = f" — {stage_phrase}" if stage_phrase else ""
+    if prior_runs > 0:
+        return f"Retrying {issue_subject} (run #{prior_runs + 1}){stage_suffix}."
+    return f"Initial pass for {issue_subject}{stage_suffix}."
+
 
 CustomRunnerFn = Callable[
     [int | None, bool, str, Callable[[dict[str, Any]], None]],
@@ -640,15 +864,24 @@ class FactoryRuntimeManager:
         self._in_flight_uncached = 0
         self._committed_gen_seconds = 0.0
         self._committed_comp_tokens = 0
-        return {
+        active: dict[str, Any] = {
             "run_id": event.get("run_id", ""),
             "issue_number": event.get("issue_number"),
             "issue_title": event.get("issue_title", ""),
             "branch_name": event.get("branch_name", ""),
             "is_rework": bool(event.get("is_rework", False)),
+            "is_standalone_uat": bool(event.get("is_standalone_uat", False)),
             "existing_pr_number": event.get("existing_pr_number"),
+            "split_from": _parse_split_from_value(event.get("split_from")),
+            "is_parent_acceptance_followup": bool(
+                event.get("is_parent_acceptance_followup", False)
+            ),
+            "prior_run_count": max(0, int(event.get("prior_run_count") or 0)),
+            "rework_source": str(event.get("rework_source") or ""),
             "rework_reason_summary": str(event.get("rework_reason_summary") or ""),
             "rework_reason_detail": str(event.get("rework_reason_detail") or ""),
+            "parent_accept_issue_number": None,
+            "parent_accept_issue_title": "",
             "profile": event.get("profile") or self.config.active_profile,
             "sandbox_backend": str(event.get("sandbox_backend") or ""),
             "sandbox_services": list(event.get("sandbox_services") or []),
@@ -711,7 +944,10 @@ class FactoryRuntimeManager:
             "stages": [],
             "skipped_stages": {},
             "rework_events": [],
+            "iteration_summary": "",
         }
+        active["iteration_summary"] = build_iteration_summary(active)
+        return active
 
     def _hydrate_last_run_summary(self, summary: RunSummary) -> dict[str, Any]:
         last_dict: dict[str, Any] = summary.model_dump()
@@ -798,6 +1034,22 @@ class FactoryRuntimeManager:
                     self._active_run["sandbox_backend"] = str(event["sandbox_backend"])
                 if "sandbox_services" in event:
                     self._active_run["sandbox_services"] = list(event.get("sandbox_services") or [])
+                if event.get("existing_pr_number") is not None:
+                    self._active_run["existing_pr_number"] = event.get("existing_pr_number")
+                if event.get("split_from") is not None:
+                    self._active_run["split_from"] = _parse_split_from_value(
+                        event.get("split_from")
+                    )
+                if "is_parent_acceptance_followup" in event:
+                    self._active_run["is_parent_acceptance_followup"] = bool(
+                        event.get("is_parent_acceptance_followup")
+                    )
+                if "is_standalone_uat" in event:
+                    self._active_run["is_standalone_uat"] = bool(event.get("is_standalone_uat"))
+                if event.get("prior_run_count") is not None:
+                    self._active_run["prior_run_count"] = max(
+                        0, int(event.get("prior_run_count") or 0)
+                    )
                 self._active_run["current_stage"] = "workspace_prep"
                 self._active_run["current_phase"] = str(event.get("phase") or "workspace_prep")
                 self._active_run["current_action"] = str(
@@ -828,6 +1080,24 @@ class FactoryRuntimeManager:
                         )
                     if event.get("existing_pr_number") is not None:
                         self._active_run["existing_pr_number"] = event.get("existing_pr_number")
+                    if event.get("split_from") is not None:
+                        self._active_run["split_from"] = _parse_split_from_value(
+                            event.get("split_from")
+                        )
+                    if "is_parent_acceptance_followup" in event:
+                        self._active_run["is_parent_acceptance_followup"] = bool(
+                            event.get("is_parent_acceptance_followup")
+                        )
+                    if "is_standalone_uat" in event:
+                        self._active_run["is_standalone_uat"] = bool(event.get("is_standalone_uat"))
+                    if event.get("prior_run_count") is not None:
+                        self._active_run["prior_run_count"] = max(
+                            0, int(event.get("prior_run_count") or 0)
+                        )
+                    if event.get("rework_source"):
+                        self._active_run["rework_source"] = str(
+                            event.get("rework_source") or ""
+                        )
                     if event.get("rework_reason_summary"):
                         self._active_run["rework_reason_summary"] = str(
                             event.get("rework_reason_summary") or ""
@@ -1667,6 +1937,10 @@ class FactoryRuntimeManager:
                 self._active_run["current_phase"] = "parent_acceptance_running"
                 self._active_run["active_tier"] = "frontier"
                 self._active_run["active_model"] = model_label
+                self._active_run["parent_accept_issue_number"] = _parse_split_from_value(
+                    parent_num
+                )
+                self._active_run["parent_accept_issue_title"] = parent_title
                 parent_ref = f"#{parent_num}" if parent_num is not None else "parent story"
                 self._active_run["current_action"] = (
                     f"Verifying parent user story {parent_ref} end-to-end before closing..."
@@ -1932,6 +2206,7 @@ class FactoryRuntimeManager:
                 self._invalidate_board_cache_unlocked()
 
             if self._active_run is not None:
+                self._active_run["iteration_summary"] = build_iteration_summary(self._active_run)
                 tp_raw = self._active_run.get("throughput") or {}
                 rd_raw = self._active_run.get("router_decisions")
                 active_snapshot = {
@@ -2361,6 +2636,7 @@ class FactoryRuntimeManager:
         with self._lock:
             active_copy: dict[str, Any] | None = None
             if self._active_run is not None:
+                self._active_run["iteration_summary"] = build_iteration_summary(self._active_run)
                 tp_raw = self._active_run.get("throughput") or {}
                 rd_raw = self._active_run.get("router_decisions")
                 active_copy = {
@@ -3007,6 +3283,11 @@ class FactoryRuntimeManager:
             ):
                 live_rd = None
 
+            live_iter_summary = (
+                str(active_snapshot.get("iteration_summary") or "").strip()
+                or build_iteration_summary(active_snapshot)
+            )
+
             if target_entry is not None:
                 target_entry["is_live"] = True
                 target_entry["final_status"] = StatusLabel.IN_PROGRESS.value
@@ -3022,6 +3303,7 @@ class FactoryRuntimeManager:
                 target_entry["duration_seconds"] = live_dur
                 target_entry["current_stage"] = cur_stage or None
                 target_entry["current_action"] = cur_action or None
+                target_entry["iteration_summary"] = live_iter_summary or None
                 target_entry["steps"] = live_steps
                 if active_snapshot.get("pr_number") is not None:
                     target_entry["pr_number"] = active_snapshot["pr_number"]
@@ -3051,6 +3333,7 @@ class FactoryRuntimeManager:
                         "router_decisions": live_rd,
                         "current_stage": cur_stage or None,
                         "current_action": cur_action or None,
+                        "iteration_summary": live_iter_summary or None,
                         "steps": live_steps,
                     }
                 )

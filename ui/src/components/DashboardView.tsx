@@ -24,7 +24,13 @@ import {
 } from 'lucide-react'
 import { Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
-import { formatProvenanceBadge, formatRelativeTime, formatTokens, formatTps } from '../format'
+import {
+  buildIterationSummary,
+  formatProvenanceBadge,
+  formatRelativeTime,
+  formatTokens,
+  formatTps,
+} from '../format'
 import type {
   BoardPayload,
   DashboardPayload,
@@ -1088,10 +1094,16 @@ export const DashboardView = memo(function DashboardView({
                 type="button"
                 className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
                 onClick={onNavigateMonitor}
-                title="Open Live Monitor"
+                title={
+                  runtime.active_run
+                    ? `${buildIterationSummary(runtime.active_run).sentence} — click to open Live Monitor`
+                    : 'Open Live Monitor'
+                }
               >
                 {runtime.worker_state === 'running'
-                  ? 'Running'
+                  ? runtime.active_run
+                    ? `Running #${runtime.active_run.issue_number}`
+                    : 'Running'
                   : runtime.daemon.running
                     ? 'Auto-run'
                     : 'Idle'}

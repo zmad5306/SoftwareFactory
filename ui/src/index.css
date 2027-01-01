@@ -1894,6 +1894,76 @@ button.cockpit-issue-tag:hover {
   flex-shrink: 0;
 }
 
+.cockpit-iteration-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-surface);
+  min-height: 28px;
+}
+
+.cockpit-iteration-summary.tone-cobalt {
+  border-color: color-mix(in srgb, var(--tone-cobalt-bd) 70%, var(--border-subtle));
+  background: color-mix(in srgb, var(--tone-cobalt-bg) 42%, var(--bg-surface));
+}
+
+.cockpit-iteration-summary.tone-amber {
+  border-color: color-mix(in srgb, var(--tone-amber-bd) 78%, var(--border-subtle));
+  background: color-mix(in srgb, var(--tone-amber-bg) 45%, var(--bg-surface));
+}
+
+.cockpit-iteration-summary.tone-teal {
+  border-color: color-mix(in srgb, var(--tone-teal-bd) 72%, var(--border-subtle));
+  background: color-mix(in srgb, var(--tone-teal-bg) 42%, var(--bg-surface));
+}
+
+.cockpit-iteration-summary.tone-emerald {
+  border-color: color-mix(in srgb, var(--tone-emerald-bd) 72%, var(--border-subtle));
+  background: color-mix(in srgb, var(--tone-emerald-bg) 42%, var(--bg-surface));
+}
+
+.cockpit-iteration-badge {
+  flex-shrink: 0;
+  font-size: 10.5px;
+  letter-spacing: 0.01em;
+}
+
+.cockpit-iteration-sentence {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 12.5px;
+  font-weight: 500;
+  line-height: 1.38;
+  color: var(--text-primary);
+}
+
+.cockpit-iteration-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  padding: 2px 7px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-size: 11px;
+  font-weight: 600;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.cockpit-iteration-link:hover,
+.cockpit-iteration-link.is-active {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+  background: var(--bg-surface);
+}
+
 .cockpit-header-sub {
   display: flex;
   align-items: center;
@@ -1996,6 +2066,10 @@ button.cockpit-issue-tag:hover {
 }
 
 @media (max-width: 960px) {
+  .cockpit-iteration-summary {
+    flex-wrap: wrap;
+    gap: 5px 8px;
+  }
   .cockpit-header-sub {
     flex-wrap: wrap;
     gap: 6px 10px;
@@ -7612,6 +7686,17 @@ button.cockpit-issue-tag:hover {
 .lifecycle-inspect-run-btn {
   padding: 2px 7px;
   font-size: 11.5px;
+}
+
+.lifecycle-live-summary {
+  font-size: 12px;
+  font-weight: 500;
+  line-height: 1.4;
+  color: var(--text-primary);
+  padding: 5px 9px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-subtle);
 }
 
 .lifecycle-live-action {
