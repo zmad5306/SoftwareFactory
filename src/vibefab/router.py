@@ -899,11 +899,17 @@ def evaluate_pre_build_route(
             build_steps_count=step_count,
         )
 
-    # 5. Indivisible atomic story (or max_split_depth reached) that already failed locally once -> Frontier escape
-    if prior_failed_local_runs >= 1 and (
-        is_indivisible
-        or split_depth >= router_cfg.max_split_depth
-        or not router_cfg.auto_split_oversized
+    # 5. Initial (non-rework) indivisible atomic story (or max_split_depth reached) that already
+    # failed locally once -> Frontier escape. On PR reworks (`is_rework=True`), Step 4 alone
+    # governs Merge-rejection escalation so historical pre-PR failures never abort a local PR rework.
+    if (
+        not is_rework
+        and prior_failed_local_runs >= 1
+        and (
+            is_indivisible
+            or split_depth >= router_cfg.max_split_depth
+            or not router_cfg.auto_split_oversized
+        )
     ):
         if router_cfg.allow_frontier_build_escape and under_daily_cap:
             escape_tier = "deep" if is_crypto_or_auth else "standard"

@@ -453,6 +453,22 @@ def test_pre_build_local_vs_auto_split_vs_escape_and_max_depth() -> None:
     assert d_leaf_multi.route == "multi_step_local_build"
     assert any("split depth" in r.lower() for r in d_leaf_multi.reasons)
 
+    # On a PR rework (round 1/3, is_rework=True), historical pre-PR local failures and an
+    # exhausted daily Frontier cap MUST NOT abort the rework to needs_human — route to local_build!
+    d_rework_round1 = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=small_issue,
+        metadata=parse_issue_metadata(small_issue),
+        architect_output=many_files_plan,
+        is_rework=True,
+        split_depth=3,
+        prior_failed_local_runs=3,
+        prior_merge_rejections=1,
+        frontier_builds_today=5,
+    )
+    assert d_rework_round1.route == "local_build"
+
 
 # ---------------------------------------------------------------------------
 # 4. Pre-Merge Route Evaluator
