@@ -1897,12 +1897,12 @@ button.cockpit-issue-tag:hover {
 .cockpit-iteration-summary {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 5px 10px;
+  gap: 7px;
+  padding: 3px 9px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
-  min-height: 28px;
+  min-height: 24px;
 }
 
 .cockpit-iteration-summary.tone-cobalt {
@@ -1934,10 +1934,13 @@ button.cockpit-issue-tag:hover {
 .cockpit-iteration-sentence {
   flex: 1 1 auto;
   min-width: 0;
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
-  line-height: 1.38;
+  line-height: 1.35;
   color: var(--text-primary);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .cockpit-iteration-link {
@@ -1945,7 +1948,7 @@ button.cockpit-issue-tag:hover {
   align-items: center;
   gap: 3px;
   flex-shrink: 0;
-  padding: 2px 7px;
+  padding: 1px 7px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border-subtle);
   background: var(--bg-subtle);
@@ -2069,6 +2072,11 @@ button.cockpit-issue-tag:hover {
   .cockpit-iteration-summary {
     flex-wrap: wrap;
     gap: 5px 8px;
+  }
+  .cockpit-iteration-sentence {
+    white-space: normal;
+    overflow: visible;
+    text-overflow: clip;
   }
   .cockpit-header-sub {
     flex-wrap: wrap;
@@ -3211,26 +3219,29 @@ button.cockpit-issue-tag:hover {
   }
   .cockpit-annunciator-bar {
     flex-shrink: 0;
-    padding: 11px 18px;
-    gap: 8px;
+    padding: 8px 16px;
+    gap: 5px;
+  }
+  .cockpit-header-sub {
+    padding-top: 5px;
   }
   .cockpit-waypoint-band {
     flex-shrink: 0;
-    padding: 12px 18px 14px;
+    padding: 9px 16px 10px;
   }
   .cockpit-waypoint-band .monitor-stepper-wrap {
-    gap: 10px;
-  }
-  .cockpit-waypoint-band .stage-stepper.is-compact {
     gap: 8px;
   }
+  .cockpit-waypoint-band .stage-stepper.is-compact {
+    gap: 7px;
+  }
   .cockpit-waypoint-band .stage-stepper.is-compact .stage-node {
-    padding: 10px 8px;
-    gap: 4px;
+    padding: 7px 6px;
+    gap: 3px;
   }
   .cockpit-progress-row {
-    padding: 8px 12px;
-    min-height: 38px;
+    padding: 6px 10px;
+    min-height: 34px;
   }
   .cockpit-gauges-wrap {
     flex: 1 1 auto;
@@ -3244,70 +3255,91 @@ button.cockpit-issue-tag:hover {
     align-items: stretch;
   }
   .cockpit-bay {
-    padding: 16px 18px 18px;
-    gap: 14px;
+    padding: 12px 16px 14px;
+    gap: 10px;
   }
   .cockpit-dial-grid {
     grid-auto-rows: 1fr;
-    gap: 11px;
+    gap: 9px;
   }
   .cockpit-dial-cell {
-    padding: 12px 14px;
-    gap: 12px;
+    padding: 8px 10px;
+    gap: 8px;
   }
   .cockpit-dial-cell .cluster-arc-dial,
   .cockpit-dial-cell .cluster-arc-svg {
-    width: 66px;
-    height: 50px;
+    width: 52px;
+    height: 40px;
   }
   .cockpit-dial-label {
-    font-size: 11px;
-  }
-  .cockpit-dial-sub {
-    font-size: 12.5px;
-  }
-  .cockpit-dial-micro {
     font-size: 10.5px;
   }
+  .cockpit-dial-sub {
+    font-size: 11.5px;
+  }
+  .cockpit-dial-micro {
+    font-size: 10px;
+  }
   .cockpit-mix-strip {
-    padding-top: 6px;
-    gap: 6px;
+    padding-top: 3px;
+    gap: 4px;
   }
   .cockpit-mix-head {
     font-size: 11px;
   }
   .tps-cluster-body .tps-gauge-dial-wrap {
-    width: 164px;
+    width: 152px;
   }
   .tps-cluster-body .tps-gauge-svg {
-    width: 164px;
-    height: 118px;
+    width: 152px;
+    height: 110px;
   }
   .tps-cluster-body .tps-stat-cell {
-    padding: 8px 10px;
+    padding: 6px 9px;
   }
   .tps-cluster-body .tps-stat-value {
-    font-size: 15.5px;
+    font-size: 15px;
   }
   .tps-cluster-body .tps-sparkline-wrap,
   .tps-cluster-body .tps-sparkline-svg {
-    height: 28px;
+    height: 26px;
   }
 }
 
-@media (min-width: 1221px) and (min-height: 780px) {
+@media (min-width: 1221px) and (min-height: 840px) {
   .cockpit-cluster {
-    min-height: clamp(600px, calc(100dvh - 168px), 840px);
+    min-height: clamp(640px, calc(100dvh - 168px), 840px);
+  }
+  .cockpit-annunciator-bar {
+    padding: 9px 18px;
+    gap: 6px;
+  }
+  .cockpit-waypoint-band {
+    padding: 11px 18px 12px;
+  }
+  .cockpit-waypoint-band .monitor-stepper-wrap {
+    gap: 9px;
+  }
+  .cockpit-waypoint-band .stage-stepper.is-compact {
+    gap: 8px;
+  }
+  .cockpit-waypoint-band .stage-stepper.is-compact .stage-node {
+    padding: 9px 8px;
+    gap: 4px;
+  }
+  .cockpit-progress-row {
+    padding: 7px 12px;
+    min-height: 36px;
   }
   .cockpit-bay {
-    padding: 18px 20px 20px;
-    gap: 16px;
+    padding: 15px 18px 16px;
+    gap: 12px;
   }
   .tps-cluster-body {
     flex-direction: column;
     justify-content: space-between;
     align-items: stretch;
-    gap: 16px;
+    gap: 12px;
   }
   .tps-cluster-body .tps-gauge-dial-wrap {
     width: 100%;
@@ -3317,42 +3349,42 @@ button.cockpit-issue-tag:hover {
     justify-content: center;
   }
   .tps-cluster-body .tps-gauge-svg {
-    width: clamp(190px, 24dvh, 248px);
+    width: clamp(180px, 22dvh, 240px);
     height: auto;
   }
   .tps-cluster-body .tps-gauge-details {
     width: 100%;
-    gap: 12px;
+    gap: 10px;
     flex: 0 0 auto;
   }
   .tps-cluster-body .tps-stat-grid {
     gap: 8px;
   }
   .tps-cluster-body .tps-stat-cell {
-    padding: 9px 11px;
+    padding: 8px 10px;
   }
   .tps-cluster-body .tps-stat-value {
-    font-size: 16.5px;
+    font-size: 16px;
   }
   .tps-cluster-body .tps-sparkline-wrap,
   .tps-cluster-body .tps-sparkline-svg {
-    height: 34px;
+    height: 30px;
   }
   .cockpit-dial-grid {
-    gap: 12px;
+    gap: 10px;
   }
   .cockpit-dial-cell {
     flex-direction: column;
     justify-content: center;
     align-items: center;
     text-align: center;
-    padding: 14px 12px;
-    gap: 8px;
+    padding: 11px 10px;
+    gap: 6px;
   }
   .cockpit-dial-cell .cluster-arc-dial,
   .cockpit-dial-cell .cluster-arc-svg {
-    width: clamp(78px, 9.5dvh, 96px);
-    height: clamp(58px, 7.1dvh, 72px);
+    width: clamp(72px, 8.4dvh, 94px);
+    height: clamp(54px, 6.3dvh, 70px);
   }
   .cockpit-dial-info {
     align-items: center;
