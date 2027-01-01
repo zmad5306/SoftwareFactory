@@ -95,6 +95,7 @@ class RoleName(StrEnum):
     ACCEPT = "accept"
     MERGE = "merge"
     RESCOPER = "rescoper"
+    SUMMARIZER = "summarizer"
 
     # Legacy enum aliases pointing to canonical phase keys.
     PRODUCT_OWNER = "spec"
@@ -133,6 +134,7 @@ LEGACY_ROLE_NAME_ALIASES: dict[str, RoleName] = {
     "internal_uat": RoleName.ACCEPT,
     "external_uat": RoleName.MERGE,
     "rescope": RoleName.RESCOPER,
+    "ui_summarizer": RoleName.SUMMARIZER,
 }
 
 

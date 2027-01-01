@@ -469,6 +469,37 @@ def test_pre_build_local_vs_auto_split_vs_escape_and_max_depth() -> None:
     )
     assert d_rework_round1.route == "local_build"
 
+    # Large PR rework (round 1/3) with multi-step plan -> multi_step_local_build!
+    d_rework_multi = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=small_issue,
+        metadata=parse_issue_metadata(small_issue),
+        architect_output=leaf_multi_step_plan,
+        is_rework=True,
+        split_depth=3,
+        prior_failed_local_runs=3,
+        prior_merge_rejections=1,
+        frontier_builds_today=5,
+    )
+    assert d_rework_multi.route == "multi_step_local_build"
+    assert any("rework" in r.lower() for r in d_rework_multi.reasons)
+
+    # Repeated Merge rejections (2+) STILL escalate to Frontier even if Plan emitted build_steps
+    d_rework_escape = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=small_issue,
+        metadata=parse_issue_metadata(small_issue),
+        architect_output=leaf_multi_step_plan,
+        is_rework=True,
+        split_depth=3,
+        prior_failed_local_runs=1,
+        prior_merge_rejections=2,
+        frontier_builds_today=0,
+    )
+    assert d_rework_escape.route == "frontier_build_escape"
+
 
 # ---------------------------------------------------------------------------
 # 4. Pre-Merge Route Evaluator

@@ -10977,4 +10977,223 @@ button.cockpit-kpi-pill:hover {
   }
 }
 
+/* --------------------------------------------------------------------------
+ * Plain-English Local Summarizer UI (HumanText + TopBar Plain/Raw toggle)
+ * -------------------------------------------------------------------------- */
+
+.topbar-summary-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 28px;
+  padding: 0 9px;
+  font-size: 11.5px;
+  font-weight: 600;
+  border-radius: 999px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  transition: background 0.14s ease, border-color 0.14s ease, color 0.14s ease;
+}
+
+.topbar-summary-toggle:hover {
+  border-color: var(--border-strong);
+  color: var(--text-primary);
+}
+
+.topbar-summary-toggle.is-plain {
+  background: var(--tone-teal-bg);
+  border-color: var(--tone-teal-bd);
+  color: var(--tone-teal-fg);
+}
+
+.topbar-summary-toggle.is-raw {
+  background: var(--bg-subtle);
+  border-color: var(--border-subtle);
+  color: var(--text-muted);
+}
+
+.human-text {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+  font-family: var(--font-sans, inherit);
+}
+
+.human-text-block .human-summary-copy {
+  font-size: 13px;
+  line-height: 1.5;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.human-text-compact .human-summary-copy {
+  font-size: 12px;
+  line-height: 1.42;
+  color: inherit;
+  overflow-wrap: anywhere;
+}
+
+.human-summary-bullets {
+  margin: 0;
+  padding-left: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  color: var(--text-secondary);
+}
+
+.human-text-compact .human-summary-bullets {
+  font-size: 11.5px;
+  gap: 2px;
+  color: inherit;
+  opacity: 0.92;
+}
+
+.human-meta-bar {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.human-meta-bar-top {
+  margin-top: 0;
+  margin-bottom: 6px;
+  justify-content: space-between;
+}
+
+.human-meta-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.human-meta-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  border: 1px solid transparent;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1.35;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease, border-color 0.12s ease;
+}
+
+.human-meta-btn:hover {
+  background: var(--bg-muted);
+  color: var(--text-primary);
+  border-color: var(--border-subtle);
+}
+
+.human-meta-btn.accent {
+  color: var(--tone-teal-fg);
+  border-color: var(--tone-teal-bd);
+  background: var(--tone-teal-bg);
+}
+
+.human-meta-btn.accent:hover {
+  filter: brightness(1.06);
+}
+
+.human-meta-btn.subtle {
+  opacity: 0.72;
+}
+
+.human-meta-btn.subtle:hover {
+  opacity: 1;
+}
+
+.human-raw-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.human-raw-pre {
+  margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-secondary);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-height: 260px;
+  overflow: auto;
+}
+
+.human-text-inline {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  min-width: 0;
+}
+
+.human-inline-btn {
+  display: inline-flex;
+  align-items: center;
+  padding: 0 5px;
+  border-radius: 4px;
+  border: 1px solid var(--border-subtle);
+  background: var(--bg-subtle);
+  color: var(--text-muted);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+}
+
+.human-inline-btn:hover {
+  color: var(--text-primary);
+  border-color: var(--border-strong);
+}
+
+.human-inline-dot {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--tone-teal-fg);
+  animation: human-pulse 1.2s ease-in-out infinite;
+  flex-shrink: 0;
+}
+
+@keyframes human-pulse {
+  0%, 100% {
+    opacity: 0.35;
+    transform: scale(0.85);
+  }
+  50% {
+    opacity: 1;
+    transform: scale(1.1);
+  }
+}
+
+.human-surface-card {
+  border: 1px solid var(--border-subtle);
+  border-radius: var(--radius-sm);
+  padding: 10px 12px;
+  background: var(--bg-subtle);
+}
+
+
 

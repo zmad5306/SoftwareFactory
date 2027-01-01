@@ -384,6 +384,16 @@ def run_architect(
             if current_diff
             else ""
         )
+        + (
+            "## Rework Decomposition Guidance\n"
+            "If the review feedback above spans **4+ distinct findings or 4+ files** across "
+            "multiple layers (e.g., SQL schema/types → core logic/backends → conformance/unit tests), "
+            "break the rework into **2–4 sequential `build_steps`** where each step leaves the "
+            "workspace compiling and passes its `targeted_test_command`. That lets local Build "
+            "checkpoint each group of fixes in a fresh context window instead of running out of turns.\n\n"
+            if is_rework
+            else ""
+        )
         + "Inspect the repository files as needed, check for missing code prerequisites, and output your Architect JSON."
     )
     return run_structured_role_loop(

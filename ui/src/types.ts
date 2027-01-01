@@ -752,6 +752,57 @@ export interface FactoryHealthReport {
   alerts: FactoryHealthAlert[]
 }
 
+export type SummaryKind =
+  | 'issue_description'
+  | 'issue_comment'
+  | 'pr_comment'
+  | 'run_reason'
+  | 'stage_output'
+  | 'transcript'
+  | 'rework_feedback'
+  | 'review_findings'
+  | 'qa_output'
+  | 'audit_summary'
+  | 'audit_finding'
+  | 'refinement_story'
+  | 'refinement_prose'
+  | 'notification'
+  | 'generic'
+
+export interface SummarizerStatus {
+  enabled: boolean
+  model: string
+  defer_when_worker_busy: boolean
+  prompt_version?: string
+}
+
+export type HumanSummaryStatus =
+  | 'ready'
+  | 'passthrough'
+  | 'missing'
+  | 'deferred'
+  | 'disabled'
+  | 'error'
+
+export interface HumanSummaryResult {
+  cache_key: string
+  status: HumanSummaryStatus
+  summary: string
+  bullets: string[]
+  fallback: string
+  fallback_bullets: string[]
+  model: string
+  cached: boolean
+  worker_busy?: boolean
+  error?: string
+}
+
+export interface HumanSummaryLookupResponse {
+  items: Record<string, HumanSummaryResult>
+  worker_busy: boolean
+  summarizer: SummarizerStatus
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -797,6 +848,7 @@ export interface OverviewPayload {
     trigger_after_build_retries: number
     max_attempts_per_issue: number
   }
+  summarizer?: SummarizerStatus
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
   factory_health?: FactoryHealthReport
   provenance_summary?: ProvenanceSummary

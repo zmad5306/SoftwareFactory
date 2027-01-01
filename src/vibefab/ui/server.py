@@ -134,6 +134,24 @@ class SystemAuditSendToRefinementRequest(BaseModel):
     title: str | None = None
 
 
+class HumanSummaryItemRequest(BaseModel):
+    text: str
+    kind: str = "generic"
+    context: str | None = None
+
+
+class HumanSummaryLookupRequest(BaseModel):
+    items: list[HumanSummaryItemRequest] = []
+
+
+class HumanSummaryGenerateRequest(BaseModel):
+    text: str
+    kind: str = "generic"
+    context: str | None = None
+    force: bool = False
+    regenerate: bool = False
+
+
 def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
@@ -1155,6 +1173,26 @@ def create_app(
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         except Exception as exc:  # noqa: BLE001
             raise HTTPException(status_code=500, detail=str(exc)) from exc
+
+    # ------------------------------------------------------------------
+    # Local Plain-English UI Summaries
+    # ------------------------------------------------------------------
+
+    @app.post("/api/summaries/lookup")
+    def api_lookup_summaries(body: HumanSummaryLookupRequest) -> dict[str, Any]:
+        items = [item.model_dump() for item in body.items]
+        return runtime.lookup_human_summaries(items)
+
+    @app.post("/api/summaries/summarize")
+    async def api_summarize_text(body: HumanSummaryGenerateRequest) -> dict[str, Any]:
+        return await asyncio.to_thread(
+            runtime.summarize_human_text,
+            text=body.text,
+            kind=body.kind,
+            context=body.context,
+            force=body.force,
+            regenerate=body.regenerate,
+        )
 
     # ------------------------------------------------------------------
     # Real-Time Server-Sent Events (SSE) Stream

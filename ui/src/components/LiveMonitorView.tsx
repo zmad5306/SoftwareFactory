@@ -47,6 +47,7 @@ import type {
   SystemStatsSnapshot,
 } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+import { HumanText } from './HumanText'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { ClusterArcDial, ServerTelemetryClusterPod } from './ServerStatsPanel'
@@ -1345,7 +1346,14 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               </span>
                             </div>
                             {rec.summary && (
-                              <p className="monitor-stage-record-summary">{rec.summary}</p>
+                              <div className="monitor-stage-record-summary">
+                                <HumanText
+                                  text={rec.summary}
+                                  kind="stage_output"
+                                  variant="compact"
+                                  context={`${formatRoleName(rec.role)} stage (${rec.decision})`}
+                                />
+                              </div>
                             )}
                           </div>
                         ))}
@@ -1387,7 +1395,13 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   </div>
                   <div className="cockpit-stage-overlay-body">
                     {outcome.detail && (
-                      <p className="cockpit-exec-summary-detail">{outcome.detail}</p>
+                      <div className="cockpit-exec-summary-detail">
+                        <HumanText
+                          text={outcome.detail}
+                          kind="run_reason"
+                          context={`Issue #${runtime.last_run.issue_number} (${runtime.last_run.final_status})`}
+                        />
+                      </div>
                     )}
                     {outcome.nextStep && (
                       <p className="cockpit-exec-summary-next">
@@ -1753,9 +1767,19 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               )}
                             </button>
                             {reworkContextExpanded && activeRun.rework_reason_detail && (
-                              <pre className="cockpit-retry-details mono">
-                                {activeRun.rework_reason_detail}
-                              </pre>
+                              <div style={{ padding: '8px 10px' }}>
+                                <HumanText
+                                  text={activeRun.rework_reason_detail}
+                                  kind="rework_feedback"
+                                  context={`PR rework context for issue #${activeRun.issue_number}`}
+                                  rawLabel="Show raw feedback"
+                                  rawRenderer={() => (
+                                    <pre className="cockpit-retry-details mono">
+                                      {activeRun.rework_reason_detail}
+                                    </pre>
+                                  )}
+                                />
+                              </div>
                             )}
                           </div>
                         )}
@@ -1813,7 +1837,23 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                     )}
                                   </button>
                                   {isOpen && hasMoreDetail && (
-                                    <pre className="cockpit-retry-details mono">{detailText}</pre>
+                                    <div style={{ padding: '8px 10px' }}>
+                                      <HumanText
+                                        text={detailText}
+                                        kind="rework_feedback"
+                                        context={
+                                          rw.is_dev_retry
+                                            ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
+                                            : `Rework from ${formatRoleName(rw.rejecting_gate)}`
+                                        }
+                                        rawLabel="Show raw feedback"
+                                        rawRenderer={() => (
+                                          <pre className="cockpit-retry-details mono">
+                                            {detailText}
+                                          </pre>
+                                        )}
+                                      />
+                                    </div>
                                   )}
                                 </div>
                               )

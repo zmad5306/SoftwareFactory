@@ -32,6 +32,7 @@ import { CompactServerStatsStrip } from './components/ServerStatsPanel'
 import { SkillsOnboardingModal } from './components/SkillsOnboardingModal'
 import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
+import { HumanText } from './components/HumanText'
 import { formatStatusLabel } from './format'
 import {
   createHistoryNavigator,
@@ -43,6 +44,7 @@ import {
   type NavigateOptions,
 } from './navigation'
 import { createSseEventBatcher, type SseBatchFlush } from './sseBatcher'
+import { SummaryProvider } from './summaryStore'
 import type {
   BoardPayload,
   DaemonState,
@@ -1402,6 +1404,10 @@ export function App() {
   }, [liveAuditsById, overview?.target_repo])
 
   return (
+    <SummaryProvider
+      workerBusy={workerBusy}
+      summarizerStatus={overview?.summarizer ?? null}
+    >
     <div className="app-shell">
       <TopBar
         overview={overview}
@@ -1539,7 +1545,12 @@ export function App() {
       <main className="main-content">
         {banner && (
           <div className={`alert-banner ${banner.kind}`} role="alert">
-            <span>{banner.message}</span>
+            <HumanText
+              text={banner.message}
+              kind="notification"
+              variant="inline"
+              context="Top banner notification"
+            />
             <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexShrink: 0 }}>
               {banner.actionLabel && banner.onAction && (
                 <button
@@ -1754,6 +1765,7 @@ export function App() {
         />
       )}
     </div>
+    </SummaryProvider>
   )
 }
 
