@@ -38,6 +38,7 @@ import type {
   RunSummary,
   SlowTestEntry,
 } from '../types'
+import { EdgeDock, type EdgeDockTab } from './EdgeDock'
 import { IssueLifecycleDiagram } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
 import { SandboxBackendBadge, UIVerificationPanel } from './UIVerificationPanel'
@@ -55,7 +56,8 @@ interface RunHistoryViewProps {
   onSelectRun?: (runId: string, eventId?: number | null) => void
 }
 
-type InspectorTab = 'timeline' | 'lifecycle' | 'qa' | 'reviews' | 'diff'
+type InspectorTab = 'timeline' | 'qa' | 'reviews'
+type HistoryDockTab = 'diff' | 'lifecycle' | 'mix'
 
 function deriveProvenanceSummary(runs: RunSummary[]): ProvenanceSummary {
   let localOnlyRuns = 0
@@ -156,6 +158,7 @@ export const RunHistoryView = memo(function RunHistoryView({
   const [detail, setDetail] = useState<RunDetailPayload | null>(null)
   const [diffText, setDiffText] = useState<string | null>(null)
   const [activeTab, setActiveTab] = useState<InspectorTab>('timeline')
+  const [dockTab, setDockTab] = useState<HistoryDockTab | null>(null)
   const [expandedEventIds, setExpandedEventIds] = useState<Record<number, boolean>>({})
   const [loadedArtifacts, setLoadedArtifacts] = useState<Record<number, RoleEventArtifact>>({})
   const [loadingDetail, setLoadingDetail] = useState(false)
@@ -324,150 +327,83 @@ export const RunHistoryView = memo(function RunHistoryView({
   }
 
   return (
-    <section aria-label="Run history">
-      <div className="page-header">
-        <div>
-          <h1 className="page-title">Run history</h1>
-          <p className="page-subtitle">
-            Inspect past runs, local vs. frontier model usage, stage transcripts, test output,
-            reviews, and diffs.
-          </p>
-        </div>
-
-        <div className="toolbar-group">
-          <button
-            id="btn-scope-repo"
-            type="button"
-            className={`toggle-chip ${runScope === 'repo' ? 'active' : ''}`}
-            onClick={() => onRunScopeChange('repo')}
-            title={`Show runs for ${activeRepo}`}
-          >
-            This repo
-          </button>
-          <button
-            id="btn-scope-all"
-            type="button"
-            className={`toggle-chip ${runScope === 'all' ? 'active' : ''}`}
-            onClick={() => onRunScopeChange('all')}
-            title="Show runs across all repositories"
-          >
-            All repos
-          </button>
-          <span className="scope-divider" aria-hidden="true" />
-          {[
-            { key: 'ALL', label: 'All statuses' },
-            { key: 'status:ready-for-merge', label: 'Ready to merge' },
-            { key: 'status:blocked', label: 'Blocked' },
-            { key: 'status:needs-human', label: 'Needs human' },
-          ].map((f) => (
-            <button
-              key={f.key}
-              type="button"
-              className={`toggle-chip ${statusFilter === f.key ? 'active' : ''}`}
-              onClick={() => setStatusFilter(f.key)}
-            >
-              {f.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* Compact Local vs. Frontier Audit Summary Strip */}
-      {summary.total_runs > 0 && (
-        <div
-          className="provenance-summary-strip"
-          id="provenance-summary-strip"
-          aria-label="Local vs frontier audit summary"
-        >
-          <div className="provenance-summary-metrics">
-            <div className="provenance-metric">
-              <span className="provenance-metric-label">Runs</span>
-              <span className="provenance-metric-value mono">{summary.total_runs}</span>
-              <span className="provenance-metric-sub">
-                <span className="badge badge-emerald mono">
-                  {summary.local_only_runs} local only ({summary.local_only_pct.toFixed(0)}%)
-                </span>
-                {(summary.frontier_planned_runs ?? 0) > 0 && (
-                  <span className="badge badge-teal mono">
-                    <Sparkles size={10} />
-                    {summary.frontier_planned_runs} frontier plan
+    <section aria-label="Run history" className="cockpit-shell cockpit-viewport-shell">
+      <div className="cockpit-cluster cockpit-viewport-frame">
+        {/* Band 1: Unified Header, Compact Provenance Readout & Scope/Status Filters */}
+        <div className="cockpit-annunciator-bar">
+          <div className="cockpit-header-primary">
+            <div className="cockpit-header-id">
+              <h1 className="monitor-run-title">Run history</h1>
+              {summary.total_runs > 0 && (
+                <div
+                  className="cockpit-board-kpis mono"
+                  id="provenance-summary-strip"
+                  aria-label="Local vs frontier audit summary"
+                >
+                  <span className="cockpit-kpi-pill">
+                    <strong>{summary.total_runs}</strong> runs
                   </span>
-                )}
-                {summary.fallback_unblocked_runs > 0 && (
-                  <span className="badge badge-amber mono">
-                    <Sparkles size={10} />
-                    {summary.fallback_unblocked_runs} assisted
+                  <span className="cockpit-kpi-pill tone-emerald">
+                    <strong>{summary.local_share_pct.toFixed(0)}%</strong> local
                   </span>
-                )}
-                {(summary.adversarial_security_runs ?? 0) > 0 && (
-                  <span className="badge badge-ochre mono">
-                    <ShieldAlert size={10} />
-                    {summary.adversarial_security_runs} security audit
+                  <span className="cockpit-kpi-pill">
+                    L:{formatTokens(summary.local_uncached_tokens)} · F:
+                    {formatTokens(summary.frontier_uncached_tokens)}
                   </span>
-                )}
-                {summary.frontier_merged_runs > 0 && (
-                  <span className="badge badge-cobalt mono">
-                    {summary.frontier_merged_runs} frontier merged
-                  </span>
-                )}
-                {(summary.frontier_rescoped_runs ?? 0) > 0 && (
-                  <span className="badge badge-teal mono">
-                    {summary.frontier_rescoped_runs} broken down
-                  </span>
-                )}
-              </span>
-            </div>
-
-            <div className="provenance-metric">
-              <span className="provenance-metric-label">Model calls</span>
-              <span className="provenance-metric-value mono">
-                {summary.local_calls} <span className="provenance-sep">/</span>{' '}
-                {summary.frontier_calls}
-              </span>
-              <span className="provenance-metric-sub mono">
-                Local vs. Frontier
-                {summary.frontier_calls > 0 &&
-                  (() => {
-                    const breakdown = formatFrontierPurposeSummary(summary.frontier_calls_by_purpose)
-                    return breakdown ? ` (${breakdown})` : ''
-                  })()}
-              </span>
-            </div>
-
-            <div className="provenance-metric">
-              <span className="provenance-metric-label">Uncached tokens</span>
-              <span className="provenance-metric-value mono">
-                {formatTokens(summary.local_uncached_tokens)}{' '}
-                <span className="provenance-sep">/</span>{' '}
-                {formatTokens(summary.frontier_uncached_tokens)}
-              </span>
-              <span className="provenance-metric-sub mono">
-                {summary.local_share_pct.toFixed(1)}% local · {summary.frontier_share_pct.toFixed(1)}%
-                frontier
-              </span>
-            </div>
-
-            {throughputSummary &&
-              (throughputSummary.avg_tokens_per_second > 0 ||
-                throughputSummary.max_tokens_per_second > 0) && (
-                <div className="provenance-metric">
-                  <span className="provenance-metric-label">Throughput (avg / max)</span>
-                  <span className="provenance-metric-value mono">
-                    {formatTps(throughputSummary.avg_tokens_per_second)}{' '}
-                    <span className="provenance-sep">/</span>{' '}
-                    {formatTps(throughputSummary.max_tokens_per_second)}
-                  </span>
-                  <span className="provenance-metric-sub mono">
-                    tok/s across {throughputSummary.run_count}{' '}
-                    {throughputSummary.run_count === 1 ? 'run' : 'runs'}
-                  </span>
+                  {throughputSummary &&
+                    (throughputSummary.avg_tokens_per_second > 0 ||
+                      throughputSummary.max_tokens_per_second > 0) && (
+                      <span className="cockpit-kpi-pill tone-teal">
+                        {formatTps(throughputSummary.avg_tokens_per_second)}/
+                        {formatTps(throughputSummary.max_tokens_per_second)} t/s
+                      </span>
+                    )}
                 </div>
               )}
+            </div>
+
+            <div className="toolbar-group" style={{ gap: 6, flexWrap: 'wrap' }}>
+              <button
+                id="btn-scope-repo"
+                type="button"
+                className={`toggle-chip ${runScope === 'repo' ? 'active' : ''}`}
+                onClick={() => onRunScopeChange('repo')}
+                title={`Show runs for ${activeRepo}`}
+              >
+                This repo
+              </button>
+              <button
+                id="btn-scope-all"
+                type="button"
+                className={`toggle-chip ${runScope === 'all' ? 'active' : ''}`}
+                onClick={() => onRunScopeChange('all')}
+                title="Show runs across all repositories"
+              >
+                All repos
+              </button>
+              <span className="scope-divider" aria-hidden="true" />
+              {[
+                { key: 'ALL', label: 'All' },
+                { key: 'status:ready-for-merge', label: 'Merge' },
+                { key: 'status:blocked', label: 'Blocked' },
+                { key: 'status:needs-human', label: 'Needs human' },
+              ].map((f) => (
+                <button
+                  key={f.key}
+                  type="button"
+                  className={`toggle-chip ${statusFilter === f.key ? 'active' : ''}`}
+                  onClick={() => setStatusFilter(f.key)}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
           </div>
 
-          <div className="provenance-split-wrap">
+          {summary.total_runs > 0 && (
             <div
               className="provenance-bar"
+              style={{ height: 3 }}
               role="img"
               aria-label={`${summary.local_share_pct.toFixed(1)}% local tokens, ${summary.frontier_share_pct.toFixed(1)}% frontier tokens`}
             >
@@ -484,373 +420,326 @@ export const RunHistoryView = memo(function RunHistoryView({
                 />
               )}
             </div>
-            <div className="provenance-legend mono">
-              <span>
-                <i className="provenance-dot local" /> Local {summary.local_share_pct.toFixed(1)}%
+          )}
+        </div>
+
+        {/* Band 2: Viewport-Locked Split Workspace (Runs List | Selected Run Inspector) */}
+        <div className="cockpit-history-split">
+          {/* Left: Independently Scrollable Runs List */}
+          <div className="cockpit-history-list-col">
+            <div className="cockpit-subbar">
+              <span className="cockpit-bay-kicker">
+                Runs {runScope === 'all' ? '(all repos)' : ''}
               </span>
-              <span>
-                <i className="provenance-dot frontier" /> Frontier{' '}
-                {summary.frontier_share_pct.toFixed(1)}%
-              </span>
+              <span className="tab-count">{filteredRuns.length}</span>
+            </div>
+            <div className="run-list cockpit-history-run-list">
+              {filteredRuns.length === 0 ? (
+                <div className="col-empty" style={{ margin: 16 }}>
+                  {runScope === 'repo'
+                    ? `No runs recorded yet for ${activeRepo}.`
+                    : 'No runs recorded yet.'}
+                </div>
+              ) : (
+                filteredRuns.map((r) => {
+                  const uncachedTok = uncachedTokens(r.usage)
+                  const cachePct =
+                    r.usage.prompt_tokens > 0
+                      ? Math.min(
+                          100,
+                          Math.round((r.usage.cached_tokens / r.usage.prompt_tokens) * 100),
+                        )
+                      : 0
+                  const provBadge = r.provenance ? formatProvenanceBadge(r.provenance.badge) : null
+                  const runAvgTps = r.throughput?.avg_tokens_per_second ?? 0
+                  const runMaxTps = r.throughput?.max_tokens_per_second ?? 0
+                  return (
+                    <div
+                      key={r.run_id}
+                      id={`run-row-${r.run_id}`}
+                      className={`run-row ${selectedRunId === r.run_id ? 'selected' : ''}`}
+                      onClick={() => handleChooseRun(r.run_id)}
+                    >
+                      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
+                            #{r.issue_number}
+                          </span>
+                          {runScope === 'all' && r.target_repo && (
+                            <span className="badge badge-slate mono">{r.target_repo}</span>
+                          )}
+                          {provBadge && (
+                            <span
+                              className={`badge badge-${provBadge.tone}`}
+                              title={provBadge.description}
+                            >
+                              {r.provenance?.used_fallback_unblock && <Sparkles size={10} />}
+                              {provBadge.label}
+                            </span>
+                          )}
+                          <RouterBadge decisions={r.router_decisions} expandable={false} />
+                          {r.is_rework && <span className="badge badge-amber">Rework</span>}
+                          {r.has_diff && (
+                            <FileDiff size={12} color="var(--text-muted)" aria-label="Has diff" />
+                          )}
+                        </div>
+                        <span className={`badge badge-${statusTone(r.final_status)}`}>
+                          {formatStatusLabel(r.final_status)}
+                        </span>
+                      </div>
+
+                      <div
+                        style={{
+                          fontSize: 12.5,
+                          fontWeight: 600,
+                          overflow: 'hidden',
+                          textOverflow: 'ellipsis',
+                          whiteSpace: 'nowrap',
+                        }}
+                      >
+                        {r.issue_title}
+                      </div>
+
+                      <div
+                        className="mono"
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          fontSize: 11,
+                          color: 'var(--text-muted)',
+                          gap: 8,
+                        }}
+                      >
+                        <span>
+                          {r.provenance && r.provenance.frontier_calls > 0
+                            ? `L:${formatTokens(r.provenance.local_uncached_tokens)} · F:${formatTokens(r.provenance.frontier_uncached_tokens)}`
+                            : `${formatTokens(uncachedTok)} tok (${cachePct}% cached)`}{' '}
+                          · {formatUsd(r.usage.estimated_cost_usd)}
+                          {(runAvgTps > 0 || runMaxTps > 0) && (
+                            <span
+                              style={{ color: 'var(--tone-teal-fg)' }}
+                              title={`Avg: ${formatTps(runAvgTps)} tok/s · Max: ${formatTps(runMaxTps)} tok/s`}
+                            >
+                              {' '}
+                              · {formatTps(runAvgTps)}/{formatTps(runMaxTps)} t/s
+                            </span>
+                          )}
+                        </span>
+                        <span>{formatRelativeTime(r.started_at)}</span>
+                      </div>
+                    </div>
+                  )
+                })
+              )}
             </div>
           </div>
-        </div>
-      )}
 
-      <div className="history-layout">
-        {/* Left: Runs List */}
-        <div className="panel">
-          <div className="panel-header">
-            <h2 className="panel-title">
-              Runs {runScope === 'all' ? '(all repos)' : ''}
-            </h2>
-            <span className="tab-count">{filteredRuns.length}</span>
-          </div>
-          <div className="run-list">
-            {filteredRuns.length === 0 ? (
-              <div className="col-empty" style={{ margin: 16 }}>
-                {runScope === 'repo'
-                  ? `No runs recorded yet for ${activeRepo}.`
-                  : 'No runs recorded yet.'}
+          {/* Right: Selected Run Detail */}
+          <div className="cockpit-history-detail-col">
+            {loadingDetail && (
+              <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
+                Loading run...
               </div>
-            ) : (
-              filteredRuns.map((r) => {
-                const uncachedTok = uncachedTokens(r.usage)
-                const cachePct =
-                  r.usage.prompt_tokens > 0
-                    ? Math.min(
-                        100,
-                        Math.round((r.usage.cached_tokens / r.usage.prompt_tokens) * 100),
-                      )
-                    : 0
-                const provBadge = r.provenance ? formatProvenanceBadge(r.provenance.badge) : null
-                const runAvgTps = r.throughput?.avg_tokens_per_second ?? 0
-                const runMaxTps = r.throughput?.max_tokens_per_second ?? 0
-                return (
-                  <div
-                    key={r.run_id}
-                    id={`run-row-${r.run_id}`}
-                    className={`run-row ${selectedRunId === r.run_id ? 'selected' : ''}`}
-                    onClick={() => handleChooseRun(r.run_id)}
-                  >
-                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className="mono" style={{ fontWeight: 700, fontSize: 12.5 }}>
-                          #{r.issue_number}
-                        </span>
-                        {runScope === 'all' && r.target_repo && (
-                          <span className="badge badge-slate mono">{r.target_repo}</span>
-                        )}
-                        {provBadge && (
-                          <span
-                            className={`badge badge-${provBadge.tone}`}
-                            title={provBadge.description}
-                          >
-                            {r.provenance?.used_fallback_unblock && <Sparkles size={10} />}
-                            {provBadge.label}
-                          </span>
-                        )}
-                        <RouterBadge decisions={r.router_decisions} expandable={false} />
-                        {r.sandbox_backend && (
-                          <SandboxBackendBadge
-                            backend={r.sandbox_backend}
-                            services={r.sandbox_services}
-                          />
-                        )}
-                        {r.is_rework && <span className="badge badge-amber">Rework</span>}
-                        {r.has_diff && (
-                          <FileDiff size={13} color="var(--text-muted)" aria-label="Has diff" />
-                        )}
-                      </div>
-                      <span className={`badge badge-${statusTone(r.final_status)}`}>
-                        {formatStatusLabel(r.final_status)}
+            )}
+
+            {!loadingDetail && !detail && (
+              <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
+                Select a run to view its timeline, test output, reviews, and diff.
+              </div>
+            )}
+
+            {!loadingDetail && detail && (
+              <>
+                {/* Crisp 2-Row Run Detail Header (matches Live Monitor grammar) */}
+                <div className="cockpit-detail-header">
+                  <div className="cockpit-header-primary">
+                    <div className="cockpit-header-id">
+                      {statusTone(detail.run.final_status) === 'crimson' ? (
+                        <XCircle size={15} color="var(--tone-crimson-fg)" style={{ flexShrink: 0 }} />
+                      ) : statusTone(detail.run.final_status) === 'amber' ? (
+                        <AlertTriangle size={15} color="var(--tone-amber-fg)" style={{ flexShrink: 0 }} />
+                      ) : (
+                        <CheckCircle2 size={15} color="var(--tone-emerald-fg)" style={{ flexShrink: 0 }} />
+                      )}
+                      <button
+                        type="button"
+                        className="cockpit-issue-tag mono"
+                        onClick={() => onSelectIssue(detail.run.issue_number)}
+                        title={`Open issue #${detail.run.issue_number}`}
+                      >
+                        #{detail.run.issue_number}
+                      </button>
+                      <h2 className="monitor-run-title" title={detail.run.issue_title}>
+                        {detail.run.issue_title}
+                      </h2>
+                      <span className={`badge badge-${statusTone(detail.run.final_status)}`}>
+                        {formatStatusLabel(detail.run.final_status)}
                       </span>
                     </div>
 
-                    <div
-                      style={{
-                        fontSize: 13,
-                        fontWeight: 600,
-                        overflow: 'hidden',
-                        textOverflow: 'ellipsis',
-                        whiteSpace: 'nowrap',
-                      }}
-                    >
-                      {r.issue_title}
-                    </div>
-
-                    <div
-                      className="mono"
-                      style={{
-                        display: 'flex',
-                        justifyContent: 'space-between',
-                        fontSize: 11.5,
-                        color: 'var(--text-muted)',
-                        gap: 8,
-                      }}
-                    >
+                    <div className="cockpit-header-actions mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
                       <span>
-                        {r.provenance && r.provenance.frontier_calls > 0
-                          ? `L:${formatTokens(r.provenance.local_uncached_tokens)} · F:${formatTokens(r.provenance.frontier_uncached_tokens)}`
-                          : `${formatTokens(uncachedTok)} tok (${cachePct}% cached)`}{' '}
-                        · {formatUsd(r.usage.estimated_cost_usd)}
-                        {(runAvgTps > 0 || runMaxTps > 0) && (
-                          <span
-                            style={{ color: 'var(--tone-teal-fg)' }}
-                            title={`Avg: ${formatTps(runAvgTps)} tok/s · Max: ${formatTps(runMaxTps)} tok/s`}
-                          >
-                            {' '}
-                            · {formatTps(runAvgTps)}/{formatTps(runMaxTps)} t/s
-                          </span>
-                        )}
+                        {formatTokens(uncachedTokens(detail.run.usage))} ·{' '}
+                        {formatUsd(detail.run.usage.estimated_cost_usd)} ·{' '}
+                        {formatDuration(detail.run.started_at, detail.run.finished_at)}
                       </span>
-                      <span>{formatRelativeTime(r.started_at)}</span>
                     </div>
                   </div>
-                )
-              })
-            )}
-          </div>
-        </div>
 
-        {/* Right: Run Detail */}
-        <div className="panel">
-          {loadingDetail && (
-            <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Loading run...
-            </div>
-          )}
+                  <div className="cockpit-header-sub">
+                    <div className="cockpit-parent-crumb mono" style={{ fontSize: 11 }}>
+                      <span>{detail.run.run_id}</span>
+                      {detail.run.rework_cycles > 0 && (
+                        <span>· {detail.run.rework_cycles} rework</span>
+                      )}
+                      {detail.run.throughput &&
+                        (detail.run.throughput.avg_tokens_per_second > 0 ||
+                          detail.run.throughput.max_tokens_per_second > 0) && (
+                          <span style={{ color: 'var(--tone-teal-fg)', fontWeight: 600 }}>
+                            · {formatTps(detail.run.throughput.avg_tokens_per_second)}/
+                            {formatTps(detail.run.throughput.max_tokens_per_second)} t/s
+                          </span>
+                        )}
+                    </div>
 
-          {!loadingDetail && !detail && (
-            <div className="panel-body" style={{ color: 'var(--text-muted)' }}>
-              Select a run to view its timeline, test output, reviews, and diff.
-            </div>
-          )}
+                    <div className="cockpit-header-meta">
+                      {detail.run.target_repo && (
+                        <span className="badge badge-slate mono">{detail.run.target_repo}</span>
+                      )}
+                      <RouterBadge
+                        id="run-detail-router-badge"
+                        decisions={detail.router_decisions ?? detail.run.router_decisions}
+                      />
+                      {detail.run.pr_number && (
+                        <span className="badge badge-teal mono">
+                          <GitPullRequest size={10} />
+                          PR #{detail.run.pr_number}
+                        </span>
+                      )}
+                      <SandboxBackendBadge
+                        backend={detail.run.sandbox_backend || 'worktree'}
+                        services={detail.run.sandbox_services}
+                      />
+                      {detailProvenance &&
+                        (() => {
+                          const b = formatProvenanceBadge(detailProvenance.badge)
+                          return (
+                            <span className={`badge badge-${b.tone}`} title={b.description}>
+                              {detailProvenance.used_fallback_unblock && <Sparkles size={10} />}
+                              {b.label}
+                            </span>
+                          )
+                        })()}
+                    </div>
+                  </div>
+                </div>
 
-          {!loadingDetail && detail && (
-            <>
-              <div className="panel-header" style={{ flexWrap: 'wrap' }}>
-                <div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' }}>
-                    {detail.run.target_repo && (
-                      <span className="badge badge-slate mono">{detail.run.target_repo}</span>
+                {/* Compact Outcome + Provenance Strip */}
+                {(() => {
+                  const outcome = buildRunOutcomeBriefing(detail.run)
+                  return (
+                    <div
+                      className="cockpit-detail-brief"
+                      id="run-history-outcome-brief"
+                    >
+                      <div className="cockpit-progress-row" style={{ padding: '6px 14px' }}>
+                        <div className="cockpit-progress-left">
+                          <span className="cockpit-bay-kicker">Outcome</span>
+                          <span className="cockpit-exec-sep" aria-hidden="true" />
+                          <span className={`cockpit-exec-headline tone-${outcome.tone}`} title={outcome.detail || outcome.headline}>
+                            {outcome.headline}
+                          </span>
+                          {outcome.nextStep && (
+                            <span className="cockpit-progress-next" title={outcome.nextStep}>
+                              <strong>Next:</strong> {outcome.nextStep}
+                            </span>
+                          )}
+                        </div>
+                        {detailProvenance && (
+                          <div className="cockpit-progress-right mono" id="run-detail-provenance" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            <span>
+                              L:{detailProvenance.local_calls} ({detailProvenance.local_share_pct.toFixed(0)}%)
+                            </span>
+                            {detailProvenance.frontier_calls > 0 && (
+                              <span>
+                                · F:{detailProvenance.frontier_calls} ({detailProvenance.frontier_share_pct.toFixed(0)}%)
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  )
+                })()}
+
+                <div className="inspector-tabs" role="tablist">
+                  <button
+                    id="tab-run-timeline"
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'timeline'}
+                    className={`inspector-tab ${activeTab === 'timeline' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('timeline')}
+                  >
+                    Timeline ({detail.events.length})
+                  </button>
+                  <button
+                    id="tab-run-qa"
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'qa'}
+                    className={`inspector-tab ${activeTab === 'qa' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('qa')}
+                    style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
+                  >
+                    <span>Test ({qaEvents.length})</span>
+                    {(qaHygieneSummary.warnings > 0 || qaHygieneSummary.slowTests > 0) && (
+                      <span
+                        className="badge badge-amber mono"
+                        title={`${qaHygieneSummary.warnings} verification hygiene warning(s), ${qaHygieneSummary.slowTests} slow test(s)`}
+                        style={{ padding: '1px 5px', fontSize: 10.5 }}
+                      >
+                        <AlertTriangle size={10} />
+                        {qaHygieneSummary.warnings || qaHygieneSummary.slowTests}
+                      </span>
+                    )}
+                  </button>
+                  <button
+                    id="tab-run-reviews"
+                    type="button"
+                    role="tab"
+                    aria-selected={activeTab === 'reviews'}
+                    className={`inspector-tab ${activeTab === 'reviews' ? 'active' : ''}`}
+                    onClick={() => setActiveTab('reviews')}
+                  >
+                    Review &amp; accept ({reviewerEvents.length + uatEvents.length})
+                  </button>
+                  <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 6, paddingRight: 10 }}>
+                    {detail.has_diff && (
+                      <button
+                        type="button"
+                        className={`cockpit-pod-action ${dockTab === 'diff' ? 'is-active' : ''}`}
+                        onClick={() => setDockTab((prev) => (prev === 'diff' ? null : 'diff'))}
+                      >
+                        <FileDiff size={11} />
+                        <span>Diff</span>
+                      </button>
                     )}
                     <button
                       type="button"
-                      className="link-btn mono"
-                      style={{ fontWeight: 700 }}
-                      onClick={() => onSelectIssue(detail.run.issue_number)}
+                      className={`cockpit-pod-action ${dockTab === 'lifecycle' ? 'is-active' : ''}`}
+                      onClick={() =>
+                        setDockTab((prev) => (prev === 'lifecycle' ? null : 'lifecycle'))
+                      }
                     >
-                      Issue #{detail.run.issue_number}
+                      <Workflow size={11} />
+                      <span>Lifecycle</span>
                     </button>
-                    <span className={`badge badge-${statusTone(detail.run.final_status)}`}>
-                      {formatStatusLabel(detail.run.final_status)}
-                    </span>
-                    {detailProvenance && (() => {
-                      const b = formatProvenanceBadge(detailProvenance.badge)
-                      return (
-                        <span className={`badge badge-${b.tone}`} title={b.description}>
-                          {detailProvenance.used_fallback_unblock && <Sparkles size={11} />}
-                          {b.label}
-                        </span>
-                      )
-                    })()}
-                    <RouterBadge
-                      id="run-detail-router-badge"
-                      decisions={detail.router_decisions ?? detail.run.router_decisions}
-                    />
-                    {detail.run.pr_number && (
-                      <span className="badge badge-teal mono">
-                        <GitPullRequest size={11} />
-                        PR #{detail.run.pr_number}
-                      </span>
-                    )}
-                    <SandboxBackendBadge
-                      backend={detail.run.sandbox_backend || 'worktree'}
-                      services={detail.run.sandbox_services}
-                    />
-                    <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>
-                      {detail.run.run_id}
-                    </span>
-                  </div>
-                  <h2 className="panel-title">{detail.run.issue_title}</h2>
-                </div>
-
-                <div
-                  className="mono"
-                  style={{ fontSize: 12, color: 'var(--text-secondary)', textAlign: 'right' }}
-                >
-                  <div>
-                    {formatTokens(uncachedTokens(detail.run.usage))} uncached ·{' '}
-                    {formatUsd(detail.run.usage.estimated_cost_usd)}
-                  </div>
-                  <div style={{ color: 'var(--text-muted)' }}>
-                    {detail.run.rework_cycles} rework ·{' '}
-                    {formatDuration(detail.run.started_at, detail.run.finished_at)}
-                    {detail.run.throughput &&
-                      (detail.run.throughput.avg_tokens_per_second > 0 ||
-                        detail.run.throughput.max_tokens_per_second > 0) && (
-                        <span style={{ color: 'var(--tone-teal-fg)', fontWeight: 600 }}>
-                          {' '}
-                          · avg {formatTps(detail.run.throughput.avg_tokens_per_second)} / max{' '}
-                          {formatTps(detail.run.throughput.max_tokens_per_second)} tok/s
-                        </span>
-                      )}
                   </div>
                 </div>
-              </div>
 
-              {/* Compact per-run Local vs. Frontier provenance breakdown */}
-              {detailProvenance && (
-                <div className="run-detail-provenance mono" id="run-detail-provenance">
-                  <div className="run-detail-provenance-row">
-                    <span>
-                      <strong style={{ color: 'var(--tone-emerald-fg)' }}>Local</strong>{' '}
-                      {detailProvenance.local_calls} calls ·{' '}
-                      {formatTokens(detailProvenance.local_uncached_tokens)} uncached (
-                      {detailProvenance.local_share_pct.toFixed(1)}%)
-                    </span>
-                    <span style={{ color: 'var(--border-strong)' }}>|</span>
-                    <span>
-                      <strong
-                        style={{
-                          color: detailProvenance.used_fallback_unblock
-                            ? 'var(--tone-amber-fg)'
-                            : detailProvenance.used_adversarial_security
-                              ? 'var(--tone-ochre-fg)'
-                              : 'var(--tone-cobalt-fg)',
-                        }}
-                      >
-                        Frontier
-                      </strong>{' '}
-                      {detailProvenance.frontier_calls} calls ·{' '}
-                      {formatTokens(detailProvenance.frontier_uncached_tokens)} uncached (
-                      {detailProvenance.frontier_share_pct.toFixed(1)}%)
-                      {detailProvenance.frontier_calls > 0 &&
-                        (() => {
-                          const breakdown = formatFrontierPurposeSummary(
-                            detailProvenance.frontier_calls_by_purpose,
-                          )
-                          return breakdown ? (
-                            <span style={{ color: 'var(--text-muted)' }}> ({breakdown})</span>
-                          ) : null
-                        })()}
-                    </span>
-                    {detailProvenance.frontier_models.length > 0 && (
-                      <span style={{ color: 'var(--text-muted)' }}>
-                        · {detailProvenance.frontier_models.join(', ')}
-                      </span>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {(() => {
-                const outcome = buildRunOutcomeBriefing(detail.run)
-                return (
-                  <div style={{ padding: '10px 16px 0' }}>
-                    <div
-                      className={`plain-status-brief tone-${outcome.tone}`}
-                      style={{ marginBottom: 0 }}
-                      id="run-history-outcome-brief"
-                    >
-                      <div className="plain-status-brief-head">
-                        <span className="plain-status-brief-kicker">Outcome</span>
-                        <strong>{outcome.headline}</strong>
-                      </div>
-                      {outcome.detail && (
-                        <p className="plain-status-brief-detail">{outcome.detail}</p>
-                      )}
-                      {outcome.nextStep && (
-                        <p className="plain-status-brief-next">
-                          <span>Next:</span> {outcome.nextStep}
-                        </p>
-                      )}
-                    </div>
-                  </div>
-                )
-              })()}
-
-              <div className="inspector-tabs" role="tablist">
-                <button
-                  id="tab-run-timeline"
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'timeline'}
-                  className={`inspector-tab ${activeTab === 'timeline' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('timeline')}
-                >
-                  Timeline ({detail.events.length})
-                </button>
-                <button
-                  id="tab-run-lifecycle"
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'lifecycle'}
-                  className={`inspector-tab ${activeTab === 'lifecycle' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('lifecycle')}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                >
-                  <Workflow size={13} />
-                  <span>Lifecycle (#{detail.run.issue_number})</span>
-                </button>
-                <button
-                  id="tab-run-qa"
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'qa'}
-                  className={`inspector-tab ${activeTab === 'qa' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('qa')}
-                  style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}
-                >
-                  <span>Test ({qaEvents.length})</span>
-                  {(qaHygieneSummary.warnings > 0 || qaHygieneSummary.slowTests > 0) && (
-                    <span
-                      className="badge badge-amber mono"
-                      title={`${qaHygieneSummary.warnings} verification hygiene warning(s), ${qaHygieneSummary.slowTests} slow test(s)`}
-                      style={{ padding: '1px 5px', fontSize: 10.5 }}
-                    >
-                      <AlertTriangle size={10} />
-                      {qaHygieneSummary.warnings || qaHygieneSummary.slowTests}
-                    </span>
-                  )}
-                </button>
-                <button
-                  id="tab-run-reviews"
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'reviews'}
-                  className={`inspector-tab ${activeTab === 'reviews' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('reviews')}
-                >
-                  Review and accept ({reviewerEvents.length + uatEvents.length})
-                </button>
-                <button
-                  id="tab-run-diff"
-                  type="button"
-                  role="tab"
-                  aria-selected={activeTab === 'diff'}
-                  className={`inspector-tab ${activeTab === 'diff' ? 'active' : ''}`}
-                  onClick={() => setActiveTab('diff')}
-                >
-                  Diff {detail.has_diff ? '' : '(none)'}
-                </button>
-              </div>
-
-              <div className="panel-body">
-                {/* Tab: Issue Lifecycle Diagram */}
-                {activeTab === 'lifecycle' && (
-                  <IssueLifecycleDiagram
-                    issueNumber={detail.run.issue_number}
-                    highlightedRunId={detail.run.run_id}
-                    onSelectIssue={onSelectIssue}
-                    onInspectRun={(runId, eventId) => {
-                      handleChooseRun(runId, eventId ?? null)
-                    }}
-                  />
-                )}
-
-                {/* Tab 1: Timeline & Transcripts */}
+                <div className="panel-body cockpit-history-detail-body">
+                  {/* Tab 1: Timeline & Transcripts */}
                 {activeTab === 'timeline' && (
                   <div>
                     {detail.events.map((ev) => {
@@ -1375,51 +1264,213 @@ export const RunHistoryView = memo(function RunHistoryView({
                     })}
                   </div>
                 )}
-
-                {/* Tab 4: Diff */}
-                {activeTab === 'diff' && (
-                  <div>
-                    {!diffText ? (
-                      <div className="col-empty">
-                        No diff recorded for this run. Runs that stop before Publish do not produce
-                        a diff.
-                      </div>
-                    ) : (
-                      <>
-                        <div style={{ display: 'flex', justifyContent: 'flex-end', marginBottom: 8 }}>
-                          <button type="button" className="btn btn-sm" onClick={copyDiff}>
-                            <Copy size={12} />
-                            <span>{copiedDiff ? 'Copied' : 'Copy diff'}</span>
-                          </button>
-                        </div>
-                        <div className="diff-viewer">
-                          {diffText.split('\n').map((line, idx) => {
-                            let cls = 'diff-line'
-                            if (line.startsWith('diff --git') || line.startsWith('+++') || line.startsWith('---')) {
-                              cls += ' file'
-                            } else if (line.startsWith('@@')) {
-                              cls += ' hunk'
-                            } else if (line.startsWith('+')) {
-                              cls += ' add'
-                            } else if (line.startsWith('-')) {
-                              cls += ' del'
-                            }
-                            return (
-                              <div key={idx} className={cls}>
-                                {line || ' '}
-                              </div>
-                            )
-                          })}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
               </div>
             </>
           )}
+          </div>
         </div>
       </div>
+
+      {/* Right-Edge Resizable Dock: Diff, Issue Lifecycle, and Local/Frontier Mix */}
+      <EdgeDock<HistoryDockTab>
+        ariaLabel="Run history side panels"
+        storageKey="vf-history-dock-width"
+        defaultWidth={640}
+        activeTab={dockTab}
+        onActiveTabChange={setDockTab}
+        tabs={
+          [
+            {
+              id: 'diff',
+              buttonId: 'tab-run-diff',
+              label: 'Diff',
+              panelTitle: detail ? `Diff · #${detail.run.issue_number}` : 'Run Diff',
+              icon: <FileDiff size={13} />,
+              count: detail?.has_diff ? '●' : null,
+              headerRight: diffText ? (
+                <button type="button" className="btn btn-sm" onClick={copyDiff}>
+                  <Copy size={12} />
+                  <span>{copiedDiff ? 'Copied' : 'Copy diff'}</span>
+                </button>
+              ) : undefined,
+              render: () =>
+                !detail ? (
+                  <div className="cockpit-dock-empty">Select a run to inspect its diff.</div>
+                ) : !diffText ? (
+                  <div className="cockpit-dock-empty">
+                    No diff recorded for this run. Runs that stop before Publish do not produce a
+                    diff.
+                  </div>
+                ) : (
+                  <div className="cockpit-dock-scroll">
+                    <div className="diff-viewer">
+                      {diffText.split('\n').map((line, idx) => {
+                        let cls = 'diff-line'
+                        if (
+                          line.startsWith('diff --git') ||
+                          line.startsWith('+++') ||
+                          line.startsWith('---')
+                        ) {
+                          cls += ' file'
+                        } else if (line.startsWith('@@')) {
+                          cls += ' hunk'
+                        } else if (line.startsWith('+')) {
+                          cls += ' add'
+                        } else if (line.startsWith('-')) {
+                          cls += ' del'
+                        }
+                        return (
+                          <div key={idx} className={cls}>
+                            {line || ' '}
+                          </div>
+                        )
+                      })}
+                    </div>
+                  </div>
+                ),
+            },
+            {
+              id: 'lifecycle',
+              buttonId: 'tab-run-lifecycle',
+              label: 'Lifecycle',
+              panelTitle: detail ? `Lifecycle · #${detail.run.issue_number}` : 'Issue Lifecycle',
+              icon: <Workflow size={13} />,
+              count: detail ? `#${detail.run.issue_number}` : null,
+              render: () =>
+                detail ? (
+                  <div className="cockpit-history-pane">
+                    <IssueLifecycleDiagram
+                      issueNumber={detail.run.issue_number}
+                      compact
+                      highlightedRunId={detail.run.run_id}
+                      onSelectIssue={onSelectIssue}
+                      onInspectRun={(runId, eventId) => {
+                        handleChooseRun(runId, eventId ?? null)
+                      }}
+                    />
+                  </div>
+                ) : (
+                  <div className="cockpit-dock-empty">
+                    Select a run to inspect its full multi-run issue lifecycle.
+                  </div>
+                ),
+            },
+            ...(summary.total_runs > 0
+              ? [
+                  {
+                    id: 'mix' as const,
+                    buttonId: 'tab-run-mix',
+                    label: 'Mix',
+                    panelTitle: 'Local vs. Frontier Audit',
+                    icon: <Sparkles size={13} />,
+                    count: `${summary.local_share_pct.toFixed(0)}%`,
+                    render: () => (
+                      <div className="cockpit-dock-scroll" style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+                        <div className="cockpit-retry-card" style={{ padding: 12 }}>
+                          <div className="cockpit-bay-kicker" style={{ marginBottom: 8 }}>
+                            Run Provenance ({summary.total_runs} runs)
+                          </div>
+                          <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                            <span className="badge badge-emerald mono">
+                              {summary.local_only_runs} local only ({summary.local_only_pct.toFixed(0)}%)
+                            </span>
+                            {(summary.frontier_planned_runs ?? 0) > 0 && (
+                              <span className="badge badge-teal mono">
+                                <Sparkles size={10} />
+                                {summary.frontier_planned_runs} frontier plan
+                              </span>
+                            )}
+                            {summary.fallback_unblocked_runs > 0 && (
+                              <span className="badge badge-amber mono">
+                                <Sparkles size={10} />
+                                {summary.fallback_unblocked_runs} assisted
+                              </span>
+                            )}
+                            {(summary.adversarial_security_runs ?? 0) > 0 && (
+                              <span className="badge badge-ochre mono">
+                                <ShieldAlert size={10} />
+                                {summary.adversarial_security_runs} security audit
+                              </span>
+                            )}
+                            {summary.frontier_merged_runs > 0 && (
+                              <span className="badge badge-cobalt mono">
+                                {summary.frontier_merged_runs} frontier merged
+                              </span>
+                            )}
+                            {(summary.frontier_rescoped_runs ?? 0) > 0 && (
+                              <span className="badge badge-teal mono">
+                                {summary.frontier_rescoped_runs} broken down
+                              </span>
+                            )}
+                          </div>
+                        </div>
+
+                        <div className="cockpit-retry-card" style={{ padding: 12 }}>
+                          <div className="cockpit-bay-kicker" style={{ marginBottom: 6 }}>
+                            Model Calls &amp; Uncached Tokens
+                          </div>
+                          <div className="mono" style={{ fontSize: 12.5, color: 'var(--text-primary)', marginBottom: 4 }}>
+                            Calls: {summary.local_calls} local / {summary.frontier_calls} frontier
+                          </div>
+                          {summary.frontier_calls > 0 &&
+                            (() => {
+                              const breakdown = formatFrontierPurposeSummary(
+                                summary.frontier_calls_by_purpose,
+                              )
+                              return breakdown ? (
+                                <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 6 }}>
+                                  Frontier purposes: {breakdown}
+                                </div>
+                              ) : null
+                            })()}
+                          <div className="mono" style={{ fontSize: 12.5, color: 'var(--text-primary)', marginBottom: 8 }}>
+                            Tokens: {formatTokens(summary.local_uncached_tokens)} local ({summary.local_share_pct.toFixed(1)}%) ·{' '}
+                            {formatTokens(summary.frontier_uncached_tokens)} frontier ({summary.frontier_share_pct.toFixed(1)}%)
+                          </div>
+                          <div className="provenance-bar">
+                            <div
+                              className="provenance-bar-local"
+                              style={{ width: `${summary.local_share_pct}%` }}
+                            />
+                            {summary.frontier_share_pct > 0 && (
+                              <div
+                                className="provenance-bar-frontier"
+                                style={{ width: `${summary.frontier_share_pct}%` }}
+                              />
+                            )}
+                          </div>
+                        </div>
+
+                        {detailProvenance && (
+                          <div className="cockpit-retry-card" style={{ padding: 12 }}>
+                            <div className="cockpit-bay-kicker" style={{ marginBottom: 6 }}>
+                              Selected Run Provenance
+                            </div>
+                            <div className="mono" style={{ fontSize: 12, color: 'var(--text-primary)' }}>
+                              Local: {detailProvenance.local_calls} calls ·{' '}
+                              {formatTokens(detailProvenance.local_uncached_tokens)} tok (
+                              {detailProvenance.local_share_pct.toFixed(1)}%)
+                            </div>
+                            <div className="mono" style={{ fontSize: 12, color: 'var(--text-primary)', marginTop: 4 }}>
+                              Frontier: {detailProvenance.frontier_calls} calls ·{' '}
+                              {formatTokens(detailProvenance.frontier_uncached_tokens)} tok (
+                              {detailProvenance.frontier_share_pct.toFixed(1)}%)
+                            </div>
+                            {detailProvenance.frontier_models.length > 0 && (
+                              <div className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 4 }}>
+                                Models: {detailProvenance.frontier_models.join(', ')}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    ),
+                  },
+                ]
+              : []),
+          ] satisfies EdgeDockTab<HistoryDockTab>[]
+        }
+      />
     </section>
   )
 })
