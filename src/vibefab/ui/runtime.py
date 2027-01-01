@@ -228,125 +228,88 @@ def _parse_split_from_value(raw: Any) -> int | None:
     return None
 
 
-def _clip_sentence_snippet(text: str, max_chars: int = 115) -> str:
-    clean = " ".join((text or "").split()).strip()
-    clean = re.sub(
-        r"^(?:External UAT requested changes|Merge gate requested changes)\s*\([^)]*\):\s*",
-        "",
-        clean,
-        flags=re.IGNORECASE,
-    )
-    clean = re.sub(
-        r"^Requesting changes on PR #\d+\s*\(Issue #\d+\):\s*",
-        "",
-        clean,
-        flags=re.IGNORECASE,
-    )
-    clean = re.sub(r"^\[[^\]]+\]\s*", "", clean).strip().rstrip(".")
-    if len(clean) <= max_chars:
-        return clean
-    clipped = clean[: max_chars - 1]
-    if " " in clipped:
-        clipped = clipped.rsplit(" ", 1)[0]
-    return clipped.rstrip(" ,;:-") + "…"
+def _is_dev_build_retry_event(rw: dict[str, Any]) -> bool:
+    if bool(rw.get("is_dev_retry")):
+        return True
+    gate = str(rw.get("rejecting_gate") or "").strip().lower()
+    return gate in {"build_verification", "developer_verification"}
 
 
-def _describe_gate_failure_plain(rw: dict[str, Any]) -> tuple[str, str]:
-    """Return `(plain_reason, short_detail)` for an in-run rework or build-retry event."""
+def _describe_gate_failure_plain(rw: dict[str, Any]) -> tuple[str, str, str]:
+    """Return `(fix_phrase, after_phrase, gate_kind)` for an in-run rework or build-retry event."""
     gate = str(rw.get("rejecting_gate") or "").strip().lower()
     summary = str(rw.get("summary") or "").strip()
     feedback = str(rw.get("feedback") or "").strip()
     combined = f"{summary} {feedback}".lower()
 
     if gate in {"accept", "internal_uat"}:
-        reason = "it didn't meet acceptance criteria"
-    elif gate in {"test", "qa_tester", "qa_gate"}:
+        return "Addressing acceptance feedback", "after acceptance fixes", "accept"
+    if gate in {"test", "qa_tester", "qa_gate"}:
         if any(tok in combined for tok in ("integrity", "carve_out", "conformance", "stub")):
-            reason = "integrity checks flagged a stub or test carve-out"
-        elif any(tok in combined for tok in ("ui verification", "console error", "page error")):
-            reason = "UI verification checks failed"
-        else:
-            reason = "the automated tests failed"
-    elif gate in {"build_verification", "developer_verification"}:
+            return "Fixing integrity check issues", "after fixing integrity issues", "test"
+        if any(tok in combined for tok in ("ui verification", "console error", "page error")):
+            return "Fixing failed UI checks", "after fixing UI checks", "test"
+        return "Fixing failed tests", "after fixing tests", "test"
+    if gate in {"build_verification", "developer_verification"}:
         if "zero file modifications" in combined:
-            reason = "the build made no file changes"
-        elif any(tok in combined for tok in ("lint", "ruff", "oxlint", "eslint")):
-            reason = "local lint checks failed"
-        elif any(tok in combined for tok in ("typecheck", "mypy", "tsc", "type error")):
-            reason = "type checking failed"
-        else:
-            reason = "local build checks failed"
-    elif gate == "adversarial_security" or "adversarial security" in combined or "frontier security" in combined:
-        reason = "Frontier security audit requested changes"
-    elif gate in {"security_review", "security_reviewer"} or "[security" in combined or "security_review" in combined:
-        reason = "security review requested changes"
-    elif gate in {"ux_ui_review", "ux_ui_reviewer"} or "[ux" in combined or "ux_ui" in combined:
-        reason = "UX/UI review requested changes"
-    elif gate in {"review", "code_review", "code_reviewer"} or "review" in gate:
-        reason = "code review requested changes"
-    else:
-        gate_label = gate.replace("_", " ") if gate else "a verification gate"
-        reason = f"{gate_label} requested changes"
-
-    detail = _clip_sentence_snippet(summary, 110) if summary else ""
-    if detail.lower().startswith("rejected at "):
-        detail = ""
-    return reason, detail
+            return "Retrying build after no file changes", "after build retry", "build"
+        if any(tok in combined for tok in ("lint", "ruff", "oxlint", "eslint", "clippy")):
+            return "Fixing failed lint checks", "after fixing lint checks", "build"
+        if any(tok in combined for tok in ("typecheck", "mypy", "tsc", "type error")):
+            return "Fixing type errors", "after fixing type errors", "build"
+        return "Fixing failed build checks", "after fixing build checks", "build"
+    if gate == "adversarial_security" or "adversarial security" in combined or "frontier security" in combined:
+        return "Addressing security audit feedback", "after security fixes", "review"
+    if gate in {"security_review", "security_reviewer"} or "[security" in combined or "security_review" in combined:
+        return "Addressing security review feedback", "after security fixes", "review"
+    if gate in {"ux_ui_review", "ux_ui_reviewer"} or "[ux" in combined or "ux_ui" in combined:
+        return "Addressing UX/UI review feedback", "after UX/UI fixes", "review"
+    if gate in {"review", "code_review", "code_reviewer"} or "review" in gate:
+        return "Addressing code review feedback", "after review fixes", "review"
+    return "Addressing gate feedback", "after rework", "other"
 
 
 def _describe_initial_stage_phrase(active_run: dict[str, Any]) -> str:
     stage = str(active_run.get("current_stage") or "").strip().lower()
     is_frontier = str(active_run.get("active_tier") or "").strip().lower() == "frontier"
     pr_num = active_run.get("pr_number") or active_run.get("existing_pr_number")
-    pr_tag = f"PR #{pr_num}" if pr_num else "the pull request"
+    pr_tag = f"PR #{pr_num}" if pr_num else "pull request"
     if stage in {"workspace_prep", "init"}:
-        return "setting up the isolated workspace"
+        return "setting up workspace"
     if stage in {"spec", "product_owner"}:
-        return "checking requirements and scope"
+        return "checking requirements"
     if stage in {"plan", "architect"}:
-        return (
-            "designing the implementation plan with Frontier"
-            if is_frontier
-            else "creating the implementation plan locally"
-        )
+        return "planning with Frontier" if is_frontier else "creating implementation plan"
     if stage in {"build", "developer"}:
         active_step = active_run.get("active_build_step")
         if isinstance(active_step, dict) and int(active_step.get("total_steps") or 0) >= 2:
-            return (
-                f"building step {active_step.get('step_index')}/{active_step.get('total_steps')} locally"
-            )
-        return "implementing the changes locally"
+            return f"building step {active_step.get('step_index')}/{active_step.get('total_steps')}"
+        return "implementing changes locally"
     if stage in {"test", "qa_tester", "qa_gate"}:
-        return "running automated tests and lint checks"
+        return "running tests and lint checks"
     if stage in {"adversarial_security", "adversarial_security_review"}:
-        return "running a Frontier security audit"
-    if stage in {
-        "review",
-        "code_review",
-        "security_review",
-        "ux_ui_review",
-        "code_reviewer",
-        "security_reviewer",
-        "ux_ui_reviewer",
-    }:
-        return "reviewing the changes before opening a PR"
+        return "running Frontier security audit"
+    if stage in {"security_review", "security_reviewer"}:
+        return "running security review"
+    if stage in {"ux_ui_review", "ux_ui_reviewer"}:
+        return "running UX/UI review"
+    if stage in {"review", "code_review", "code_reviewer"}:
+        return "reviewing changes"
     if stage in {"accept", "internal_uat"}:
-        return "verifying the changes against acceptance criteria"
+        return "checking acceptance criteria"
     if stage in {"publish", "publish_pr"}:
-        return f"pushing the branch and updating {pr_tag}"
+        return f"publishing {pr_tag}"
     if stage in {"merge", "external_uat"}:
         rd = active_run.get("router_decisions")
         pre_merge = rd.get("pre_merge") if isinstance(rd, dict) else None
         if isinstance(pre_merge, dict) and pre_merge.get("route") == "local_auto_merge":
-            return f"auto-merging {pr_tag} locally after all checks passed"
-        return f"running final Merge gate checks on {pr_tag}"
+            return f"auto-merging PR #{pr_num} locally" if pr_num else "auto-merging locally"
+        return f"running Merge gate checks on PR #{pr_num}" if pr_num else "running Merge gate checks"
     return ""
 
 
 def build_iteration_summary(active_run: dict[str, Any]) -> str:
-    """Return a single plain-English sentence explaining what the current iteration is doing and why."""
-    issue_num = active_run.get("issue_number")
-    issue_ref = f"#{issue_num}" if issue_num is not None else "this issue"
+    """Return a concise plain-English phrase describing what the current iteration is doing."""
     split_from = _parse_split_from_value(active_run.get("split_from"))
     is_followup = bool(active_run.get("is_parent_acceptance_followup", False))
     is_rework = bool(active_run.get("is_rework", False))
@@ -358,53 +321,49 @@ def build_iteration_summary(active_run: dict[str, Any]) -> str:
     pr_num = active_run.get("pr_number") or active_run.get("existing_pr_number")
     pr_ref = f"PR #{pr_num}" if pr_num else None
 
-    if is_followup:
-        issue_subject = (
-            f"new issue {issue_ref} (from final Frontier story checks on #{split_from})"
-            if split_from is not None
-            else f"new follow-up issue {issue_ref} (from final Frontier story checks)"
-        )
-    elif split_from is not None:
-        issue_subject = f"issue {issue_ref} (sub-task split from story #{split_from})"
-    else:
-        issue_subject = f"issue {issue_ref}"
-
     # 1. Parent story final Frontier checks
     if stage == "parent_accept":
         target_parent = _parse_split_from_value(active_run.get("parent_accept_issue_number")) or split_from
         if target_parent is not None:
-            return f"Running final Frontier story checks on parent story #{target_parent} after completing {issue_ref}."
-        return f"Running final Frontier story checks on the parent story after completing {issue_ref}."
+            return f"Running final story checks on #{target_parent}."
+        return "Running final story checks."
 
     # 2. Rescope / breakdown
     if stage in {"rescope", "rescoper"}:
-        return f"Breaking {issue_subject} into smaller, focused sub-tasks so it can be built cleanly."
+        return "Splitting into smaller tasks."
 
     # 3. Standalone Merge gate check
     if is_standalone_uat:
-        pr_part = f"{pr_ref} for " if pr_ref else ""
-        return f"Running final Merge gate checks on {pr_part}{issue_subject}."
+        return f"Running Merge gate checks on {pr_ref}." if pr_ref else "Running Merge gate checks."
 
-    rework_events = active_run.get("rework_events") or []
-    latest_rw = rework_events[-1] if isinstance(rework_events, list) and rework_events else None
+    rework_events = [
+        ev for ev in (active_run.get("rework_events") or []) if isinstance(ev, dict)
+    ]
+    latest_rw = rework_events[-1] if rework_events else None
+    is_in_build_stage = stage in {"build", "developer", "fallback_unblock"}
 
     # 4. Frontier assist active
     if stage == "fallback_unblock":
-        if isinstance(latest_rw, dict):
-            reason, detail = _describe_gate_failure_plain(latest_rw)
-            detail_part = f" ({detail})" if detail else ""
-            return f"Frontier assist stepped in on {issue_subject} because {reason}{detail_part}."
-        fb_reason = _clip_sentence_snippet(str(active_run.get("fallback_reason") or ""), 130)
-        if fb_reason:
-            return f"Frontier assist stepped in on {issue_subject} — {fb_reason}."
-        return f"Frontier assist stepped in to finish building {issue_subject}."
+        if latest_rw is not None:
+            fix_phrase, _, _ = _describe_gate_failure_plain(latest_rw)
+            lower_fix = f"{fix_phrase[0].lower()}{fix_phrase[1:]}" if fix_phrase else ""
+            return f"Frontier assist {lower_fix}."
+        return "Frontier assist finishing the build."
 
-    # 5. In-run rework or build retry
-    if isinstance(latest_rw, dict):
-        reason, detail = _describe_gate_failure_plain(latest_rw)
-        detail_part = f" ({detail})" if detail else ""
+    # 5. In-run rework or active build retry
+    effective_rw: dict[str, Any] | None = None
+    if latest_rw is not None and (not _is_dev_build_retry_event(latest_rw) or is_in_build_stage):
+        effective_rw = latest_rw
+    else:
+        for ev in reversed(rework_events):
+            if not _is_dev_build_retry_event(ev):
+                effective_rw = ev
+                break
+
+    if effective_rw is not None:
+        fix_phrase, after_phrase, gate_kind = _describe_gate_failure_plain(effective_rw)
         if stage in {"test", "qa_tester", "qa_gate"}:
-            return f"Re-running tests for {issue_subject} after reworking because {reason}{detail_part}."
+            return "Re-running tests." if gate_kind == "test" else f"Re-running tests {after_phrase}."
         if stage in {
             "review",
             "code_review",
@@ -416,39 +375,64 @@ def build_iteration_summary(active_run: dict[str, Any]) -> str:
             "security_reviewer",
             "ux_ui_reviewer",
         }:
-            return f"Re-reviewing {issue_subject} after reworking because {reason}{detail_part}."
+            return (
+                "Re-reviewing changes."
+                if gate_kind == "review"
+                else f"Re-reviewing changes {after_phrase}."
+            )
         if stage in {"accept", "internal_uat"}:
-            return f"Re-checking acceptance criteria for {issue_subject} after reworking because {reason}{detail_part}."
-        if stage in {"publish", "publish_pr", "merge", "external_uat"}:
-            return f"Publishing reworked changes for {issue_subject} after fixing why {reason}."
-        return f"Reworking {issue_subject} because {reason}{detail_part}."
+            return (
+                "Re-checking acceptance criteria."
+                if gate_kind == "accept"
+                else f"Re-checking acceptance criteria {after_phrase}."
+            )
+        if stage in {"publish", "publish_pr"}:
+            return "Publishing updated changes."
+        if stage in {"merge", "external_uat"}:
+            return (
+                f"Running Merge gate on updated {pr_ref}."
+                if pr_ref
+                else "Running Merge gate on updated changes."
+            )
+        return f"{fix_phrase}."
 
     # 6. Cross-run PR rework (`status:changes-requested`)
     if is_rework:
         rework_source = str(active_run.get("rework_source") or "").strip().lower()
-        rework_summary = _clip_sentence_snippet(
-            str(active_run.get("rework_reason_summary") or ""), 115
-        )
-        pr_suffix = f" ({pr_ref})" if pr_ref and not is_followup and split_from is None else ""
-        pr_target = pr_ref or "the pull request"
         if rework_source == "ci_failed":
-            why = f"GitHub CI checks failed on {pr_target}"
-        elif rework_source == "merge_gate":
-            why = f"final Merge gate requested changes on {pr_target}"
-        elif rework_source == "human_review":
-            why = f"a reviewer requested changes on {pr_target}"
-        else:
-            why = f"changes were requested on {pr_target}"
-        if rework_summary:
-            return f"Reworking {issue_subject}{pr_suffix} because {why}: {rework_summary}."
-        return f"Reworking {issue_subject}{pr_suffix} because {why}."
+            return f"Fixing failed CI checks on {pr_ref}." if pr_ref else "Fixing failed CI checks."
+        if rework_source == "merge_gate":
+            return (
+                f"Addressing Merge gate feedback on {pr_ref}."
+                if pr_ref
+                else "Addressing Merge gate feedback."
+            )
+        if rework_source == "human_review":
+            return (
+                f"Addressing review feedback on {pr_ref}."
+                if pr_ref
+                else "Addressing PR review feedback."
+            )
+        return (
+            f"Addressing requested changes on {pr_ref}."
+            if pr_ref
+            else "Addressing requested changes."
+        )
 
     # 7. Initial pass or retry pass
     stage_phrase = _describe_initial_stage_phrase(active_run)
-    stage_suffix = f" — {stage_phrase}" if stage_phrase else ""
     if prior_runs > 0:
-        return f"Retrying {issue_subject} (run #{prior_runs + 1}){stage_suffix}."
-    return f"Initial pass for {issue_subject}{stage_suffix}."
+        return (
+            f"Attempt #{prior_runs + 1} — {stage_phrase}."
+            if stage_phrase
+            else f"Retrying (attempt #{prior_runs + 1})."
+        )
+    if is_followup:
+        prefix = f"Follow-up from story #{split_from}" if split_from is not None else "Story follow-up"
+        return f"{prefix} — {stage_phrase}." if stage_phrase else f"{prefix}."
+    if stage_phrase:
+        return f"{stage_phrase[0].upper()}{stage_phrase[1:]}."
+    return "Running initial pass."
 
 
 CustomRunnerFn = Callable[
