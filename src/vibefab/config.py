@@ -956,6 +956,22 @@ class NotificationsConfig(BaseModel):
     timeout_seconds: float = Field(default=10.0, gt=0.0, le=60.0)
 
 
+class SummarizerConfig(BaseModel):
+    """Settings for local-model plain-English summarization of verbose AI UI text."""
+
+    enabled: bool = True
+    # Defer automatic summarization while a local build run is active to avoid GPU contention.
+    defer_when_worker_busy: bool = True
+    # Optional dedicated local model override (otherwise uses active profile's `roles.summarizer` or `default`).
+    model: str | None = None
+    api_base: str | None = None
+    api_key_env: str | None = None
+    temperature: float | None = Field(default=0.2, ge=0.0, le=1.5)
+    max_input_chars: int = Field(default=6000, ge=500, le=32000)
+    max_output_tokens: int = Field(default=320, ge=64, le=1024)
+    timeout_seconds: int = Field(default=45, ge=5, le=300)
+
+
 class GitHubConfig(BaseModel):
     """GitHub authentication & integration settings (GitHub App preferred, token fallback)."""
 
@@ -1563,6 +1579,7 @@ class FactoryConfig(BaseModel):
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
+    summarizer: SummarizerConfig = Field(default_factory=SummarizerConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
 
@@ -1604,6 +1621,51 @@ class FactoryConfig(BaseModel):
 
     def role_config(self, role: RoleName) -> RoleModelConfig:
         return self.get_active_profile().resolve_role(role)
+
+    def resolve_summarizer_model_config(self) -> RoleModelConfig:
+        """Resolve local model settings for UI plain-English summarization.
+
+        Precedence:
+        1. Explicit top-level `summarizer.model` (and optional `api_base`/`api_key_env`)
+        2. Active profile's `roles.summarizer` override
+        3. Active profile's `default` local model (with compact token/timeout caps and reasoning off)
+        """
+        profile = self.get_active_profile()
+        has_role_override = RoleName.SUMMARIZER in profile.roles
+        resolved = profile.resolve_role(RoleName.SUMMARIZER)
+        data = resolved.model_dump()
+        if not has_role_override:
+            # Avoid burning reasoning tokens on 2-sentence UI summaries unless explicitly opted in.
+            data["reasoning_effort"] = None
+            data["max_tokens"] = min(data.get("max_tokens", 320), self.summarizer.max_output_tokens)
+            data["request_timeout_seconds"] = min(
+                data.get("request_timeout_seconds", 45),
+                self.summarizer.timeout_seconds,
+            )
+            if self.summarizer.temperature is not None:
+                data["temperature"] = self.summarizer.temperature
+        else:
+            role_raw = profile.roles.get(RoleName.SUMMARIZER, {})
+            if "reasoning_effort" not in role_raw:
+                data["reasoning_effort"] = None
+            if "max_tokens" not in role_raw:
+                data["max_tokens"] = self.summarizer.max_output_tokens
+            if "request_timeout_seconds" not in role_raw:
+                data["request_timeout_seconds"] = self.summarizer.timeout_seconds
+
+        if self.summarizer.model:
+            data["model"] = self.summarizer.model
+            if self.summarizer.api_base is not None:
+                data["api_base"] = self.summarizer.api_base
+            if self.summarizer.api_key_env is not None:
+                data["api_key_env"] = self.summarizer.api_key_env
+            if self.summarizer.temperature is not None:
+                data["temperature"] = self.summarizer.temperature
+            data["max_tokens"] = self.summarizer.max_output_tokens
+            data["request_timeout_seconds"] = self.summarizer.timeout_seconds
+
+        data["max_tool_steps"] = 1
+        return RoleModelConfig(**data)
 
     @property
     def checkpoint_db_path(self) -> Path:

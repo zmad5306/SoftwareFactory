@@ -11,6 +11,7 @@ import { memo, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { BUCKET_META, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+import { HumanText } from './HumanText'
 
 type DagDockTab = 'inspector' | 'blockers'
 
@@ -791,7 +792,12 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                               : ''
                         }`}
                       >
-                        {selectedIssue.reason}
+                        <HumanText
+                          text={selectedIssue.reason}
+                          kind="run_reason"
+                          variant="compact"
+                          context={`Issue #${selectedIssue.number} (${selectedIssue.bucket})`}
+                        />
                       </div>
                     )}
 

@@ -44,6 +44,7 @@ import type {
   PublishResult,
 } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+import { HumanText } from './HumanText'
 
 type RefineDockTab = 'drafts' | 'activity'
 
@@ -2797,7 +2798,12 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                               {activeSession.refinement.grill.current_codebase_context && (
                                 <div className="refine-grill-codebase">
                                   <strong>Codebase note:</strong>{' '}
-                                  {activeSession.refinement.grill.current_codebase_context}
+                                  <HumanText
+                                    text={activeSession.refinement.grill.current_codebase_context}
+                                    kind="refinement_prose"
+                                    variant="compact"
+                                    context="Grill Me codebase context"
+                                  />
                                 </div>
                               )}
                               <p className="refine-decision-q">
@@ -2890,10 +2896,26 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                                     : ''}
                                 </span>
                               </div>
-                              <p className="refine-grill-summary-text">
-                                {activeSession.refinement.grill.shared_understanding_summary ||
-                                  'All key decisions settled and ready to draft Stories.'}
-                              </p>
+                              {activeSession.refinement.grill.shared_understanding_summary ? (() => {
+                                const grillSummaryText =
+                                  activeSession.refinement.grill.shared_understanding_summary
+                                return (
+                                  <HumanText
+                                    text={grillSummaryText}
+                                    kind="refinement_prose"
+                                    context="Grill Me shared understanding summary"
+                                    rawRenderer={() => (
+                                      <p className="refine-grill-summary-text">
+                                        {grillSummaryText}
+                                      </p>
+                                    )}
+                                  />
+                                )
+                              })() : (
+                                <p className="refine-grill-summary-text">
+                                  All key decisions settled and ready to draft Stories.
+                                </p>
+                              )}
                               {activeSession.refinement.inline_technical_decisions.length > 0 && (
                                 <ul className="refine-bullet-list" style={{ marginTop: 6 }}>
                                   {activeSession.refinement.inline_technical_decisions.map(
@@ -3466,124 +3488,141 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                           </div>
                         </div>
 
-                        {storyViewMode === 'markdown' ? (
-                          <pre className="refine-code-block mono">
-                            {renderStoryPreviewMarkdown(
+                        <div className="refine-subcard">
+                          {(() => {
+                            const storyMd = renderStoryPreviewMarkdown(
                               selectedStory,
                               activeSession.draft.epic.title,
-                            )}
-                          </pre>
-                        ) : (
-                          <div className="refine-two-col">
-                            <div className="refine-stage-body">
-                              <div className="refine-subcard">
-                                <div className="refine-subcard-title">Goal</div>
-                                <p style={{ margin: 0, fontSize: 13 }}>
-                                  {selectedStory.problem_goal}
-                                </p>
-                              </div>
-                              <div className="refine-subcard">
-                                <div className="refine-subcard-title">Target Modules</div>
-                                <div className="refine-chip-wrap">
-                                  {selectedStory.target_modules.map((m) => (
-                                    <span key={m} className="refine-pill mono">
-                                      {m}
-                                    </span>
-                                  ))}
-                                </div>
-                              </div>
-                              <div className="refine-subcard">
-                                <div className="refine-subcard-title">
-                                  Behavioral / Wire Contract
-                                </div>
-                                <p className="mono" style={{ margin: 0, fontSize: 12 }}>
-                                  {selectedStory.contract_spec}
-                                </p>
-                              </div>
-                              <div className="refine-subcard">
-                                <div className="refine-subcard-title">Key Invariants</div>
-                                <ul className="refine-ul">
-                                  {selectedStory.invariants.map((inv, i) => (
-                                    <li key={i}>{inv}</li>
-                                  ))}
-                                </ul>
-                              </div>
-                            </div>
-
-                            <div className="refine-stage-body">
-                              <div className="refine-subcard">
-                                <div
-                                  className="refine-subcard-title"
-                                  style={{ color: 'var(--tone-emerald-fg)' }}
-                                >
-                                  Acceptance Criteria &amp; Verification
-                                </div>
-                                <ul className="refine-ul">
-                                  {selectedStory.acceptance_criteria.map((ac, i) => (
-                                    <li key={i}>{ac}</li>
-                                  ))}
-                                </ul>
-                              </div>
-
-                              <div className="refine-subcard">
-                                <div
-                                  className="refine-subcard-title"
-                                  style={{ color: 'var(--tone-amber-fg)' }}
-                                >
-                                  Edge Cases ({selectedStory.adversarial_edge_cases.length})
-                                </div>
-                                <ul className="refine-ul">
-                                  {selectedStory.adversarial_edge_cases.map((c, i) => (
-                                    <li key={i}>{c}</li>
-                                  ))}
-                                </ul>
-                                <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
-                                  <input
-                                    type="text"
-                                    className="refine-input"
-                                    placeholder="Add edge case..."
-                                    value={newEdgeCaseText}
-                                    onChange={(e) => setNewEdgeCaseText(e.target.value)}
-                                  />
-                                  <button
-                                    type="button"
-                                    className="btn btn-sm"
-                                    disabled={isBusy || !newEdgeCaseText.trim()}
-                                    onClick={() => void handleAddEdgeCaseInline()}
-                                  >
-                                    Add
-                                  </button>
-                                </div>
-                              </div>
-
-                              {(selectedStory.non_goals.length > 0 ||
-                                selectedStory.frozen_boundaries.length > 0) && (
-                                <div className="refine-subcard">
-                                  <div
-                                    className="refine-subcard-title"
-                                    style={{ color: 'var(--tone-crimson-fg)' }}
-                                  >
-                                    <Lock size={13} />
-                                    <span>Non-Goals &amp; Frozen Boundaries</span>
-                                  </div>
-                                  {selectedStory.non_goals.length > 0 && (
-                                    <div className="refine-muted" style={{ fontSize: 12 }}>
-                                      Out of scope: {selectedStory.non_goals.join(' · ')}
+                            )
+                            return (
+                              <HumanText
+                                text={storyMd}
+                                kind="refinement_story"
+                                context={`Draft story: ${selectedStory.title}`}
+                                rawLabel={
+                                  storyViewMode === 'markdown'
+                                    ? 'Show raw markdown'
+                                    : 'Show full spec details'
+                                }
+                                rawRenderer={() =>
+                                  storyViewMode === 'markdown' ? (
+                                    <pre className="refine-code-block mono">{storyMd}</pre>
+                                  ) : (
+                                <div className="refine-two-col">
+                                  <div className="refine-stage-body">
+                                    <div className="refine-subcard">
+                                      <div className="refine-subcard-title">Goal</div>
+                                      <p style={{ margin: 0, fontSize: 13 }}>
+                                        {selectedStory.problem_goal}
+                                      </p>
                                     </div>
-                                  )}
-                                  <div className="refine-chip-wrap">
-                                    {selectedStory.frozen_boundaries.map((fb) => (
-                                      <span key={fb} className="refine-frozen-chip mono">
-                                        <ShieldAlert size={11} />
-                                        {fb}
-                                      </span>
-                                    ))}
+                                    <div className="refine-subcard">
+                                      <div className="refine-subcard-title">Target Modules</div>
+                                      <div className="refine-chip-wrap">
+                                        {selectedStory.target_modules.map((m) => (
+                                          <span key={m} className="refine-pill mono">
+                                            {m}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+                                    <div className="refine-subcard">
+                                      <div className="refine-subcard-title">
+                                        Behavioral / Wire Contract
+                                      </div>
+                                      <p className="mono" style={{ margin: 0, fontSize: 12 }}>
+                                        {selectedStory.contract_spec}
+                                      </p>
+                                    </div>
+                                    <div className="refine-subcard">
+                                      <div className="refine-subcard-title">Key Invariants</div>
+                                      <ul className="refine-ul">
+                                        {selectedStory.invariants.map((inv, i) => (
+                                          <li key={i}>{inv}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+                                  </div>
+
+                                  <div className="refine-stage-body">
+                                    <div className="refine-subcard">
+                                      <div
+                                        className="refine-subcard-title"
+                                        style={{ color: 'var(--tone-emerald-fg)' }}
+                                      >
+                                        Acceptance Criteria &amp; Verification
+                                      </div>
+                                      <ul className="refine-ul">
+                                        {selectedStory.acceptance_criteria.map((ac, i) => (
+                                          <li key={i}>{ac}</li>
+                                        ))}
+                                      </ul>
+                                    </div>
+
+                                    <div className="refine-subcard">
+                                      <div
+                                        className="refine-subcard-title"
+                                        style={{ color: 'var(--tone-amber-fg)' }}
+                                      >
+                                        Edge Cases ({selectedStory.adversarial_edge_cases.length})
+                                      </div>
+                                      <ul className="refine-ul">
+                                        {selectedStory.adversarial_edge_cases.map((c, i) => (
+                                          <li key={i}>{c}</li>
+                                        ))}
+                                      </ul>
+                                      <div style={{ display: 'flex', gap: 6, marginTop: 6 }}>
+                                        <input
+                                          type="text"
+                                          className="refine-input"
+                                          placeholder="Add edge case..."
+                                          value={newEdgeCaseText}
+                                          onChange={(e) => setNewEdgeCaseText(e.target.value)}
+                                        />
+                                        <button
+                                          type="button"
+                                          className="btn btn-sm"
+                                          disabled={isBusy || !newEdgeCaseText.trim()}
+                                          onClick={() => void handleAddEdgeCaseInline()}
+                                        >
+                                          Add
+                                        </button>
+                                      </div>
+                                    </div>
+
+                                    {(selectedStory.non_goals.length > 0 ||
+                                      selectedStory.frozen_boundaries.length > 0) && (
+                                      <div className="refine-subcard">
+                                        <div
+                                          className="refine-subcard-title"
+                                          style={{ color: 'var(--tone-crimson-fg)' }}
+                                        >
+                                          <Lock size={13} />
+                                          <span>Non-Goals &amp; Frozen Boundaries</span>
+                                        </div>
+                                        {selectedStory.non_goals.length > 0 && (
+                                          <div className="refine-muted" style={{ fontSize: 12 }}>
+                                            Out of scope: {selectedStory.non_goals.join(' · ')}
+                                          </div>
+                                        )}
+                                        <div className="refine-chip-wrap">
+                                          {selectedStory.frozen_boundaries.map((fb) => (
+                                            <span key={fb} className="refine-frozen-chip mono">
+                                              <ShieldAlert size={11} />
+                                              {fb}
+                                            </span>
+                                          ))}
+                                        </div>
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
-                              )}
-                            </div>
-                          </div>
-                        )}
+                              )
+                            }
+                              />
+                            )
+                          })()}
+                        </div>
                       </>
                     )}
 
@@ -3982,14 +4021,25 @@ export const RefinementStudioView = memo(function RefinementStudioView({
 
                         <div className="lesson-rule-box">
                           <span className="lesson-rule-label">
-                            {les.status === 'promoted' ? 'Standing Invariant' : 'Proposed Invariant'}
+                            {les.status === 'promoted' ? 'Standing Rule' : 'Proposed Rule'}
                           </span>
-                          <p className="lesson-rule-text">{les.rule_text}</p>
+                          <HumanText
+                            text={[les.rule_text, les.evidence_summary].filter(Boolean).join('\n\n')}
+                            kind="refinement_prose"
+                            context={`Lesson: ${les.title}`}
+                            rawLabel="Show full rule & evidence"
+                            rawRenderer={() => (
+                              <>
+                                <p className="lesson-rule-text">{les.rule_text}</p>
+                                {les.evidence_summary && (
+                                  <div className="lesson-evidence" style={{ marginTop: 6 }}>
+                                    {les.evidence_summary}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          />
                         </div>
-
-                        {les.evidence_summary && (
-                          <div className="lesson-evidence">{les.evidence_summary}</div>
-                        )}
 
                         {les.applies_to_globs && les.applies_to_globs.length > 0 && (
                           <div className="lesson-globs">

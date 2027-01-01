@@ -38,6 +38,7 @@ import type {
   SystemAuditsListPayload,
 } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
+import { HumanText } from './HumanText'
 
 type AuditDockTab = 'health' | 'scorecards' | 'remediation' | 'stream'
 
@@ -901,9 +902,14 @@ export const SystemAuditView = memo(function SystemAuditView({
                   )}
                 </div>
 
-                <p className="cockpit-audit-exec-summary" title={activeAudit.executive_summary}>
-                  {activeAudit.executive_summary}
-                </p>
+                <div className="cockpit-audit-exec-summary" style={{ display: 'block', WebkitLineClamp: 'unset' }}>
+                  <HumanText
+                    text={activeAudit.executive_summary}
+                    kind="audit_summary"
+                    variant="compact"
+                    context={`System audit ${activeAudit.audit_id} (Grade ${activeAudit.overall_grade})`}
+                  />
+                </div>
 
                 <div className="audit-severity-strip">
                   {ALL_SEVERITIES.map((sev) => (
@@ -1089,9 +1095,41 @@ export const SystemAuditView = memo(function SystemAuditView({
                           )}
                         </div>
 
-                        {isExpanded && (
+                        {isExpanded && (() => {
+                          const combinedFinding = [
+                            f.description,
+                            f.reproduction_or_impact
+                              ? `Impact: ${f.reproduction_or_impact}`
+                              : '',
+                            f.recommended_fix ? `Fix: ${f.recommended_fix}` : '',
+                          ]
+                            .filter(Boolean)
+                            .join('\n\n')
+                          return (
                           <div className="audit-finding-details">
-                            <p className="audit-finding-desc">{f.description}</p>
+                            <HumanText
+                              text={combinedFinding}
+                              kind="audit_finding"
+                              context={`${f.severity} ${f.category} finding: ${f.title}`}
+                              rawLabel="Show full technical finding"
+                              rawRenderer={() => (
+                                <>
+                                  <p className="audit-finding-desc">{f.description}</p>
+                                  {f.reproduction_or_impact && (
+                                    <div className="audit-detail-block">
+                                      <div className="audit-detail-label">Reproduction / Impact</div>
+                                      <p className="audit-detail-text">{f.reproduction_or_impact}</p>
+                                    </div>
+                                  )}
+                                  {f.recommended_fix && (
+                                    <div className="audit-detail-block">
+                                      <div className="audit-detail-label">Recommended Fix</div>
+                                      <p className="audit-detail-text">{f.recommended_fix}</p>
+                                    </div>
+                                  )}
+                                </>
+                              )}
+                            />
 
                             {f.evidence_paths.length > 0 && (
                               <div className="audit-detail-block">
@@ -1104,20 +1142,6 @@ export const SystemAuditView = memo(function SystemAuditView({
                                     </span>
                                   ))}
                                 </div>
-                              </div>
-                            )}
-
-                            {f.reproduction_or_impact && (
-                              <div className="audit-detail-block">
-                                <div className="audit-detail-label">Reproduction / Impact</div>
-                                <p className="audit-detail-text">{f.reproduction_or_impact}</p>
-                              </div>
-                            )}
-
-                            {f.recommended_fix && (
-                              <div className="audit-detail-block">
-                                <div className="audit-detail-label">Recommended Fix</div>
-                                <p className="audit-detail-text">{f.recommended_fix}</p>
                               </div>
                             )}
 
@@ -1146,7 +1170,8 @@ export const SystemAuditView = memo(function SystemAuditView({
                               )}
                             </div>
                           </div>
-                        )}
+                          )
+                        })()}
                       </div>
                     )
                   })

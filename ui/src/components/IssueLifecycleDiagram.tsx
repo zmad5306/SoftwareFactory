@@ -36,6 +36,7 @@ import type {
   LifecycleStep,
   LifecycleTransition,
 } from '../types'
+import { HumanText } from './HumanText'
 
 export interface IssueLifecycleDiagramProps {
   issueNumber: number
@@ -690,7 +691,12 @@ function LifecycleDiagramBody({
                             : 'tone-amber'
                       }`}
                     >
-                      {run.reason}
+                      <HumanText
+                        text={run.reason}
+                        kind="run_reason"
+                        variant="compact"
+                        context={`Run #${run.run_index} (${run.final_status})`}
+                      />
                     </div>
                   )}
               </div>
@@ -830,9 +836,18 @@ function LifecycleDiagramBody({
           </div>
 
           <div className="lifecycle-inspector-summary-row">
-            <span className="lifecycle-inspector-summary">
-              {inspected.step.summary || 'No summary recorded for this stage.'}
-            </span>
+            <div className="lifecycle-inspector-summary">
+              {inspected.step.summary ? (
+                <HumanText
+                  text={inspected.step.summary}
+                  kind="stage_output"
+                  variant="compact"
+                  context={`${formatRoleName(inspected.step.effective_role || inspected.step.role)} stage`}
+                />
+              ) : (
+                'No summary recorded for this stage.'
+              )}
+            </div>
             {onInspectRun && !inspected.step.is_live && (
               <button
                 type="button"
@@ -860,7 +875,14 @@ function TransitionEdge({ transition }: { transition: LifecycleTransition }) {
       <div className="lifecycle-transition-card">
         <div className="lifecycle-transition-label">{transition.label}</div>
         {transition.reason && (
-          <div className="lifecycle-transition-reason">{transition.reason}</div>
+          <div className="lifecycle-transition-reason">
+            <HumanText
+              text={transition.reason}
+              kind="run_reason"
+              variant="compact"
+              context={transition.label}
+            />
+          </div>
         )}
       </div>
     </div>

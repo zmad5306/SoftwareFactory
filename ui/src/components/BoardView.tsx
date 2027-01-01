@@ -10,6 +10,7 @@ import {
 import { memo, useMemo, useState } from 'react'
 import { formatTokens, formatTps, formatUsd, isIssueBacklog, isIssueUnready } from '../format'
 import type { BoardIssue, BoardPayload } from '../types'
+import { HumanText } from './HumanText'
 
 interface BoardViewProps {
   board: BoardPayload
@@ -191,7 +192,13 @@ export const BoardView = memo(function BoardView({
                   : ''
             }`}
           >
-            {issue.reason}
+            <HumanText
+              text={issue.reason}
+              kind="run_reason"
+              variant="compact"
+              stopPropagation
+              context={`Issue #${issue.number} (${issue.bucket})`}
+            />
           </div>
         )}
 
