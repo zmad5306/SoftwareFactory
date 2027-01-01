@@ -319,6 +319,237 @@ _GATE_STAGE_RANK: dict[str, int] = {
 }
 
 
+_RUST_TEST_RESULT_RE = re.compile(
+    r"test result:\s*(?:ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed;",
+    re.IGNORECASE,
+)
+_PYTEST_FAILED_RE = re.compile(r"\b(\d+)\s+failed\b", re.IGNORECASE)
+_PYTEST_PASSED_RE = re.compile(r"\b(\d+)\s+passed\b", re.IGNORECASE)
+_GO_PASS_RE = re.compile(r"^---\s+PASS:", re.MULTILINE)
+_GO_FAIL_RE = re.compile(r"^---\s+FAIL:", re.MULTILINE)
+_COMPILE_ERROR_RE = re.compile(
+    r"(?:could not compile|error\[E\d+\]|SyntaxError:|IndentationError:|error TS\d+:|"
+    r"cannot find module|FAILED: build)",
+    re.IGNORECASE,
+)
+
+
+def score_verification_outcome(
+    evidence: list[Any],
+    failures: list[str],
+    *,
+    passed: bool = False,
+) -> tuple[int, int, int, str]:
+    """Compute a language-generic monotonic score `(tier, -failed, passed, label)` for retry gating.
+
+    Higher tuple = better workspace health:
+    - tier 3: all checks passed
+    - tier 2: compiled and executed tests (ranked by fewer failing tests, then more passing tests)
+    - tier 1: non-compile check failure (e.g. lint/fmt only with no test summary)
+    - tier 0: failed to compile / build (0 tests executed)
+    """
+    total_passed = 0
+    total_failed = 0
+    any_compile_error = False
+    test_cmd_failed = False
+    lint_cmd_failed = False
+
+    for ev in evidence or []:
+        name = str(getattr(ev, "name", "") or "").lower()
+        exit_code = int(getattr(ev, "exit_code", 0) or 0)
+        text = "\n".join(
+            part
+            for part in (
+                str(getattr(ev, "output_tail", "") or ""),
+                str(getattr(ev, "stdout", "") or ""),
+                str(getattr(ev, "stderr", "") or ""),
+            )
+            if part
+        )
+        if exit_code != 0:
+            if "test" in name:
+                test_cmd_failed = True
+            if "lint" in name or "fmt" in name or "clippy" in name:
+                lint_cmd_failed = True
+            if _COMPILE_ERROR_RE.search(text):
+                any_compile_error = True
+
+        rust_matches = _RUST_TEST_RESULT_RE.findall(text)
+        if rust_matches:
+            for p_str, f_str in rust_matches:
+                total_passed += int(p_str)
+                total_failed += int(f_str)
+            continue
+
+        go_p = len(_GO_PASS_RE.findall(text))
+        go_f = len(_GO_FAIL_RE.findall(text))
+        if go_p or go_f:
+            total_passed += go_p
+            total_failed += go_f
+            continue
+
+        if "test" in name or "pytest" in text.lower() or "vitest" in text.lower():
+            p_m = _PYTEST_PASSED_RE.findall(text)
+            f_m = _PYTEST_FAILED_RE.findall(text)
+            if p_m:
+                total_passed += int(p_m[-1])
+            if f_m:
+                total_failed += int(f_m[-1])
+
+    if passed:
+        return (3, 0, total_passed, "all checks passed")
+
+    if total_passed + total_failed > 0:
+        suffix = " (lint failed)" if (lint_cmd_failed and total_failed == 0) else ""
+        return (
+            2,
+            -total_failed,
+            total_passed,
+            f"{total_passed} passed, {total_failed} failed{suffix}",
+        )
+
+    if any_compile_error or test_cmd_failed:
+        return (0, -max(1, len(failures)), 0, "compile/build failed")
+
+    return (1, -max(1, len(failures)), 0, f"{max(1, len(failures))} check failure(s)")
+
+
+def _clear_retry_ratchet_state() -> FactoryGraphState:
+    return {
+        "best_retry_tree_sha": "",
+        "best_retry_score": [],
+        "best_retry_label": "",
+        "best_retry_feedback": "",
+        "best_retry_step_id": "",
+    }
+
+
+def _snapshot_retry_baseline(
+    ctx: PipelineContext,
+    *,
+    step_key: str,
+    evidence: list[Any],
+    failures: list[str],
+    feedback: str,
+) -> FactoryGraphState:
+    snap_fn = getattr(ctx.workspace, "snapshot_worktree", None)
+    if not callable(snap_fn):
+        return {}
+    tree_sha = str(snap_fn(ctx.handle) or "").strip()
+    if not tree_sha:
+        return {}
+    tier, neg_fail, passed_cnt, label = score_verification_outcome(
+        evidence, failures, passed=False
+    )
+    return {
+        "best_retry_tree_sha": tree_sha,
+        "best_retry_score": [tier, neg_fail, passed_cnt],
+        "best_retry_label": label,
+        "best_retry_feedback": feedback,
+        "best_retry_step_id": step_key,
+    }
+
+
+def _apply_retry_regression_ratchet(
+    ctx: PipelineContext,
+    state: FactoryGraphState,
+    *,
+    step_key: str,
+    output: DeveloperOutput,
+    new_feedback: str,
+) -> tuple[str, FactoryGraphState]:
+    """Keep worktree edits when verification improves/holds steady; roll back on regression."""
+    snap_fn = getattr(ctx.workspace, "snapshot_worktree", None)
+    restore_fn = getattr(ctx.workspace, "restore_worktree", None)
+    if not callable(snap_fn) or not callable(restore_fn):
+        return new_feedback, {}
+
+    cur_tier, cur_neg_fail, cur_pass, cur_label = score_verification_outcome(
+        output.command_evidence, output.failures, passed=False
+    )
+    cur_score = [cur_tier, cur_neg_fail, cur_pass]
+
+    prev_sha = str(state.get("best_retry_tree_sha") or "").strip()
+    prev_score_raw = state.get("best_retry_score") or []
+    prev_score = [int(x) for x in prev_score_raw] if len(prev_score_raw) == 3 else []
+    prev_label = str(state.get("best_retry_label") or "").strip()
+    prev_feedback = str(state.get("best_retry_feedback") or "").strip()
+    prev_step = str(state.get("best_retry_step_id") or "")
+
+    if prev_sha and prev_score and prev_step == step_key and cur_score < prev_score:
+        restored = bool(restore_fn(ctx.handle, prev_sha))
+        if restored:
+            logger.warning(
+                "Retry regressed verification for issue #%d (%s -> %s); "
+                "rolled back worktree to git snapshot %s",
+                ctx.issue.number,
+                prev_label or prev_score,
+                cur_label,
+                prev_sha[:12],
+            )
+            _emit_event(
+                ctx,
+                "regression_rollback",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                step_id=step_key,
+                from_label=prev_label,
+                to_label=cur_label,
+                restored_tree_sha=prev_sha[:12],
+            )
+            attempt_summary = " ".join((output.summary or "").split())[:350]
+            baseline_fb = prev_feedback or new_feedback
+            rolled_feedback = (
+                "[Regression Reverted]\n"
+                f"Your previous retry regressed verification from `{prev_label}` to `{cur_label}` "
+                "and was automatically rolled back via git to the last best snapshot.\n"
+                + (
+                    f"Reverted attempt summary (DO NOT repeat this approach): {attempt_summary}\n"
+                    if attempt_summary
+                    else ""
+                )
+                + "\nMake a narrower, surgical edit targeting ONLY the failure below:\n\n"
+                + baseline_fb
+            )
+            return rolled_feedback, {
+                "best_retry_tree_sha": prev_sha,
+                "best_retry_score": prev_score,
+                "best_retry_label": prev_label,
+                "best_retry_feedback": baseline_fb,
+                "best_retry_step_id": step_key,
+            }
+
+    tree_sha = str(snap_fn(ctx.handle) or "").strip()
+    if not tree_sha:
+        return new_feedback, {}
+    return new_feedback, {
+        "best_retry_tree_sha": tree_sha,
+        "best_retry_score": cur_score,
+        "best_retry_label": cur_label,
+        "best_retry_feedback": new_feedback,
+        "best_retry_step_id": step_key,
+    }
+
+
+def _extract_upstream_review_feedback(prior_feedback: str) -> str:
+    """Return upstream Review/Accept/Merge feedback, dropping stale local verification failures."""
+    text = (prior_feedback or "").strip()
+    if not text:
+        return ""
+    prior_marker = "## Previous Unresolved Feedback"
+    if prior_marker in text:
+        text = text.split(prior_marker, 1)[1].strip()
+    stale_prefixes = (
+        "[Build Local Verification Failed]",
+        "[Test Verification Gate Failed]",
+        "[Build Step ",
+        "[Regression Reverted]",
+    )
+    if text.startswith(stale_prefixes):
+        return ""
+    return text
+
+
 class FactoryGraphState(TypedDict, total=False):
     """JSON-serializable state persisted across LangGraph SQLite checkpoints."""
 
@@ -339,6 +570,11 @@ class FactoryGraphState(TypedDict, total=False):
     completed_build_step_ids: list[str]
     active_build_step_id: str
     last_failed_build_step_id: str
+    best_retry_tree_sha: str
+    best_retry_score: list[int]
+    best_retry_label: str
+    best_retry_feedback: str
+    best_retry_step_id: str
     po_output: dict[str, Any] | None
     architect_output: dict[str, Any] | None
     developer_output: dict[str, Any] | None
@@ -1741,27 +1977,37 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             total_steps,
                             usage.total_tokens,
                         )
-                        return {
+                        step_feedback = format_verification_failures(
+                            header=(
+                                f"Build Step {idx + 1}/{total_steps} "
+                                f"({sid}: {build_step.title}) Local Verification Failed"
+                            ),
+                            summary=(
+                                f"Build step `{sid}` ({build_step.title}) failed local verification; "
+                                "earlier checkpointed steps remain intact on the branch. "
+                                "Retrying this step in a fresh context."
+                            ),
+                            failures=step_output.failures,
+                            evidence=step_output.command_evidence,
+                        )
+                        ratcheted_feedback, ratchet_state = _apply_retry_regression_ratchet(
+                            ctx,
+                            state,
+                            step_key=sid,
+                            output=step_output,
+                            new_feedback=step_feedback,
+                        )
+                        step_updates: FactoryGraphState = {
                             "step_counter": step,
                             "current_stage": "build",
                             "completed_build_step_ids": completed_ids,
                             "active_build_step_id": sid,
                             "developer_output": step_output.model_dump(),
                             "last_rejecting_gate": "build_verification",
-                            "rework_feedback": format_verification_failures(
-                                header=(
-                                    f"Build Step {idx + 1}/{total_steps} "
-                                    f"({sid}: {build_step.title}) Local Verification Failed"
-                                ),
-                                summary=(
-                                    f"Build step `{sid}` ({build_step.title}) failed local verification; "
-                                    "earlier checkpointed steps remain intact on the branch. "
-                                    "Retrying this step in a fresh context."
-                                ),
-                                failures=step_output.failures,
-                                evidence=step_output.command_evidence,
-                            ),
+                            "rework_feedback": ratcheted_feedback,
                         }
+                        step_updates.update(ratchet_state)
+                        return step_updates
 
                 # All steps succeeded! Aggregate branch-wide DeveloperOutput for Test/Publish.
                 branch_changed = ctx.workspace.get_changed_files(ctx.handle)
@@ -1778,7 +2024,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     failures=[],
                     completed_step_ids=list(completed_ids),
                 )
-                return {
+                done_updates: FactoryGraphState = {
                     "step_counter": step,
                     "current_stage": "build",
                     "completed_build_step_ids": completed_ids,
@@ -1787,6 +2033,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "rework_feedback": "",
                     "developer_output": aggregated_output.model_dump(),
                 }
+                done_updates.update(_clear_retry_ratchet_state())
+                return done_updates
             except (BudgetExceededError, EnvironmentToolchainError) as exc:
                 return {
                     "step_counter": step,
@@ -1914,21 +2162,26 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     failures=output.failures,
                     evidence=output.command_evidence,
                 )
-                prior_feedback = str(state.get("rework_feedback") or "").strip()
-                # Preserve upstream Review/Accept feedback across build-retry loops so a
-                # fresh-context retry or Frontier fallback_unblock still sees the exact
-                # findings to fix.
+                upstream_feedback = _extract_upstream_review_feedback(
+                    str(state.get("rework_feedback") or "")
+                )
                 prior_marker = "## Previous Unresolved Feedback"
-                if prior_marker in prior_feedback:
-                    prior_feedback = prior_feedback.split(prior_marker, 1)[1].strip()
-                if prior_feedback and not prior_feedback.startswith(
-                    "[Build Local Verification Failed]"
-                ):
-                    updates["rework_feedback"] = (
-                        f"{build_failure_block}\n\n{prior_marker}\n{prior_feedback}"
-                    )
-                else:
-                    updates["rework_feedback"] = build_failure_block
+                combined_feedback = (
+                    f"{build_failure_block}\n\n{prior_marker}\n{upstream_feedback}"
+                    if upstream_feedback
+                    else build_failure_block
+                )
+                ratcheted_feedback, ratchet_state = _apply_retry_regression_ratchet(
+                    ctx,
+                    state,
+                    step_key="__single__",
+                    output=output,
+                    new_feedback=combined_feedback,
+                )
+                updates["rework_feedback"] = ratcheted_feedback
+                updates.update(ratchet_state)
+            else:
+                updates.update(_clear_retry_ratchet_state())
             return updates
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
@@ -2030,12 +2283,24 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             }
             if output.decision == "fail":
                 updates["last_rejecting_gate"] = "test"
-                updates["rework_feedback"] = format_verification_failures(
+                test_feedback = format_verification_failures(
                     header="Test Verification Gate Failed",
                     summary=output.summary,
                     failures=output.failures,
                     evidence=output.command_evidence,
                 )
+                updates["rework_feedback"] = test_feedback
+                updates.update(
+                    _snapshot_retry_baseline(
+                        ctx,
+                        step_key="__single__",
+                        evidence=output.command_evidence,
+                        failures=output.failures,
+                        feedback=test_feedback,
+                    )
+                )
+            else:
+                updates.update(_clear_retry_ratchet_state())
             return updates
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {

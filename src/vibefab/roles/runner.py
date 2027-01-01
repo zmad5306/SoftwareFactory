@@ -931,38 +931,87 @@ def run_developer(
         if active_build_step is not None
         else ""
     )
-    user_prompt = (
-        f"# Issue #{issue.number}: {issue.title}\n"
-        f"{step_header_line}"
-        f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
-        f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
-        + targeted_test_line
-        + "\n"
-        + (
-            "## Container Sandbox Environment (Host-Owned Git)\n"
-            "Your commands execute inside an isolated Docker/Podman container where **git is host-owned**. "
-            "`/workspace/.git` points to a host path that is intentionally not mounted inside the container, "
-            "so running `git` via `run_command` will fail with 'not a git repository' — this is expected "
-            "and does NOT mean the workspace is broken. Do NOT run `git` commands inside `run_command`; "
-            "simply edit files with your file tools and run build/lint/test commands. VibeFab handles all "
-            "git diffing, staging, commits, and pushes automatically on the host.\n\n"
-            if getattr(workspace, "is_containerized", False)
-            else ""
-        )
-        + _format_repo_instructions(repo_instructions_source, repo_instructions)
-        + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
-        + existing_worktree_block
-        + build_brief_block
-        + multi_step_block
-        + symbol_compass_block
-        + "## Acceptance Criteria\n"
-        + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
-        + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
-        f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
-        f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
-        f"{rework_feedback or '(first attempt)'}\n\n"
-        + closing_instruction
+    container_sandbox_block = (
+        "## Container Sandbox Environment (Host-Owned Git)\n"
+        "Your commands execute inside an isolated Docker/Podman container where **git is host-owned**. "
+        "`/workspace/.git` points to a host path that is intentionally not mounted inside the container, "
+        "so running `git` via `run_command` will fail with 'not a git repository' — this is expected "
+        "and does NOT mean the workspace is broken. Do NOT run `git` commands inside `run_command`; "
+        "simply edit files with your file tools and run build/lint/test commands. VibeFab handles all "
+        "git diffing, staging, commits, and pushes automatically on the host.\n\n"
+        if getattr(workspace, "is_containerized", False)
+        else ""
     )
+
+    feedback_stripped = rework_feedback.strip()
+    is_verification_failure_feedback = (
+        feedback_stripped.startswith("[Test Verification Gate Failed]")
+        or feedback_stripped.startswith("[Build Local Verification Failed]")
+        or feedback_stripped.startswith("[Build Step ")
+        or feedback_stripped.startswith("[Regression Reverted]")
+    )
+    has_upstream_review_feedback = "## Previous Unresolved Feedback" in feedback_stripped
+    has_merge_conflicts = bool(conflict_info is not None and conflict_info.has_conflicts)
+    has_existing_edits_for_repair = (
+        bool(workspace.get_diff(handle, against_base=False).strip())
+        if active_build_step is not None
+        else bool(workspace.get_changed_files(handle))
+    )
+    is_surgical_fix_mode = (
+        is_continuation
+        and is_verification_failure_feedback
+        and not has_upstream_review_feedback
+        and not has_merge_conflicts
+        and has_existing_edits_for_repair
+    )
+
+    if is_surgical_fix_mode:
+        # Laser-focused repair prompt: place the active failure at the very top and omit the
+        # bulky greenfield Architect Plan / Build Brief / Symbol Compass / Parent Story dump so
+        # local models stay locked onto fixing the specific failing check(s) instead of drifting.
+        user_prompt = (
+            f"# Issue #{issue.number}: {issue.title} (Targeted Verification Repair)\n"
+            f"{step_header_line}"
+            f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
+            f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
+            + targeted_test_line
+            + "\n"
+            + "## Active Failure to Fix (Targeted Repair Mode — Read This First)\n"
+            + "The implementation is ALREADY written in the worktree. Your ONLY job in this pass "
+            + "is to fix the exact verification failure(s) below with minimal, surgical edits.\n"
+            + "- Do NOT refactor already-working code, shared test fixtures, or passing tests unless "
+            + "the failing assertion directly proves they are wrong.\n"
+            + "- Open ONLY the failing file/line, apply the targeted fix, run the verification "
+            + "command, and emit your Developer JSON as soon as checks pass.\n\n"
+            + f"{feedback_stripped}\n\n"
+            + container_sandbox_block
+            + existing_worktree_block
+            + multi_step_block
+            + closing_instruction
+        )
+    else:
+        user_prompt = (
+            f"# Issue #{issue.number}: {issue.title}\n"
+            f"{step_header_line}"
+            f"Rework Cycle: {rework_cycle} (Dev Fresh-Context Retry: {dev_retry_cycle})\n"
+            f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
+            + targeted_test_line
+            + "\n"
+            + container_sandbox_block
+            + _format_repo_instructions(repo_instructions_source, repo_instructions)
+            + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
+            + existing_worktree_block
+            + build_brief_block
+            + multi_step_block
+            + symbol_compass_block
+            + "## Acceptance Criteria\n"
+            + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
+            + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
+            f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
+            f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
+            f"{rework_feedback or '(first attempt)'}\n\n"
+            + closing_instruction
+        )
     dev_model_cfg = config.role_config(role)
     if (rework_cycle >= 1 or dev_retry_cycle >= 1) and dev_model_cfg.retry_reasoning_effort:
         dev_model_cfg = dev_model_cfg.model_copy(

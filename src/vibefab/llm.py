@@ -981,6 +981,12 @@ def run_bounded_tool_loop(
                     and steps_since_file_edit >= 16
                     and tc.name not in {"write_file", "edit_file", "delete_file"}
                 )
+                hard_block_focus_drift = (
+                    can_edit_files
+                    and last_file_mutation_count > 0
+                    and steps_since_file_edit >= 12
+                    and tc.name in {"read_file", "search_code", "list_files"}
+                )
                 if hard_block_duplicate:
                     logger.warning(
                         "[%s] blocking repeated duplicate tool call: %s", role.value, tc.name
@@ -1004,6 +1010,20 @@ def run_bounded_tool_loop(
                         "Read-only inspection and shell exploration are paused until you apply "
                         "your first concrete `edit_file` or `write_file` change using the context "
                         "you already gathered. All tools unlock automatically after your first edit."
+                    )
+                elif hard_block_focus_drift:
+                    logger.warning(
+                        "[%s] focus guard reached (%d consecutive steps since last edit); blocking read-only tool %s",
+                        role.value,
+                        steps_since_file_edit,
+                        tc.name,
+                    )
+                    tool_result = (
+                        f"ERROR [FOCUS GUARD]: You have spent {steps_since_file_edit} "
+                        "consecutive tool steps reading/searching without making a file edit. "
+                        "Stop re-reading files — apply your next concrete `edit_file` or "
+                        "`write_file` change (or run your verification command / finalize JSON "
+                        "if edits are already complete). Read tools unlock after your next edit."
                     )
                 else:
                     tool_result = toolbox.execute(tc.name, tc.arguments)

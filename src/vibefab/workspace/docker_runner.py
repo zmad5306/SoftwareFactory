@@ -1087,6 +1087,12 @@ class DockerWorkspaceRunner:
     def commit_all(self, handle: WorkspaceHandle, message: str) -> bool:
         return self._git.commit_all(handle, message)
 
+    def snapshot_worktree(self, handle: WorkspaceHandle) -> str:
+        return self._git.snapshot_worktree(handle)
+
+    def restore_worktree(self, handle: WorkspaceHandle, tree_sha: str) -> bool:
+        return self._git.restore_worktree(handle, tree_sha)
+
     def push_branch(self, handle: WorkspaceHandle) -> None:
         self._git.push_branch(handle)
 
