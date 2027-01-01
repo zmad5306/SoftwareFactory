@@ -1550,6 +1550,21 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             if output.decision == "blocked":
                 updates["blocked_reason"] = output.blocked_reason or "Blocked in Plan phase"
                 updates["missing_prerequisites"] = output.missing_prerequisites
+            elif output.decision == "needs_rescope":
+                plan_issues = list(output.scope_issues)
+                if not plan_issues:
+                    fallback_issue = (
+                        output.blocked_reason
+                        or output.plan_summary
+                        or "Plan determined this issue spans multiple crates/subsystems and must be rescoped."
+                    )
+                    plan_issues = [fallback_issue]
+                updates["plan_scope_issues"] = plan_issues
+                updates["rescope_reason"] = (
+                    output.blocked_reason
+                    or "; ".join(plan_issues)
+                    or "Rejected by Plan Scope Check: issue needs decomposition into child stories."
+                )
             elif ctx.config.router.enabled:
                 split_depth = compute_split_depth(ctx.issue, ctx.metadata, github=ctx.github)
                 frontier_builds_today = ctx.audit.count_frontier_build_escapes_since(
@@ -3763,10 +3778,20 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def node_rescope(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         po_raw = state.get("po_output") or {}
-        scope_issues = list(po_raw.get("scope_issues") or []) + list(
-            state.get("plan_scope_issues") or []
+        arch_raw = state.get("architect_output") or {}
+        scope_issues = list(
+            dict.fromkeys(
+                list(po_raw.get("scope_issues") or [])
+                + list(arch_raw.get("scope_issues") or [])
+                + list(state.get("plan_scope_issues") or [])
+            )
         )
-        suggested_splits = list(po_raw.get("suggested_splits") or [])
+        suggested_splits = list(
+            dict.fromkeys(
+                list(po_raw.get("suggested_splits") or [])
+                + list(arch_raw.get("suggested_splits") or [])
+            )
+        )
         base_reason = (
             state.get("rescope_reason")
             or ("; ".join(scope_issues) if scope_issues else "")
@@ -3923,9 +3948,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
     def route_after_plan(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
             return "mark_needs_human"
-        if (state.get("architect_output") or {}).get("decision") == "blocked":
+        plan_decision = (state.get("architect_output") or {}).get("decision")
+        if plan_decision == "blocked":
             return "mark_blocked"
-        if state.get("plan_scope_issues"):
+        if plan_decision == "needs_rescope" or state.get("plan_scope_issues"):
             return "rescope"
         if state.get("trigger_fallback_unblock"):
             return "fallback_unblock"

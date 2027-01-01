@@ -304,7 +304,7 @@ class BuildStep(BaseModel):
 class ArchitectOutput(BaseModel):
     """Structured handoff produced by the Architect role."""
 
-    decision: Literal["proceed", "blocked"] = "proceed"
+    decision: Literal["proceed", "blocked", "needs_rescope"] = "proceed"
     plan_summary: str = ""
     files_to_modify: list[str] = Field(default_factory=list)
     test_plan: list[str] = Field(default_factory=list)
@@ -315,6 +315,8 @@ class ArchitectOutput(BaseModel):
     conflict_resolution_strategy: str = ""
     blocked_reason: str = ""
     missing_prerequisites: list[str] = Field(default_factory=list)
+    scope_issues: list[str] = Field(default_factory=list)
+    suggested_splits: list[str] = Field(default_factory=list)
 
     @field_validator("risk_surfaces", mode="before")
     @classmethod
