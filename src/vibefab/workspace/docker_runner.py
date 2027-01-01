@@ -1093,8 +1093,13 @@ class DockerWorkspaceRunner:
     def restore_worktree(self, handle: WorkspaceHandle, tree_sha: str) -> bool:
         return self._git.restore_worktree(handle, tree_sha)
 
-    def push_branch(self, handle: WorkspaceHandle) -> None:
-        self._git.push_branch(handle)
+    def push_branch(
+        self,
+        handle: WorkspaceHandle,
+        *,
+        force_with_lease: bool = False,
+    ) -> None:
+        self._git.push_branch(handle, force_with_lease=force_with_lease)
 
     def sync_branch_with_base(self, handle: WorkspaceHandle) -> tuple[bool, bool, Any]:
         return self._git.sync_branch_with_base(handle)

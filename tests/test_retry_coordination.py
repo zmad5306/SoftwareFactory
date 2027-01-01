@@ -322,3 +322,150 @@ def test_surgical_prompt_and_git_regression_rollback_on_retry(
     # Attempt 3 got [Regression Reverted] AND successfully applied `edit_file` against the restored baseline!
     assert "[Regression Reverted]" in seen_prompts[2]
     assert "## Architect Plan" not in seen_prompts[2]
+
+
+def test_push_checkpoints_to_remote_and_squash_force_with_lease_on_publish(
+    factory_config: FactoryConfig,
+    tmp_path: Path,
+) -> None:
+    """Multi-step checkpoints push to remote as each step passes, and Publish squashes
+    and pushes with `--force-with-lease` into a single clean PR commit."""
+    factory_config.router.enabled = True
+    factory_config.router.multi_step_build_enabled = True
+    factory_config.router.frontier_plan_enabled = False
+    factory_config.router.local_auto_merge_enabled = False
+    factory_config.guardrails.push_checkpoints_to_remote = True
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="[Story] Push step checkpoints test",
+        body="Add mul in step 1 and div in step 2.",
+        labels=[StatusLabel.READY.value, "story", "priority:P1"],
+    )
+
+    remote_subjects_mid_build: list[str] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Two steps",
+                    "acceptance_criteria": ["mul and div work"],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Two steps",
+                    "files_to_modify": ["calculator.py", "extra_math.py"],
+                    "test_plan": ["pytest -q"],
+                    "build_steps": [
+                        {
+                            "step_id": "step-1-mul",
+                            "title": "Add mul",
+                            "goal": "Add mul to calculator.py",
+                            "files_to_modify": ["calculator.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 20,
+                        },
+                        {
+                            "step_id": "step-2-div",
+                            "title": "Add extra_math",
+                            "goal": "Add div to extra_math.py",
+                            "files_to_modify": ["extra_math.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 20,
+                        },
+                    ],
+                }
+            )
+        if role == RoleName.BUILD:
+            user_text = str(messages[1].get("content", ""))
+            if "### Active Step: ▶ `step-1-mul`" in user_text:
+                if len(messages) == 2:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="s1",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                                        "def mul(a: int, b: int) -> int:\n    return a * b\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
+                return json_response({"summary": "step 1 ok", "files_changed": ["calculator.py"]})
+
+            if "### Active Step: ▶ `step-2-div`" in user_text:
+                if len(messages) == 2:
+                    # Verify Step 1's checkpoint was ALREADY pushed to origin!
+                    assert factory_config.repo_clone_url is not None
+                    log_proc = subprocess.run(
+                        [
+                            "git",
+                            "--git-dir",
+                            factory_config.repo_clone_url,
+                            "log",
+                            "--format=%s",
+                            "main..refs/heads/vibefab/issue-1-story-push-step-checkpoints-test",
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    remote_subjects_mid_build.extend(
+                        s.strip() for s in log_proc.stdout.splitlines() if s.strip()
+                    )
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="s2",
+                                name="write_file",
+                                arguments={
+                                    "path": "extra_math.py",
+                                    "content": "def div(a: float, b: float) -> float:\n    return a / b\n",
+                                },
+                            )
+                        ]
+                    )
+                return json_response({"summary": "step 2 ok", "files_changed": ["extra_math.py"]})
+        if role == RoleName.TEST:
+            return json_response({"decision": "pass", "summary": "Tests pass"})
+        if role == RoleName.CODE_REVIEWER:
+            return json_response({"decision": "approve", "summary": "LGTM"})
+        if role == RoleName.ACCEPT:
+            return json_response({"decision": "accept", "summary": "Accepted"})
+        raise AssertionError(f"Unexpected role {role}")
+
+    orch = FactoryOrchestrator(factory_config, github=gh, gateway=ScriptedGateway(handler))
+    summary = orch.run_issue(issue.number)
+
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    # Step 1 checkpoint was pushed to remote BEFORE Step 2 even started!
+    assert any(s.startswith("wip(step-1/2):") for s in remote_subjects_mid_build)
+
+    # After Publish, remote branch was squashed and force-with-lease pushed to 1 clean commit!
+    assert factory_config.repo_clone_url is not None
+    final_log = subprocess.run(
+        [
+            "git",
+            "--git-dir",
+            factory_config.repo_clone_url,
+            "log",
+            "--format=%s",
+            f"main..refs/heads/{summary.branch_name}",
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    final_subjects = [s.strip() for s in final_log.stdout.splitlines() if s.strip()]
+    assert len(final_subjects) == 1
+    assert final_subjects[0].startswith("feat: implement #1")
+

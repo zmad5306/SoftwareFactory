@@ -927,13 +927,22 @@ class GitWorktreeRunner:
         self._run_git(["commit", "-m", message], cwd=handle.worktree_path)
         return True
 
-    def push_branch(self, handle: WorkspaceHandle) -> None:
+    def push_branch(
+        self,
+        handle: WorkspaceHandle,
+        *,
+        force_with_lease: bool = False,
+    ) -> None:
         if handle.branch_name in {"main", "master", handle.base_branch}:
             raise SafetyViolationError(
                 f"Refusing to push directly to protected branch '{handle.branch_name}'"
             )
+        push_args = ["push"]
+        if force_with_lease:
+            push_args.append("--force-with-lease")
+        push_args.extend(["-u", "origin", f"HEAD:refs/heads/{handle.branch_name}"])
         self._run_git(
-            ["push", "-u", "origin", f"HEAD:refs/heads/{handle.branch_name}"],
+            push_args,
             cwd=handle.worktree_path,
             use_network_auth=True,
         )

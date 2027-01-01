@@ -176,6 +176,10 @@ class GuardrailsConfig(BaseModel):
     # When escalating to status:needs-human, save the worktree diff artifact and
     # checkpoint uncommitted edits on the local branch before removing the worktree dir.
     preserve_wip_on_escalation: bool = True
+    # Push passing multi-step Build checkpoints, Frontier unblock checkpoints, and escalation WIP
+    # commits to the issue's remote feature branch (`origin/vibefab/issue-N-...`) so work survives
+    # reboots/host wipes and is visible on GitHub. Publish squashes and force-with-lease pushes cleanly.
+    push_checkpoints_to_remote: bool = True
     # Enforce Plan's files_to_modify (+ same-crate tests) as a hard write allowlist during Build.
     enforce_plan_file_allowlist: bool = True
     # Default prompt-token threshold at which older tool results are compacted in local loops.
