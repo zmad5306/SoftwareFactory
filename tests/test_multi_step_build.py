@@ -2068,3 +2068,142 @@ def test_multi_step_rework_runs_focused_steps_preserves_pr_history_and_merges(
         "fix: address review feedback for #47",
         "feat: implement #47 - Add math helpers",
     ]
+
+
+def test_multi_step_build_rejects_zero_edit_step_and_retries_json_parse_failure(
+    factory_config: FactoryConfig,
+) -> None:
+    """Step 2 with 0 edits must not exit green off Step 1's files, and a DeveloperOutput
+    JSON parse failure on Step 2 must retry Step 2 in a fresh context instead of escalating."""
+    factory_config.router.enabled = True
+    factory_config.router.multi_step_build_enabled = True
+    factory_config.router.frontier_plan_enabled = False
+    factory_config.router.local_auto_merge_enabled = False
+    factory_config.guardrails.max_build_retries_per_step = 3
+    factory_config.fallback.enabled = False
+
+    gh = InMemoryGitHubControlPlane("sandbox/calculator")
+    issue = gh.create_issue(
+        title="[Story] Two-step calculator expansion",
+        body="Add multiply in step 1 and divide in step 2.",
+        labels=[StatusLabel.READY.value, "story", "priority:P1"],
+    )
+
+    step1_calls = 0
+    step2_attempts = 0
+    saw_active_step_zero_edit_nudge = False
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal step1_calls, step2_attempts, saw_active_step_zero_edit_nudge
+        if role == RoleName.SPEC:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "summary": "Clear two-step story",
+                    "acceptance_criteria": ["multiply works", "divide works"],
+                }
+            )
+        if role == RoleName.PLAN:
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Two focused steps",
+                    "files_to_modify": ["calculator.py", "extra_ops.py"],
+                    "test_plan": ["pytest -q"],
+                    "build_steps": [
+                        {
+                            "step_id": "step-1-mul",
+                            "title": "Add multiply",
+                            "goal": "Add multiply to calculator.py",
+                            "files_to_modify": ["calculator.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 30,
+                        },
+                        {
+                            "step_id": "step-2-div",
+                            "title": "Add extra_ops",
+                            "goal": "Add safe_div to extra_ops.py",
+                            "files_to_modify": ["extra_ops.py"],
+                            "targeted_test_command": "pytest -q",
+                            "estimated_loc": 30,
+                        },
+                    ],
+                }
+            )
+        if role == RoleName.BUILD:
+            user_text = str(messages[1].get("content", ""))
+            if "### Active Step: ▶ `step-1-mul`" in user_text:
+                if len(messages) == 2:
+                    step1_calls += 1
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="s1_edit",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        "def add(a: int, b: int) -> int:\n    return a + b\n\n"
+                                        "def multiply(a: int, b: int) -> int:\n    return a * b\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
+                return json_response({"summary": "step 1 done", "files_changed": ["calculator.py"]})
+
+            if "### Active Step: ▶ `step-2-div`" in user_text:
+                if len(messages) == 2:
+                    step2_attempts += 1
+                if step2_attempts == 1:
+                    # Attempt 1: tries to finish with 0 edits in Step 2 (even though Step 1 modified
+                    # calculator.py!). Completion gate must nudge about `step-2-div`; then model
+                    # returns empty content (triggering StructuredOutputParseError on repair).
+                    if any(
+                        "[No Changes Applied]" in str(m.get("content", ""))
+                        and "step-2-div" in str(m.get("content", ""))
+                        for m in messages
+                    ):
+                        saw_active_step_zero_edit_nudge = True
+                        return LLMResponse(content="")
+                    if any("could not be parsed" in str(m.get("content", "")) for m in messages):
+                        return LLMResponse(content="")
+                    # Emit a JSON-like payload without editing any files so it reaches _completion_gate.
+                    return json_response({"summary": "premature finish", "files_changed": []})
+
+                # Attempt 2 (fresh-context retry of Step 2): writes extra_ops.py cleanly!
+                if len(messages) == 2:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="s2_edit",
+                                name="write_file",
+                                arguments={
+                                    "path": "extra_ops.py",
+                                    "content": (
+                                        "def safe_div(a: float, b: float) -> float:\n"
+                                        "    if b == 0:\n"
+                                        "        raise ZeroDivisionError('division by zero')\n"
+                                        "    return a / b\n"
+                                    ),
+                                },
+                            )
+                        ]
+                    )
+                return json_response({"summary": "step 2 done", "files_changed": ["extra_ops.py"]})
+
+        if role == RoleName.TEST:
+            return json_response({"decision": "pass", "summary": "All tests pass"})
+        if role == RoleName.CODE_REVIEWER:
+            return json_response({"decision": "approve", "summary": "LGTM"})
+        if role == RoleName.ACCEPT:
+            return json_response({"decision": "accept", "summary": "Accepted"})
+        raise AssertionError(f"Unexpected role {role}")
+
+    orch = FactoryOrchestrator(factory_config, github=gh, gateway=ScriptedGateway(handler))
+    summary = orch.run_issue(issue.number)
+
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert step1_calls == 1, "Step 1 checkpoint should be preserved and not re-run"
+    assert step2_attempts == 2, "Step 2 should recover via fresh-context retry after parse failure"
+    assert saw_active_step_zero_edit_nudge is True

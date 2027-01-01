@@ -502,3 +502,78 @@ def test_persistent_api_error_exhausts_retries_and_falls_back_non_stream_while_a
             schema_cls=ProductOwnerOutput,
         )
     assert auth_attempts == 1
+
+
+def test_run_bounded_tool_loop_recovers_from_narration_and_length_truncation(
+    tmp_path: Path,
+) -> None:
+    from vibefab.llm import StructuredOutputParseError, parse_structured_output
+
+    with pytest.raises(StructuredOutputParseError):
+        parse_structured_output("<think>only thinking</think>", ProductOwnerOutput)
+
+    (tmp_path / "hello.txt").write_text("hi\n", encoding="utf-8")
+    runner = GitWorktreeRunner(clone_url=str(tmp_path), workspaces_dir=tmp_path / "ws")
+    handle = WorkspaceHandle(
+        issue_number=39, worktree_path=tmp_path, branch_name="b", base_branch="main"
+    )
+    toolbox = WorkspaceToolbox(runner, handle, allowed_tools=READ_ONLY_TOOLS)
+    events: list[dict[str, Any]] = []
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        if idx == 0:
+            # Simulates a model hitting max_tokens right after narrating its next edit.
+            return LLMResponse(
+                content="Now I have enough context. Writing `pre_decrypt.rs`:",
+                tool_calls=[],
+                finish_reason="length",
+            )
+        if idx == 1:
+            # Simulates plain prose narration without a tool call or JSON object.
+            return LLMResponse(
+                content="Let me inspect hello.txt next.",
+                tool_calls=[],
+                finish_reason="stop",
+            )
+        if idx == 2:
+            return LLMResponse(
+                tool_calls=[
+                    ToolCallRequest(
+                        id="c1",
+                        name="read_file",
+                        arguments={"path": "hello.txt"},
+                    )
+                ]
+            )
+        return json_response(
+            {
+                "decision": "proceed",
+                "summary": "Recovered after truncated narration",
+                "acceptance_criteria": ["AC 1"],
+                "out_of_scope": [],
+                "blocked_reason": "",
+                "missing_prerequisites": [],
+            }
+        )
+
+    gateway = ScriptedGateway(handler)
+    budget = CostBudgetTracker(GuardrailsConfig())
+    output, transcript, _usage = run_structured_role_loop(
+        gateway=gateway,
+        role=RoleName.PRODUCT_OWNER,
+        model_config=RoleModelConfig(max_tool_steps=8),
+        system_prompt="Return JSON.",
+        user_prompt="Validate.",
+        budget=budget,
+        schema_cls=ProductOwnerOutput,
+        toolbox=toolbox,
+        on_event=events.append,
+    )
+    assert output.decision == "proceed"
+    assert output.summary == "Recovered after truncated narration"
+    assert len(gateway.calls) == 4
+    retry_events = [e for e in events if e.get("type") == "empty_turn_retry"]
+    assert len(retry_events) == 2
+    assert retry_events[0].get("reason") == "truncated_length"
+    assert retry_events[1].get("reason") == "narration_no_json"
+    assert any("compact skeleton first" in str(m.get("content", "")) for m in transcript)

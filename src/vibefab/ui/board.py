@@ -108,11 +108,18 @@ def build_board_payload(
             latest_run_by_issue[run.issue_number] = run
 
     # Parse metadata once and compute reverse dependency map (dependents).
-    from vibefab.rescope.executor import extract_tracked_sub_issues, parse_split_from
+    from vibefab.rescope.executor import (
+        extract_tracked_sub_issues,
+        is_parent_acceptance_followup,
+        parse_split_from,
+    )
 
     meta_by_num = {i.number: parse_issue_metadata(i) for i in non_pr_issues}
     split_from_by_num: dict[int, int | None] = {
         i.number: parse_split_from(i) for i in non_pr_issues
+    }
+    followup_by_num: dict[int, bool] = {
+        i.number: is_parent_acceptance_followup(i) for i in non_pr_issues
     }
     tracking_set = set(snapshot.tracking)
     tracked_subs_map: dict[int, list[int]] = {}
@@ -359,6 +366,7 @@ def build_board_payload(
                 "unmet_dependencies": unmet,
                 "dependents": sorted(dependents_map.get(issue.number, [])),
                 "split_from": split_from_by_num.get(issue.number),
+                "is_parent_acceptance_followup": followup_by_num.get(issue.number, False),
                 "sub_issues": sub_summaries,
                 "sub_issue_progress": sub_progress,
                 "acceptance_criteria_count": len(meta.acceptance_criteria),

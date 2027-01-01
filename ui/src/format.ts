@@ -534,6 +534,19 @@ export interface PlainOutcomeBriefing {
   tone: 'emerald' | 'amber' | 'crimson' | 'teal' | 'slate'
 }
 
+export interface IterationSummary {
+  badge: string
+  sentence: string
+  tone: 'cobalt' | 'amber' | 'teal' | 'emerald'
+  hasReworkDetail: boolean
+}
+
+export interface IterationSummaryContext {
+  splitFrom?: number | null
+  isParentAcceptanceFollowup?: boolean
+  priorRunCount?: number
+}
+
 function cleanReasonPrefix(raw: string): string {
   return (raw || '')
     .trim()
@@ -541,6 +554,460 @@ function cleanReasonPrefix(raw: string): string {
     .replace(/^Merge gate requested changes\s*\([^)]*\):\s*/i, '')
     .replace(/^Requesting changes on PR #\d+\s*\(Issue #\d+\):\s*/i, '')
     .trim()
+}
+
+function capitalizeFirst(text: string): string {
+  if (!text) return ''
+  return `${text.charAt(0).toUpperCase()}${text.slice(1)}`
+}
+
+function lowerFirst(text: string): string {
+  if (!text) return ''
+  return `${text.charAt(0).toLowerCase()}${text.slice(1)}`
+}
+
+function isDevBuildRetryEvent(rw: {
+  rejecting_gate: string
+  is_dev_retry?: boolean
+}): boolean {
+  if (rw.is_dev_retry) return true
+  const gate = (rw.rejecting_gate || '').trim().toLowerCase()
+  return gate === 'build_verification' || gate === 'developer_verification'
+}
+
+function describeGateFailure(rw: {
+  rejecting_gate: string
+  summary?: string
+  feedback?: string
+  is_dev_retry?: boolean
+}): {
+  badge: string
+  fixPhrase: string
+  afterPhrase: string
+  gateKind: 'build' | 'test' | 'review' | 'accept' | 'other'
+} {
+  const gate = (rw.rejecting_gate || '').trim().toLowerCase()
+  const summary = (rw.summary || '').trim()
+  const feedback = (rw.feedback || '').trim()
+  const combined = `${summary} ${feedback}`.toLowerCase()
+
+  if (gate === 'accept' || gate === 'internal_uat') {
+    return {
+      badge: 'Rework · Acceptance',
+      fixPhrase: 'Addressing acceptance feedback',
+      afterPhrase: 'after acceptance fixes',
+      gateKind: 'accept',
+    }
+  }
+  if (gate === 'test' || gate === 'qa_tester' || gate === 'qa_gate') {
+    if (
+      combined.includes('integrity') ||
+      combined.includes('carve_out') ||
+      combined.includes('conformance') ||
+      combined.includes('stub')
+    ) {
+      return {
+        badge: 'Rework · Integrity',
+        fixPhrase: 'Fixing integrity check issues',
+        afterPhrase: 'after fixing integrity issues',
+        gateKind: 'test',
+      }
+    }
+    if (
+      combined.includes('ui verification') ||
+      combined.includes('console error') ||
+      combined.includes('page error')
+    ) {
+      return {
+        badge: 'Rework · UI checks',
+        fixPhrase: 'Fixing failed UI checks',
+        afterPhrase: 'after fixing UI checks',
+        gateKind: 'test',
+      }
+    }
+    return {
+      badge: 'Rework · Tests',
+      fixPhrase: 'Fixing failed tests',
+      afterPhrase: 'after fixing tests',
+      gateKind: 'test',
+    }
+  }
+  if (gate === 'build_verification' || gate === 'developer_verification') {
+    if (combined.includes('zero file modifications')) {
+      return {
+        badge: 'Build retry',
+        fixPhrase: 'Retrying build after no file changes',
+        afterPhrase: 'after build retry',
+        gateKind: 'build',
+      }
+    }
+    if (
+      combined.includes('lint') ||
+      combined.includes('ruff') ||
+      combined.includes('oxlint') ||
+      combined.includes('eslint') ||
+      combined.includes('clippy')
+    ) {
+      return {
+        badge: 'Build retry · Lint',
+        fixPhrase: 'Fixing failed lint checks',
+        afterPhrase: 'after fixing lint checks',
+        gateKind: 'build',
+      }
+    }
+    if (
+      combined.includes('typecheck') ||
+      combined.includes('mypy') ||
+      combined.includes('tsc') ||
+      combined.includes('type error')
+    ) {
+      return {
+        badge: 'Build retry · Types',
+        fixPhrase: 'Fixing type errors',
+        afterPhrase: 'after fixing type errors',
+        gateKind: 'build',
+      }
+    }
+    return {
+      badge: 'Build retry · Tests',
+      fixPhrase: 'Fixing failed build checks',
+      afterPhrase: 'after fixing build checks',
+      gateKind: 'build',
+    }
+  }
+  if (
+    gate === 'adversarial_security' ||
+    combined.includes('adversarial security') ||
+    combined.includes('frontier security')
+  ) {
+    return {
+      badge: 'Rework · Security',
+      fixPhrase: 'Addressing security audit feedback',
+      afterPhrase: 'after security fixes',
+      gateKind: 'review',
+    }
+  }
+  if (
+    gate === 'security_review' ||
+    gate === 'security_reviewer' ||
+    combined.includes('[security') ||
+    combined.includes('security_review')
+  ) {
+    return {
+      badge: 'Rework · Security',
+      fixPhrase: 'Addressing security review feedback',
+      afterPhrase: 'after security fixes',
+      gateKind: 'review',
+    }
+  }
+  if (
+    gate === 'ux_ui_review' ||
+    gate === 'ux_ui_reviewer' ||
+    combined.includes('[ux') ||
+    combined.includes('ux_ui')
+  ) {
+    return {
+      badge: 'Rework · UX/UI',
+      fixPhrase: 'Addressing UX/UI review feedback',
+      afterPhrase: 'after UX/UI fixes',
+      gateKind: 'review',
+    }
+  }
+  if (
+    gate === 'review' ||
+    gate === 'code_review' ||
+    gate === 'code_reviewer' ||
+    gate.includes('review')
+  ) {
+    return {
+      badge: 'Rework · Review',
+      fixPhrase: 'Addressing code review feedback',
+      afterPhrase: 'after review fixes',
+      gateKind: 'review',
+    }
+  }
+  return {
+    badge: 'Rework',
+    fixPhrase: 'Addressing gate feedback',
+    afterPhrase: 'after rework',
+    gateKind: 'other',
+  }
+}
+
+function describeInitialStagePhrase(activeRun: ActiveRunState): string {
+  const stage = (activeRun.current_stage || '').trim().toLowerCase()
+  const isFrontier = activeRun.active_tier === 'frontier'
+  const prNum = activeRun.pr_number ?? activeRun.existing_pr_number
+  const prTag = prNum ? `PR #${prNum}` : 'pull request'
+
+  if (stage === 'workspace_prep' || stage === 'init') {
+    return 'setting up workspace'
+  }
+  if (stage === 'spec' || stage === 'product_owner') {
+    return 'checking requirements'
+  }
+  if (stage === 'plan' || stage === 'architect') {
+    return isFrontier ? 'planning with Frontier' : 'creating implementation plan'
+  }
+  if (stage === 'build' || stage === 'developer') {
+    const activeStep = activeRun.active_build_step
+    if (activeStep && activeStep.total_steps >= 2) {
+      return `building step ${activeStep.step_index}/${activeStep.total_steps}`
+    }
+    return 'implementing changes locally'
+  }
+  if (stage === 'test' || stage === 'qa_tester' || stage === 'qa_gate') {
+    return 'running tests and lint checks'
+  }
+  if (stage === 'adversarial_security' || stage === 'adversarial_security_review') {
+    return 'running Frontier security audit'
+  }
+  if (stage === 'security_review' || stage === 'security_reviewer') {
+    return 'running security review'
+  }
+  if (stage === 'ux_ui_review' || stage === 'ux_ui_reviewer') {
+    return 'running UX/UI review'
+  }
+  if (stage === 'review' || stage === 'code_review' || stage === 'code_reviewer') {
+    return 'reviewing changes'
+  }
+  if (stage === 'accept' || stage === 'internal_uat') {
+    return 'checking acceptance criteria'
+  }
+  if (stage === 'publish' || stage === 'publish_pr') {
+    return `publishing ${prTag}`
+  }
+  if (stage === 'merge' || stage === 'external_uat') {
+    if (activeRun.router_decisions?.pre_merge?.route === 'local_auto_merge') {
+      return prNum ? `auto-merging PR #${prNum} locally` : 'auto-merging locally'
+    }
+    return prNum ? `running Merge gate checks on PR #${prNum}` : 'running Merge gate checks'
+  }
+  return ''
+}
+
+export function buildIterationSummary(
+  activeRun: ActiveRunState,
+  ctx: IterationSummaryContext = {},
+): IterationSummary {
+  const splitFrom = activeRun.split_from ?? ctx.splitFrom ?? null
+  const isFollowup = Boolean(
+    activeRun.is_parent_acceptance_followup || ctx.isParentAcceptanceFollowup,
+  )
+  const isStandaloneUat = Boolean(
+    activeRun.is_standalone_uat || (activeRun.run_id || '').startsWith('uat-'),
+  )
+  const priorRuns = Math.max(activeRun.prior_run_count ?? 0, ctx.priorRunCount ?? 0)
+  const stage = (activeRun.current_stage || '').trim().toLowerCase()
+  const prNum = activeRun.pr_number ?? activeRun.existing_pr_number ?? null
+  const prRef = prNum ? `PR #${prNum}` : null
+  const reworkEvents = activeRun.rework_events ?? []
+  const latestRw = reworkEvents.length > 0 ? reworkEvents[reworkEvents.length - 1] : null
+  const isInBuildStage =
+    stage === 'build' || stage === 'developer' || stage === 'fallback_unblock'
+
+  // A local build-verification retry is only active while still in Build/Fallback.
+  // Once Build succeeds and moves on to Test/Review/Accept, fall back to any gate rework event.
+  const effectiveRw =
+    latestRw && (!isDevBuildRetryEvent(latestRw) || isInBuildStage)
+      ? latestRw
+      : [...reworkEvents].reverse().find((rw) => !isDevBuildRetryEvent(rw)) ?? null
+
+  // 1. Parent story final Frontier checks
+  if (stage === 'parent_accept') {
+    const targetParent = activeRun.parent_accept_issue_number ?? splitFrom
+    return {
+      badge: 'Story checks',
+      tone: 'teal',
+      hasReworkDetail: false,
+      sentence:
+        targetParent != null
+          ? `Running final story checks on #${targetParent}.`
+          : 'Running final story checks.',
+    }
+  }
+
+  // 2. Rescope / breakdown
+  if (stage === 'rescope' || stage === 'rescoper') {
+    return {
+      badge: 'Splitting',
+      tone: 'amber',
+      hasReworkDetail: false,
+      sentence: 'Splitting into smaller tasks.',
+    }
+  }
+
+  // 3. Standalone Merge gate run
+  if (isStandaloneUat) {
+    return {
+      badge: 'Merge gate',
+      tone: 'teal',
+      hasReworkDetail: false,
+      sentence: prRef ? `Running Merge gate checks on ${prRef}.` : 'Running Merge gate checks.',
+    }
+  }
+
+  // 4. Frontier assist active
+  if (stage === 'fallback_unblock') {
+    if (latestRw) {
+      const { fixPhrase } = describeGateFailure(latestRw)
+      return {
+        badge: 'Frontier assist',
+        tone: 'amber',
+        hasReworkDetail: true,
+        sentence: `Frontier assist ${lowerFirst(fixPhrase)}.`,
+      }
+    }
+    return {
+      badge: 'Frontier assist',
+      tone: 'amber',
+      hasReworkDetail: reworkEvents.length > 0,
+      sentence: 'Frontier assist finishing the build.',
+    }
+  }
+
+  // 5. In-run rework or active build retry
+  if (effectiveRw) {
+    const { badge, fixPhrase, afterPhrase, gateKind } = describeGateFailure(effectiveRw)
+    if (stage === 'test' || stage === 'qa_tester' || stage === 'qa_gate') {
+      return {
+        badge,
+        tone: 'amber',
+        hasReworkDetail: true,
+        sentence:
+          gateKind === 'test' ? 'Re-running tests.' : `Re-running tests ${afterPhrase}.`,
+      }
+    }
+    if (
+      stage === 'review' ||
+      stage === 'code_review' ||
+      stage === 'security_review' ||
+      stage === 'adversarial_security' ||
+      stage === 'adversarial_security_review' ||
+      stage === 'ux_ui_review' ||
+      stage === 'code_reviewer' ||
+      stage === 'security_reviewer' ||
+      stage === 'ux_ui_reviewer'
+    ) {
+      return {
+        badge,
+        tone: 'amber',
+        hasReworkDetail: true,
+        sentence:
+          gateKind === 'review'
+            ? 'Re-reviewing changes.'
+            : `Re-reviewing changes ${afterPhrase}.`,
+      }
+    }
+    if (stage === 'accept' || stage === 'internal_uat') {
+      return {
+        badge,
+        tone: 'amber',
+        hasReworkDetail: true,
+        sentence:
+          gateKind === 'accept'
+            ? 'Re-checking acceptance criteria.'
+            : `Re-checking acceptance criteria ${afterPhrase}.`,
+      }
+    }
+    if (stage === 'publish' || stage === 'publish_pr') {
+      return {
+        badge,
+        tone: 'teal',
+        hasReworkDetail: true,
+        sentence: 'Publishing updated changes.',
+      }
+    }
+    if (stage === 'merge' || stage === 'external_uat') {
+      return {
+        badge,
+        tone: 'teal',
+        hasReworkDetail: true,
+        sentence: prRef
+          ? `Running Merge gate on updated ${prRef}.`
+          : 'Running Merge gate on updated changes.',
+      }
+    }
+    return {
+      badge,
+      tone: 'amber',
+      hasReworkDetail: true,
+      sentence: `${fixPhrase}.`,
+    }
+  }
+
+  // 6. Cross-run PR rework (`status:changes-requested`)
+  if (activeRun.is_rework) {
+    const src = (activeRun.rework_source || '').trim().toLowerCase()
+    const hasDetail = Boolean(activeRun.rework_reason_summary || reworkEvents.length > 0)
+    if (src === 'ci_failed') {
+      return {
+        badge: 'Rework · CI',
+        tone: 'amber',
+        hasReworkDetail: hasDetail,
+        sentence: prRef ? `Fixing failed CI checks on ${prRef}.` : 'Fixing failed CI checks.',
+      }
+    }
+    if (src === 'merge_gate') {
+      return {
+        badge: 'Rework · Merge gate',
+        tone: 'amber',
+        hasReworkDetail: hasDetail,
+        sentence: prRef
+          ? `Addressing Merge gate feedback on ${prRef}.`
+          : 'Addressing Merge gate feedback.',
+      }
+    }
+    if (src === 'human_review') {
+      return {
+        badge: 'Rework · Review',
+        tone: 'amber',
+        hasReworkDetail: hasDetail,
+        sentence: prRef
+          ? `Addressing review feedback on ${prRef}.`
+          : 'Addressing PR review feedback.',
+      }
+    }
+    return {
+      badge: 'PR rework',
+      tone: 'amber',
+      hasReworkDetail: hasDetail,
+      sentence: prRef
+        ? `Addressing requested changes on ${prRef}.`
+        : 'Addressing requested changes.',
+    }
+  }
+
+  // 7. Initial pass or retry pass
+  const stagePhrase = describeInitialStagePhrase(activeRun)
+  if (priorRuns > 0) {
+    return {
+      badge: isFollowup ? 'Story follow-up' : 'Retry pass',
+      tone: 'amber',
+      hasReworkDetail: false,
+      sentence: stagePhrase
+        ? `Attempt #${priorRuns + 1} — ${stagePhrase}.`
+        : `Retrying (attempt #${priorRuns + 1}).`,
+    }
+  }
+  if (isFollowup) {
+    const prefix = splitFrom != null ? `Follow-up from story #${splitFrom}` : 'Story follow-up'
+    return {
+      badge: 'Story follow-up',
+      tone: 'teal',
+      hasReworkDetail: false,
+      sentence: stagePhrase ? `${prefix} — ${stagePhrase}.` : `${prefix}.`,
+    }
+  }
+  return {
+    badge: 'Initial pass',
+    tone:
+      stage === 'merge' && activeRun.router_decisions?.pre_merge?.route === 'local_auto_merge'
+        ? 'emerald'
+        : 'cobalt',
+    hasReworkDetail: false,
+    sentence: stagePhrase ? `${capitalizeFirst(stagePhrase)}.` : 'Running initial pass.',
+  }
 }
 
 export function buildActiveRunBriefing(activeRun: ActiveRunState): PlainRunBriefing {

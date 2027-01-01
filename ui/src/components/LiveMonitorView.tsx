@@ -24,6 +24,7 @@ import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
   buildActiveRunBriefing,
+  buildIterationSummary,
   buildRunOutcomeBriefing,
   formatFrontierPurposeSummary,
   formatProvenanceBadge,
@@ -378,14 +379,23 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     monitoredIssueNumber != null && board
       ? board.issues.find((i) => i.number === monitoredIssueNumber) ?? null
       : null
+  const monitoredParentNumber =
+    monitoredBoardIssue?.split_from ?? activeRun?.split_from ?? null
   const monitoredParentStory =
-    monitoredBoardIssue?.split_from != null && board
-      ? board.issues.find((i) => i.number === monitoredBoardIssue.split_from) ?? null
+    monitoredParentNumber != null && board
+      ? board.issues.find((i) => i.number === monitoredParentNumber) ?? null
       : null
   const monitoredTaskIndex =
     monitoredParentStory?.sub_issues && monitoredIssueNumber != null
       ? monitoredParentStory.sub_issues.findIndex((s) => s.number === monitoredIssueNumber) + 1
       : 0
+  const iterationSummary = activeRun
+    ? buildIterationSummary(activeRun, {
+        splitFrom: monitoredParentNumber,
+        isParentAcceptanceFollowup: monitoredBoardIssue?.is_parent_acceptance_followup,
+        priorRunCount: priorRunsForMonitored.length,
+      })
+    : null
 
   const activeStageKey = activeRun ? normalizeStageKey(activeRun.current_stage) : null
   const buildSteps = activeRun?.build_steps ?? []
@@ -1107,6 +1117,39 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         </div>
                       )}
                     </div>
+
+                {iterationSummary && (
+                  <div
+                    id="live-iteration-summary"
+                    className={`cockpit-iteration-summary tone-${iterationSummary.tone}`}
+                    role="status"
+                    aria-live="polite"
+                  >
+                    <span className={`badge badge-${iterationSummary.tone} cockpit-iteration-badge`}>
+                      {iterationSummary.badge}
+                    </span>
+                    <span
+                      className="cockpit-iteration-sentence"
+                      title={iterationSummary.sentence}
+                    >
+                      {iterationSummary.sentence}
+                    </span>
+                    {iterationSummary.hasReworkDetail && (
+                      <button
+                        type="button"
+                        className={`cockpit-iteration-link ${streamDrawerTab === 'retries' ? 'is-active' : ''}`}
+                        onClick={() => toggleDockTab('retries')}
+                        aria-expanded={streamDrawerTab === 'retries'}
+                        title="Inspect full retry & rework feedback in the side panel"
+                      >
+                        <span>
+                          {streamDrawerTab === 'retries' ? 'Hide feedback' : 'Why / feedback'}
+                        </span>
+                        <ChevronRight size={11} />
+                      </button>
+                    )}
+                  </div>
+                )}
 
                 {showSubRow && (
                   <div className="cockpit-header-sub">

@@ -22,7 +22,7 @@ from vibefab.coordination import RepoCoordinator, RunCancelledError, run_log_con
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, STATUS_COMMENT_MARKERS, GitHubControlPlane
 from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
-from vibefab.llm import LLMGateway
+from vibefab.llm import LLMGateway, StructuredOutputParseError
 from vibefab.models import (
     ArchitectOutput,
     CodeReviewOutput,
@@ -52,7 +52,11 @@ from vibefab.plan_cache import (
     save_cached_plan,
 )
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
-from vibefab.rescope.executor import execute_rescope
+from vibefab.rescope.executor import (
+    execute_rescope,
+    is_parent_acceptance_followup,
+    parse_split_from,
+)
 from vibefab.roles.runner import (
     _run_deterministic_checks,
     format_verification_failures,
@@ -481,14 +485,34 @@ def _summarize_rework_feedback(gate: str, feedback: str) -> str:
     return _truncate_word_boundary(first_para, 165)
 
 
-def _extract_rework_context(
+def _classify_rework_comment_source(raw: str) -> str:
+    """Classify the source of a PR/issue rework comment for plain-English iteration summaries."""
+    text = raw or ""
+    lower = text.lower()
+    if "local auto-merge blocked" in lower and ("ci failed" in lower or "github ci check" in lower):
+        return "ci_failed"
+    if (
+        "<!-- vibefab-external-uat -->" in text
+        or "<!-- vibefab-uat-rejected -->" in text
+        or "<!-- factory-external-uat -->" in text
+        or "<!-- factory-uat-rejected -->" in text
+        or "### external uat verdict" in lower
+        or "### local auto-merge blocked" in lower
+    ):
+        return "merge_gate"
+    if "<!-- vibefab-parent-accept -->" in text or "vibefab parent acceptance" in lower:
+        return "parent_acceptance"
+    return "human_review" if text.strip() else ""
+
+
+def _extract_rework_context_with_source(
     issue: GitHubIssue,
     existing_pr: PullRequestInfo | None,
-) -> tuple[str, str]:
-    """Return `(plain_english_summary, full_detail)` from the latest PR/issue review comment.
+) -> tuple[str, str, str]:
+    """Return `(plain_english_summary, full_detail, rework_source)` from the latest PR/issue comment.
 
     Ignores VibeFab's own automated status progress comments so the Live Monitor shows the actual
-    Merge Gate / human reviewer reason explaining why this rework is running and what needs to change.
+    Merge Gate / CI / human reviewer reason explaining why this rework is running and what needs to change.
     """
     candidates: list[str] = []
     if existing_pr is not None:
@@ -504,12 +528,13 @@ def _extract_rework_context(
                 candidates.append(body)
                 break
     if not candidates:
-        return "", ""
+        return "", "", ""
 
     raw = candidates[0]
+    source = _classify_rework_comment_source(raw)
     cleaned_detail = re.sub(r"<!--.*?-->", "", raw, flags=re.DOTALL).strip()
     if not cleaned_detail:
-        return "", ""
+        return "", "", source
 
     # Prefer the structured Merge Gate `#### Summary` paragraph if present.
     summary_match = re.search(
@@ -529,7 +554,16 @@ def _extract_rework_context(
             non_heading[0] if non_heading else cleaned_detail, 240
         )
 
-    return summary_text, cleaned_detail[:3500]
+    return summary_text, cleaned_detail[:3500], source
+
+
+def _extract_rework_context(
+    issue: GitHubIssue,
+    existing_pr: PullRequestInfo | None,
+) -> tuple[str, str]:
+    """Return `(plain_english_summary, full_detail)` from the latest PR/issue review comment."""
+    summary_text, detail_text, _ = _extract_rework_context_with_source(issue, existing_pr)
+    return summary_text, detail_text
 
 
 def _format_plain_fallback_reason(
@@ -1519,32 +1553,59 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         current_action=action_text,
                         build_steps=_steps_snapshot(active_idx=idx),
                     )
-                    step_output, transcript, usage = run_developer(
-                        gateway=ctx.gateway,
-                        config=ctx.config,
-                        workspace=ctx.workspace,
-                        handle=ctx.handle,
-                        target_config=ctx.target_config,
-                        issue=ctx.issue,
-                        po_output=po_out,
-                        architect_output=arch_out,
-                        conflict_info=ctx.handle.conflict_info,
-                        rework_feedback=current_feedback,
-                        rework_cycle=rework_cycles,
-                        dev_retry_cycle=current_step_retry,
-                        previous_developer_output=current_prev_dev,
-                        budget=ctx.budget,
-                        repo_instructions_source=ctx.repo_instructions_source,
-                        repo_instructions=ctx.repo_instructions,
-                        parent_story_context=ctx.parent_story_context,
-                        on_event=_role_event_forwarder(ctx, state["run_id"]),
-                        phase_skill=ctx.phase_skills.get("build"),
-                        active_build_step=build_step,
-                        build_step_index=idx,
-                        total_build_steps=total_steps,
-                        completed_build_steps=completed_objs,
-                        upcoming_build_steps=upcoming_objs,
-                    )
+                    try:
+                        step_output, transcript, usage = run_developer(
+                            gateway=ctx.gateway,
+                            config=ctx.config,
+                            workspace=ctx.workspace,
+                            handle=ctx.handle,
+                            target_config=ctx.target_config,
+                            issue=ctx.issue,
+                            po_output=po_out,
+                            architect_output=arch_out,
+                            conflict_info=ctx.handle.conflict_info,
+                            rework_feedback=current_feedback,
+                            rework_cycle=rework_cycles,
+                            dev_retry_cycle=current_step_retry,
+                            previous_developer_output=current_prev_dev,
+                            budget=ctx.budget,
+                            repo_instructions_source=ctx.repo_instructions_source,
+                            repo_instructions=ctx.repo_instructions,
+                            parent_story_context=ctx.parent_story_context,
+                            on_event=_role_event_forwarder(ctx, state["run_id"]),
+                            phase_skill=ctx.phase_skills.get("build"),
+                            active_build_step=build_step,
+                            build_step_index=idx,
+                            total_build_steps=total_steps,
+                            completed_build_steps=completed_objs,
+                            upcoming_build_steps=upcoming_objs,
+                        )
+                    except StructuredOutputParseError as parse_exc:
+                        logger.warning(
+                            "Build Step %d/%d [%s] failed structured JSON parsing (%s); "
+                            "converting to retryable step failure while preserving %d checkpoint(s)",
+                            idx + 1,
+                            total_steps,
+                            sid,
+                            parse_exc,
+                            len(completed_ids),
+                        )
+                        step_output = DeveloperOutput(
+                            summary=(
+                                f"Build step `{sid}` failed to emit valid DeveloperOutput JSON; "
+                                "retrying in a fresh context."
+                            ),
+                            files_changed=sorted(ctx.workspace.get_changed_files(ctx.handle)),
+                            local_checks_passed=False,
+                            failures=[
+                                f"Structured output parse failed: {parse_exc}. "
+                                "Write files incrementally (smaller write_file/edit_file chunks) "
+                                "and emit a concise valid DeveloperOutput JSON object when done."
+                            ],
+                            completed_step_ids=list(completed_ids),
+                        )
+                        transcript = []
+                        usage = TokenUsage()
                     if (
                         ctx.target_config.stack == "generic"
                         and ctx.config.target_repo_config_override is None
@@ -1758,27 +1819,49 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             rework_cycles=rework_cycles,
         )
         try:
-            output, transcript, usage = run_developer(
-                gateway=ctx.gateway,
-                config=ctx.config,
-                workspace=ctx.workspace,
-                handle=ctx.handle,
-                target_config=ctx.target_config,
-                issue=ctx.issue,
-                po_output=po_out,
-                architect_output=arch_out,
-                conflict_info=ctx.handle.conflict_info,
-                rework_feedback=state.get("rework_feedback", ""),
-                rework_cycle=rework_cycles,
-                dev_retry_cycle=dev_retry_cycles,
-                previous_developer_output=prev_dev_out,
-                budget=ctx.budget,
-                repo_instructions_source=ctx.repo_instructions_source,
-                repo_instructions=ctx.repo_instructions,
-                parent_story_context=ctx.parent_story_context,
-                on_event=_role_event_forwarder(ctx, state["run_id"]),
-                phase_skill=ctx.phase_skills.get("build"),
-            )
+            try:
+                output, transcript, usage = run_developer(
+                    gateway=ctx.gateway,
+                    config=ctx.config,
+                    workspace=ctx.workspace,
+                    handle=ctx.handle,
+                    target_config=ctx.target_config,
+                    issue=ctx.issue,
+                    po_output=po_out,
+                    architect_output=arch_out,
+                    conflict_info=ctx.handle.conflict_info,
+                    rework_feedback=state.get("rework_feedback", ""),
+                    rework_cycle=rework_cycles,
+                    dev_retry_cycle=dev_retry_cycles,
+                    previous_developer_output=prev_dev_out,
+                    budget=ctx.budget,
+                    repo_instructions_source=ctx.repo_instructions_source,
+                    repo_instructions=ctx.repo_instructions,
+                    parent_story_context=ctx.parent_story_context,
+                    on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    phase_skill=ctx.phase_skills.get("build"),
+                )
+            except StructuredOutputParseError as parse_exc:
+                logger.warning(
+                    "Build phase failed structured JSON parsing (%s); "
+                    "converting to retryable build verification failure",
+                    parse_exc,
+                )
+                output = DeveloperOutput(
+                    summary=(
+                        "Build failed to emit valid DeveloperOutput JSON; "
+                        "retrying in a fresh context."
+                    ),
+                    files_changed=sorted(ctx.workspace.get_changed_files(ctx.handle)),
+                    local_checks_passed=False,
+                    failures=[
+                        f"Structured output parse failed: {parse_exc}. "
+                        "Write files incrementally (smaller write_file/edit_file chunks) "
+                        "and emit a concise valid DeveloperOutput JSON object when done."
+                    ],
+                )
+                transcript = []
+                usage = TokenUsage()
             # Re-detect target stack if repo started empty/generic and Build scaffolded build files.
             if ctx.target_config.stack == "generic" and ctx.config.target_repo_config_override is None:
                 refreshed = TargetRepoConfig.load_or_detect(ctx.handle.worktree_path)
@@ -3657,10 +3740,21 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         sandbox_services=sandbox_services,
     )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
-    rework_reason_summary, rework_reason_detail = (
-        _extract_rework_context(ctx.issue, ctx.existing_pr)
+    split_from = parse_split_from(ctx.issue)
+    parent_followup = is_parent_acceptance_followup(ctx.issue)
+    try:
+        prior_runs = ctx.audit.list_runs_for_issue_chronological(
+            ctx.issue.number,
+            limit=50,
+            target_repo=ctx.config.target_repo,
+        )
+        prior_run_count = sum(1 for r in prior_runs if r.run_id != run_id)
+    except Exception:  # noqa: BLE001
+        prior_run_count = 0
+    rework_reason_summary, rework_reason_detail, rework_source = (
+        _extract_rework_context_with_source(ctx.issue, ctx.existing_pr)
         if ctx.handle.is_rework
-        else ("", "")
+        else ("", "", "")
     )
     _emit_event(
         ctx,
@@ -3671,6 +3765,10 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
         existing_pr_number=(ctx.existing_pr.number if ctx.existing_pr is not None else None),
+        split_from=split_from,
+        is_parent_acceptance_followup=parent_followup,
+        prior_run_count=prior_run_count,
+        rework_source=rework_source,
         rework_reason_summary=rework_reason_summary,
         rework_reason_detail=rework_reason_detail,
         branch_name=ctx.handle.branch_name,

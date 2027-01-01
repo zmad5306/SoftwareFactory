@@ -113,6 +113,7 @@ export interface BoardIssue {
   unmet_dependencies: number[]
   dependents: number[]
   split_from?: number | null
+  is_parent_acceptance_followup?: boolean
   sub_issues?: BoardSubIssue[]
   sub_issue_progress?: BoardSubIssueProgress | null
   acceptance_criteria_count: number
@@ -418,11 +419,19 @@ export interface ActiveRunState {
   issue_title: string
   branch_name: string
   is_rework: boolean
+  is_standalone_uat?: boolean
   pr_number?: number | null
   pr_url?: string
   existing_pr_number?: number | null
+  split_from?: number | null
+  is_parent_acceptance_followup?: boolean
+  prior_run_count?: number
+  rework_source?: 'merge_gate' | 'ci_failed' | 'parent_acceptance' | 'human_review' | '' | string
   rework_reason_summary?: string
   rework_reason_detail?: string
+  parent_accept_issue_number?: number | null
+  parent_accept_issue_title?: string
+  iteration_summary?: string
   profile: string
   sandbox_backend?: 'worktree' | 'docker' | 'podman' | string
   sandbox_services?: string[]
@@ -1576,6 +1585,7 @@ export interface LifecycleRun {
   router_decisions?: RunRouterDecisions | null
   current_stage: string | null
   current_action: string | null
+  iteration_summary?: string | null
   steps: LifecycleStep[]
 }
 

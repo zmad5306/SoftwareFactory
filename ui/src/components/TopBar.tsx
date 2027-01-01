@@ -37,6 +37,7 @@ interface TopBarProps {
   activeRunTitle?: string | null
   activeRunParentIssueNumber?: number | null
   activeRunParentTitle?: string | null
+  activeRunSummary?: string | null
   skillsStatus: SkillsStatusPayload | null
   connected: boolean
   selectedProfile: string
@@ -69,6 +70,7 @@ export const TopBar = memo(function TopBar({
   activeRunTitle,
   activeRunParentIssueNumber,
   activeRunParentTitle,
+  activeRunSummary,
   skillsStatus,
   connected,
   selectedProfile,
@@ -262,9 +264,11 @@ export const TopBar = memo(function TopBar({
     : activeCount > 1
       ? `${activeCount}/${effectiveCap} issues running: ${multiRunTooltip} — click to open Live monitor Summary`
       : isRunning
-        ? activeRunParentIssueNumber != null
-          ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-          : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+        ? activeRunSummary
+          ? `${activeRunSummary}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+          : activeRunParentIssueNumber != null
+            ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+            : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
         : daemonRunning
           ? 'Polling daemon active — connected to live updates'
           : 'Idle — connected to live updates'

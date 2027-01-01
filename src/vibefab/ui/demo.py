@@ -1346,6 +1346,16 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             target_repo=github.repo,
         )
         github.set_status_label(issue.number, StatusLabel.IN_PROGRESS)
+        from vibefab.graph import _extract_rework_context_with_source
+        from vibefab.rescope.executor import is_parent_acceptance_followup, parse_split_from
+
+        split_from = parse_split_from(issue)
+        parent_followup = is_parent_acceptance_followup(issue)
+        rw_summary, rw_detail, rw_source = (
+            _extract_rework_context_with_source(issue, existing_pr)
+            if is_rework
+            else ("", "", "")
+        )
         emit(
             {
                 "type": "workspace_prep",
@@ -1354,6 +1364,9 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 "issue_number": issue.number,
                 "issue_title": issue.title,
                 "is_rework": is_rework,
+                "existing_pr_number": existing_pr.number if existing_pr is not None else None,
+                "split_from": split_from,
+                "is_parent_acceptance_followup": parent_followup,
                 "branch_name": branch_name,
                 "profile": profile_name,
                 "max_rework_cycles": config.guardrails.max_rework_cycles,
@@ -1372,6 +1385,12 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
                 "issue_number": issue.number,
                 "issue_title": issue.title,
                 "is_rework": is_rework,
+                "existing_pr_number": existing_pr.number if existing_pr is not None else None,
+                "split_from": split_from,
+                "is_parent_acceptance_followup": parent_followup,
+                "rework_source": rw_source,
+                "rework_reason_summary": rw_summary,
+                "rework_reason_detail": rw_detail,
                 "branch_name": branch_name,
                 "profile": profile_name,
                 "max_rework_cycles": config.guardrails.max_rework_cycles,

@@ -24,7 +24,13 @@ import {
 } from 'lucide-react'
 import { Fragment, memo, useCallback, useEffect, useMemo, useState } from 'react'
 import { api } from '../api'
-import { formatProvenanceBadge, formatRelativeTime, formatTokens, formatTps } from '../format'
+import {
+  buildIterationSummary,
+  formatProvenanceBadge,
+  formatRelativeTime,
+  formatTokens,
+  formatTps,
+} from '../format'
 import type {
   BoardPayload,
   DashboardPayload,
@@ -1092,21 +1098,30 @@ export const DashboardView = memo(function DashboardView({
                     : []
                 const dashMaxParallel = Math.max(1, runtime.max_parallel_issues ?? 1)
                 const dashAtCapacity = dashActiveRuns.length >= dashMaxParallel
+                const soleRun = dashActiveRuns.length === 1 ? dashActiveRuns[0] : null
                 return (
                   <>
                     <button
                       type="button"
                       className={`badge badge-${dashActiveRuns.length > 0 || runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
                       onClick={onNavigateMonitor}
-                      title="Open Live Monitor"
+                      title={
+                        dashActiveRuns.length > 1
+                          ? `${dashActiveRuns.length}/${dashMaxParallel} issues running — click to open Live Monitor Summary`
+                          : soleRun
+                            ? `${buildIterationSummary(soleRun).sentence} — click to open Live Monitor`
+                            : 'Open Live Monitor'
+                      }
                     >
                       {dashActiveRuns.length > 1
                         ? `${dashActiveRuns.length}/${dashMaxParallel} running`
-                        : runtime.worker_state === 'running'
-                          ? 'Running'
-                          : runtime.daemon.running
-                            ? 'Auto-run'
-                            : 'Idle'}
+                        : soleRun
+                          ? `Running #${soleRun.issue_number}`
+                          : runtime.worker_state === 'running'
+                            ? 'Running'
+                            : runtime.daemon.running
+                              ? 'Auto-run'
+                              : 'Idle'}
                     </button>
                     <button
                       type="button"
