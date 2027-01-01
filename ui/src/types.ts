@@ -731,6 +731,25 @@ export interface UIVerificationReport {
   created_at?: string
 }
 
+export interface FactoryHealthAlert {
+  id: string
+  severity: 'warning' | 'critical'
+  category: 'factory_bug' | 'efficiency' | 'infra'
+  title: string
+  plain_english_summary: string
+  suggested_fix: string
+  occurrences: number
+  affected_issues: number[]
+  run_ids: string[]
+}
+
+export interface FactoryHealthReport {
+  status: 'healthy' | 'warning' | 'critical'
+  summary: string
+  analyzed_runs: number
+  alerts: FactoryHealthAlert[]
+}
+
 export interface OverviewPayload {
   target_repo: string
   default_branch: string
@@ -777,6 +796,7 @@ export interface OverviewPayload {
     max_attempts_per_issue: number
   }
   roles: Record<string, { model: string; max_tool_steps: number; max_tokens: number }>
+  factory_health?: FactoryHealthReport
   provenance_summary?: ProvenanceSummary
   github_auth?: GitHubAuthStatus
   notifications?: NotificationSettings

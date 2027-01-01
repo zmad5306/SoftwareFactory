@@ -1591,6 +1591,33 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "self_heal_assessed" and self._active_run is not None:
+                heal_action = str(event.get("heal_action") or "")
+                suspected_bug = bool(event.get("suspected_factory_bug", False))
+                diagnosis = str(event.get("diagnosis") or "")
+                action_txt = str(event.get("action") or "")
+                self._active_run["last_activity_at"] = ts
+                if heal_action != "escalate_needs_human":
+                    self._active_run["current_action"] = action_txt or "Self-healing run..."
+                    label_txt = "Self-heal triggered"
+                    status_val = "warn"
+                elif suspected_bug:
+                    label_txt = "Suspected factory bug detected"
+                    status_val = "error"
+                else:
+                    label_txt = "Needs human decision"
+                    status_val = "error"
+                self._append_activity_unlocked(
+                    {
+                        "kind": "repair",
+                        "role": "self_heal",
+                        "label": label_txt,
+                        "detail": f"{diagnosis} {action_txt}".strip()[:240],
+                        "status": status_val,
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "stage_completed" and self._active_run is not None:
                 self._in_flight_uncached = 0
                 self._active_run["last_activity_at"] = ts
@@ -1968,6 +1995,21 @@ class FactoryRuntimeManager:
             self._board_updated_last_broadcast = time.monotonic()
         self.broadcast(payload)
 
+    def _compute_factory_health_unlocked(self) -> dict[str, Any]:
+        from vibefab.factory_health import analyze_factory_health
+
+        try:
+            recent_runs = self.audit.list_runs(limit=20, target_repo=self.config.target_repo)
+            return analyze_factory_health(recent_runs, window=20).model_dump()
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Factory health analysis failed: %s", exc)
+            return {
+                "status": "healthy",
+                "summary": "Health check unavailable.",
+                "analyzed_runs": 0,
+                "alerts": [],
+            }
+
     def get_overview(self) -> dict[str, Any]:
         from vibefab.uat.executor import default_uat_registry
 
@@ -2098,6 +2140,7 @@ class FactoryRuntimeManager:
                     ),
                 },
                 "roles": roles_summary,
+                "factory_health": self._compute_factory_health_unlocked(),
                 "provenance_summary": self.audit.get_aggregate_provenance(
                     limit=60, target_repo=self.config.target_repo
                 ),

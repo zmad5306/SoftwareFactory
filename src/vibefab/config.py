@@ -323,6 +323,20 @@ class FallbackConfig(BaseModel):
         return _merge_provider_options(_default_uat_providers(), self.providers, provider_name)
 
 
+class SelfHealConfig(BaseModel):
+    """Bounded self-assessment & self-healing policy before escalating to `status:needs-human`."""
+
+    enabled: bool = True
+    # Hard per-issue cap on autonomous self-heal attempts (guarantees zero infinite stagnation).
+    max_heals_per_issue: int = Field(default=1, ge=0, le=3)
+    # Allow 1 bounded Frontier assist recovery pass (respects router.max_frontier_builds_per_day).
+    allow_frontier_assist_recovery: bool = True
+    # Grant +1 final recovery Merge round when Frontier assist recovers a max_uat_rounds failure.
+    allow_extra_merge_recovery_round: bool = True
+    # Clear cached plan and re-plan cleanly once when Build stalls on a plan/allowlist mismatch.
+    auto_invalidate_plan_cache: bool = True
+
+
 def _default_adversarial_risk_surfaces() -> list[str]:
     return ["crypto", "auth", "keystore", "protocol", "session", "concurrency"]
 
@@ -1530,6 +1544,7 @@ class FactoryConfig(BaseModel):
     external_uat: ExternalUATConfig = Field(default_factory=ExternalUATConfig)
     rescope: RescopeConfig = Field(default_factory=RescopeConfig)
     fallback: FallbackConfig = Field(default_factory=FallbackConfig)
+    self_heal: SelfHealConfig = Field(default_factory=SelfHealConfig)
     adversarial_security: AdversarialSecurityConfig = Field(
         default_factory=AdversarialSecurityConfig
     )
