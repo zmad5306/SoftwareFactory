@@ -1574,6 +1574,30 @@ def run_specialist_reviewer(
             external_feedback_block = (
                 f"## Out-of-Band Rework Feedback (PR / Issue Comments)\n{ext_fb}\n\n"
             )
+    allowed_write_paths = list(
+        dict.fromkeys(
+            p.strip()
+            for p in [
+                *architect_output.files_to_modify,
+                *(f for bs in (architect_output.build_steps or []) for f in bs.files_to_modify),
+            ]
+            if str(p).strip()
+        )
+    )
+    write_scope_block = ""
+    if allowed_write_paths:
+        scope_preview = "\n".join(f"- `{p}`" for p in allowed_write_paths[:40])
+        if len(allowed_write_paths) > 40:
+            scope_preview += f"\n- ... (+{len(allowed_write_paths) - 40} more)"
+        write_scope_block = (
+            "## Build Write-Scope Boundary (Hard Guardrail)\n"
+            "The Build phase is strictly sandboxed to edit ONLY the planned files listed below:\n"
+            f"{scope_preview}\n\n"
+            "**SCOPE RULE:** Do NOT reject or demand edits to files outside this allowed write scope "
+            "(Build's safety sandbox blocks writes outside these paths with `SAFETY_ERROR`). "
+            "If a bug can be fixed inside the allowed files, suggest that concrete in-scope fix; "
+            "only mention out-of-scope follow-ups as non-blocking minor observations.\n\n"
+        )
     review_instruction = (
         "Verify that the prior findings above are resolved cleanly without regressions (using "
         "`read_file`/`search_code` for any files beyond the inline diff preview) and output your "
@@ -1591,6 +1615,7 @@ def run_specialist_reviewer(
         + "\n## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
+        + write_scope_block
         + prior_review_block
         + external_feedback_block
         + f"## Unresolved Merge Conflict Files Detected\n{unresolved or 'None'}\n\n"
