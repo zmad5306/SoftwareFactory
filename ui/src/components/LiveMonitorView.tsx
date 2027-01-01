@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Cpu,
+  Gauge,
   GitBranch,
   History,
   Loader2,
@@ -47,7 +48,7 @@ import type {
 } from '../types'
 import { IssueLifecycleModal } from './IssueLifecycleDiagram'
 import { RouterBadge } from './RouterBadge'
-import { ServerTelemetryGaugeBar } from './ServerStatsPanel'
+import { ClusterArcDial, ServerTelemetryClusterPod } from './ServerStatsPanel'
 import { ThroughputGauge } from './ThroughputGauge'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
@@ -262,8 +263,8 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     ? PIPELINE_STAGES.find((s) => s.key === selectedStageKey) ?? null
     : null
 
-  const previewActivities = recentActivities.slice(0, 4)
-  const previewLogs = runtime.recent_logs.slice(-4)
+  const previewActivities = recentActivities.slice(0, 5)
+  const previewLogs = runtime.recent_logs.slice(-5)
 
   const hasProvenance = Boolean(
     liveProvenance &&
@@ -274,108 +275,24 @@ export const LiveMonitorView = memo(function LiveMonitorView({
         liveProvenance.used_fallback_unblock ||
         liveProvenance.used_adversarial_security),
   )
-  const hasThroughput = Boolean(
-    activeRun ||
-      (runtime.last_run?.throughput &&
-        (runtime.last_run.throughput.avg_tokens_per_second > 0 ||
-          runtime.last_run.throughput.max_tokens_per_second > 0)),
-  )
-  const hasHeroMain = Boolean(activeRun || runtime.last_run)
 
-  const renderBudgetMeters = (compact: boolean) => (
-    <div className={`budget-grid ${compact ? 'is-compact' : ''}`}>
-      <div
-        className="meter-box"
-        title={
-          activeCachedTokens > 0
-            ? `Uncached: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)} · Total: ${formatTokens(activeTotalTokens)} (${formatTokens(activeCachedTokens)} cached)`
-            : `Uncached tokens: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)}`
-        }
-      >
-        <div className="meter-head">
-          <span>Token budget</span>
-          <span className="mono">
-            {formatTokens(activeTokens)} / {formatTokens(maxTokens)}
-          </span>
-        </div>
-        <div className="meter-track">
-          <div
-            className={`meter-fill ${tokenPct > 85 ? 'danger' : tokenPct > 65 ? 'warn' : ''}`}
-            style={{ width: `${tokenPct}%` }}
-          />
-        </div>
-        {activeCachedTokens > 0 && (
-          <div className="meter-sub mono">
-            ({formatTokens(activeTotalTokens)} total · {formatTokens(activeCachedTokens)} cached)
-          </div>
-        )}
-      </div>
-
-      <div className="meter-box">
-        <div className="meter-head">
-          <span>Estimated cost</span>
-          <span className="mono">
-            {formatUsd(activeCost)} / {formatUsd(maxCost)}
-          </span>
-        </div>
-        <div className="meter-track">
-          <div
-            className={`meter-fill ${costPct > 85 ? 'danger' : costPct > 65 ? 'warn' : ''}`}
-            style={{ width: `${costPct}%` }}
-          />
-        </div>
-      </div>
-
-      <div className="meter-box">
-        <div className="meter-head">
-          <span>Time budget</span>
-          <span className="mono">
-            {formatSecs(totalRunSecs)} / {maxWallSecs > 0 ? formatSecs(maxWallSecs) : '∞'}
-          </span>
-        </div>
-        <div className="meter-track">
-          <div
-            className={`meter-fill ${timePct > 85 ? 'danger' : timePct > 65 ? 'warn' : ''}`}
-            style={{ width: `${timePct}%` }}
-          />
-        </div>
-      </div>
-
-      <div
-        className="meter-box"
-        title="Stops the run if the same failure repeats without forward progress"
-      >
-        <div className="meter-head">
-          <span>{maxRework > 0 ? 'Rework cycles' : 'Retry guard'}</span>
-          <span className="mono">
-            {maxRework > 0
-              ? `${activeRework} / ${maxRework}`
-              : `${activeStagnant} / ${maxStagnant} · #${activeRework}`}
-          </span>
-        </div>
-        <div className="meter-track">
-          <div
-            className={`meter-fill ${
-              (maxRework > 0
-                ? activeRework >= maxRework
-                : maxStagnant > 0 && activeStagnant >= maxStagnant)
-                ? 'danger'
-                : (maxRework > 0 ? activeRework > 0 : activeStagnant > 0)
-                  ? 'warn'
-                  : ''
-            }`}
-            style={{ width: `${reworkPct}%` }}
-          />
-        </div>
-      </div>
-    </div>
-  )
+  const budgetTone = (pct: number): 'cobalt' | 'amber' | 'crimson' =>
+    pct > 85 ? 'crimson' : pct > 65 ? 'amber' : 'cobalt'
+  const reworkTone: 'emerald' | 'amber' | 'crimson' =
+    (maxRework > 0
+      ? activeRework >= maxRework
+      : maxStagnant > 0 && activeStagnant >= maxStagnant)
+      ? 'crimson'
+      : (maxRework > 0 ? activeRework > 0 : activeStagnant > 0)
+        ? 'amber'
+        : 'emerald'
 
   return (
-    <section aria-label="Live monitor" className="monitor-grid">
-      {/* Above the fold: Mission Control Hero (run identity, pipeline stepper, live execution + budgets/speed) */}
-      <div className="panel monitor-hero-panel">
-        <div className="panel-header monitor-run-header">
+    <section aria-label="Live monitor" className="cockpit-shell">
+      {/* Unified Glass-Cockpit Instrument Cluster */}
+      <div className="cockpit-cluster">
+        {/* Band 1: Flight Mode Annunciator Bar (Issue identity, vital lamps, cockpit switches) */}
+        <div className="cockpit-annunciator-bar">
           <div className="monitor-run-title-group">
             <div className="monitor-run-title-row">
               {isBusy ? (
@@ -394,10 +311,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               )}
               <h1 className="monitor-run-title">
                 {activeRun
-                  ? `Running #${activeRun.issue_number}: ${activeRun.issue_title}`
+                  ? `#${activeRun.issue_number}: ${activeRun.issue_title}`
                   : runtime.last_run
-                    ? `Last run: #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
-                    : 'Idle — no active run'}
+                    ? `Last run #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
+                    : 'Standby — no active run'}
               </h1>
             </div>
 
@@ -442,23 +359,6 @@ export const LiveMonitorView = memo(function LiveMonitorView({
           <div className="monitor-run-meta">
             {activeRun ? (
               <>
-                {hasPriorHistory && monitoredIssueNumber != null && (
-                  <button
-                    id="btn-live-issue-history"
-                    type="button"
-                    className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
-                    onClick={toggleIssueHistory}
-                    title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
-                  >
-                    <History size={13} />
-                    <span>
-                      History
-                      {priorRunsForMonitored.length > 0
-                        ? ` (${priorRunsForMonitored.length + 1})`
-                        : ''}
-                    </span>
-                  </button>
-                )}
                 {isFallbackActive && (
                   <span className="badge badge-amber" id="live-fallback-badge">
                     <Sparkles size={11} />
@@ -490,24 +390,29 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   <Activity size={11} />
                   {heartbeatLabel}
                 </span>
-                <span className="mono" style={{ fontSize: 12, color: 'var(--text-muted)' }}>
+                <span className="cockpit-clock mono" title="Elapsed run wall time">
                   {formatSecs(totalRunSecs)}
                 </span>
-              </>
-            ) : runtime.last_run ? (
-              <>
-                {monitoredIssueNumber != null && (
+                {hasPriorHistory && monitoredIssueNumber != null && (
                   <button
                     id="btn-live-issue-history"
                     type="button"
                     className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
                     onClick={toggleIssueHistory}
-                    title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
+                    title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
                   >
                     <History size={13} />
-                    <span>History</span>
+                    <span>
+                      History
+                      {priorRunsForMonitored.length > 0
+                        ? ` (${priorRunsForMonitored.length + 1})`
+                        : ''}
+                    </span>
                   </button>
                 )}
+              </>
+            ) : runtime.last_run ? (
+              <>
                 <RouterBadge
                   id="last-run-router-badge"
                   decisions={runtime.last_run.router_decisions}
@@ -532,6 +437,18 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                 <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
                   {formatStatusLabel(runtime.last_run.final_status)}
                 </span>
+                {monitoredIssueNumber != null && (
+                  <button
+                    id="btn-live-issue-history"
+                    type="button"
+                    className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
+                    onClick={toggleIssueHistory}
+                    title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
+                  >
+                    <History size={13} />
+                    <span>History</span>
+                  </button>
+                )}
                 <button
                   type="button"
                   className="btn btn-sm"
@@ -551,7 +468,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               onClick={() =>
                 setStreamDrawerTab((prev) => (prev === 'activity' ? null : 'activity'))
               }
-              title="Open live activity stream drawer"
+              title="Open full live activity stream drawer"
             >
               <Activity size={13} />
               <span>Activity</span>
@@ -565,7 +482,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               type="button"
               className={`btn btn-sm ${streamDrawerTab === 'logs' ? 'btn-primary' : ''}`}
               onClick={() => setStreamDrawerTab((prev) => (prev === 'logs' ? null : 'logs'))}
-              title="Open live logs drawer"
+              title="Open full live logs drawer"
             >
               <Terminal size={13} />
               <span>Logs</span>
@@ -576,20 +493,20 @@ export const LiveMonitorView = memo(function LiveMonitorView({
           </div>
         </div>
 
-        <div className="panel-body monitor-hero-body">
-          {/* Issue History always opens in a clean, spacious modal */}
-          {showIssueHistory && monitoredIssueNumber != null && (
-            <IssueLifecycleModal
-              issueNumber={monitoredIssueNumber}
-              highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
-              refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
-              onClose={() => setHistoryOpenForIssue(null)}
-              onInspectRun={onInspectRun}
-              onSelectIssue={onSelectIssue}
-            />
-          )}
+        {/* Issue History modal */}
+        {showIssueHistory && monitoredIssueNumber != null && (
+          <IssueLifecycleModal
+            issueNumber={monitoredIssueNumber}
+            highlightedRunId={activeRun?.run_id ?? runtime.last_run?.run_id ?? null}
+            refreshKey={`${activeRun?.run_id ?? runtime.last_run?.run_id ?? ''}:${activeRun?.current_stage ?? ''}:${activeRun?.stages.length ?? 0}:${activeRun?.rework_cycles ?? 0}`}
+            onClose={() => setHistoryOpenForIssue(null)}
+            onInspectRun={onInspectRun}
+            onSelectIssue={onSelectIssue}
+          />
+        )}
 
-          {/* Compact Visual Pipeline Stage Stepper (completed stages clickable for drill-down) */}
+        {/* Band 2: Flight Plan / Waypoint Ribbon (8 stages, completed stages clickable) */}
+        <div className="cockpit-waypoint-band">
           <div className="monitor-stepper-wrap">
             <div
               className="stage-stepper is-compact"
@@ -675,7 +592,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
             </div>
 
             {selectedStageMeta && selectedStageRecords.length > 0 && (
-              <div className="monitor-stage-popover" role="region" aria-label={`${selectedStageMeta.short} stage details`}>
+              <div
+                className="monitor-stage-popover"
+                role="region"
+                aria-label={`${selectedStageMeta.short} stage details`}
+              >
                 <div className="monitor-stage-popover-head">
                   <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                     <strong style={{ fontSize: 13 }}>{selectedStageMeta.label}</strong>
@@ -708,9 +629,12 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                             {rec.model}
                           </span>
                         )}
-                        <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}>
-                          {formatTokens(uncachedTokens(rec.usage))} tok · {formatUsd(rec.usage.estimated_cost_usd)} ·{' '}
-                          {formatTimeShort(rec.timestamp)}
+                        <span
+                          className="mono"
+                          style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 'auto' }}
+                        >
+                          {formatTokens(uncachedTokens(rec.usage))} tok ·{' '}
+                          {formatUsd(rec.usage.estimated_cost_usd)} · {formatTimeShort(rec.timestamp)}
                         </span>
                       </div>
                       {rec.summary && (
@@ -722,728 +646,815 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               </div>
             )}
           </div>
+        </div>
 
-          {hasHeroMain ? (
-            <div className="monitor-hero-grid">
-              {/* Left: Critical live execution focus (active stage, concise status, rework context) */}
-              <div className="monitor-hero-main">
-                {/* Active stage card */}
-                {activeRun && (
+        {/* Band 3: Primary 3-Bay Instrument Cluster (Tachometer | Run Guardrails | Host Engine) */}
+        <div className="cockpit-gauge-bank">
+          {/* Bay 1: Inference Speed Tachometer */}
+          <ThroughputGauge
+            live={activeRun?.throughput}
+            completed={runtime.last_run?.throughput}
+            isActive={Boolean(activeRun)}
+            issueNumber={activeRun?.issue_number ?? runtime.last_run?.issue_number}
+            modelName={activeRun?.active_model}
+            cluster
+          />
+
+          {/* Bay 2: Run Guardrails & Fuel Mix (4 precision arc dials + Local/Frontier bar) */}
+          <div className="cockpit-bay cockpit-bay-guardrails" aria-label="Run guardrail gauges">
+            <div className="cockpit-bay-head">
+              <span className="cockpit-bay-kicker">
+                <Gauge size={12} color="var(--tone-cobalt-fg)" />
+                <span>Run Guardrails</span>
+              </span>
+              {hasProvenance && liveProvenance ? (
+                <span className="mono cockpit-bay-sub" title="Local vs Frontier share">
+                  Local {Math.round(liveProvenance.local_share_pct)}%
+                </span>
+              ) : (
+                <span className="mono cockpit-bay-sub">Per-issue caps</span>
+              )}
+            </div>
+
+            <div className="cockpit-dial-grid">
+              {/* Token Budget Dial */}
+              <div
+                className="cockpit-dial-cell"
+                title={
+                  activeCachedTokens > 0
+                    ? `Uncached: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)} · Total: ${formatTokens(activeTotalTokens)} (${formatTokens(activeCachedTokens)} cached)`
+                    : `Uncached tokens: ${formatTokens(activeTokens)} / ${formatTokens(maxTokens)}`
+                }
+              >
+                <ClusterArcDial
+                  percent={tokenPct}
+                  tone={budgetTone(tokenPct)}
+                  label="Token budget"
+                />
+                <div className="cockpit-dial-info">
+                  <div className="cockpit-dial-top">
+                    <span className="cockpit-dial-label">TOKENS</span>
+                  </div>
+                  <div className="cockpit-dial-sub mono">
+                    {formatTokens(activeTokens)} / {formatTokens(maxTokens)}
+                  </div>
+                  {activeCachedTokens > 0 && (
+                    <div className="cockpit-dial-micro mono">
+                      +{formatTokens(activeCachedTokens)} cached
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Cost Budget Dial */}
+              <div
+                className="cockpit-dial-cell"
+                title={`Estimated cost: ${formatUsd(activeCost)} / ${formatUsd(maxCost)}`}
+              >
+                <ClusterArcDial
+                  percent={costPct}
+                  tone={budgetTone(costPct)}
+                  label="Estimated cost"
+                />
+                <div className="cockpit-dial-info">
+                  <div className="cockpit-dial-top">
+                    <span className="cockpit-dial-label">COST</span>
+                  </div>
+                  <div className="cockpit-dial-sub mono">
+                    {formatUsd(activeCost)} / {formatUsd(maxCost)}
+                  </div>
+                </div>
+              </div>
+
+              {/* Time Budget Dial */}
+              <div
+                className="cockpit-dial-cell"
+                title={`Wall time: ${formatSecs(totalRunSecs)} / ${maxWallSecs > 0 ? formatSecs(maxWallSecs) : '∞'}`}
+              >
+                <ClusterArcDial
+                  percent={timePct}
+                  tone={budgetTone(timePct)}
+                  label="Time budget"
+                />
+                <div className="cockpit-dial-info">
+                  <div className="cockpit-dial-top">
+                    <span className="cockpit-dial-label">TIME</span>
+                  </div>
+                  <div className="cockpit-dial-sub mono">
+                    {formatSecs(totalRunSecs)} / {maxWallSecs > 0 ? formatSecs(maxWallSecs) : '∞'}
+                  </div>
+                </div>
+              </div>
+
+              {/* Rework / Retry Guard Dial */}
+              <div
+                className="cockpit-dial-cell"
+                title="Stops the run if the same failure repeats without forward progress"
+              >
+                <ClusterArcDial
+                  percent={reworkPct}
+                  valueText={
+                    maxRework > 0
+                      ? `${activeRework}/${maxRework}`
+                      : `${activeStagnant}/${maxStagnant}`
+                  }
+                  tone={reworkTone}
+                  label={maxRework > 0 ? 'Rework cycles' : 'Retry guard'}
+                />
+                <div className="cockpit-dial-info">
+                  <div className="cockpit-dial-top">
+                    <span className="cockpit-dial-label">
+                      {maxRework > 0 ? 'REWORK' : 'GUARD'}
+                    </span>
+                  </div>
+                  <div className="cockpit-dial-sub mono">
+                    {maxRework > 0
+                      ? `${activeRework} of ${maxRework} cycles`
+                      : `stagnant ${activeStagnant}/${maxStagnant}`}
+                  </div>
+                </div>
+              </div>
+            </div>
+
+            {hasProvenance && liveProvenance && (
+              <div className="cockpit-mix-strip" id="live-provenance-split">
+                <div className="cockpit-mix-head mono">
+                  <span>
+                    Local {liveProvenance.local_calls} ({formatTokens(liveProvenance.local_uncached_tokens)})
+                  </span>
+                  <span>
+                    Frontier {liveProvenance.frontier_calls} ({formatTokens(liveProvenance.frontier_uncached_tokens)})
+                    {liveProvenance.frontier_calls > 0 &&
+                      (() => {
+                        const breakdown = formatFrontierPurposeSummary(
+                          liveProvenance.frontier_calls_by_purpose,
+                        )
+                        return breakdown ? ` · ${breakdown}` : ''
+                      })()}
+                  </span>
+                </div>
+                <div className="provenance-bar">
                   <div
-                    className={`progress-hero ${isFallbackActive ? 'is-fallback' : ''}`}
-                    id="active-progress-card"
-                    style={{ marginBottom: 0 }}
-                  >
-                    <div className="progress-hero-top">
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          gap: 9,
-                          minWidth: 0,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        {isFallbackActive ? (
-                          <Sparkles
-                            size={15}
-                            color="var(--tone-amber-fg)"
-                            style={{ flexShrink: 0 }}
-                          />
-                        ) : activeRun.current_phase === 'tool_running' ? (
-                          <Wrench size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
-                        ) : activeRun.current_phase === 'qa_command' ||
-                          activeRun.current_phase === 'dev_command' ? (
-                          <Terminal size={15} color="var(--tone-teal-fg)" style={{ flexShrink: 0 }} />
-                        ) : activeRun.current_phase === 'json_repair' ||
-                          activeRun.current_phase === 'dev_fixing' ? (
-                          <AlertTriangle
-                            size={15}
-                            color="var(--tone-amber-fg)"
-                            style={{ flexShrink: 0 }}
-                          />
-                        ) : (
-                          <Cpu size={15} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
-                        )}
-                        <strong style={{ fontSize: 13.5 }}>
-                          {formatRoleName(activeRun.current_stage)}
-                        </strong>
-                        {activeRun.active_tier && (
-                          <span
-                            className={`badge badge-${
-                              activeRun.active_tier === 'frontier'
-                                ? isFallbackActive
-                                  ? 'amber'
-                                  : 'cobalt'
-                                : 'emerald'
-                            }`}
-                          >
-                            {activeRun.active_tier === 'frontier' ? 'Frontier' : 'Local'}
-                          </span>
-                        )}
-                        {activeRun.active_model && (
-                          <span
-                            className="mono"
-                            style={{
-                              fontSize: 11.5,
-                              color: 'var(--text-muted)',
-                              overflowWrap: 'anywhere',
-                            }}
-                          >
-                            {activeRun.active_model}
-                          </span>
-                        )}
-                      </div>
+                    className="provenance-bar-local"
+                    style={{ width: `${liveProvenance.local_share_pct}%` }}
+                  />
+                  {liveProvenance.frontier_share_pct > 0 && (
+                    <div
+                      className="provenance-bar-frontier"
+                      style={{ width: `${liveProvenance.frontier_share_pct}%` }}
+                    />
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
 
-                      <div
+          {/* Bay 3: Host / Engine Telemetry Dials (clickable for full overlay) */}
+          <ServerTelemetryClusterPod
+            stats={systemStats}
+            connected={connected}
+            onRefresh={onRefreshSystemStats}
+            refreshing={refreshingSystemStats}
+          />
+        </div>
+
+        {/* Band 4: Lower Multi-Function Display (Autopilot / Active Execution | Live Event Tape) */}
+        <div className="cockpit-mfd-band">
+          {/* Left MFD: Active Stage / Autopilot Readout */}
+          <div className="cockpit-mfd-exec">
+            <div className="cockpit-bay-head">
+              <span className="cockpit-bay-kicker">
+                <Cpu size={12} color="var(--tone-cobalt-fg)" />
+                <span>{activeRun ? 'Active Execution' : 'Run Summary'}</span>
+              </span>
+              {activeRun && (
+                <span className="mono cockpit-bay-sub">
+                  {maxSteps > 0 ? `Step ${stepNum}/${maxSteps} · ` : ''}
+                  Action {formatSecs(actionSecs)} · Stage {formatSecs(stageSecs)}
+                </span>
+              )}
+            </div>
+
+            {activeRun ? (
+              <div
+                className={`progress-hero cockpit-exec-card ${isFallbackActive ? 'is-fallback' : ''}`}
+                id="active-progress-card"
+              >
+                <div className="progress-hero-top">
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 8,
+                      minWidth: 0,
+                      flexWrap: 'wrap',
+                    }}
+                  >
+                    {isFallbackActive ? (
+                      <Sparkles
+                        size={14}
+                        color="var(--tone-amber-fg)"
+                        style={{ flexShrink: 0 }}
+                      />
+                    ) : activeRun.current_phase === 'tool_running' ? (
+                      <Wrench size={14} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
+                    ) : activeRun.current_phase === 'qa_command' ||
+                      activeRun.current_phase === 'dev_command' ? (
+                      <Terminal size={14} color="var(--tone-teal-fg)" style={{ flexShrink: 0 }} />
+                    ) : activeRun.current_phase === 'json_repair' ||
+                      activeRun.current_phase === 'dev_fixing' ? (
+                      <AlertTriangle
+                        size={14}
+                        color="var(--tone-amber-fg)"
+                        style={{ flexShrink: 0 }}
+                      />
+                    ) : (
+                      <Cpu size={14} color="var(--tone-cobalt-fg)" style={{ flexShrink: 0 }} />
+                    )}
+                    <strong style={{ fontSize: 13.5 }}>
+                      {formatRoleName(activeRun.current_stage)}
+                    </strong>
+                    {activeRun.active_tier && (
+                      <span
+                        className={`badge badge-${
+                          activeRun.active_tier === 'frontier'
+                            ? isFallbackActive
+                              ? 'amber'
+                              : 'cobalt'
+                            : 'emerald'
+                        }`}
+                      >
+                        {activeRun.active_tier === 'frontier' ? 'Frontier' : 'Local'}
+                      </span>
+                    )}
+                    {activeRun.active_model && (
+                      <span
                         className="mono"
                         style={{
-                          fontSize: 12,
-                          color: 'var(--text-secondary)',
-                          display: 'flex',
-                          gap: 10,
-                          flexWrap: 'wrap',
+                          fontSize: 11.5,
+                          color: 'var(--text-muted)',
+                          overflowWrap: 'anywhere',
                         }}
                       >
-                        {maxSteps > 0 && (
-                          <span>
-                            Step {stepNum}/{maxSteps}
-                          </span>
-                        )}
-                        <span>Action {formatSecs(actionSecs)}</span>
-                        <span>Stage {formatSecs(stageSecs)}</span>
-                      </div>
-                    </div>
-
-                    <div className="progress-hero-action mono">
-                      <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
-                      <span>{activeRun.current_action || 'Running stage...'}</span>
-                    </div>
-
-                    {maxSteps > 0 && (
-                      <div className="meter-track" style={{ marginTop: 8 }}>
-                        <div
-                          className="meter-fill"
-                          style={{ width: `${Math.max(4, stepPct)}%` }}
-                        />
-                      </div>
+                        {activeRun.active_model}
+                      </span>
                     )}
+                  </div>
+                </div>
 
-                    {/* Multi-step Build progress pills */}
-                    {(activeRun.build_steps?.length ?? 0) >= 2 && (
-                      <div
-                        className="qa-pill-row"
-                        style={{ marginTop: 8 }}
-                        data-testid="live-build-steps-row"
-                      >
-                        <span
-                          style={{
-                            fontSize: 11.5,
-                            color: 'var(--text-muted)',
-                            fontWeight: 600,
-                          }}
-                        >
-                          Build steps
-                        </span>
-                        {(activeRun.build_steps ?? []).map((bs) => {
-                          const tone =
-                            bs.status === 'completed'
-                              ? 'emerald'
-                              : bs.status === 'active'
-                                ? 'cobalt'
-                                : bs.status === 'failed'
-                                  ? 'crimson'
-                                  : 'slate'
-                          const indicator =
-                            bs.status === 'completed'
-                              ? '✓'
-                              : bs.status === 'active'
-                                ? '▶'
-                                : bs.status === 'failed'
-                                  ? '✗'
-                                  : '○'
-                          return (
-                            <span
-                              key={`build-step-${bs.step_id}-${bs.index}`}
-                              className={`badge badge-${tone} mono`}
-                              title={`${bs.step_id}: ${bs.title} (${bs.status})`}
-                            >
-                              <span>{indicator}</span>
-                              <span>
-                                Step {bs.index}/{bs.total}: {bs.title}
-                              </span>
-                            </span>
-                          )
-                        })}
-                      </div>
-                    )}
+                <div className="progress-hero-action mono">
+                  <Loader2 size={13} className="spin" style={{ flexShrink: 0 }} />
+                  <span>{activeRun.current_action || 'Running stage...'}</span>
+                </div>
 
-                    {/* Live build / post-unblock local checks */}
-                    {devCommands.length > 0 &&
-                      (activeRun.current_stage === 'build' ||
-                        activeRun.current_stage === 'developer' ||
-                        activeRun.current_stage === 'fallback_unblock') && (
-                        <div className="qa-pill-row">
-                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                            {isFallbackActive ? 'Frontier checks' : 'Local checks'}
-                          </span>
-                          {devCommands.map((cmd, idx) => {
-                            const warnCount = cmd.hygiene_warnings?.length ?? 0
-                            const slowCount = cmd.slow_tests?.length ?? 0
-                            const hasHygiene = warnCount > 0 || slowCount > 0
-                            const tone =
-                              cmd.status === 'failed'
-                                ? 'crimson'
-                                : cmd.status === 'passed'
-                                  ? hasHygiene
-                                    ? 'amber'
-                                    : 'emerald'
-                                  : 'cobalt'
-                            const tip = [
-                              cmd.command,
-                              ...(cmd.hygiene_warnings || []),
-                            ].join('\n')
-                            return (
-                              <span
-                                key={`dev-${cmd.name}-${idx}`}
-                                className={`badge badge-${tone} mono`}
-                                title={tip}
-                              >
-                                {cmd.status === 'running' ? (
-                                  <Loader2 size={11} className="spin" />
-                                ) : cmd.status === 'failed' ? (
-                                  <XCircle size={11} />
-                                ) : hasHygiene ? (
-                                  <AlertTriangle size={11} />
-                                ) : (
-                                  <CheckCircle2 size={11} />
-                                )}
-                                <span>{cmd.name}</span>
-                                {cmd.duration_seconds !== null && (
-                                  <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                                )}
-                                {slowCount > 0 && (
-                                  <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                                    <Clock size={10} />
-                                    {slowCount}
-                                  </span>
-                                )}
-                                {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
-                              </span>
-                            )
-                          })}
-                        </div>
-                      )}
-
-                    {/* Live test checks */}
-                    {qaCommands.length > 0 && (
-                      <div className="qa-pill-row">
-                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                          Test checks
-                        </span>
-                        {qaCommands.map((cmd, idx) => {
-                          const warnCount = cmd.hygiene_warnings?.length ?? 0
-                          const slowCount = cmd.slow_tests?.length ?? 0
-                          const hasHygiene = warnCount > 0 || slowCount > 0
-                          const tone =
-                            cmd.status === 'failed'
-                              ? 'crimson'
-                              : cmd.status === 'passed'
-                                ? hasHygiene
-                                  ? 'amber'
-                                  : 'emerald'
-                                : 'cobalt'
-                          const tip = [
-                            cmd.command,
-                            ...(cmd.hygiene_warnings || []),
-                          ].join('\n')
-                          return (
-                            <span
-                              key={`${cmd.name}-${idx}`}
-                              className={`badge badge-${tone} mono`}
-                              title={tip}
-                            >
-                              {cmd.status === 'running' ? (
-                                <Loader2 size={11} className="spin" />
-                              ) : cmd.status === 'failed' ? (
-                                <XCircle size={11} />
-                              ) : hasHygiene ? (
-                                <AlertTriangle size={11} />
-                              ) : (
-                                <CheckCircle2 size={11} />
-                              )}
-                              <span>{cmd.name}</span>
-                              {cmd.duration_seconds !== null && (
-                                <span>{cmd.duration_seconds.toFixed(1)}s</span>
-                              )}
-                              {slowCount > 0 && (
-                                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
-                                  <Clock size={10} />
-                                  {slowCount}
-                                </span>
-                              )}
-                              {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
-                            </span>
-                          )
-                        })}
-                      </div>
-                    )}
-
-                    {/* Live deterministic integrity guard */}
-                    {integrityGuard && (
-                      <div style={{ marginTop: 8 }}>
-                        <div className="qa-pill-row" style={{ marginTop: 0 }}>
-                          <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                            Integrity guard
-                          </span>
-                          <span
-                            className={`badge badge-${integrityGuard.passed ? 'emerald' : 'crimson'} mono`}
-                            title={integrityGuard.summary}
-                          >
-                            {integrityGuard.passed ? (
-                              <CheckCircle2 size={11} />
-                            ) : (
-                              <ShieldAlert size={11} />
-                            )}
-                            <span>
-                              {integrityGuard.passed
-                                ? 'Conformance & stubs clean'
-                                : `${integrityGuard.violations.length} violation(s)`}
-                            </span>
-                          </span>
-                        </div>
-                        {!integrityGuard.passed && integrityGuard.violations.length > 0 && (
-                          <div className="issue-reason blocker" style={{ marginTop: 6, fontSize: 12 }}>
-                            {integrityGuard.violations.slice(0, 4).map((v, idx) => (
-                              <div key={idx}>
-                                <span className="mono" style={{ fontWeight: 700 }}>
-                                  [{v.kind}] {v.file}
-                                  {v.line ? `:${v.line}` : ''}:
-                                </span>{' '}
-                                {v.message}
-                              </div>
-                            ))}
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                    {/* Live reviewer routing pills */}
-                    {routing && routing.reviewers.length > 0 && (
-                      <div className="qa-pill-row">
-                        <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
-                          Reviewers
-                        </span>
-                        {routing.reviewers.map((r) => {
-                          const completed = activeRun.stages.find((s) => s.role === r)
-                          const isActive = activeRun.current_stage === r
-                          return (
-                            <span
-                              key={r}
-                              className={`badge badge-${
-                                completed
-                                  ? statusTone(completed.decision)
-                                  : isActive
-                                    ? 'cobalt'
-                                    : 'slate'
-                              }`}
-                              title={routing.reasons[r] || ''}
-                            >
-                              {isActive && <Loader2 size={11} className="spin" />}
-                              {formatRoleName(r)}
-                              {completed ? ` · ${completed.decision}` : ''}
-                            </span>
-                          )
-                        })}
-                        {routing.adversarial_security_required && (() => {
-                          const advDone = activeRun.stages.find(
-                            (s) => s.role === 'adversarial_security',
-                          )
-                          const advActive = activeRun.current_stage === 'adversarial_security'
-                          return (
-                            <span
-                              className={`badge badge-${
-                                advDone
-                                  ? statusTone(advDone.decision)
-                                  : advActive
-                                    ? 'ochre'
-                                    : 'cobalt'
-                              }`}
-                              title={(routing.adversarial_security_reasons || []).join('; ')}
-                            >
-                              {advActive ? (
-                                <Loader2 size={11} className="spin" />
-                              ) : (
-                                <Sparkles size={11} />
-                              )}
-                              Security audit (Frontier)
-                              {advDone ? ` · ${advDone.decision}` : ''}
-                            </span>
-                          )
-                        })()}
-                        {routing.protected_paths_hit.length > 0 && (
-                          <span className="badge badge-amber">
-                            <ShieldAlert size={11} />
-                            Protected path
-                          </span>
-                        )}
-                      </div>
-                    )}
+                {maxSteps > 0 && (
+                  <div className="meter-track" style={{ marginTop: 8 }}>
+                    <div
+                      className="meter-fill"
+                      style={{ width: `${Math.max(4, stepPct)}%` }}
+                    />
                   </div>
                 )}
 
-                {/* Concise Plain-English status (verbose rationale collapsed by default) */}
-                {activeRun &&
-                  (() => {
-                    const briefing = buildActiveRunBriefing(activeRun)
-                    const hasWhy = briefing.whyLines.length > 0
-                    return (
-                      <div
-                        className={`plain-status-brief is-compact tone-${briefing.tone}`}
-                        id="live-plain-briefing"
-                        role="status"
-                      >
-                        <div className="plain-status-brief-head">
-                          <span className="plain-status-brief-kicker">Status</span>
-                          <strong style={{ flex: '1 1 200px' }}>{briefing.headline}</strong>
-                          {isFallbackActive && activeRun.active_model && (
-                            <span className="badge badge-amber mono">{activeRun.active_model}</span>
-                          )}
-                          {hasWhy && (
-                            <button
-                              type="button"
-                              className="monitor-inline-toggle"
-                              onClick={() => setBriefingExpanded((v) => !v)}
-                              aria-expanded={briefingExpanded}
-                            >
-                              <span>
-                                {briefingExpanded ? 'Hide why' : `Why (${briefing.whyLines.length})`}
-                              </span>
-                              {briefingExpanded ? (
-                                <ChevronDown size={13} />
-                              ) : (
-                                <ChevronRight size={13} />
-                              )}
-                            </button>
-                          )}
-                        </div>
-                        {briefingExpanded && hasWhy && (
-                          <ul className="plain-status-brief-why">
-                            {briefing.whyLines.map((line, i) => (
-                              <li key={i}>{line}</li>
-                            ))}
-                          </ul>
-                        )}
-                      </div>
-                    )
-                  })()}
-
-                {/* Outcome & next step (last completed run when idle) */}
-                {!activeRun &&
-                  runtime.last_run &&
-                  (() => {
-                    const outcome = buildRunOutcomeBriefing(runtime.last_run)
-                    const isLongDetail = Boolean(
-                      outcome.detail &&
-                        (outcome.detail.length > 160 || outcome.detail.includes('\n')),
-                    )
-                    return (
-                      <div
-                        className={`plain-status-brief is-compact tone-${outcome.tone}`}
-                        id="last-run-plain-briefing"
-                        role="status"
-                      >
-                        <div className="plain-status-brief-head">
-                          <span className="plain-status-brief-kicker">Outcome</span>
-                          <strong style={{ flex: '1 1 200px' }}>{outcome.headline}</strong>
-                          {isLongDetail && (
-                            <button
-                              type="button"
-                              className="monitor-inline-toggle"
-                              onClick={() => setBriefingExpanded((v) => !v)}
-                              aria-expanded={briefingExpanded}
-                            >
-                              <span>{briefingExpanded ? 'Hide details' : 'Details'}</span>
-                              {briefingExpanded ? (
-                                <ChevronDown size={13} />
-                              ) : (
-                                <ChevronRight size={13} />
-                              )}
-                            </button>
-                          )}
-                        </div>
-                        {outcome.detail && (!isLongDetail || briefingExpanded) && (
-                          <p className="plain-status-brief-detail">{outcome.detail}</p>
-                        )}
-                        {outcome.nextStep && (
-                          <p className="plain-status-brief-next">
-                            <span>Next:</span> {outcome.nextStep}
-                          </p>
-                        )}
-                      </div>
-                    )
-                  })()}
-
-                {/* Plain-English "Why this rework is running" context card */}
-                {activeRun && activeRun.is_rework && activeRun.rework_reason_summary && (
-                  <div className="rework-event-card" id="rework-context-card">
-                    <button
-                      type="button"
-                      className="rework-event-toggle"
-                      disabled={!activeRun.rework_reason_detail}
-                      onClick={() => setReworkContextExpanded((v) => !v)}
-                      aria-expanded={reworkContextExpanded}
+                {/* Multi-step Build progress pills */}
+                {(activeRun.build_steps?.length ?? 0) >= 2 && (
+                  <div
+                    className="qa-pill-row"
+                    style={{ marginTop: 8 }}
+                    data-testid="live-build-steps-row"
+                  >
+                    <span
+                      style={{
+                        fontSize: 11.5,
+                        color: 'var(--text-muted)',
+                        fontWeight: 600,
+                      }}
                     >
-                      <AlertTriangle size={14} style={{ flexShrink: 0 }} />
-                      <strong className="rework-event-tag">
-                        Rework context
-                        {activeRun.existing_pr_number ? ` (PR #${activeRun.existing_pr_number})` : ''}
-                      </strong>
-                      <span className="rework-event-summary">{activeRun.rework_reason_summary}</span>
-                      {activeRun.rework_reason_detail && (
-                        <span className="rework-event-chevron">
-                          <span>{reworkContextExpanded ? 'Hide' : 'What’s requested'}</span>
-                          {reworkContextExpanded ? (
-                            <ChevronDown size={13} />
-                          ) : (
-                            <ChevronRight size={13} />
-                          )}
-                        </span>
-                      )}
-                    </button>
-                    {reworkContextExpanded && activeRun.rework_reason_detail && (
-                      <pre className="rework-event-details mono">{activeRun.rework_reason_detail}</pre>
-                    )}
-                  </div>
-                )}
-
-                {/* Live Rework Loop Events */}
-                {activeRun && activeRun.rework_events.length > 0 && (
-                  <div className="rework-event-list" style={{ marginBottom: 0 }}>
-                    {activeRun.rework_events.map((rw, idx) => {
-                      const summaryText = summarizeReworkEvent(rw)
-                      const detailText = (rw.feedback || '').trim()
-                      const hasMoreDetail = detailText.length > 0 && detailText !== summaryText
-                      const isOpen = !!expandedReworkIdx[idx]
+                      Build steps
+                    </span>
+                    {(activeRun.build_steps ?? []).map((bs) => {
+                      const tone =
+                        bs.status === 'completed'
+                          ? 'emerald'
+                          : bs.status === 'active'
+                            ? 'cobalt'
+                            : bs.status === 'failed'
+                              ? 'crimson'
+                              : 'slate'
+                      const indicator =
+                        bs.status === 'completed'
+                          ? '✓'
+                          : bs.status === 'active'
+                            ? '▶'
+                            : bs.status === 'failed'
+                              ? '✗'
+                              : '○'
                       return (
-                        <div key={idx} className="rework-event-card">
-                          <button
-                            type="button"
-                            className="rework-event-toggle"
-                            disabled={!hasMoreDetail}
-                            onClick={() =>
-                              setExpandedReworkIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
-                            }
-                            aria-expanded={isOpen}
-                          >
-                            <RotateCcw size={13} style={{ flexShrink: 0 }} />
-                            <strong className="rework-event-tag">
-                              {rw.is_dev_retry
-                                ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
-                                : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
-                            </strong>
-                            <span className="rework-event-summary">{summaryText}</span>
-                            {hasMoreDetail && (
-                              <span className="rework-event-chevron">
-                                <span>{isOpen ? 'Hide' : 'Details'}</span>
-                                {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-                              </span>
-                            )}
-                          </button>
-                          {isOpen && hasMoreDetail && (
-                            <pre className="rework-event-details mono">{detailText}</pre>
-                          )}
-                        </div>
+                        <span
+                          key={`build-step-${bs.step_id}-${bs.index}`}
+                          className={`badge badge-${tone} mono`}
+                          title={`${bs.step_id}: ${bs.title} (${bs.status})`}
+                        >
+                          <span>{indicator}</span>
+                          <span>
+                            Step {bs.index}/{bs.total}: {bs.title}
+                          </span>
+                        </span>
                       )
                     })}
                   </div>
                 )}
-              </div>
 
-              {/* Right: Resource budgets, live throughput gauge, and local/frontier split */}
-              <div className="monitor-hero-metrics">
-                {renderBudgetMeters(true)}
+                {/* Live build / post-unblock local checks */}
+                {devCommands.length > 0 &&
+                  (activeRun.current_stage === 'build' ||
+                    activeRun.current_stage === 'developer' ||
+                    activeRun.current_stage === 'fallback_unblock') && (
+                    <div className="qa-pill-row">
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                        {isFallbackActive ? 'Frontier checks' : 'Local checks'}
+                      </span>
+                      {devCommands.map((cmd, idx) => {
+                        const warnCount = cmd.hygiene_warnings?.length ?? 0
+                        const slowCount = cmd.slow_tests?.length ?? 0
+                        const hasHygiene = warnCount > 0 || slowCount > 0
+                        const tone =
+                          cmd.status === 'failed'
+                            ? 'crimson'
+                            : cmd.status === 'passed'
+                              ? hasHygiene
+                                ? 'amber'
+                                : 'emerald'
+                              : 'cobalt'
+                        const tip = [cmd.command, ...(cmd.hygiene_warnings || [])].join('\n')
+                        return (
+                          <span
+                            key={`dev-${cmd.name}-${idx}`}
+                            className={`badge badge-${tone} mono`}
+                            title={tip}
+                          >
+                            {cmd.status === 'running' ? (
+                              <Loader2 size={11} className="spin" />
+                            ) : cmd.status === 'failed' ? (
+                              <XCircle size={11} />
+                            ) : hasHygiene ? (
+                              <AlertTriangle size={11} />
+                            ) : (
+                              <CheckCircle2 size={11} />
+                            )}
+                            <span>{cmd.name}</span>
+                            {cmd.duration_seconds !== null && (
+                              <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                            )}
+                            {slowCount > 0 && (
+                              <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                                <Clock size={10} />
+                                {slowCount}
+                              </span>
+                            )}
+                            {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
+                          </span>
+                        )
+                      })}
+                    </div>
+                  )}
 
-                {hasThroughput && (
-                  <ThroughputGauge
-                    live={activeRun?.throughput}
-                    completed={runtime.last_run?.throughput}
-                    isActive={Boolean(activeRun)}
-                    issueNumber={activeRun?.issue_number ?? runtime.last_run?.issue_number}
-                    modelName={activeRun?.active_model}
-                    compact
-                  />
+                {/* Live test checks */}
+                {qaCommands.length > 0 && (
+                  <div className="qa-pill-row">
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                      Test checks
+                    </span>
+                    {qaCommands.map((cmd, idx) => {
+                      const warnCount = cmd.hygiene_warnings?.length ?? 0
+                      const slowCount = cmd.slow_tests?.length ?? 0
+                      const hasHygiene = warnCount > 0 || slowCount > 0
+                      const tone =
+                        cmd.status === 'failed'
+                          ? 'crimson'
+                          : cmd.status === 'passed'
+                            ? hasHygiene
+                              ? 'amber'
+                              : 'emerald'
+                            : 'cobalt'
+                      const tip = [cmd.command, ...(cmd.hygiene_warnings || [])].join('\n')
+                      return (
+                        <span
+                          key={`${cmd.name}-${idx}`}
+                          className={`badge badge-${tone} mono`}
+                          title={tip}
+                        >
+                          {cmd.status === 'running' ? (
+                            <Loader2 size={11} className="spin" />
+                          ) : cmd.status === 'failed' ? (
+                            <XCircle size={11} />
+                          ) : hasHygiene ? (
+                            <AlertTriangle size={11} />
+                          ) : (
+                            <CheckCircle2 size={11} />
+                          )}
+                          <span>{cmd.name}</span>
+                          {cmd.duration_seconds !== null && (
+                            <span>{cmd.duration_seconds.toFixed(1)}s</span>
+                          )}
+                          {slowCount > 0 && (
+                            <span style={{ display: 'inline-flex', alignItems: 'center', gap: 2 }}>
+                              <Clock size={10} />
+                              {slowCount}
+                            </span>
+                          )}
+                          {warnCount > 0 && slowCount === 0 && <span>· {warnCount} warn</span>}
+                        </span>
+                      )
+                    })}
+                  </div>
                 )}
 
-                {hasProvenance && liveProvenance && (
-                  <div className="live-provenance-row is-compact" id="live-provenance-split">
-                    <div className="live-provenance-head">
-                      <span style={{ fontWeight: 600, fontSize: 12 }}>
-                        Local vs. Frontier
+                {/* Live deterministic integrity guard */}
+                {integrityGuard && (
+                  <div style={{ marginTop: 8 }}>
+                    <div className="qa-pill-row" style={{ marginTop: 0 }}>
+                      <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                        Integrity guard
                       </span>
-                      <span className="mono" style={{ fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                        Local {liveProvenance.local_calls} ({formatTokens(liveProvenance.local_uncached_tokens)}) · Frontier{' '}
-                        {liveProvenance.frontier_calls} ({formatTokens(liveProvenance.frontier_uncached_tokens)})
-                        {liveProvenance.frontier_calls > 0 &&
-                          (() => {
-                            const breakdown = formatFrontierPurposeSummary(
-                              liveProvenance.frontier_calls_by_purpose,
-                            )
-                            return breakdown ? ` · ${breakdown}` : ''
-                          })()}
+                      <span
+                        className={`badge badge-${integrityGuard.passed ? 'emerald' : 'crimson'} mono`}
+                        title={integrityGuard.summary}
+                      >
+                        {integrityGuard.passed ? (
+                          <CheckCircle2 size={11} />
+                        ) : (
+                          <ShieldAlert size={11} />
+                        )}
+                        <span>
+                          {integrityGuard.passed
+                            ? 'Conformance & stubs clean'
+                            : `${integrityGuard.violations.length} violation(s)`}
+                        </span>
                       </span>
                     </div>
-                    <div className="provenance-bar">
-                      <div
-                        className="provenance-bar-local"
-                        style={{ width: `${liveProvenance.local_share_pct}%` }}
-                      />
-                      {liveProvenance.frontier_share_pct > 0 && (
-                        <div
-                          className="provenance-bar-frontier"
-                          style={{ width: `${liveProvenance.frontier_share_pct}%` }}
-                        />
-                      )}
-                    </div>
+                    {!integrityGuard.passed && integrityGuard.violations.length > 0 && (
+                      <div className="issue-reason blocker" style={{ marginTop: 6, fontSize: 12 }}>
+                        {integrityGuard.violations.slice(0, 4).map((v, idx) => (
+                          <div key={idx}>
+                            <span className="mono" style={{ fontWeight: 700 }}>
+                              [{v.kind}] {v.file}
+                              {v.line ? `:${v.line}` : ''}:
+                            </span>{' '}
+                            {v.message}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Live reviewer routing pills */}
+                {routing && routing.reviewers.length > 0 && (
+                  <div className="qa-pill-row">
+                    <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>
+                      Reviewers
+                    </span>
+                    {routing.reviewers.map((r) => {
+                      const completed = activeRun.stages.find((s) => s.role === r)
+                      const isActive = activeRun.current_stage === r
+                      return (
+                        <span
+                          key={r}
+                          className={`badge badge-${
+                            completed
+                              ? statusTone(completed.decision)
+                              : isActive
+                                ? 'cobalt'
+                                : 'slate'
+                          }`}
+                          title={routing.reasons[r] || ''}
+                        >
+                          {isActive && <Loader2 size={11} className="spin" />}
+                          {formatRoleName(r)}
+                          {completed ? ` · ${completed.decision}` : ''}
+                        </span>
+                      )
+                    })}
+                    {routing.adversarial_security_required && (() => {
+                      const advDone = activeRun.stages.find(
+                        (s) => s.role === 'adversarial_security',
+                      )
+                      const advActive = activeRun.current_stage === 'adversarial_security'
+                      return (
+                        <span
+                          className={`badge badge-${
+                            advDone
+                              ? statusTone(advDone.decision)
+                              : advActive
+                                ? 'ochre'
+                                : 'cobalt'
+                          }`}
+                          title={(routing.adversarial_security_reasons || []).join('; ')}
+                        >
+                          {advActive ? (
+                            <Loader2 size={11} className="spin" />
+                          ) : (
+                            <Sparkles size={11} />
+                          )}
+                          Security audit (Frontier)
+                          {advDone ? ` · ${advDone.decision}` : ''}
+                        </span>
+                      )
+                    })()}
+                    {routing.protected_paths_hit.length > 0 && (
+                      <span className="badge badge-amber">
+                        <ShieldAlert size={11} />
+                        Protected path
+                      </span>
+                    )}
                   </div>
                 )}
               </div>
-            </div>
-          ) : (
-            renderBudgetMeters(false)
-          )}
-        </div>
-      </div>
+            ) : !runtime.last_run ? (
+              <div className="cockpit-standby-box">
+                All systems standing by. Launch the next ready issue from <strong>Run next</strong>{' '}
+                in the top bar or pick a specific issue on the Board.
+              </div>
+            ) : null}
 
-      {/* Compact Server & GPU Telemetry Gauge Bar (click any gauge or Details for full overlay) */}
-      <ServerTelemetryGaugeBar
-        stats={systemStats}
-        connected={connected}
-        onRefresh={onRefreshSystemStats}
-        refreshing={refreshingSystemStats}
-      />
+            {/* Concise Plain-English status (active run) */}
+            {activeRun &&
+              (() => {
+                const briefing = buildActiveRunBriefing(activeRun)
+                const hasWhy = briefing.whyLines.length > 0
+                return (
+                  <div
+                    className={`plain-status-brief is-compact tone-${briefing.tone}`}
+                    id="live-plain-briefing"
+                    role="status"
+                  >
+                    <div className="plain-status-brief-head">
+                      <span className="plain-status-brief-kicker">Status</span>
+                      <strong style={{ flex: '1 1 180px' }}>{briefing.headline}</strong>
+                      {isFallbackActive && activeRun.active_model && (
+                        <span className="badge badge-amber mono">{activeRun.active_model}</span>
+                      )}
+                      {hasWhy && (
+                        <button
+                          type="button"
+                          className="monitor-inline-toggle"
+                          onClick={() => setBriefingExpanded((v) => !v)}
+                          aria-expanded={briefingExpanded}
+                        >
+                          <span>
+                            {briefingExpanded ? 'Hide why' : `Why (${briefing.whyLines.length})`}
+                          </span>
+                          {briefingExpanded ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    {briefingExpanded && hasWhy && (
+                      <ul className="plain-status-brief-why">
+                        {briefing.whyLines.map((line, i) => (
+                          <li key={i}>{line}</li>
+                        ))}
+                      </ul>
+                    )}
+                  </div>
+                )
+              })()}
 
-      {/* Compact Live Pulse (latest 4 activity items or log lines, click to open side drawer) */}
-      <div className="panel monitor-pulse-panel">
-        <div className="panel-header monitor-pulse-header">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            {previewActivities.length > 0 ? (
-              <>
-                <Activity size={14} color="var(--tone-cobalt-fg)" />
-                <h2 className="panel-title">Recent activity</h2>
-                <span className="tab-count">{recentActivities.length}</span>
-              </>
-            ) : (
-              <>
-                <Terminal size={14} />
-                <h2 className="panel-title">Recent logs</h2>
-                <span className="tab-count">{runtime.recent_logs.length}</span>
-              </>
+            {/* Outcome & next step (last completed run when idle) */}
+            {!activeRun &&
+              runtime.last_run &&
+              (() => {
+                const outcome = buildRunOutcomeBriefing(runtime.last_run)
+                const isLongDetail = Boolean(
+                  outcome.detail && (outcome.detail.length > 160 || outcome.detail.includes('\n')),
+                )
+                return (
+                  <div
+                    className={`plain-status-brief is-compact tone-${outcome.tone}`}
+                    id="last-run-plain-briefing"
+                    role="status"
+                  >
+                    <div className="plain-status-brief-head">
+                      <span className="plain-status-brief-kicker">Outcome</span>
+                      <strong style={{ flex: '1 1 180px' }}>{outcome.headline}</strong>
+                      {isLongDetail && (
+                        <button
+                          type="button"
+                          className="monitor-inline-toggle"
+                          onClick={() => setBriefingExpanded((v) => !v)}
+                          aria-expanded={briefingExpanded}
+                        >
+                          <span>{briefingExpanded ? 'Hide details' : 'Details'}</span>
+                          {briefingExpanded ? (
+                            <ChevronDown size={13} />
+                          ) : (
+                            <ChevronRight size={13} />
+                          )}
+                        </button>
+                      )}
+                    </div>
+                    {outcome.detail && (!isLongDetail || briefingExpanded) && (
+                      <p className="plain-status-brief-detail">{outcome.detail}</p>
+                    )}
+                    {outcome.nextStep && (
+                      <p className="plain-status-brief-next">
+                        <span>Next:</span> {outcome.nextStep}
+                      </p>
+                    )}
+                  </div>
+                )
+              })()}
+
+            {/* Rework context card */}
+            {activeRun && activeRun.is_rework && activeRun.rework_reason_summary && (
+              <div className="rework-event-card" id="rework-context-card">
+                <button
+                  type="button"
+                  className="rework-event-toggle"
+                  disabled={!activeRun.rework_reason_detail}
+                  onClick={() => setReworkContextExpanded((v) => !v)}
+                  aria-expanded={reworkContextExpanded}
+                >
+                  <AlertTriangle size={14} style={{ flexShrink: 0 }} />
+                  <strong className="rework-event-tag">
+                    Rework context
+                    {activeRun.existing_pr_number ? ` (PR #${activeRun.existing_pr_number})` : ''}
+                  </strong>
+                  <span className="rework-event-summary">{activeRun.rework_reason_summary}</span>
+                  {activeRun.rework_reason_detail && (
+                    <span className="rework-event-chevron">
+                      <span>{reworkContextExpanded ? 'Hide' : 'What’s requested'}</span>
+                      {reworkContextExpanded ? (
+                        <ChevronDown size={13} />
+                      ) : (
+                        <ChevronRight size={13} />
+                      )}
+                    </span>
+                  )}
+                </button>
+                {reworkContextExpanded && activeRun.rework_reason_detail && (
+                  <pre className="rework-event-details mono">{activeRun.rework_reason_detail}</pre>
+                )}
+              </div>
+            )}
+
+            {/* Rework loop events */}
+            {activeRun && activeRun.rework_events.length > 0 && (
+              <div className="rework-event-list" style={{ marginBottom: 0 }}>
+                {activeRun.rework_events.map((rw, idx) => {
+                  const summaryText = summarizeReworkEvent(rw)
+                  const detailText = (rw.feedback || '').trim()
+                  const hasMoreDetail = detailText.length > 0 && detailText !== summaryText
+                  const isOpen = !!expandedReworkIdx[idx]
+                  return (
+                    <div key={idx} className="rework-event-card">
+                      <button
+                        type="button"
+                        className="rework-event-toggle"
+                        disabled={!hasMoreDetail}
+                        onClick={() =>
+                          setExpandedReworkIdx((prev) => ({ ...prev, [idx]: !prev[idx] }))
+                        }
+                        aria-expanded={isOpen}
+                      >
+                        <RotateCcw size={13} style={{ flexShrink: 0 }} />
+                        <strong className="rework-event-tag">
+                          {rw.is_dev_retry
+                            ? `Build retry #${rw.dev_retry_cycles || idx + 1}`
+                            : `Rework #${rw.rework_cycles} · ${formatRoleName(rw.rejecting_gate)}`}
+                        </strong>
+                        <span className="rework-event-summary">{summaryText}</span>
+                        {hasMoreDetail && (
+                          <span className="rework-event-chevron">
+                            <span>{isOpen ? 'Hide' : 'Details'}</span>
+                            {isOpen ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+                          </span>
+                        )}
+                      </button>
+                      {isOpen && hasMoreDetail && (
+                        <pre className="rework-event-details mono">{detailText}</pre>
+                      )}
+                    </div>
+                  )
+                })}
+              </div>
             )}
           </div>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-            {recentActivities.length > 0 && (
+
+          {/* Right MFD: Live Comms / Event Tape (5-line pulse -> 1-click slide-in drawer) */}
+          <div className="cockpit-mfd-comms">
+            <div className="cockpit-bay-head">
+              <span className="cockpit-bay-kicker">
+                {previewActivities.length > 0 ? (
+                  <>
+                    <Activity size={12} color="var(--tone-cobalt-fg)" />
+                    <span>Live Tape</span>
+                  </>
+                ) : (
+                  <>
+                    <Terminal size={12} />
+                    <span>Log Tape</span>
+                  </>
+                )}
+              </span>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                {recentActivities.length > 0 && (
+                  <button
+                    type="button"
+                    className="cockpit-pod-action"
+                    onClick={() => setStreamDrawerTab('activity')}
+                  >
+                    <span>Activity ({recentActivities.length})</span>
+                    <ChevronRight size={12} />
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className="cockpit-pod-action"
+                  onClick={() => setStreamDrawerTab('logs')}
+                >
+                  <span>Logs ({runtime.recent_logs.length})</span>
+                  <ChevronRight size={12} />
+                </button>
+              </div>
+            </div>
+
+            {previewActivities.length > 0 ? (
+              <div className="monitor-pulse-list">
+                {previewActivities.map((item, idx) => (
+                  <button
+                    key={idx}
+                    type="button"
+                    className="activity-row is-clickable is-compact"
+                    onClick={() => setStreamDrawerTab('activity')}
+                    title="Open full activity stream drawer"
+                  >
+                    <div className="activity-left">
+                      <span className="mono activity-time">
+                        {formatTimeShort(item.timestamp)}
+                      </span>
+                      <span
+                        className={`badge badge-${
+                          item.status === 'error'
+                            ? 'crimson'
+                            : item.kind === 'frontier' || item.status === 'warn'
+                              ? 'amber'
+                              : item.kind === 'tool'
+                                ? 'slate'
+                                : item.kind === 'qa' || item.kind === 'check'
+                                  ? 'teal'
+                                  : 'emerald'
+                        }`}
+                      >
+                        {item.kind === 'llm'
+                          ? 'model'
+                          : item.kind === 'tool'
+                            ? 'tool'
+                            : item.kind}
+                      </span>
+                      <span className="mono activity-label" title={item.label}>
+                        {item.label}
+                      </span>
+                    </div>
+                    <div className="mono activity-right">
+                      {typeof item.tokens_per_second === 'number' &&
+                        item.tokens_per_second > 0 && (
+                          <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
+                            {formatTps(item.tokens_per_second)} t/s
+                          </span>
+                        )}
+                      {typeof item.elapsed_seconds === 'number' && (
+                        <span>{item.elapsed_seconds.toFixed(1)}s</span>
+                      )}
+                    </div>
+                  </button>
+                ))}
+              </div>
+            ) : previewLogs.length > 0 ? (
               <button
                 type="button"
-                className="btn btn-sm btn-ghost"
-                onClick={() => setStreamDrawerTab('activity')}
+                className="monitor-pulse-logs"
+                onClick={() => setStreamDrawerTab('logs')}
+                title="Open full logs drawer"
               >
-                <span>All activity ({recentActivities.length})</span>
-                <ChevronRight size={13} />
+                {previewLogs.map((entry, idx) => (
+                  <div key={idx} className="log-line">
+                    <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
+                    <span className={`log-level ${entry.level}`}>{entry.level}</span>
+                    <span className="log-msg">{entry.message}</span>
+                  </div>
+                ))}
               </button>
+            ) : (
+              <div className="monitor-pulse-empty">
+                No events recorded yet. Live tool calls, model steps, and logs stream here.
+              </div>
             )}
-            <button
-              type="button"
-              className="btn btn-sm btn-ghost"
-              onClick={() => setStreamDrawerTab('logs')}
-            >
-              <span>Logs ({runtime.recent_logs.length})</span>
-              <ChevronRight size={13} />
-            </button>
           </div>
-        </div>
-        <div className="panel-body monitor-pulse-body">
-          {previewActivities.length > 0 ? (
-            <div className="monitor-pulse-list">
-              {previewActivities.map((item, idx) => (
-                <button
-                  key={idx}
-                  type="button"
-                  className="activity-row is-clickable"
-                  onClick={() => setStreamDrawerTab('activity')}
-                  title="Open full activity stream"
-                >
-                  <div className="activity-left">
-                    <span className="mono activity-time">
-                      {formatTimeShort(item.timestamp)}
-                    </span>
-                    <span
-                      className={`badge badge-${
-                        item.status === 'error'
-                          ? 'crimson'
-                          : item.kind === 'frontier' || item.status === 'warn'
-                            ? 'amber'
-                            : item.kind === 'tool'
-                              ? 'slate'
-                              : item.kind === 'qa' || item.kind === 'check'
-                                ? 'teal'
-                                : 'emerald'
-                      }`}
-                    >
-                      {item.kind === 'llm'
-                        ? 'model'
-                        : item.kind === 'tool'
-                          ? 'tool'
-                          : item.kind}
-                    </span>
-                    <span className="activity-role">{formatRoleName(item.role)}</span>
-                    <span className="mono activity-label" title={item.label}>
-                      {item.label}
-                    </span>
-                    {item.detail && (
-                      <span className="activity-detail" title={item.detail}>
-                        {item.detail}
-                      </span>
-                    )}
-                  </div>
-                  <div className="mono activity-right">
-                    {typeof item.tokens_per_second === 'number' &&
-                      item.tokens_per_second > 0 && (
-                        <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
-                          {formatTps(item.tokens_per_second)} t/s
-                        </span>
-                      )}
-                    {typeof item.tokens === 'number' && item.tokens > 0 && (
-                      <span>+{formatTokens(item.tokens)} tok</span>
-                    )}
-                    {typeof item.elapsed_seconds === 'number' && (
-                      <span>{item.elapsed_seconds.toFixed(1)}s</span>
-                    )}
-                  </div>
-                </button>
-              ))}
-            </div>
-          ) : previewLogs.length > 0 ? (
-            <button
-              type="button"
-              className="monitor-pulse-logs"
-              onClick={() => setStreamDrawerTab('logs')}
-              title="Open full logs drawer"
-            >
-              {previewLogs.map((entry, idx) => (
-                <div key={idx} className="log-line">
-                  <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
-                  <span className={`log-level ${entry.level}`}>{entry.level}</span>
-                  <span className="log-msg">{entry.message}</span>
-                </div>
-              ))}
-            </button>
-          ) : (
-            <div className="monitor-pulse-empty">
-              No live activity or logs yet. Use <strong>Run next</strong> in the top bar or launch an
-              issue from the Board.
-            </div>
-          )}
         </div>
       </div>
 

@@ -9,6 +9,7 @@ interface ThroughputGaugeProps {
   issueNumber?: number | null
   modelName?: string
   compact?: boolean
+  cluster?: boolean
 }
 
 const SCALE_STEPS = [40, 60, 100, 150, 200, 300, 500, 1000]
@@ -57,6 +58,7 @@ export function ThroughputGauge({
   issueNumber,
   modelName,
   compact = false,
+  cluster = false,
 }: ThroughputGaugeProps) {
   const streamingState = isActive ? live?.streaming_state ?? 'idle' : 'idle'
   const currentTps = isActive ? live?.current_tps ?? 0 : 0
@@ -101,12 +103,14 @@ export function ThroughputGauge({
   })
 
   const stateBadge = !isActive
-    ? { label: 'Last run', tone: 'slate' }
+    ? avgTps > 0 || maxTps > 0
+      ? { label: 'Last run', tone: 'slate' }
+      : { label: 'Standby', tone: 'slate' }
     : streamingState === 'generating'
       ? { label: 'Generating', tone: 'emerald' }
       : streamingState === 'prefill'
         ? { label: 'Prompting…', tone: 'amber' }
-        : { label: 'Idle (tools/checks)', tone: 'slate' }
+        : { label: 'Tools / checks', tone: 'slate' }
 
   const strokeColor =
     streamingState === 'generating'
@@ -138,6 +142,219 @@ export function ThroughputGauge({
     }
   }
 
+  const dialSvg = (
+    <div className="tps-gauge-dial-wrap">
+      <svg
+        className="tps-gauge-svg"
+        viewBox="0 0 184 132"
+        role="img"
+        aria-label={`Throughput ${formatTps(dialValue)} tokens per second; average ${formatTps(avgTps)}, max ${formatTps(maxTps)}`}
+      >
+        <defs>
+          <linearGradient id="tps-arc-grad" x1="0%" y1="100%" x2="100%" y2="0%">
+            <stop offset="0%" stopColor="var(--tone-cobalt-fg)" />
+            <stop offset="55%" stopColor="var(--tone-teal-fg)" />
+            <stop offset="100%" stopColor="var(--tone-emerald-fg)" />
+          </linearGradient>
+        </defs>
+
+        {/* Outer radial ticks */}
+        {ticks.map((t) => (
+          <line
+            key={t.frac}
+            x1={t.x1}
+            y1={t.y1}
+            x2={t.x2}
+            y2={t.y2}
+            className="tps-gauge-tick"
+          />
+        ))}
+
+        {/* Background track */}
+        <path d={trackPath} className="tps-gauge-track" />
+
+        {/* Active fill arc */}
+        <path
+          d={trackPath}
+          className="tps-gauge-fill"
+          stroke={strokeColor}
+          strokeDasharray={ARC_LENGTH}
+          strokeDashoffset={dashOffset}
+        />
+
+        {/* Issue Avg reference tick */}
+        {hasAvgMarker && (
+          <line
+            x1={avgInX}
+            y1={avgInY}
+            x2={avgOutX}
+            y2={avgOutY}
+            className="tps-gauge-avg-marker"
+          >
+            <title>Issue average: {formatTps(avgTps)} tok/s</title>
+          </line>
+        )}
+
+        {/* Issue Max (Peak) reference tick */}
+        {hasPeakMarker && (
+          <line
+            x1={peakInX}
+            y1={peakInY}
+            x2={peakOutX}
+            y2={peakOutY}
+            className="tps-gauge-peak-marker"
+          >
+            <title>Issue peak: {formatTps(maxTps)} tok/s</title>
+          </line>
+        )}
+
+        {/* Active position indicator dot */}
+        {dialValue > 0 && (
+          <circle
+            cx={dotX}
+            cy={dotY}
+            r={5}
+            className={`tps-gauge-dot ${streamingState === 'generating' ? 'is-live' : ''}`}
+          />
+        )}
+
+        {/* Scale labels */}
+        <text
+          x={START_ARC_X}
+          y={END_LABEL_Y}
+          className="tps-gauge-scale-label"
+          textAnchor="middle"
+        >
+          0
+        </text>
+        <text
+          x={CX}
+          y={TOP_LABEL_Y}
+          className="tps-gauge-scale-label"
+          textAnchor="middle"
+        >
+          {Math.round(scaleMax / 2)}
+        </text>
+        <text
+          x={END_ARC_X}
+          y={END_LABEL_Y}
+          className="tps-gauge-scale-label"
+          textAnchor="middle"
+        >
+          {scaleMax}
+        </text>
+
+        {/* Center readout */}
+        <text x={CX} y={CY - 8} className="tps-gauge-value" textAnchor="middle">
+          {formatTps(dialValue)}
+        </text>
+        <text x={CX} y={CY + 8} className="tps-gauge-unit" textAnchor="middle">
+          {isActive ? 'tok/s live' : 'tok/s avg'}
+        </text>
+      </svg>
+    </div>
+  )
+
+  const statGrid = (
+    <div className="tps-stat-grid">
+      <div className="tps-stat-cell">
+        <span className="tps-stat-label">
+          {isActive && streamingState === 'generating'
+            ? 'Live'
+            : isActive && lastTps > 0
+              ? 'Last'
+              : 'Now'}
+        </span>
+        <span className="tps-stat-value mono">
+          {formatTps(isActive ? (currentTps > 0 ? currentTps : lastTps) : 0)}
+          <span className="tps-stat-unit">t/s</span>
+        </span>
+      </div>
+
+      <div className="tps-stat-cell">
+        <span className="tps-stat-label">
+          <i className="tps-legend-dot avg" />
+          Avg
+        </span>
+        <span className="tps-stat-value mono">
+          {formatTps(avgTps)}
+          <span className="tps-stat-unit">t/s</span>
+        </span>
+      </div>
+
+      <div className="tps-stat-cell">
+        <span className="tps-stat-label">
+          <i className="tps-legend-dot peak" />
+          Peak
+        </span>
+        <span className="tps-stat-value mono">
+          {formatTps(maxTps)}
+          <span className="tps-stat-unit">t/s</span>
+        </span>
+      </div>
+    </div>
+  )
+
+  if (cluster) {
+    return (
+      <div
+        className={`cockpit-bay cockpit-bay-tach ${streamingState === 'generating' ? 'is-generating' : ''}`}
+        id="live-throughput-gauge"
+        aria-label="Tokens per second tachometer"
+      >
+        <div className="cockpit-bay-head">
+          <span className="cockpit-bay-kicker">
+            <Gauge size={12} color="var(--tone-emerald-fg)" />
+            <span>Inference Speed</span>
+          </span>
+          <span className={`badge badge-${stateBadge.tone}`}>
+            {streamingState === 'generating' && <span className="tps-live-dot" />}
+            {stateBadge.label}
+          </span>
+        </div>
+
+        <div className="tps-cluster-body">
+          {dialSvg}
+          <div className="tps-gauge-details">
+            {statGrid}
+            <div className="tps-gauge-footer">
+              {sparklinePath ? (
+                <div className="tps-sparkline-wrap" title="Recent tokens/sec samples">
+                  <svg viewBox="0 0 196 26" className="tps-sparkline-svg" aria-hidden="true">
+                    {sparkAvgY !== null && (
+                      <line
+                        x1="0"
+                        y1={sparkAvgY}
+                        x2="196"
+                        y2={sparkAvgY}
+                        className="tps-sparkline-avg-line"
+                      />
+                    )}
+                    <path d={sparklinePath} className="tps-sparkline-path" />
+                  </svg>
+                </div>
+              ) : (
+                <span className="mono tps-meta-text" title={modelName || undefined}>
+                  {modelName ||
+                    (samples > 0
+                      ? `${samples} timed step${samples === 1 ? '' : 's'}`
+                      : 'Standby…')}
+                </span>
+              )}
+              <span className="mono tps-meta-text">
+                {timedTokens > 0
+                  ? `${formatTokens(timedTokens)} · ${genSeconds.toFixed(1)}s`
+                  : samples > 0
+                    ? `${samples} steps`
+                    : '0.0s'}
+              </span>
+            </div>
+          </div>
+        </div>
+      </div>
+    )
+  }
+
   return (
     <div
       className={`tps-gauge-card ${streamingState === 'generating' ? 'is-generating' : ''} ${
@@ -146,116 +363,7 @@ export function ThroughputGauge({
       id="live-throughput-gauge"
       aria-label="Tokens per second gauge"
     >
-      <div className="tps-gauge-dial-wrap">
-        <svg
-          className="tps-gauge-svg"
-          viewBox="0 0 184 132"
-          role="img"
-          aria-label={`Throughput ${formatTps(dialValue)} tokens per second; average ${formatTps(avgTps)}, max ${formatTps(maxTps)}`}
-        >
-          <defs>
-            <linearGradient id="tps-arc-grad" x1="0%" y1="100%" x2="100%" y2="0%">
-              <stop offset="0%" stopColor="var(--tone-cobalt-fg)" />
-              <stop offset="55%" stopColor="var(--tone-teal-fg)" />
-              <stop offset="100%" stopColor="var(--tone-emerald-fg)" />
-            </linearGradient>
-          </defs>
-
-          {/* Outer radial ticks */}
-          {ticks.map((t) => (
-            <line
-              key={t.frac}
-              x1={t.x1}
-              y1={t.y1}
-              x2={t.x2}
-              y2={t.y2}
-              className="tps-gauge-tick"
-            />
-          ))}
-
-          {/* Background track */}
-          <path d={trackPath} className="tps-gauge-track" />
-
-          {/* Active fill arc */}
-          <path
-            d={trackPath}
-            className="tps-gauge-fill"
-            stroke={strokeColor}
-            strokeDasharray={ARC_LENGTH}
-            strokeDashoffset={dashOffset}
-          />
-
-          {/* Issue Avg reference tick */}
-          {hasAvgMarker && (
-            <line
-              x1={avgInX}
-              y1={avgInY}
-              x2={avgOutX}
-              y2={avgOutY}
-              className="tps-gauge-avg-marker"
-            >
-              <title>Issue average: {formatTps(avgTps)} tok/s</title>
-            </line>
-          )}
-
-          {/* Issue Max (Peak) reference tick */}
-          {hasPeakMarker && (
-            <line
-              x1={peakInX}
-              y1={peakInY}
-              x2={peakOutX}
-              y2={peakOutY}
-              className="tps-gauge-peak-marker"
-            >
-              <title>Issue peak: {formatTps(maxTps)} tok/s</title>
-            </line>
-          )}
-
-          {/* Active position indicator dot */}
-          {dialValue > 0 && (
-            <circle
-              cx={dotX}
-              cy={dotY}
-              r={5}
-              className={`tps-gauge-dot ${streamingState === 'generating' ? 'is-live' : ''}`}
-            />
-          )}
-
-          {/* Scale labels */}
-          <text
-            x={START_ARC_X}
-            y={END_LABEL_Y}
-            className="tps-gauge-scale-label"
-            textAnchor="middle"
-          >
-            0
-          </text>
-          <text
-            x={CX}
-            y={TOP_LABEL_Y}
-            className="tps-gauge-scale-label"
-            textAnchor="middle"
-          >
-            {Math.round(scaleMax / 2)}
-          </text>
-          <text
-            x={END_ARC_X}
-            y={END_LABEL_Y}
-            className="tps-gauge-scale-label"
-            textAnchor="middle"
-          >
-            {scaleMax}
-          </text>
-
-          {/* Center readout */}
-          <text x={CX} y={CY - 8} className="tps-gauge-value" textAnchor="middle">
-            {formatTps(dialValue)}
-          </text>
-          <text x={CX} y={CY + 8} className="tps-gauge-unit" textAnchor="middle">
-            {isActive ? 'tok/s live' : 'tok/s avg'}
-          </text>
-        </svg>
-      </div>
+      {dialSvg}
 
       <div className="tps-gauge-details">
         <div className="tps-gauge-header">
@@ -272,43 +380,7 @@ export function ThroughputGauge({
           </span>
         </div>
 
-        <div className="tps-stat-grid">
-          <div className="tps-stat-cell">
-            <span className="tps-stat-label">
-              {isActive && streamingState === 'generating'
-                ? 'Live'
-                : isActive && lastTps > 0
-                  ? 'Last step'
-                  : 'Current'}
-            </span>
-            <span className="tps-stat-value mono">
-              {formatTps(isActive ? (currentTps > 0 ? currentTps : lastTps) : 0)}
-              <span className="tps-stat-unit">t/s</span>
-            </span>
-          </div>
-
-          <div className="tps-stat-cell">
-            <span className="tps-stat-label">
-              <i className="tps-legend-dot avg" />
-              Issue avg
-            </span>
-            <span className="tps-stat-value mono">
-              {formatTps(avgTps)}
-              <span className="tps-stat-unit">t/s</span>
-            </span>
-          </div>
-
-          <div className="tps-stat-cell">
-            <span className="tps-stat-label">
-              <i className="tps-legend-dot peak" />
-              Issue max
-            </span>
-            <span className="tps-stat-value mono">
-              {formatTps(maxTps)}
-              <span className="tps-stat-unit">t/s</span>
-            </span>
-          </div>
-        </div>
+        {statGrid}
 
         <div className="tps-gauge-footer">
           {sparklinePath ? (
