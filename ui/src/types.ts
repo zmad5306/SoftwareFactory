@@ -458,6 +458,7 @@ export interface ActiveRunState {
   router_decisions?: RunRouterDecisions | null
   activities?: LiveActivityItem[]
   stages: ActiveStageRecord[]
+  skipped_stages?: Record<string, string>
   rework_events: {
     rework_cycles: number
     dev_retry_cycles?: number
@@ -512,6 +513,7 @@ export interface RunSummary {
   has_ui_verification?: boolean
   provenance?: RunProvenance
   router_decisions?: RunRouterDecisions | null
+  skipped_stages?: Record<string, string>
 }
 
 export interface RunsListPayload {

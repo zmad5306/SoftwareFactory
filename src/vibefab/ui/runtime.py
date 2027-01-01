@@ -101,6 +101,97 @@ def _parse_iso_dt(value: str | None) -> datetime | None:
         return None
 
 
+def _normalize_pipeline_stage_key(stage: str | None) -> str:
+    s = (stage or "").strip().lower()
+    if s in {"spec", "product_owner"}:
+        return "spec"
+    if s in {"plan", "architect"}:
+        return "plan"
+    if s in {
+        "build",
+        "developer",
+        "fallback_unblock",
+        "build_verification",
+        "developer_verification",
+    }:
+        return "build"
+    if s in {"test", "qa_tester", "qa_gate"}:
+        return "test"
+    if s in {
+        "review",
+        "code_review",
+        "security_review",
+        "adversarial_security",
+        "adversarial_security_review",
+        "ux_ui_review",
+        "code_reviewer",
+        "security_reviewer",
+        "ux_ui_reviewer",
+        "specialist_reviewers",
+    }:
+        return "review"
+    if s in {"accept", "internal_uat"}:
+        return "accept"
+    if s in {"publish", "publish_pr", "ready_for_merge", "ready_for_uat"}:
+        return "publish"
+    if s in {"merge", "external_uat", "parent_accept"}:
+        return "merge"
+    return s
+
+
+def _infer_last_run_skipped_stages(
+    last_dict: dict[str, Any],
+    role_events: list[dict[str, Any]],
+) -> dict[str, str]:
+    """Infer skipped pipeline stages for a completed run from its recorded role events."""
+    skipped: dict[str, str] = {}
+    seen_spec = False
+    last_build_idx = -1
+    last_fallback_idx = -1
+    last_review_idx = -1
+    last_accept_idx = -1
+
+    for idx, ev in enumerate(role_events):
+        raw_role = str(ev.get("role") or ev.get("stage") or "").strip().lower()
+        norm = _normalize_pipeline_stage_key(raw_role)
+        if norm == "spec":
+            seen_spec = True
+        elif norm == "build":
+            last_build_idx = idx
+            if raw_role == "fallback_unblock":
+                last_fallback_idx = idx
+        elif norm == "review":
+            last_review_idx = idx
+        elif norm == "accept":
+            last_accept_idx = idx
+
+    if bool(last_dict.get("is_rework")) and not seen_spec:
+        skipped["spec"] = "Rework run: re-entering at Plan on existing PR branch; skipping Spec."
+
+    final_status = str(last_dict.get("final_status") or "").strip().lower()
+    reached_publish_or_merge = final_status in {
+        "status:ready-for-merge",
+        "status:ready-for-uat",
+        "status:done",
+    }
+    if reached_publish_or_merge and last_build_idx >= 0:
+        skip_reason = (
+            "Frontier Build Track: Frontier Assist built and deterministic Test passed — "
+            "skipping redundant local Review and Accept."
+            if last_fallback_idx >= 0 and last_fallback_idx == last_build_idx
+            else (
+                "Fast Rework Track: deterministic Test passed on Merge rework — "
+                "skipping redundant local Review and Accept."
+            )
+        )
+        if last_review_idx < last_build_idx:
+            skipped["review"] = skip_reason
+        if last_accept_idx < last_build_idx:
+            skipped["accept"] = skip_reason
+
+    return skipped
+
+
 def _compute_duration_seconds(
     started_at: str | None,
     finished_at: str | None,
@@ -369,9 +460,7 @@ class FactoryRuntimeManager:
         # Hydrate last_run from AuditStore for active repo if available.
         recent = self.audit.list_runs(limit=1, target_repo=self.config.target_repo)
         if recent:
-            last_dict = recent[0].model_dump()
-            last_dict["provenance"] = self.audit.get_run_provenance(recent[0].run_id)
-            self._last_run = last_dict
+            self._last_run = self._hydrate_last_run_summary(recent[0])
 
         # Reclaim any orphaned worktrees and sandbox containers left behind by prior crashes/restarts.
         if not demo_mode:
@@ -620,8 +709,18 @@ class FactoryRuntimeManager:
             "router_decisions": {"plan": None, "pre_build": None, "pre_merge": None},
             "activities": [],
             "stages": [],
+            "skipped_stages": {},
             "rework_events": [],
         }
+
+    def _hydrate_last_run_summary(self, summary: RunSummary) -> dict[str, Any]:
+        last_dict: dict[str, Any] = summary.model_dump()
+        role_events = self.audit.get_role_events(summary.run_id)
+        last_dict["provenance"] = compute_run_provenance(role_events)
+        skipped = _infer_last_run_skipped_stages(last_dict, role_events)
+        if skipped:
+            last_dict["skipped_stages"] = skipped
+        return last_dict
 
     def _recompute_active_provenance_unlocked(self) -> None:
         if self._active_run is None:
@@ -689,6 +788,7 @@ class FactoryRuntimeManager:
         ev_type = event.get("type", "")
         ts = str(event.get("timestamp") or datetime.now(UTC).isoformat())
         active_snapshot: dict[str, Any] | None = None
+        enriched_summary: dict[str, Any] | None = None
 
         with self._lock:
             if ev_type == "workspace_prep":
@@ -772,6 +872,12 @@ class FactoryRuntimeManager:
                     self._active_run["qa_commands"] = []
                 elif stage in {"test", "qa_gate", "qa_tester"}:
                     self._active_run["qa_commands"] = []
+                skipped_map = self._active_run.setdefault("skipped_stages", {})
+                norm_stage = _normalize_pipeline_stage_key(stage)
+                skipped_map.pop(norm_stage, None)
+                if norm_stage in {"build", "test"}:
+                    skipped_map.pop("review", None)
+                    skipped_map.pop("accept", None)
                 if "rework_cycles" in event:
                     self._active_run["rework_cycles"] = event["rework_cycles"]
                 if isinstance(event.get("usage"), dict):
@@ -1475,6 +1581,10 @@ class FactoryRuntimeManager:
                     f"Frontier assist running via {model_label}..."
                 )
                 self._active_run["dev_commands"] = []
+                skipped_map = self._active_run.setdefault("skipped_stages", {})
+                skipped_map.pop("build", None)
+                skipped_map.pop("review", None)
+                skipped_map.pop("accept", None)
                 self._active_run["action_started_at"] = ts
                 self._active_run["last_activity_at"] = ts
                 self._recompute_active_provenance_unlocked()
@@ -1756,12 +1866,47 @@ class FactoryRuntimeManager:
                         }
                     )
 
+            elif ev_type == "stage_skipped" and self._active_run is not None:
+                raw_stages = event.get("stages")
+                if isinstance(raw_stages, list):
+                    stage_list = [str(s) for s in raw_stages if s]
+                elif event.get("stage"):
+                    stage_list = [str(event["stage"])]
+                else:
+                    stage_list = []
+                reason = str(event.get("reason") or "").strip() or "Skipped"
+                skipped_map = self._active_run.setdefault("skipped_stages", {})
+                newly_skipped: list[str] = []
+                for raw_s in stage_list:
+                    norm_s = _normalize_pipeline_stage_key(raw_s)
+                    if not norm_s:
+                        continue
+                    if norm_s not in skipped_map:
+                        newly_skipped.append(norm_s)
+                    skipped_map[norm_s] = reason
+                self._active_run["last_activity_at"] = ts
+                if newly_skipped:
+                    pretty_names = ", ".join(s.capitalize() for s in newly_skipped)
+                    self._append_activity_unlocked(
+                        {
+                            "kind": "routing",
+                            "role": newly_skipped[0] if len(newly_skipped) == 1 else "router",
+                            "label": f"Skipped {pretty_names}",
+                            "detail": reason,
+                            "status": "ok",
+                            "timestamp": ts,
+                        }
+                    )
+
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
                     last_dict = dict(event["summary"])
                     rid = str(last_dict.get("run_id") or "")
+                    inferred_skipped: dict[str, str] = {}
                     if rid:
-                        last_dict["provenance"] = self.audit.get_run_provenance(rid)
+                        role_events = self.audit.get_role_events(rid)
+                        last_dict["provenance"] = compute_run_provenance(role_events)
+                        inferred_skipped = _infer_last_run_skipped_stages(last_dict, role_events)
                         if not last_dict.get("router_decisions"):
                             last_dict["router_decisions"] = self.audit.get_router_decisions(rid)
                     elif self._active_run:
@@ -1769,7 +1914,16 @@ class FactoryRuntimeManager:
                             last_dict["provenance"] = dict(self._active_run["provenance"])
                         if isinstance(self._active_run.get("router_decisions"), dict):
                             last_dict["router_decisions"] = dict(self._active_run["router_decisions"])
+                    active_skipped = (
+                        dict(self._active_run.get("skipped_stages") or {})
+                        if self._active_run is not None
+                        else {}
+                    )
+                    merged_skipped = {**inferred_skipped, **active_skipped}
+                    if merged_skipped:
+                        last_dict["skipped_stages"] = merged_skipped
                     self._last_run = last_dict
+                    enriched_summary = last_dict
                 self._active_run = None
                 self._in_flight_tier = "local"
                 self._in_flight_uncached = 0
@@ -1796,10 +1950,16 @@ class FactoryRuntimeManager:
                     "qa_commands": list(self._active_run["qa_commands"]),
                     "activities": list(self._active_run["activities"]),
                     "stages": list(self._active_run["stages"]),
+                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
                     "rework_events": list(self._active_run["rework_events"]),
                 }
 
-        outbound = {**event, "active_run": active_snapshot} if active_snapshot is not None else event
+        if active_snapshot is not None:
+            outbound = {**event, "active_run": active_snapshot}
+        elif ev_type == "run_finished" and enriched_summary is not None:
+            outbound = {**event, "summary": enriched_summary}
+        else:
+            outbound = event
         self.broadcast(outbound)
         if ev_type == "run_finished" and isinstance(event.get("summary"), dict):
             try:
@@ -2214,6 +2374,7 @@ class FactoryRuntimeManager:
                         if isinstance(rd_raw, dict)
                         else {"plan": None, "pre_build": None, "pre_merge": None}
                     ),
+                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
                 }
             return {
                 "worker_state": "running" if self._worker_running else "idle",
@@ -2657,6 +2818,7 @@ class FactoryRuntimeManager:
                         else {"plan": None, "pre_build": None, "pre_merge": None}
                     ),
                     "stages": list(self._active_run.get("stages") or []),
+                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
                     "rework_events": list(self._active_run.get("rework_events") or []),
                 }
 
@@ -3409,7 +3571,7 @@ class FactoryRuntimeManager:
             self._invalidate_board_cache_unlocked(clear_stale=True)
             self._last_error = None
             recent = self.audit.list_runs(limit=1, target_repo=canonical)
-            self._last_run = recent[0].model_dump() if recent else None
+            self._last_run = self._hydrate_last_run_summary(recent[0]) if recent else None
             self._save_ui_settings_unlocked()
 
         created_labels: list[str] = []

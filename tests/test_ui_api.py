@@ -2098,6 +2098,143 @@ def test_board_returns_empty_payload_when_target_repo_unselected(tmp_path: Path)
         runtime.close()
 
 
+def test_runtime_tracks_and_hydrates_skipped_stages_after_frontier_assist(tmp_path: Path) -> None:
+    from vibefab.audit import AuditStore
+    from vibefab.models import RoleName, RunSummary, StatusLabel, TokenUsage
+    from vibefab.ui.runtime import FactoryRuntimeManager
 
+    cfg = FactoryConfig(target_repo="org/repo", state_dir=tmp_path / ".factory-state")
+    audit = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    runtime = FactoryRuntimeManager(config=cfg, audit=audit, demo_mode=False)
+    try:
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "run-skip-1",
+                "issue_number": 47,
+                "issue_title": "KeyVaultStore",
+                "branch_name": "factory/issue-47",
+                "is_rework": True,
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_skipped",
+                "run_id": "run-skip-1",
+                "stages": ["spec"],
+                "reason": "Rework run: skipping Spec.",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "fallback_unblock_started",
+                "run_id": "run-skip-1",
+                "provider": "antigravity",
+                "model": "gemini-4-neon",
+                "reason": "Local build stalled",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_skipped",
+                "run_id": "run-skip-1",
+                "stages": ["review", "accept"],
+                "reason": "Frontier Build Track: skipping redundant local Review and Accept.",
+            }
+        )
+        state = runtime.get_runtime_state()
+        assert state["active_run"] is not None
+        assert set(state["active_run"]["skipped_stages"].keys()) == {"spec", "review", "accept"}
 
+        # If self-heal restarts Frontier assist, downstream review/accept skip flags clear while spec stays skipped
+        runtime.handle_pipeline_event(
+            {
+                "type": "fallback_unblock_started",
+                "run_id": "run-skip-1",
+                "provider": "antigravity",
+                "model": "gemini-4-neon",
+                "reason": "Merge self-heal recovery",
+            }
+        )
+        state_retry = runtime.get_runtime_state()
+        assert set(state_retry["active_run"]["skipped_stages"].keys()) == {"spec"}
 
+        # Re-skip after second test pass, then finish run
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_skipped",
+                "run_id": "run-skip-1",
+                "stages": ["review", "accept"],
+                "reason": "Frontier Build Track: skipping redundant local Review and Accept.",
+            }
+        )
+        summary = RunSummary(
+            run_id="run-skip-1",
+            target_repo="org/repo",
+            issue_number=47,
+            issue_title="KeyVaultStore",
+            is_rework=True,
+            final_status=StatusLabel.DONE,
+            branch_name="factory/issue-47",
+            pr_number=51,
+            pr_url="https://github.com/org/repo/pull/51",
+            rework_cycles=0,
+            usage=TokenUsage(prompt_tokens=100, completion_tokens=50),
+            reason="Merged",
+        )
+        audit.start_run(
+            run_id="run-skip-1",
+            issue_number=47,
+            issue_title="KeyVaultStore",
+            is_rework=True,
+            branch_name="factory/issue-47",
+            target_repo="org/repo",
+        )
+        audit.record_role_event(
+            run_id="run-skip-1",
+            role=RoleName.PLAN,
+            model="local/qwen4",
+            iteration=1,
+            decision="proceed",
+            usage=TokenUsage(prompt_tokens=10, completion_tokens=5),
+            transcript=[],
+            structured_output={"summary": "Planned"},
+        )
+        audit.record_role_event(
+            run_id="run-skip-1",
+            role=RoleName.FALLBACK_UNBLOCK,
+            model="antigravity/gemini-4-neon",
+            iteration=2,
+            decision="completed",
+            usage=TokenUsage(prompt_tokens=50, completion_tokens=25),
+            transcript=[],
+            structured_output={"summary": "Unblocked"},
+        )
+        audit.record_role_event(
+            run_id="run-skip-1",
+            role=RoleName.TEST,
+            model="deterministic-qa",
+            iteration=3,
+            decision="pass",
+            usage=TokenUsage(),
+            transcript=[],
+            structured_output={"summary": "Passed"},
+        )
+        audit.finish_run(summary)
+
+        runtime.handle_pipeline_event({"type": "run_finished", "run_id": "run-skip-1", "summary": summary.model_dump()})
+        finished_state = runtime.get_runtime_state()
+        assert finished_state["active_run"] is None
+        assert set(finished_state["last_run"]["skipped_stages"].keys()) == {"spec", "review", "accept"}
+    finally:
+        runtime.close()
+
+    # Restarting runtime hydrates skipped_stages on last_run directly from AuditStore
+    restarted = FactoryRuntimeManager(config=cfg, audit=audit, demo_mode=False)
+    try:
+        hydrated = restarted.get_runtime_state()
+        assert hydrated["last_run"] is not None
+        assert set(hydrated["last_run"]["skipped_stages"].keys()) == {"spec", "review", "accept"}
+        assert "Frontier Build Track" in hydrated["last_run"]["skipped_stages"]["review"]
+    finally:
+        restarted.close()

@@ -3427,7 +3427,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
     # Conditional edges
     def route_entry(state: FactoryGraphState) -> str:
-        return "plan" if state.get("is_rework") else "spec"
+        if state.get("is_rework"):
+            _emit_event(
+                ctx,
+                "stage_skipped",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                stages=["spec"],
+                reason="Rework run: re-entering at Plan on existing PR branch; skipping Spec.",
+                rework_cycles=state.get("rework_cycles", 0),
+            )
+            return "plan"
+        return "spec"
 
     def route_after_spec(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
@@ -3475,6 +3486,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "— skipping redundant local Review/Accept -> Publish -> Merge ===",
                     ctx.issue.number,
                 )
+                _emit_event(
+                    ctx,
+                    "stage_skipped",
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    stages=["review", "accept"],
+                    reason=(
+                        "Fast Rework Track: deterministic Test passed on Merge rework — "
+                        "skipping redundant local Review and Accept."
+                    ),
+                    rework_cycles=state.get("rework_cycles", 0),
+                )
                 return "publish"
             if (
                 ctx.config.router.enabled
@@ -3486,6 +3509,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "=== Frontier Build Track: Frontier Assist built & deterministic Test passed "
                     "(issue #%d) — skipping redundant local Review/Accept -> Publish -> Merge ===",
                     ctx.issue.number,
+                )
+                _emit_event(
+                    ctx,
+                    "stage_skipped",
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    stages=["review", "accept"],
+                    reason=(
+                        "Frontier Build Track: Frontier Assist built and deterministic Test "
+                        "passed — skipping redundant local Review and Accept."
+                    ),
+                    rework_cycles=state.get("rework_cycles", 0),
                 )
                 return "publish"
             return "review"
