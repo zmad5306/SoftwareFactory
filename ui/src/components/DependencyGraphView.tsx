@@ -915,36 +915,45 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                     No blocked, changes-requested, or dependency-waiting issues right now.
                   </div>
                 ) : (
-                  <div className="cockpit-dock-scroll" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                    {blockerIssues.map((issue) => (
-                      <button
-                        key={issue.number}
-                        type="button"
-                        className="cockpit-retry-card"
-                        style={{ cursor: 'pointer', textAlign: 'left', padding: '8px 10px' }}
-                        onClick={() => {
-                          setSelectedNum(issue.number)
-                          setDockTab('inspector')
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, marginBottom: 3 }}>
-                          <span className="mono" style={{ fontWeight: 700, color: 'var(--text-primary)', fontSize: 12 }}>
-                            #{issue.number} · {issue.priority}
-                          </span>
-                          <span className={`badge badge-${BUCKET_META[issue.bucket].tone}`}>
-                            {BUCKET_META[issue.bucket].shortLabel}
-                          </span>
-                        </div>
-                        <div style={{ fontSize: 12, color: 'var(--text-primary)', fontWeight: 500, marginBottom: issue.unmet_dependencies.length > 0 ? 3 : 0 }}>
-                          {issue.title}
-                        </div>
-                        {issue.unmet_dependencies.length > 0 && (
-                          <div className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                            Waiting on {issue.unmet_dependencies.map((d) => `#${d}`).join(', ')}
+                  <div
+                    className="cockpit-dock-scroll"
+                    style={{ display: 'flex', flexDirection: 'column', gap: 8 }}
+                  >
+                    {blockerIssues.map((issue) => {
+                      const tone = BUCKET_META[issue.bucket].tone
+                      const isSel = selectedNum === issue.number
+                      return (
+                        <button
+                          key={issue.number}
+                          type="button"
+                          className={`cockpit-blocker-card tone-${tone} ${isSel ? 'is-selected' : ''}`}
+                          onClick={() => {
+                            setSelectedNum(issue.number)
+                            setDockTab('inspector')
+                          }}
+                        >
+                          <div className="cockpit-blocker-head">
+                            <span className="mono cockpit-blocker-id">
+                              #{issue.number} · {issue.priority}
+                            </span>
+                            <span className={`badge badge-${tone}`}>
+                              {BUCKET_META[issue.bucket].shortLabel}
+                            </span>
                           </div>
-                        )}
-                      </button>
-                    ))}
+                          <div className="cockpit-blocker-title">{issue.title}</div>
+                          {issue.unmet_dependencies.length > 0 && (
+                            <div className="cockpit-blocker-deps">
+                              <span>Blocked by</span>
+                              {issue.unmet_dependencies.map((dep) => (
+                                <span key={dep} className="mono cockpit-blocker-dep-chip">
+                                  #{dep}
+                                </span>
+                              ))}
+                            </div>
+                          )}
+                        </button>
+                      )
+                    })}
                   </div>
                 ),
             },
