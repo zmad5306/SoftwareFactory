@@ -1293,9 +1293,18 @@ class SystemAuditEngine:
         self.demo_mode = demo_mode
         self._lock = threading.RLock()
         self._worktree_lock = threading.Lock()
+        self._remediation_locks: dict[str, threading.Lock] = {}
         self._running_by_repo: dict[str, str] = {}
         self._cancel_events: dict[str, threading.Event] = {}
         self._live_activities: dict[str, list[dict[str, Any]]] = {}
+
+    def _remediation_lock(self, audit_id: str) -> threading.Lock:
+        with self._lock:
+            lock = self._remediation_locks.get(audit_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._remediation_locks[audit_id] = lock
+            return lock
 
     def get_running_audit_id(self, target_repo: str | None = None) -> str | None:
         repo = (target_repo or self.config.target_repo).lower()
@@ -1777,6 +1786,29 @@ class SystemAuditEngine:
         if not force and not sa_cfg.auto_remediate_enabled:
             return report
 
+        with self._remediation_lock(report.audit_id):
+            latest = self.audit_store.get_system_audit(report.audit_id)
+            if latest is not None:
+                report = latest
+            return self._auto_remediate_report_locked(
+                report,
+                refinement_engine=refinement_engine,
+                github=github,
+                force=force,
+                on_event=on_event,
+            )
+
+    def _auto_remediate_report_locked(
+        self,
+        report: SystemAuditReport,
+        *,
+        refinement_engine: RefinementEngine | None = None,
+        github: Any | None = None,
+        force: bool = False,
+        on_event: EventCallback | None = None,
+    ) -> SystemAuditReport:
+        sa_cfg = self.config.system_audit
+
         severities = list(sa_cfg.auto_remediate_severities) or ["critical", "high"]
         allowed_sevs = set(severities)
         max_issues = max(1, int(sa_cfg.auto_remediate_max_issues_per_audit))
@@ -1824,7 +1856,7 @@ class SystemAuditEngine:
         for finding in report.findings:
             if finding.severity not in allowed_sevs:
                 continue
-            if finding.refinement_session_id:
+            if finding.refinement_session_id or finding.published_issue_numbers:
                 summary.skipped_existing_session.append(finding.id)
                 continue
             dup_issue = find_duplicate_open_issue_for_finding(
@@ -2078,50 +2110,111 @@ class SystemAuditEngine:
         refinement_engine: RefinementEngine,
         mode: str | None = None,
         title: str | None = None,
+        include_already_remediated: bool = False,
+        github: Any | None = None,
     ) -> tuple[RefinementSession, SystemAuditReport]:
-        """Create a pre-populated Refinement Studio session from selected audit findings and link IDs."""
-        report = self.audit_store.get_system_audit(audit_id)
-        if report is None:
-            raise KeyError(f"System audit '{audit_id}' not found.")
+        """Create a pre-populated Refinement Studio session from selected audit findings and link IDs.
 
-        if finding_ids == "all_high_critical":
-            selected = [f for f in report.findings if f.severity in {"critical", "high"}]
-            if not selected:
-                raise ValueError(
-                    f"System audit '{audit_id}' has no critical or high severity findings to send."
-                )
-        else:
-            wanted = {fid.strip() for fid in finding_ids if fid and fid.strip()}
-            if not wanted:
-                raise ValueError("Select at least one finding ID to send to Refinement Studio.")
-            selected = [f for f in report.findings if f.id in wanted]
-            missing = wanted - {f.id for f in selected}
-            if missing:
-                raise ValueError(
-                    f"Finding ID(s) not found in audit '{audit_id}': {', '.join(sorted(missing))}"
-                )
+        Serialized per `audit_id` with `auto_remediate_report` and deduplicated against findings
+        already linked to a refinement session, published issues, or open duplicate GitHub issues
+        so concurrent/manual clicks never double-publish the same audit findings.
+        """
+        with self._remediation_lock(audit_id):
+            report = self.audit_store.get_system_audit(audit_id)
+            if report is None:
+                raise KeyError(f"System audit '{audit_id}' not found.")
 
-        default_title, raw_input, inferred_mode = build_refinement_brief_from_findings(
-            report, selected
-        )
-        eff_mode = normalize_refinement_mode_override(mode) or inferred_mode
-        eff_title = (title or "").strip() or default_title
+            if finding_ids == "all_high_critical":
+                selected = [f for f in report.findings if f.severity in {"critical", "high"}]
+                if not selected:
+                    raise ValueError(
+                        f"System audit '{audit_id}' has no critical or high severity findings to send."
+                    )
+            else:
+                wanted = {fid.strip() for fid in finding_ids if fid and fid.strip()}
+                if not wanted:
+                    raise ValueError("Select at least one finding ID to send to Refinement Studio.")
+                selected = [f for f in report.findings if f.id in wanted]
+                missing = wanted - {f.id for f in selected}
+                if missing:
+                    raise ValueError(
+                        f"Finding ID(s) not found in audit '{audit_id}': {', '.join(sorted(missing))}"
+                    )
 
-        session = refinement_engine.create_session(
-            title=eff_title,
-            raw_input=raw_input,
-            mode=eff_mode,
-            refinement_depth="fast",
-            adr_policy="inline_with_stories",
-            grill_enabled=False,
-            repo_full_name=report.target_repo,
-        )
-        updated = self.audit_store.link_system_audit_findings_to_refinement(
-            audit_id,
-            [f.id for f in selected],
-            session.id,
-        )
-        return session, updated or report
+            if not include_already_remediated:
+                eff_github = github
+                if eff_github is None and self._github_provider is not None:
+                    try:
+                        eff_github = self._github_provider()
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "send_findings_to_refinement could not resolve GitHub client: %s",
+                            exc,
+                        )
+                        eff_github = None
+
+                open_issues: list[Any] = []
+                if eff_github is not None:
+                    try:
+                        open_issues = list(eff_github.list_issues(state="open"))
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug(
+                            "send_findings_to_refinement open-issue dedup fetch failed: %s",
+                            exc,
+                        )
+                        open_issues = []
+
+                uncovered: list[SystemAuditFinding] = []
+                already_covered_notes: list[str] = []
+                for finding in selected:
+                    if finding.published_issue_numbers:
+                        refs = ", ".join(f"#{n}" for n in finding.published_issue_numbers)
+                        already_covered_notes.append(f"{finding.id} ({refs})")
+                        continue
+                    if finding.refinement_session_id:
+                        already_covered_notes.append(
+                            f"{finding.id} (session {finding.refinement_session_id})"
+                        )
+                        continue
+                    dup_issue = find_duplicate_open_issue_for_finding(
+                        finding,
+                        open_issues,
+                        audit_id=report.audit_id,
+                    )
+                    if dup_issue is not None:
+                        already_covered_notes.append(f"{finding.id} (open #{dup_issue})")
+                        continue
+                    uncovered.append(finding)
+
+                if not uncovered:
+                    detail = ", ".join(already_covered_notes[:8])
+                    raise ValueError(
+                        f"All selected findings in '{audit_id}' are already queued or linked to "
+                        f"refinement: {detail}."
+                    )
+                selected = uncovered
+
+            default_title, raw_input, inferred_mode = build_refinement_brief_from_findings(
+                report, selected
+            )
+            eff_mode = normalize_refinement_mode_override(mode) or inferred_mode
+            eff_title = (title or "").strip() or default_title
+
+            session = refinement_engine.create_session(
+                title=eff_title,
+                raw_input=raw_input,
+                mode=eff_mode,
+                refinement_depth="fast",
+                adr_policy="inline_with_stories",
+                grill_enabled=False,
+                repo_full_name=report.target_repo,
+            )
+            updated = self.audit_store.link_system_audit_findings_to_refinement(
+                audit_id,
+                [f.id for f in selected],
+                session.id,
+            )
+            return session, updated or report
 
 
 __all__ = [

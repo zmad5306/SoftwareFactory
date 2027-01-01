@@ -317,7 +317,7 @@ def publish_refinement_session(
         body = render_story_markdown(
             st,
             epic_number=epic_ref.number if epic_ref else None,
-            epic_title=session.draft.epic.title,
+            epic_title=session.draft.epic.title if (dry_run and session.draft.epic.create_epic) else "",
             resolved_deps=resolved_deps,
             adr_reference=adr_pr_url or session.draft.epic.adr_reference,
         )
