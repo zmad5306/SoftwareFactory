@@ -278,6 +278,7 @@ def _squash_local_step_checkpoints(
             first_line = msg.splitlines()[0].strip() if msg.splitlines() else ""
             return (
                 first_line.startswith("wip(step-")
+                or first_line.startswith("wip(retry):")
                 or first_line.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
                 or bool(_extract_build_step_trailer(msg))
             )
@@ -428,6 +429,29 @@ def _clear_retry_ratchet_state() -> FactoryGraphState:
     }
 
 
+def _commit_state_checkpoint(
+    ctx: PipelineContext,
+    *,
+    message: str,
+    label: str,
+) -> str:
+    """Persist the current worktree state as a real git commit (and push to remote), returning commit SHA."""
+    try:
+        if not ctx.workspace.find_unresolved_conflicts(ctx.handle):
+            committed = bool(ctx.workspace.commit_all(ctx.handle, message))
+            head_sha = _git_head_sha(ctx.handle.worktree_path)
+            if head_sha:
+                if committed:
+                    _try_push_checkpoint(ctx, label=label)
+                return head_sha
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Falling back from commit checkpoint to tree snapshot (%s): %s", label, exc)
+    snap_fn = getattr(ctx.workspace, "snapshot_worktree", None)
+    if callable(snap_fn):
+        return str(snap_fn(ctx.handle) or "").strip()
+    return ""
+
+
 def _snapshot_retry_baseline(
     ctx: PipelineContext,
     *,
@@ -436,17 +460,18 @@ def _snapshot_retry_baseline(
     failures: list[str],
     feedback: str,
 ) -> FactoryGraphState:
-    snap_fn = getattr(ctx.workspace, "snapshot_worktree", None)
-    if not callable(snap_fn):
-        return {}
-    tree_sha = str(snap_fn(ctx.handle) or "").strip()
-    if not tree_sha:
-        return {}
     tier, neg_fail, passed_cnt, label = score_verification_outcome(
         evidence, failures, passed=False
     )
+    commit_sha = _commit_state_checkpoint(
+        ctx,
+        message=f"wip(retry): checkpoint baseline ({label})",
+        label=f"retry-baseline ({label})",
+    )
+    if not commit_sha:
+        return {}
     return {
-        "best_retry_tree_sha": tree_sha,
+        "best_retry_tree_sha": commit_sha,
         "best_retry_score": [tier, neg_fail, passed_cnt],
         "best_retry_label": label,
         "best_retry_feedback": feedback,
@@ -462,10 +487,9 @@ def _apply_retry_regression_ratchet(
     output: DeveloperOutput,
     new_feedback: str,
 ) -> tuple[str, FactoryGraphState]:
-    """Keep worktree edits when verification improves/holds steady; roll back on regression."""
-    snap_fn = getattr(ctx.workspace, "snapshot_worktree", None)
+    """Track known-good states as git commits; roll back via git reset when a retry regresses."""
     restore_fn = getattr(ctx.workspace, "restore_worktree", None)
-    if not callable(snap_fn) or not callable(restore_fn):
+    if not callable(restore_fn):
         return new_feedback, {}
 
     cur_tier, cur_neg_fail, cur_pass, cur_label = score_verification_outcome(
@@ -485,7 +509,7 @@ def _apply_retry_regression_ratchet(
         if restored:
             logger.warning(
                 "Retry regressed verification for issue #%d (%s -> %s); "
-                "rolled back worktree to git snapshot %s",
+                "rolled back worktree to known-good commit %s",
                 ctx.issue.number,
                 prev_label or prev_score,
                 cur_label,
@@ -506,7 +530,7 @@ def _apply_retry_regression_ratchet(
             rolled_feedback = (
                 "[Regression Reverted]\n"
                 f"Your previous retry regressed verification from `{prev_label}` to `{cur_label}` "
-                "and was automatically rolled back via git to the last best snapshot.\n"
+                f"and was automatically rolled back via git to known-good commit `{prev_sha[:12]}`.\n"
                 + (
                     f"Reverted attempt summary (DO NOT repeat this approach): {attempt_summary}\n"
                     if attempt_summary
@@ -523,11 +547,15 @@ def _apply_retry_regression_ratchet(
                 "best_retry_step_id": step_key,
             }
 
-    tree_sha = str(snap_fn(ctx.handle) or "").strip()
-    if not tree_sha:
+    commit_sha = _commit_state_checkpoint(
+        ctx,
+        message=f"wip(retry): checkpoint state ({cur_label})",
+        label=f"retry-state ({cur_label})",
+    )
+    if not commit_sha:
         return new_feedback, {}
     return new_feedback, {
-        "best_retry_tree_sha": tree_sha,
+        "best_retry_tree_sha": commit_sha,
         "best_retry_score": cur_score,
         "best_retry_label": cur_label,
         "best_retry_feedback": new_feedback,

@@ -382,8 +382,9 @@ class GitWorktreeRunner:
                 and line.strip()[len("vibefab-build-step:") :].strip()
                 for line in lines
             )
-            is_wip_checkpoint = include_wip_checkpoints and subject.startswith(
-                WIP_CHECKPOINT_COMMIT_PREFIX
+            is_wip_checkpoint = include_wip_checkpoints and (
+                subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
+                or subject.startswith("wip(retry):")
             )
             if not has_trailer and not is_wip_checkpoint:
                 return False
@@ -874,14 +875,36 @@ class GitWorktreeRunner:
             return (tree_proc.stdout or "").strip()
 
     def restore_worktree(self, handle: WorkspaceHandle, tree_sha: str) -> bool:
-        """Restore working-tree files to a previously captured git tree SHA.
+        """Restore working-tree files to a previously captured git commit or tree SHA.
 
-        Preserves gitignored and ephemeral build-cache directories (`target/`, `node_modules/`,
-        `.venv/`) so incremental rebuilds stay fast, and resets the index back to `HEAD`.
+        When given a real commit SHA (state-machine checkpoint commit), resets `HEAD` and
+        working files cleanly via `git reset --hard <commit>`. Preserves gitignored and
+        ephemeral build-cache directories (`target/`, `node_modules/`, `.venv/`) so
+        incremental rebuilds stay fast.
         """
         sha = (tree_sha or "").strip()
         if not sha or self._merge_in_progress(handle):
             return False
+        obj_type_proc = self._run_git(
+            ["cat-file", "-t", sha],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        obj_type = (obj_type_proc.stdout or "").strip() if obj_type_proc.returncode == 0 else ""
+        if obj_type == "commit":
+            reset_proc = self._run_git(
+                ["reset", "--hard", sha],
+                cwd=handle.worktree_path,
+                check=False,
+            )
+            if reset_proc.returncode != 0:
+                return False
+            clean_args = ["clean", "-fd"]
+            for d in (*sorted(_EPHEMERAL_BUILD_DIRS), "target"):
+                clean_args.extend(["-e", d])
+            self._run_git(clean_args, cwd=handle.worktree_path, check=False)
+            return True
+
         rt = self._run_git(
             ["read-tree", "--reset", "-u", sha],
             cwd=handle.worktree_path,

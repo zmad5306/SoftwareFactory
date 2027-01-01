@@ -22,9 +22,10 @@ Unlike traditional compilers, however, LLMs are probabilistic and natural langua
 
 VibeFab is built as a **durable state machine** around **stateless, narrow local-model workers** (see [`ARCHITECTURE.md` §1.2](./ARCHITECTURE.md#12-core-design-paradigm-deterministic-state-machine--stateless-local-workers)):
 
-- **VibeFab owns all durable state** — persisted Plans (no moving targets across retries), git step & WIP checkpoints committed and pushed to `origin`, file write allowlists, and monotonic test/compile high-water marks with automatic **git regression rollback** when a retry makes things worse.
-- **Local models execute narrow transitions** — one focused `BuildStep` or compact **Targeted Verification Repair** prompt at a time, actively steered by reconnaissance caps, repeating post-edit Focus Guards, and loop/truncation recovery rather than relying on the model to hold massive state in its head.
-- **Frontier models sit at boundaries** — complex upfront planning, rare unblocks, scoped child-PR Merge checks (`standard`), and final User Story Parent Acceptance (`deep`).
+- **Never lose state — states are tracked as git commits:** Persisted Plans (no moving targets across retries) plus real git checkpoint commits (`wip(step-...)`, `wip(retry): ...`, `wip: checkpoint ...`) pushed to `origin/vibefab/issue-N-...` after every forward transition, squashed cleanly via `--force-with-lease` on `Publish`.
+- **Roll back to a known-good commit when off the rails:** Every retry is scored deterministically (compile status + pass/fail test counts); regressions automatically `git reset --hard <last-good-commit>` (preserving build caches) instead of letting broken edits snowball.
+- **Local models execute narrow transitions:** One focused `BuildStep` or compact **Targeted Verification Repair** prompt at a time, actively steered by reconnaissance caps, repeating post-edit Focus Guards, and loop/truncation recovery.
+- **Frontier models sit at boundaries:** Complex upfront planning, rare unblocks, scoped child-PR Merge checks (`standard`), and final User Story Parent Acceptance (`deep`).
 
 ## Key Highlights
 
