@@ -11,6 +11,7 @@ import shutil
 import signal
 import stat
 import subprocess
+import tempfile
 import time
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import dataclass, field
@@ -257,6 +258,7 @@ class GitWorktreeRunner:
         check: bool = True,
         timeout: int = 120,
         use_network_auth: bool = False,
+        extra_env: Mapping[str, str] | None = None,
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
@@ -270,6 +272,8 @@ class GitWorktreeRunner:
         env["GIT_COMMITTER_EMAIL"] = author_email
         if use_network_auth:
             self._apply_git_http_auth_env(env)
+        if extra_env:
+            env.update(extra_env)
         return subprocess.run(
             ["git", *args],
             cwd=str(cwd),
@@ -802,6 +806,67 @@ class GitWorktreeRunner:
             check=False,
         )
         return proc.returncode == 0
+
+    def snapshot_worktree(self, handle: WorkspaceHandle) -> str:
+        """Capture the full working tree (tracked + untracked) as a git tree SHA without committing.
+
+        Uses an isolated temporary `GIT_INDEX_FILE` so neither `HEAD` nor the live index is modified,
+        and excludes ephemeral build-cache directories (`target/`, `node_modules/`, `.venv/`).
+        """
+        if self._merge_in_progress(handle):
+            return ""
+        excludes = [f":(exclude){d}" for d in sorted(_EPHEMERAL_BUILD_DIRS)]
+        if (handle.worktree_path / "Cargo.toml").is_file() or (handle.worktree_path / "target").is_dir():
+            excludes.append(":(exclude)target")
+        with tempfile.TemporaryDirectory(prefix="vf-snap-") as tmp_dir:
+            tmp_index = str(Path(tmp_dir) / "index")
+            env = {"GIT_INDEX_FILE": tmp_index}
+            self._run_git(
+                ["read-tree", "HEAD"],
+                cwd=handle.worktree_path,
+                check=False,
+                extra_env=env,
+            )
+            add_proc = self._run_git(
+                ["add", "-A", "--", ".", *excludes],
+                cwd=handle.worktree_path,
+                check=False,
+                extra_env=env,
+            )
+            if add_proc.returncode != 0:
+                return ""
+            tree_proc = self._run_git(
+                ["write-tree"],
+                cwd=handle.worktree_path,
+                check=False,
+                extra_env=env,
+            )
+            if tree_proc.returncode != 0:
+                return ""
+            return (tree_proc.stdout or "").strip()
+
+    def restore_worktree(self, handle: WorkspaceHandle, tree_sha: str) -> bool:
+        """Restore working-tree files to a previously captured git tree SHA.
+
+        Preserves gitignored and ephemeral build-cache directories (`target/`, `node_modules/`,
+        `.venv/`) so incremental rebuilds stay fast, and resets the index back to `HEAD`.
+        """
+        sha = (tree_sha or "").strip()
+        if not sha or self._merge_in_progress(handle):
+            return False
+        rt = self._run_git(
+            ["read-tree", "--reset", "-u", sha],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        if rt.returncode != 0:
+            return False
+        clean_args = ["clean", "-fd"]
+        for d in (*sorted(_EPHEMERAL_BUILD_DIRS), "target"):
+            clean_args.extend(["-e", d])
+        self._run_git(clean_args, cwd=handle.worktree_path, check=False)
+        self._run_git(["reset", "--mixed", "HEAD"], cwd=handle.worktree_path, check=False)
+        return True
 
     def commit_all(self, handle: WorkspaceHandle, message: str) -> bool:
         """Stage all changes and commit (completing an in-progress merge commit if present)."""
