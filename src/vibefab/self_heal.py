@@ -105,6 +105,7 @@ _NEAR_FINISH_PATTERNS: tuple[re.Pattern[str], ...] = (
 
 _HUMAN_ONLY_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"(?:missing (?:secret|api key|credential|token)|unauthorized|401|403 forbidden)", re.I),
+    re.compile(r"(?:DATABASE_URL must be set|environment variable .* must be set|CONFORMANCE FAILURE: .* must be set)", re.I),
     re.compile(r"(?:contradictory|ambiguous requirements|product decision required)", re.I),
     re.compile(r"(?:token budget exceeded|cost budget exceeded|wall[- ]clock .* exceeded)", re.I),
 )

@@ -2590,19 +2590,24 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
         failure_summary = format_verification_failures(
             header="Fallback Unblock Verification Failed",
             summary=(
-                f"Fallback unblock ({result.provider}/{result.model}) finished, but deterministic "
+                f"Frontier assist ({result.provider}/{result.model}) finished, but deterministic "
                 "verification checks still failed."
             ),
             failures=failures,
             evidence=evidence,
         )
+        headline = _summarize_rework_feedback("fallback_unblock", failure_summary)
         return {
             "step_counter": step,
             "current_stage": "fallback_unblock",
             "fallback_attempts": attempts,
             "trigger_fallback_unblock": False,
             "developer_output": dev_out.model_dump(),
-            "escalation_reason": f"{stall_reason}\n\n{failure_summary}",
+            "escalation_reason": (
+                f"Frontier assist finished, but verification failed: {headline}\n\n"
+                f"{failure_summary}\n\n"
+                f"Prior trigger: {stall_reason}"
+            ),
         }
 
     def node_publish(state: FactoryGraphState) -> FactoryGraphState:

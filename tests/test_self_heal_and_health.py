@@ -102,6 +102,19 @@ def test_assess_failure_buckets_respect_frontier_cap_and_flag_factory_bugs() -> 
     assert capped.heal_action == "escalate_needs_human"
     assert "daily Frontier" in capped.plain_english_diagnosis
 
+    # 6. Missing required runtime service / env var -> human_decision_required (never spin retries)
+    missing_db = assess_failure_for_self_heal(
+        reason=(
+            "Frontier assist finished, but verification failed: "
+            "CONFORMANCE FAILURE: DATABASE_URL must be set to run PostgreSQL conformance tests."
+        ),
+        stage="fallback_unblock",
+        prior_self_heals=0,
+        max_self_heals=1,
+    )
+    assert missing_db.bucket == "human_decision_required"
+    assert missing_db.heal_action == "escalate_needs_human"
+
 
 def test_merge_cap_exhaustion_triggers_single_bounded_self_heal_recovery_and_merges(
     factory_config: FactoryConfig,

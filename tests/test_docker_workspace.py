@@ -880,3 +880,136 @@ def test_prune_orphaned_containers_and_networks_cleans_stale_sidecars_and_nets(
     removed_nets = prune_orphaned_networks("podman", keep_network_names={"vibefab-net-keep-2"})
     assert removed_nets == ["vibefab-net-old-1"]
 
+
+@pytest.mark.parametrize("configured_network,expect_connect", [("bridge", True), ("none", False)])
+def test_dual_network_sidecars_attaches_configured_network_to_main_container_only(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    configured_network: str,
+    expect_connect: bool,
+) -> None:
+    """When sandbox.network='bridge' and sidecars are configured, attach the main container
+    to BOTH the internal sidecar network and `bridge` while keeping sidecars `--internal` only."""
+    wt = tmp_path / f"wt-dual-{configured_network}"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="rust:1.85-slim",
+        network=configured_network,
+        services={
+            "postgres": SandboxServiceConfig(
+                image="postgres:16-alpine",
+                ports=[5432],
+                healthcheck_cmd=["pg_isready", "-U", "veil"],
+                startup_timeout_seconds=10,
+                expose_env={"DATABASE_URL": "postgres://veil:veil@postgres:5432/veil_test"},
+            ),
+        },
+    )
+
+    calls: list[list[str]] = []
+    run_n = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["network", "create"]:
+            return _completed(cmd, 0, stdout="net-id\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_n["n"] += 1
+            return _completed(cmd, 0, stdout=f"cid-{run_n['n']}\n")
+        if cmd[1] == "exec" and "pg_isready" in cmd:
+            return _completed(cmd, 0)
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-dual",
+    )
+    runner._readiness_poll_interval = 0.001
+
+    handle = runner.prepare_issue_workspace(47, "factory/issue-47")
+    assert handle.service_container_ids == ["cid-1"]
+    assert handle.container_id == "cid-2"
+    assert handle.sandbox_network is not None
+
+    connect_calls = [c for c in calls if c[1:3] == ["network", "connect"]]
+    if expect_connect:
+        assert connect_calls == [["docker", "network", "connect", "bridge", "cid-2"]]
+    else:
+        assert connect_calls == []
+
+
+def test_dual_network_connect_failure_cleans_up_container_and_sidecars(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """If `docker network connect` fails, main container, sidecars, and internal network are torn down."""
+    wt = tmp_path / "wt-dual-fail"
+    wt.mkdir()
+    git_stub = _make_git_runner_stub(wt)
+    resolved = ResolvedSandboxConfig(
+        backend="docker",
+        runtime_binary="docker",
+        image="rust:1.85-slim",
+        network="bridge",
+        services={
+            "postgres": SandboxServiceConfig(
+                image="postgres:16-alpine",
+                ports=[5432],
+                healthcheck_cmd=["pg_isready"],
+                startup_timeout_seconds=10,
+            ),
+        },
+    )
+
+    calls: list[list[str]] = []
+    run_n = {"n": 0}
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        calls.append(cmd)
+        if cmd[1:3] == ["info", "--format"]:
+            return _completed(cmd, 0, stdout="27.3.1\n")
+        if cmd[1:3] == ["image", "inspect"]:
+            return _completed(cmd, 0, stdout="[]")
+        if cmd[1:3] == ["network", "create"]:
+            return _completed(cmd, 0, stdout="net-id\n")
+        if cmd[1] == "run" and "-d" in cmd:
+            run_n["n"] += 1
+            return _completed(cmd, 0, stdout=f"cid-{run_n['n']}\n")
+        if cmd[1] == "exec" and "pg_isready" in cmd:
+            return _completed(cmd, 0)
+        if cmd[1:3] == ["network", "connect"]:
+            return _completed(cmd, 1, stderr="network bridge not found")
+        return _completed(cmd, 0)
+
+    monkeypatch.setattr("shutil.which", lambda b: f"/usr/bin/{b}")
+    monkeypatch.setattr("subprocess.run", fake_run)
+
+    runner = DockerWorkspaceRunner(
+        git_runner=git_stub,
+        sandbox_config=resolved,
+        repo_slug="owner/repo",
+        run_id="run-dual-fail",
+    )
+    runner._readiness_poll_interval = 0.001
+
+    with pytest.raises(EnvironmentToolchainError, match="Failed to attach sandbox container"):
+        runner.prepare_issue_workspace(47, "factory/issue-47")
+
+    assert any(c[:3] == ["docker", "rm", "-f"] and "cid-2" in c for c in calls)
+    assert any(c[:3] == ["docker", "rm", "-f"] and "cid-1" in c for c in calls)
+    assert any(c[:3] == ["docker", "network", "rm"] for c in calls)
+    git_stub.cleanup_workspace.assert_called_once()
+
+
