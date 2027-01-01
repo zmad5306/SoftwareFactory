@@ -328,3 +328,144 @@ def test_retry_reuses_persisted_frontier_plan_with_zero_frontier_calls_and_inval
     res3 = orch3.run_issue(1, force_rework=True)
     assert res3 is not None
     assert frontier_plan_calls == 2
+
+
+def test_rework_run_reuses_persisted_rework_plan_even_when_force_rework_true(
+    factory_config: FactoryConfig,
+) -> None:
+    """Daemon dispatches `status:changes-requested` issues via `run_issue(..., force_rework=True)`.
+    Resuming the same rework with unchanged PR feedback must reuse the persisted rework Plan
+    instead of re-planning a moving target, while a new PR comment invalidates it automatically."""
+    factory_config.router.enabled = True
+    factory_config.router.cache_plans = True
+    factory_config.router.frontier_plan_enabled = False
+    factory_config.guardrails.max_build_retries_per_step = 1
+    factory_config.fallback.enabled = False
+    factory_config.self_heal.enabled = False
+
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        number=39,
+        title="Harden pre-decrypt gate",
+        body="## Acceptance Criteria\n- [ ] Gate passes\n",
+        labels=[StatusLabel.CHANGES_REQUESTED.value, "priority:P0"],
+    )
+    pr = github.open_or_update_pr(
+        head_branch="vibefab/issue-39-harden-pre-decrypt-gate",
+        base_branch="main",
+        title="[Factory #39] Harden pre-decrypt gate",
+        body="PR body",
+    )
+    github.add_pr_comment(pr.number, "Fix finding A in calculator.py")
+
+    local_plan_calls = 0
+
+    def failing_build_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal local_plan_calls
+        if role == RoleName.PLAN:
+            local_plan_calls += 1
+            return json_response(
+                {
+                    "decision": "proceed",
+                    "plan_summary": "Address finding A",
+                    "files_to_modify": ["calculator.py"],
+                    "test_plan": ["pytest -q"],
+                }
+            )
+        if role == RoleName.BUILD:
+            raise RuntimeError("simulated interruption before build completes")
+        raise AssertionError(f"Unexpected role {role}")
+
+    # Run 1: generates and caches rework plan, then fails in Build
+    orch1 = FactoryOrchestrator(
+        factory_config,
+        github=github,
+        gateway=ScriptedGateway(failing_build_handler),
+    )
+    res1 = orch1.run_issue(39, force_rework=True)
+    assert res1.final_status == StatusLabel.NEEDS_HUMAN
+    assert local_plan_calls == 1
+
+    # Run 2: requeued as CHANGES_REQUESTED with force_rework=True -> MUST hit cached rework Plan!
+    github.set_status_label(39, StatusLabel.CHANGES_REQUESTED)
+    events_run2: list[dict[str, Any]] = []
+    orch2 = FactoryOrchestrator(
+        factory_config,
+        github=github,
+        gateway=ScriptedGateway(failing_build_handler),
+        on_event=events_run2.append,
+    )
+    res2 = orch2.run_issue(39, force_rework=True)
+    assert res2.final_status == StatusLabel.NEEDS_HUMAN
+    assert local_plan_calls == 1, "Rework resume should reuse cached Plan when PR feedback is unchanged"
+    assert any(e.get("type") == "plan_cache_hit" for e in events_run2)
+
+    # Run 3: new PR review comment arrives -> fingerprint changes -> cache invalidates organically!
+    github.add_pr_comment(pr.number, "Also fix finding B in calculator.py")
+    github.set_status_label(39, StatusLabel.CHANGES_REQUESTED)
+    orch3 = FactoryOrchestrator(
+        factory_config,
+        github=github,
+        gateway=ScriptedGateway(failing_build_handler),
+    )
+    orch3.run_issue(39, force_rework=True)
+    assert local_plan_calls == 2
+
+
+def test_rework_workspace_preserves_local_wip_and_step_checkpoints_ahead_of_remote(
+    tmp_path: Path,
+) -> None:
+    """When `is_rework=True` and the local PR branch has unpushed `VibeFab-Build-Step:` or
+    `wip: checkpoint` commits strictly ahead of `origin/<branch>`, `prepare_issue_workspace`
+    must preserve them instead of resetting to `origin/<branch>`."""
+    import subprocess
+
+    from vibefab.workspace.base import WIP_CHECKPOINT_COMMIT_PREFIX
+    from vibefab.workspace.git_worktree import GitWorktreeRunner
+
+    bare = tmp_path / "remote.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.email", "t@local"], cwd=seed, check=True)
+    subprocess.run(["git", "config", "user.name", "Test"], cwd=seed, check=True)
+    (seed / "app.py").write_text("v = 1\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+
+    branch = "vibefab/issue-39-rework"
+    runner = GitWorktreeRunner(clone_url=str(bare), workspaces_dir=tmp_path / "ws")
+
+    # 1. Initial PR commit pushed to origin
+    h1 = runner.prepare_issue_workspace(39, branch, base_branch="main", is_rework=False)
+    (h1.worktree_path / "app.py").write_text("v = 2\n", encoding="utf-8")
+    assert runner.commit_all(h1, "feat: initial PR commit")
+    runner.push_branch(h1)
+    runner.cleanup_workspace(h1)
+
+    # 2. Rework run creates local step checkpoint + WIP escalation commit (unpushed!)
+    h2 = runner.prepare_issue_workspace(39, branch, base_branch="main", is_rework=True)
+    (h2.worktree_path / "step1.py").write_text("hardened = True\n", encoding="utf-8")
+    assert runner.commit_all(h2, "wip(step-1/3): Harden pin file\n\nVibeFab-Build-Step: step-1")
+    (h2.worktree_path / "app.py").write_text("v = 3  # frontier unblock work\n", encoding="utf-8")
+    assert runner.commit_all(h2, f"{WIP_CHECKPOINT_COMMIT_PREFIX} before escalation")
+    runner.cleanup_workspace(h2)
+
+    # 3. Resumed rework run MUST preserve both local checkpoints!
+    h3 = runner.prepare_issue_workspace(39, branch, base_branch="main", is_rework=True)
+    assert (h3.worktree_path / "step1.py").read_text(encoding="utf-8") == "hardened = True\n"
+    assert (h3.worktree_path / "app.py").read_text(encoding="utf-8") == "v = 3  # frontier unblock work\n"
+    runner.cleanup_workspace(h3)
+
+    # 4. If origin/<branch> advances externally (diverged), rework safely resets to origin/<branch>
+    subprocess.run(["git", "fetch", "origin"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "checkout", "-b", branch, f"origin/{branch}"], cwd=seed, check=True, capture_output=True)
+    (seed / "app.py").write_text("v = 99  # human push on PR\n", encoding="utf-8")
+    subprocess.run(["git", "add", "."], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "human edit"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "origin", branch], cwd=seed, check=True, capture_output=True)
+
+    h4 = runner.prepare_issue_workspace(39, branch, base_branch="main", is_rework=True)
+    assert (h4.worktree_path / "app.py").read_text(encoding="utf-8") == "v = 99  # human push on PR\n"
+    assert not (h4.worktree_path / "step1.py").exists()

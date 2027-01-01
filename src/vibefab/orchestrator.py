@@ -706,6 +706,7 @@ class FactoryOrchestrator:
         uat_model: str | None = None,
         uat_effort: str | None = None,
         uat_skill: str | None = None,
+        bypass_plan_cache: bool = False,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
     ) -> RunSummary:
@@ -728,7 +729,7 @@ class FactoryOrchestrator:
             uat_model=uat_model,
             uat_effort=uat_effort,
             uat_skill=uat_skill,
-            bypass_plan_cache=force_rework,
+            bypass_plan_cache=bypass_plan_cache,
             run_id=run_id,
             cancel_event=cancel_event,
         )

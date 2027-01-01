@@ -389,6 +389,14 @@ class GitWorktreeRunner:
                 return False
         return True
 
+    def _is_ancestor(self, ancestor_ref: str, descendant_ref: str) -> bool:
+        proc = self._run_git(
+            ["merge-base", "--is-ancestor", ancestor_ref, descendant_ref],
+            cwd=self.base_clone_path,
+            check=False,
+        )
+        return proc.returncode == 0
+
     def prepare_issue_workspace(
         self,
         issue_number: int,
@@ -419,7 +427,27 @@ class GitWorktreeRunner:
             if is_rework and (
                 self._branch_exists(remote_branch) or self._branch_exists(local_branch)
             ):
-                if self._branch_exists(remote_branch):
+                if (
+                    self._branch_exists(local_branch)
+                    and self._branch_exists(remote_branch)
+                    and self._is_ancestor(f"origin/{branch_name}", branch_name)
+                    and self._has_resumable_step_checkpoints(
+                        branch_name,
+                        f"origin/{branch_name}",
+                        include_wip_checkpoints=True,
+                    )
+                ):
+                    logger.info(
+                        "Preserving resumable local rework WIP/step checkpoints ahead of origin/%s on %s",
+                        branch_name,
+                        branch_name,
+                    )
+                    self._run_git(
+                        ["worktree", "add", str(worktree_path), branch_name],
+                        cwd=self.base_clone_path,
+                    )
+                    resumed_wip = True
+                elif self._branch_exists(remote_branch):
                     self._run_git(
                         [
                             "worktree",
@@ -998,8 +1026,21 @@ class GitWorktreeRunner:
                 has_step_checkpoints = bool(
                     handle.branch_name
                     and handle.branch_name not in {"main", "master", handle.base_branch}
-                    and self._has_resumable_step_checkpoints(
-                        handle.branch_name, f"origin/{handle.base_branch}"
+                    and (
+                        self._has_resumable_step_checkpoints(
+                            handle.branch_name,
+                            f"origin/{handle.base_branch}",
+                            include_wip_checkpoints=True,
+                        )
+                        or (
+                            self._branch_exists(f"refs/remotes/origin/{handle.branch_name}")
+                            and self._is_ancestor(f"origin/{handle.branch_name}", handle.branch_name)
+                            and self._has_resumable_step_checkpoints(
+                                handle.branch_name,
+                                f"origin/{handle.branch_name}",
+                                include_wip_checkpoints=True,
+                            )
+                        )
                     )
                 )
                 if (
