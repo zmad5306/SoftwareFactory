@@ -400,6 +400,7 @@ def test_onboard_repo_skills_with_mock_frontier_writes_valid_files(tmp_path: Pat
     assert res.validation_after.has_agents_md is True
     assert (tmp_path / "AGENTS.md").is_file()
     assert (tmp_path / ".agents/skills/vibefab-plan/SKILL.md").is_file()
+    assert (tmp_path / ".agents/skills/vibefab-parent-accept/SKILL.md").is_file()
 
 
 def test_legacy_contract_version_1_0_skills_remain_valid_without_system_audit(tmp_path: Path) -> None:
@@ -718,5 +719,28 @@ def test_parent_accept_optional_skill_and_repo_rules_injection(tmp_path: Path) -
         skills=TargetRepoSkillsConfig(phases={"parent_accept": "disabled"})
     )
     assert _load_parent_accept_skill(tmp_path, target_config=disabled_cfg) == ("", "")
+
+    # 6. Skill creator auto-includes `parent_accept` unless disabled, while keeping validation non-blocking
+    fresh_repo = tmp_path / "fresh_repo"
+    fresh_repo.mkdir()
+    (fresh_repo / "pyproject.toml").write_text("[project]\nname='fresh'\n", encoding="utf-8")
+    onboarded = scaffold_phase_skills(fresh_repo, write_files=True)
+    assert "parent_accept" in onboarded.target_phases
+    assert ".agents/skills/vibefab-parent-accept/SKILL.md" in onboarded.written_paths
+    assert (fresh_repo / ".agents/skills/vibefab-parent-accept/SKILL.md").is_file()
+
+    # Removing vibefab-parent-accept keeps validation ready (non-blocking optional)
+    (fresh_repo / ".agents/skills/vibefab-parent-accept/SKILL.md").unlink()
+    rep_after_unlink = validate_repo_skills(fresh_repo)
+    assert rep_after_unlink.ready is True
+
+    # Explicit disable skips parent_accept during onboarding
+    (fresh_repo / ".vibefab.yml").write_text(
+        "stack: python\nskills:\n  phases:\n    parent_accept: disabled\n",
+        encoding="utf-8",
+    )
+    onboarded_disabled = scaffold_phase_skills(fresh_repo, write_files=True)
+    assert "parent_accept" not in onboarded_disabled.target_phases
+    assert not (fresh_repo / ".agents/skills/vibefab-parent-accept/SKILL.md").exists()
 
 

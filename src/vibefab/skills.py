@@ -1480,14 +1480,21 @@ def _select_target_phases(
         return [
             p.phase
             for p in report.phases
-            if p.required or p.phase == "build"
+            if p.required
+            or p.phase == "build"
+            or (p.phase == "parent_accept" and p.status != "disabled")
         ]
 
-    # Default: onboard all missing or invalid required phases.
+    # Default: onboard all missing or invalid required phases, plus the
+    # optional-but-recommended `parent_accept` skill when not disabled.
     return [
         p.phase
         for p in report.phases
-        if p.required and p.status in {"missing", "invalid"}
+        if (p.required and p.status in {"missing", "invalid"})
+        or (
+            p.phase == "parent_accept"
+            and p.status in {"optional_missing", "missing", "invalid"}
+        )
     ]
 
 
@@ -2164,6 +2171,10 @@ def _build_frontier_onboarding_prompt(
         "   - For `merge`, include: trusting verified deterministic `CommandEvidence` on PR HEAD SHA (skip redundant full reruns), "
         "Mock-Echo protocol audits against real vendor/RFC wire specs, Conformance Anti-Carve-Out & end-to-end wiring, "
         "and consolidated Adversarial Security checks on high-risk paths.\n"
+        "   - For `parent_accept`, define holistic final User Story sign-off rules evaluated on `main` after all child stories merge: "
+        "cross-child end-to-end wiring, architecture/parity invariants specific to THIS repo, verification expectations, and strict scope "
+        "discipline (only file follow-up issues for genuine unsatisfied Parent Story ACs or violated repo invariants — never invent "
+        "out-of-scope refactors or future-story work).\n"
         "4. **Strict Budget:** Keep each skill body well under its `max_chars` limit so local "
         "models retain plenty of context window and KV-cache headroom.\n"
         "5. **Required Frontmatter:** Every skill's `markdown` MUST start with YAML frontmatter "
