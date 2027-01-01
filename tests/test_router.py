@@ -407,6 +407,52 @@ def test_pre_build_local_vs_auto_split_vs_escape_and_max_depth() -> None:
     assert d_labeled.route == "frontier_build_escape"
     assert d_labeled.frontier_tier == "standard"
 
+    # At max_split_depth with a multi-step plan whose step slightly exceeds per-step heuristics,
+    # still choose multi_step_local_build (even if daily Frontier cap is reached) instead of
+    # discarding the steps and stranding the issue in needs_human.
+    from vibefab.models import BuildStep
+
+    leaf_multi_step_plan = ArchitectOutput(
+        plan_summary="3-step server store + conformance",
+        files_to_modify=[f"crates/veil-server/src/f{i}.rs" for i in range(12)],
+        risk_surfaces=["crypto"],
+        build_steps=[
+            BuildStep(
+                step_id="step-1",
+                title="Bootstrap schema & types",
+                goal="Create SQL migrations and shared store types",
+                files_to_modify=[f"crates/veil-server/src/f{i}.rs" for i in range(8)],
+                estimated_loc=420,
+            ),
+            BuildStep(
+                step_id="step-2",
+                title="Dual backends",
+                goal="Implement InMemory and Postgres backends",
+                files_to_modify=[f"crates/veil-server/src/f{i}.rs" for i in range(8, 11)],
+                estimated_loc=520,
+            ),
+            BuildStep(
+                step_id="step-3",
+                title="Conformance suite",
+                goal="Verify parity across both backends",
+                files_to_modify=["crates/veil-server/src/f11.rs"],
+                estimated_loc=380,
+            ),
+        ],
+    )
+    d_leaf_multi = evaluate_pre_build_route(
+        config=cfg,
+        target_config=target,
+        issue=small_issue,
+        metadata=parse_issue_metadata(small_issue),
+        architect_output=leaf_multi_step_plan,
+        split_depth=3,
+        prior_failed_local_runs=1,
+        frontier_builds_today=4,
+    )
+    assert d_leaf_multi.route == "multi_step_local_build"
+    assert any("split depth" in r.lower() for r in d_leaf_multi.reasons)
+
 
 # ---------------------------------------------------------------------------
 # 4. Pre-Merge Route Evaluator

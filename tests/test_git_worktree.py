@@ -326,6 +326,32 @@ def test_prune_orphaned_worktrees_preserves_multi_step_build_checkpoints(
     )
     assert (resumed.worktree_path / "step1.py").read_text(encoding="utf-8") == "STEP1 = True\n"
 
+    # Now also commit an escalation `wip: checkpoint` snapshot and advance origin/main with a
+    # non-conflicting config change (like enabling `.vibefab.yml` sidecars).
+    (resumed.worktree_path / "step2.py").write_text("STEP2 = True\n", encoding="utf-8")
+    assert runner.commit_all(resumed, "wip: checkpoint before escalation (#47)")
+    resumed.preserve_branch = True
+    runner.cleanup_workspace(resumed)
+
+    # Advance origin/main with an unrelated file
+    _, seed_repo = disposable_repo
+    (seed_repo / "config.yml").write_text("services: [postgres]\n", encoding="utf-8")
+    runner._run_git(["add", "config.yml"], cwd=seed_repo)
+    runner._run_git(["commit", "-m", "chore: enable postgres"], cwd=seed_repo)
+    runner._run_git(["push", "origin", "main"], cwd=seed_repo)
+
+    # Re-preparing the workspace preserves BOTH step1/step2 WIP files AND merges origin/main cleanly!
+    resumed2 = runner.prepare_issue_workspace(
+        issue_number=47,
+        branch_name="vibefab/issue-47-multi-step",
+        base_branch="main",
+        is_rework=False,
+    )
+    assert (resumed2.worktree_path / "step1.py").read_text(encoding="utf-8") == "STEP1 = True\n"
+    assert (resumed2.worktree_path / "step2.py").read_text(encoding="utf-8") == "STEP2 = True\n"
+    assert (resumed2.worktree_path / "config.yml").read_text(encoding="utf-8") == "services: [postgres]\n"
+    runner.cleanup_workspace(resumed2)
+
 
 def test_commit_all_and_diff_skip_ephemeral_build_artifacts_without_gitignore(
     tmp_path: Path,
