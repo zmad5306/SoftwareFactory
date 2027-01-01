@@ -1444,6 +1444,8 @@ class FactoryOrchestrator:
                                 story_affinity=parallel_cfg.story_affinity_enabled,
                             )
                             for cand in candidates:
+                                if stop_event is not None and stop_event.is_set():
+                                    break
                                 prefix = (
                                     "uat"
                                     if cand.kind == "merge"

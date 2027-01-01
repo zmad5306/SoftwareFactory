@@ -913,8 +913,10 @@ export function App() {
               ? ev.max_parallel_issues
               : prev.max_parallel_issues
           const nextScheduler =
-            ev.scheduler_status && typeof ev.scheduler_status === 'object'
-              ? (ev.scheduler_status as SchedulerStatus)
+            'scheduler_status' in ev
+              ? ev.scheduler_status && typeof ev.scheduler_status === 'object'
+                ? (ev.scheduler_status as SchedulerStatus)
+                : null
               : prev.scheduler_status
           return {
             ...prev,
@@ -927,7 +929,16 @@ export function App() {
       }
 
       if (type === 'daemon_state' && ev.daemon) {
-        setRuntime((prev) => (prev ? { ...prev, daemon: ev.daemon as DaemonState } : prev))
+        const nextDaemon = ev.daemon as DaemonState
+        setRuntime((prev) =>
+          prev
+            ? {
+                ...prev,
+                daemon: nextDaemon,
+                scheduler_status: nextDaemon.running ? prev.scheduler_status : null,
+              }
+            : prev,
+        )
         return
       }
 

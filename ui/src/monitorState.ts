@@ -175,11 +175,22 @@ export function computeFleetMetrics(activeRuns: ActiveRunState[], nowMs: number)
   return { combinedTps, combinedTokens, combinedCost, attentionCount }
 }
 
-export function formatSchedulerPill(status: SchedulerStatus | null | undefined): {
+export function formatSchedulerPill(
+  status: SchedulerStatus | null | undefined,
+  daemonRunning = true,
+): {
   label: string
   tone: 'emerald' | 'amber' | 'slate'
   tooltip: string
 } | null {
+  if (!daemonRunning) {
+    return {
+      label: 'Auto-scheduler off',
+      tone: 'slate',
+      tooltip:
+        'Automatic parallel scheduling only runs while the daemon is active. Start the daemon to schedule work automatically.',
+    }
+  }
   if (!status) return null
   const avgParts: string[] = []
   if (typeof status.rolling_gpu_pct === 'number') {

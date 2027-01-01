@@ -65,11 +65,30 @@ def test_ui_runtime_multi_run_state_per_run_events_and_scoped_finish() -> None:
         state = runtime.get_runtime_state()
         assert state["worker_state"] == "running"
         assert state["max_parallel_issues"] == 3
-        assert state["scheduler_status"] is not None
+        # Auto-scheduler status must only be active while the daemon is running
+        assert state["scheduler_status"] is None
         active_by_id = {r["run_id"]: r for r in state["active_runs"]}
         assert set(active_by_id.keys()) == {"run-101", "run-102"}
         assert active_by_id["run-101"]["current_stage"] == "build"
         assert active_by_id["run-102"]["current_stage"] == "review"
+
+        # Daemon-originated launches must be refused when the daemon is not running
+        import pytest
+
+        with pytest.raises(RuntimeError, match="Daemon is not running"):
+            runtime._launch_single_run(issue_number=6, from_daemon=True)
+        with pytest.raises(RuntimeError, match="Daemon is not running"):
+            runtime.start_run_uat(10, from_daemon=True)
+
+        # When daemon is running, scheduler_status is populated
+        with runtime._lock:
+            runtime._daemon_state["running"] = True
+        try:
+            running_state = runtime.get_runtime_state()
+            assert running_state["scheduler_status"] is not None
+        finally:
+            with runtime._lock:
+                runtime._daemon_state["running"] = False
 
         # Finishing run-101 must clear ONLY run-101 while keeping run-102 active!
         summary_101 = RunSummary(

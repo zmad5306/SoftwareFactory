@@ -791,12 +791,8 @@ class FactoryRuntimeManager:
         while True:
             self._stats_stop.wait(self._stats_interval_seconds)
             with self._lock:
-                keep_alive = bool(
-                    self._subscribers
-                    or self._daemon_state.get("running")
-                    or self._active_worker_slots
-                    or self._active_runs
-                )
+                daemon_running = bool(self._daemon_state.get("running"))
+                keep_alive = bool(self._subscribers or daemon_running)
                 if self._closed or not keep_alive:
                     self._stats_thread = None
                     return
@@ -804,7 +800,8 @@ class FactoryRuntimeManager:
                     self._stats_stop.clear()
             try:
                 stats = self._system_stats.collect(force=True)
-                self._hw_controller.record_snapshot(stats)
+                if daemon_running:
+                    self._hw_controller.record_snapshot(stats)
                 self.broadcast({"type": "system_stats", "stats": stats})
             except Exception as exc:  # noqa: BLE001
                 logger.debug("System stats collection failed: %s", exc)
@@ -827,7 +824,7 @@ class FactoryRuntimeManager:
         with self._lock:
             if sub in self._subscribers:
                 self._subscribers.remove(sub)
-            if not self._subscribers and not self._daemon_state.get("running") and not self._active_worker_slots:
+            if not self._subscribers and not self._daemon_state.get("running"):
                 self._stats_stop.set()
 
     def broadcast(self, event: dict[str, Any]) -> None:
@@ -2795,9 +2792,14 @@ class FactoryRuntimeManager:
             ]
             active_copy: dict[str, Any] | None = active_runs_list[0] if active_runs_list else None
             max_parallel = self.config.parallel.effective_max_parallel
-            scheduler_decision = self._hw_controller.evaluate(
-                self._active_worker_snapshots_unlocked(),
-                sample_if_empty=False,
+            daemon_running = bool(self._daemon_state.get("running"))
+            scheduler_status_payload = (
+                self._hw_controller.evaluate(
+                    self._active_worker_snapshots_unlocked(),
+                    sample_if_empty=False,
+                ).model_dump()
+                if daemon_running
+                else None
             )
             return {
                 "worker_state": (
@@ -2808,7 +2810,7 @@ class FactoryRuntimeManager:
                 "active_run": active_copy,
                 "active_runs": active_runs_list,
                 "max_parallel_issues": max_parallel,
-                "scheduler_status": scheduler_decision.model_dump(),
+                "scheduler_status": scheduler_status_payload,
                 "last_run": dict(self._last_run) if self._last_run is not None else None,
                 "last_error": self._last_error,
                 "daemon": dict(self._daemon_state),
@@ -4096,10 +4098,15 @@ class FactoryRuntimeManager:
             self._worker_running = is_running
             active_count = len(self._active_runs)
             max_parallel = self.config.parallel.effective_max_parallel
-            scheduler_status = self._hw_controller.evaluate(
-                self._active_worker_snapshots_unlocked(),
-                sample_if_empty=False,
-            ).model_dump()
+            daemon_running = bool(self._daemon_state.get("running"))
+            scheduler_status = (
+                self._hw_controller.evaluate(
+                    self._active_worker_snapshots_unlocked(),
+                    sample_if_empty=False,
+                ).model_dump()
+                if daemon_running
+                else None
+            )
         self.broadcast(
             {
                 "type": "worker_state",
@@ -4142,6 +4149,9 @@ class FactoryRuntimeManager:
         max_parallel = cfg.parallel.effective_max_parallel
 
         with self._lock:
+            daemon_running = bool(self._daemon_state.get("running"))
+            if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
+                raise RuntimeError("Daemon is not running; refusing scheduled dispatch.")
             if issue_number is not None:
                 for slot in self._active_worker_slots.values():
                     if slot.get("issue_number") == issue_number:
@@ -4174,9 +4184,11 @@ class FactoryRuntimeManager:
             }
             self._worker_running = True
             self._last_error = None
-            self._ensure_stats_sampler_unlocked()
+            if daemon_running:
+                self._ensure_stats_sampler_unlocked()
 
-        self._hw_controller.record_dispatch(is_local_llm=(initial_tier != "frontier"))
+        if daemon_running:
+            self._hw_controller.record_dispatch(is_local_llm=(initial_tier != "frontier"))
         self._broadcast_worker_state()
 
         def _worker() -> None:
@@ -4355,6 +4367,9 @@ class FactoryRuntimeManager:
         max_parallel = self.config.parallel.effective_max_parallel
 
         with self._lock:
+            daemon_running = bool(self._daemon_state.get("running"))
+            if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
+                raise RuntimeError("Daemon is not running; refusing scheduled UAT dispatch.")
             for slot in self._active_worker_slots.values():
                 if slot.get("issue_number") == issue_number:
                     raise RuntimeError(
@@ -4381,9 +4396,11 @@ class FactoryRuntimeManager:
             }
             self._worker_running = True
             self._last_error = None
-            self._ensure_stats_sampler_unlocked()
+            if daemon_running:
+                self._ensure_stats_sampler_unlocked()
 
-        self._hw_controller.record_dispatch(is_local_llm=False)
+        if daemon_running:
+            self._hw_controller.record_dispatch(is_local_llm=False)
         self._broadcast_worker_state()
 
         def _uat_worker() -> None:
@@ -4606,6 +4623,8 @@ class FactoryRuntimeManager:
                                 story_affinity=self.config.parallel.story_affinity_enabled,
                             )
                             for cand in candidates:
+                                if self._daemon_stop.is_set():
+                                    break
                                 try:
                                     if cand.kind == "merge":
                                         self.start_run_uat(
@@ -4666,7 +4685,7 @@ class FactoryRuntimeManager:
                 self._daemon_state["running"] = False
                 self._daemon_state["next_poll_at"] = None
                 ds = dict(self._daemon_state)
-                if not self._subscribers and not self._active_worker_slots:
+                if not self._subscribers:
                     self._stats_stop.set()
             self.push_log(
                 level="info",
@@ -4693,7 +4712,7 @@ class FactoryRuntimeManager:
             self._daemon_state["running"] = False
             self._daemon_state["next_poll_at"] = None
             snapshot = dict(self._daemon_state)
-            if not self._subscribers and not self._active_worker_slots:
+            if not self._subscribers:
                 self._stats_stop.set()
         self.broadcast(
             {

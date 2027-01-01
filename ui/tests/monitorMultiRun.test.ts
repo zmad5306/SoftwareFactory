@@ -337,9 +337,15 @@ test('computeFleetMetrics, getRunTabTone, and formatSchedulerPill reflect fleet 
     cooldown_remaining_seconds: 0,
     has_gpu: true,
   }
-  const pill = formatSchedulerPill(status)
+  const pill = formatSchedulerPill(status, true)
   assert.ok(pill)
   assert.equal(pill.tone, 'amber')
   assert.match(pill.label, /GPU busy.*Non-GPU open/)
   assert.match(pill.tooltip, /GPU 85% avg/)
+
+  const stoppedPill = formatSchedulerPill(status, false)
+  assert.ok(stoppedPill)
+  assert.equal(stoppedPill.tone, 'slate')
+  assert.equal(stoppedPill.label, 'Auto-scheduler off')
+  assert.match(stoppedPill.tooltip, /only runs while the daemon is active/i)
 })

@@ -262,8 +262,8 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   // Fleet KPIs and HW scheduler status for the Summary tab
   const fleetMetrics = useMemo(() => computeFleetMetrics(activeRuns, nowMs), [activeRuns, nowMs])
   const schedulerPill = useMemo(
-    () => formatSchedulerPill(runtime.scheduler_status),
-    [runtime.scheduler_status],
+    () => formatSchedulerPill(runtime.scheduler_status, runtime.daemon.running),
+    [runtime.scheduler_status, runtime.daemon.running],
   )
 
   // Live 1-second ticker while any run is active so timers & heartbeat update continuously.
@@ -606,8 +606,8 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       <div>
                         <div className="monitor-standby-title">Standby — no active runs</div>
                         <div className="monitor-standby-sub">
-                          Launch an issue from the Board or use Run next / Daemon to schedule parallel work up to {maxParallel}{' '}
-                          {maxParallel === 1 ? 'slot' : 'slots'}.
+                          Start the daemon to schedule parallel work automatically (up to {maxParallel}{' '}
+                          {maxParallel === 1 ? 'slot' : 'slots'}), or launch a single run manually from the Board / Run next.
                         </div>
                       </div>
                     </div>
