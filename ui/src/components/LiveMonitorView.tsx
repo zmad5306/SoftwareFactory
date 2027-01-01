@@ -1327,7 +1327,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                 }}
                               >
                                 {formatTokens(uncachedTokens(rec.usage))} tok ·{' '}
-                                {formatUsd(rec.usage.estimated_cost_usd)} ·{' '}
+                                {formatUsd(rec.usage?.estimated_cost_usd)} ·{' '}
                                 {formatTimeShort(rec.timestamp)}
                               </span>
                             </div>

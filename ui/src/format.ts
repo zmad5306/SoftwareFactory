@@ -400,10 +400,11 @@ export function totalTokens(usage?: Partial<TokenUsage> | null): number {
   return (usage.prompt_tokens ?? 0) + (usage.completion_tokens ?? 0)
 }
 
-export function formatTokens(n: number): string {
-  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`
-  if (n >= 10_000) return `${(n / 1_000).toFixed(1)}k`
-  return n.toLocaleString()
+export function formatTokens(n?: number | null): string {
+  const val = typeof n === 'number' && Number.isFinite(n) ? n : 0
+  if (val >= 1_000_000) return `${(val / 1_000_000).toFixed(2)}M`
+  if (val >= 10_000) return `${(val / 1_000).toFixed(1)}k`
+  return val.toLocaleString()
 }
 
 export function formatTps(n?: number | null): string {
@@ -411,10 +412,11 @@ export function formatTps(n?: number | null): string {
   return n.toFixed(1)
 }
 
-export function formatUsd(n: number): string {
-  if (n === 0) return '$0.00'
-  if (n < 0.01) return `$${n.toFixed(4)}`
-  return `$${n.toFixed(3)}`
+export function formatUsd(n?: number | null): string {
+  const val = typeof n === 'number' && Number.isFinite(n) ? n : 0
+  if (val === 0) return '$0.00'
+  if (val < 0.01) return `$${val.toFixed(4)}`
+  return `$${val.toFixed(3)}`
 }
 
 export function formatDuration(startedAt?: string, finishedAt?: string): string {
