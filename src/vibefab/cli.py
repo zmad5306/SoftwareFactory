@@ -423,6 +423,113 @@ def cmd_rescope(
     _print_run_summary(summary)
 
 
+@app.command("resolve-block")
+def cmd_resolve_block(
+    issue: Annotated[
+        int | None,
+        typer.Option(
+            "--issue",
+            "-i",
+            help="Resolve a specific issue number (defaults to first status:blocked / status:needs-human issue)",
+        ),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    provider: Annotated[
+        str | None,
+        typer.Option(
+            "--provider",
+            help="Frontier provider (e.g. antigravity, claude, codex, command, mock)",
+        ),
+    ] = None,
+    model: Annotated[
+        str | None,
+        typer.Option(
+            "--model",
+            "-m",
+            help="Frontier model override (e.g. neon, opus, sonnet, gpt-5.4)",
+        ),
+    ] = None,
+    effort: Annotated[
+        str | None,
+        typer.Option("--effort", "-e", help="Frontier effort override (low, medium, high, xhigh, max)"),
+    ] = None,
+    force: Annotated[
+        bool,
+        typer.Option(
+            "--force/--no-force",
+            help="Allow resolving even if prior attempts reached max_attempts_per_issue (default: true for explicit --issue)",
+        ),
+    ] = True,
+    list_providers: Annotated[
+        bool,
+        typer.Option("--list-providers", help="List registered Frontier providers and exit"),
+    ] = False,
+    keep_worktree: Annotated[
+        bool,
+        typer.Option("--keep-worktree", help="Preserve git worktree after resolution run"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Use the Frontier model to diagnose and automatically resolve a blocked or needs-human issue."""
+    from vibefab.frontier import default_frontier_registry
+
+    if list_providers:
+        table = Table(title="Registered Frontier Block Resolver Providers")
+        table.add_column("Provider", style="cyan")
+        table.add_column("Default Model")
+        table.add_column("Default Effort")
+        table.add_column("Availability")
+        for info in default_frontier_registry.describe_providers():
+            status_str = (
+                f"[green]available[/green] ({info['detail']})"
+                if info["available"]
+                else f"[yellow]unavailable[/yellow] ({info['detail']})"
+            )
+            table.add_row(
+                str(info["name"]),
+                str(info["default_model"]),
+                str(info["default_effort"]),
+                status_str,
+            )
+        console.print(table)
+        return
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    orchestrator = FactoryOrchestrator(cfg, keep_worktree=keep_worktree)
+
+    summary: RunSummary | None
+    try:
+        if issue is not None:
+            summary = orchestrator.run_block_resolver(
+                issue,
+                provider=provider,
+                model=model,
+                effort=effort,
+                force=force,
+            )
+        else:
+            summary = orchestrator.run_next_block_resolver(
+                provider=provider,
+                model=model,
+                effort=effort,
+                force=force,
+            )
+            if summary is None:
+                console.print(
+                    "[yellow]No eligible status:blocked or status:needs-human issues found.[/yellow]"
+                )
+                return
+    except (KeyError, ValueError) as exc:
+        console.print(f"[red]Error:[/red] {exc}")
+        raise typer.Exit(code=2) from exc
+
+    _print_run_summary(summary)
+
+
 @app.command("daemon")
 def cmd_daemon(
     config: Annotated[

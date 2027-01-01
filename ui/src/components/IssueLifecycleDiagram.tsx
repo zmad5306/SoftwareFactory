@@ -108,6 +108,7 @@ function shortStageLabel(step: LifecycleStep): string {
     publish: 'Publish',
     merge: 'Merge',
     rescoper: 'Breakdown',
+    block_resolver: 'Resolve',
   }
   return map[key] || formatRoleName(key)
 }
@@ -116,6 +117,7 @@ function tierBadgeMeta(step: LifecycleStep): { label: string; kind: 'frontier-am
   const eff = step.effective_role || step.stage
   if (step.tier === 'frontier') {
     if (eff === 'fallback_unblock') return { label: 'Assist', kind: 'frontier-amber' }
+    if (eff === 'block_resolver') return { label: 'Resolve', kind: 'frontier-amber' }
     if (eff === 'adversarial_security' || eff === 'adversarial_security_review') {
       return { label: 'Security', kind: 'frontier-amber' }
     }
@@ -131,6 +133,9 @@ function tierBadgeMeta(step: LifecycleStep): { label: string; kind: 'frontier-am
 
 function runRoleLabel(run: LifecycleRun): string {
   if (run.is_live) return run.is_rework ? 'Live Rework' : 'Live Run'
+  if (run.run_id.startsWith('resolve-') || (run.steps.length > 0 && run.steps.every((s) => s.stage === 'block_resolver'))) {
+    return 'Block Resolver'
+  }
   if (run.run_id.startsWith('uat-') || (run.steps.length > 0 && run.steps.every((s) => s.stage === 'merge'))) {
     return 'Merge Gate'
   }

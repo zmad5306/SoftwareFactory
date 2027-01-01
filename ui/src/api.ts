@@ -212,6 +212,32 @@ export const api = {
         }),
       },
     ),
+  resolveBlock: (
+    issueNumber: number,
+    opts?: {
+      provider?: string | null
+      model?: string | null
+      effort?: string | null
+      force?: boolean
+    },
+  ) =>
+    requestJson<{
+      started: boolean
+      mode: string
+      issue_number: number
+      provider: string
+      model: string
+      effort: string
+    }>('/api/actions/resolve-block', {
+      method: 'POST',
+      body: JSON.stringify({
+        issue_number: issueNumber,
+        provider: opts?.provider ?? null,
+        model: opts?.model ?? null,
+        effort: opts?.effort ?? null,
+        force: opts?.force ?? true,
+      }),
+    }),
   startDaemon: (intervalSeconds?: number, profile?: string) =>
     requestJson<DaemonState>('/api/actions/daemon/start', {
       method: 'POST',

@@ -343,6 +343,10 @@ def build_iteration_summary(active_run: dict[str, Any]) -> str:
     if stage in {"rescope", "rescoper"}:
         return "Splitting into smaller tasks."
 
+    # 2b. Frontier Block Resolver
+    if stage in {"block_resolver", "resolve_block"}:
+        return "Diagnosing and resolving block with Frontier."
+
     # 3. Standalone Merge gate check
     if is_standalone_uat:
         return f"Running Merge gate checks on {pr_ref}." if pr_ref else "Running Merge gate checks."
@@ -515,6 +519,7 @@ class FactoryRuntimeManager:
         | None = None,
         custom_runner: CustomRunnerFn | None = None,
         custom_uat_runner: CustomUATRunnerFn | None = None,
+        custom_block_resolver_runner: Callable[..., RunSummary] | None = None,
         demo_mode: bool = False,
         demo_merge_fn: Callable[[int], dict[str, Any]] | None = None,
         board_cache_ttl_seconds: float | None = None,
@@ -527,6 +532,7 @@ class FactoryRuntimeManager:
         self.demo_mode = demo_mode
         self._custom_runner = custom_runner
         self._custom_uat_runner = custom_uat_runner
+        self._custom_block_resolver_runner = custom_block_resolver_runner
         self._demo_merge_fn = demo_merge_fn
         self._orchestrator_factory = orchestrator_factory
 
@@ -2038,6 +2044,96 @@ class FactoryRuntimeManager:
                     }
                 )
 
+            elif ev_type == "block_resolver_started" and self._active_run is not None:
+                provider = str(event.get("provider") or "")
+                model = str(event.get("model") or "")
+                effort = str(event.get("effort") or "")
+                model_label = (
+                    f"{provider}/{model} ({effort})" if effort else f"{provider}/{model}"
+                )
+                self._in_flight_tier = "frontier"
+                self._in_flight_uncached = 0
+                self._active_run["current_stage"] = "block_resolver"
+                self._active_run["current_phase"] = "block_resolver_running"
+                self._active_run["active_tier"] = "frontier"
+                self._active_run["active_model"] = model_label
+                self._active_run["current_action"] = (
+                    f"Diagnosing and resolving block via {model_label}..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "block_resolver",
+                        "label": f"Frontier Block Resolver ({model_label})",
+                        "detail": "Inspecting issue history, worktree, and repository to diagnose block",
+                        "status": "running",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "block_resolver_diagnosed" and self._active_run is not None:
+                category = str(event.get("category") or "")
+                action = str(event.get("action") or "")
+                root_cause = str(event.get("root_cause") or "")
+                self._active_run["current_action"] = (
+                    f"Diagnosed {category} → applying {action}..."
+                )
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "block_resolver",
+                        "label": f"Diagnosis: {category} ({action})",
+                        "detail": root_cause[:300],
+                        "status": "ok",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "block_resolver_verification" and self._active_run is not None:
+                passed = bool(event.get("passed"))
+                summary_txt = str(event.get("summary") or "")
+                self._active_run["current_action"] = (
+                    "Verification checks passed; pushing PR..."
+                    if passed
+                    else "Verification checks failed; preserving WIP..."
+                )
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "tool",
+                        "role": "block_resolver",
+                        "label": "Deterministic verification " + ("passed" if passed else "failed"),
+                        "detail": summary_txt[:300],
+                        "status": "ok" if passed else "error",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "block_resolver_completed" and self._active_run is not None:
+                resolved = bool(event.get("resolved"))
+                action_taken = str(event.get("action_taken") or "")
+                final_status = str(event.get("final_status") or "")
+                reason_txt = str(event.get("reason") or "")
+                self._active_run["current_action"] = (
+                    f"Resolved ({action_taken} → {final_status})"
+                    if resolved
+                    else f"Paused in {final_status}"
+                )
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "frontier",
+                        "role": "block_resolver",
+                        "label": f"Block resolver: {action_taken} → {final_status}",
+                        "detail": reason_txt[:300],
+                        "status": "ok" if resolved else "warn",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "uat_cli_started" and self._active_run is not None:
                 provider = str(event.get("provider") or "")
                 model = str(event.get("model") or "")
@@ -2657,6 +2753,7 @@ class FactoryRuntimeManager:
                 RoleName.FALLBACK_UNBLOCK,
                 RoleName.ADVERSARIAL_SECURITY,
                 RoleName.RESCOPER,
+                RoleName.BLOCK_RESOLVER,
                 RoleName.SUMMARIZER,
             }
             active_profile = self.config.get_active_profile()
@@ -2760,6 +2857,15 @@ class FactoryRuntimeManager:
                     "auto_merge": ext_uat.auto_merge,
                     "merge_method": ext_uat.merge_method,
                     "available_providers": default_uat_registry.list_providers(),
+                },
+                "block_resolver": {
+                    "enabled": self.config.block_resolver.enabled,
+                    "provider": self.config.block_resolver.provider,
+                    "model": self.config.block_resolver.model,
+                    "effort": self.config.block_resolver.effort,
+                    "run_in_daemon": self.config.block_resolver.run_in_daemon,
+                    "max_attempts_per_issue": self.config.block_resolver.max_attempts_per_issue,
+                    "max_daily_resolutions": self.config.block_resolver.max_daily_resolutions,
                 },
                 "skills": {
                     "gate_mode": self.config.skills.gate_mode,
@@ -4565,6 +4671,181 @@ class FactoryRuntimeManager:
             "effort": effort or self.config.external_uat.effort,
         }
 
+    def start_run_resolve_block(
+        self,
+        issue_number: int,
+        *,
+        provider: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+        force: bool = True,
+        from_daemon: bool = False,
+    ) -> dict[str, Any]:
+        """Launch a Frontier block-resolver worker for a blocked or needs-human issue."""
+        if not self.config.block_resolver.enabled:
+            raise ValueError("Block resolver is disabled in configuration.")
+
+        # Validate issue exists & is open synchronously before spawning background slot
+        issue = self.github.get_issue(issue_number)
+        if issue.is_pull_request:
+            raise ValueError(f"#{issue_number} is a pull request, not an issue.")
+        if issue.state != "open":
+            raise ValueError(f"Issue #{issue_number} is {issue.state} and cannot be resolved.")
+
+        slot_id = f"resolve-slot-{uuid.uuid4().hex[:8]}"
+        cancel_ev = threading.Event()
+        max_parallel = self.config.parallel.effective_max_parallel
+
+        with self._lock:
+            daemon_running = bool(self._daemon_state.get("running"))
+            if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
+                raise RuntimeError("Daemon is not running; refusing scheduled block resolver dispatch.")
+            for slot in self._active_worker_slots.values():
+                if slot.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            active_slot_count = len(self._active_worker_slots)
+            if active_slot_count >= max_parallel:
+                if max_parallel == 1 and self._active_run is not None:
+                    msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
+                else:
+                    msg = (
+                        f"Factory worker pool is at capacity "
+                        f"({active_slot_count}/{max_parallel} active runs)"
+                    )
+                raise RuntimeError(msg)
+            self._active_worker_slots[slot_id] = {
+                "slot_id": slot_id,
+                "issue_number": issue_number,
+                "run_id": None,
+                "cancel_event": cancel_ev,
+                "initial_stage": "block_resolver",
+                "initial_tier": "frontier",
+                "from_daemon": from_daemon,
+            }
+            self._worker_running = True
+            self._last_error = None
+            if daemon_running:
+                self._ensure_stats_sampler_unlocked()
+
+        if daemon_running:
+            self._hw_controller.record_dispatch(is_local_llm=False)
+        self._broadcast_worker_state()
+
+        def _resolve_worker() -> None:
+            try:
+                cfg = self.config.model_copy(deep=True)
+
+                def _event_wrapper(ev: dict[str, Any]) -> None:
+                    if ev.get("type") == "run_started" and ev.get("run_id"):
+                        with self._lock:
+                            slot = self._active_worker_slots.get(slot_id)
+                            if slot is not None:
+                                slot["run_id"] = str(ev["run_id"])
+                    self.handle_pipeline_event(ev)
+
+                with run_log_context(issue_number=issue_number):
+                    if self._custom_block_resolver_runner is not None:
+                        summary = self._custom_block_resolver_runner(
+                            issue_number,
+                            provider,
+                            model,
+                            effort,
+                            force,
+                            _event_wrapper,
+                        )
+                    else:
+                        if self._orchestrator_factory is not None:
+                            orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                        else:
+                            orchestrator = FactoryOrchestrator(
+                                config=cfg,
+                                github=self.github,
+                                audit=self.audit,
+                                on_event=_event_wrapper,
+                                auth=self.github_auth,
+                                notifications=self.notifications,
+                                coordinator=self._coordinator,
+                                hw_controller=self._hw_controller,
+                                in_flight_issues_provider=self.get_in_flight_issues,
+                            )
+                        summary = orchestrator.run_block_resolver(
+                            issue_number,
+                            provider=provider,
+                            model=model,
+                            effort=effort,
+                            force=force,
+                            cancel_event=cancel_ev,
+                        )
+                if from_daemon and isinstance(summary, RunSummary):
+                    with self._lock:
+                        self._daemon_state["completed_runs"] += 1
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("Frontier block resolver run failed: %s", exc)
+                failed_run_id = ""
+                prev_active: dict[str, Any] = {}
+                with self._lock:
+                    slot_info = self._active_worker_slots.get(slot_id) or {}
+                    failed_run_id = str(slot_info.get("run_id") or "")
+                    if failed_run_id and failed_run_id in self._active_runs:
+                        prev_active = dict(self._active_runs.pop(failed_run_id))
+                        self._run_metrics.pop(failed_run_id, None)
+                    else:
+                        for rid, run_obj in list(self._active_runs.items()):
+                            if run_obj.get("issue_number") == issue_number:
+                                failed_run_id = rid
+                                prev_active = dict(self._active_runs.pop(rid))
+                                self._run_metrics.pop(rid, None)
+                                break
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._last_error = str(exc)
+                self.broadcast(
+                    {
+                        "type": "run_error",
+                        "run_id": failed_run_id or None,
+                        "issue_number": issue_number,
+                        "error": str(exc),
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+                self.notifications.notify_run_error(
+                    str(exc),
+                    target_repo=self.config.target_repo,
+                    issue_number=issue_number,
+                    issue_title=str(prev_active.get("issue_title") or ""),
+                    run_id=failed_run_id,
+                )
+            finally:
+                with self._lock:
+                    slot_info = self._active_worker_slots.pop(slot_id, {})
+                    stale_rid = str(slot_info.get("run_id") or "")
+                    if stale_rid and stale_rid in self._active_runs:
+                        self._active_runs.pop(stale_rid, None)
+                        self._run_metrics.pop(stale_rid, None)
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._worker_running = bool(self._active_worker_slots or self._active_runs)
+                    self._invalidate_board_cache_unlocked()
+                self._broadcast_worker_state()
+                self._broadcast_board_updated()
+                self._daemon_wake.set()
+
+        thread = threading.Thread(
+            target=_resolve_worker,
+            name=f"factory-ui-resolve-worker-{issue_number}",
+            daemon=True,
+        )
+        self._worker_thread = thread
+        thread.start()
+        return {
+            "started": True,
+            "mode": "block_resolver",
+            "issue_number": issue_number,
+            "provider": provider or self.config.block_resolver.provider,
+            "model": model or self.config.block_resolver.model,
+            "effort": effort or self.config.block_resolver.effort,
+        }
+
     def start_daemon(
         self,
         interval_seconds: int | None = None,
@@ -4656,6 +4937,42 @@ class FactoryRuntimeManager:
                                 self.config.rescope.enabled
                                 and self.config.rescope.run_in_daemon
                             )
+                            include_block_resolver = bool(
+                                self.config.block_resolver.enabled
+                                and self.config.block_resolver.run_in_daemon
+                            )
+                            eligible_resolve: list[int] | None = None
+                            if include_block_resolver:
+                                br_cfg = self.config.block_resolver
+                                within_daily_cap = True
+                                if br_cfg.max_daily_resolutions > 0:
+                                    used_today = self.audit.count_block_resolutions_since(
+                                        hours=24,
+                                        target_repo=self.config.target_repo,
+                                    )
+                                    within_daily_cap = used_today < br_cfg.max_daily_resolutions
+                                if within_daily_cap:
+                                    from vibefab.block_resolver import (
+                                        count_prior_block_resolutions,
+                                        is_issue_blocked_or_needs_human,
+                                    )
+                                    from vibefab.github_client import _pr_matches_issue
+
+                                    eligible_resolve = []
+                                    for iss in issues:
+                                        if not is_issue_blocked_or_needs_human(iss):
+                                            continue
+                                        matching_pr = next(
+                                            (p for p in open_prs if _pr_matches_issue(p, iss.number)),
+                                            None,
+                                        )
+                                        if (
+                                            count_prior_block_resolutions(iss, matching_pr)
+                                            < br_cfg.max_attempts_per_issue
+                                        ):
+                                            eligible_resolve.append(iss.number)
+                                else:
+                                    eligible_resolve = []
                             candidates = select_next_work_items(
                                 issues,
                                 open_prs=open_prs,
@@ -4663,6 +4980,8 @@ class FactoryRuntimeManager:
                                 max_items=decision.available_slots,
                                 include_merge=include_merge,
                                 include_rescope=include_rescope,
+                                include_block_resolver=include_block_resolver,
+                                eligible_resolve_block_issues=eligible_resolve,
                                 allow_local_llm=decision.admit_local,
                                 allow_non_gpu=decision.admit_non_gpu,
                                 max_local_llm_items=decision.available_local_slots,
@@ -4695,6 +5014,13 @@ class FactoryRuntimeManager:
                                             from_daemon=True,
                                             initial_stage="rescope",
                                             initial_tier="frontier",
+                                        )
+                                        dispatched += 1
+                                    elif cand.kind == "resolve_block":
+                                        self.start_run_resolve_block(
+                                            cand.issue_number,
+                                            force=False,
+                                            from_daemon=True,
                                         )
                                         dispatched += 1
                                 except RuntimeError:

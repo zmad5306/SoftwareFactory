@@ -353,6 +353,7 @@ class ClaudeFrontierProvider(FrontierProvider):
             output_format=output_fmt,
             json_schema=request.json_schema,
             session_id=request.session_id if self.allow_resume else None,
+            default_permission_mode="" if request.read_only else "acceptEdits",
         )
         return cmd, model, effort
 

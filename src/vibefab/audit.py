@@ -42,6 +42,8 @@ FRONTIER_ROLES: frozenset[str] = frozenset(
         "external_uat",
         "rescope",
         "rescoper",
+        "block_resolver",
+        "resolve_block",
         "refinement",
         "system_audit",
     }
@@ -125,6 +127,8 @@ def classify_role_event(
             return "frontier", RoleName.MERGE.value
         if role_lower in {"rescope", "rescoper"}:
             return "frontier", RoleName.RESCOPER.value
+        if role_lower in {"block_resolver", "resolve_block", "block_resolve"}:
+            return "frontier", RoleName.BLOCK_RESOLVER.value
         return "frontier", role_lower
 
     return "local", role_lower
@@ -182,6 +186,8 @@ _LIFECYCLE_STAGE_ALIASES: dict[str, str] = {
     "merge": "merge",
     "rescope": "rescoper",
     "rescoper": "rescoper",
+    "block_resolver": "block_resolver",
+    "resolve_block": "block_resolver",
 }
 
 _LIFECYCLE_STAGE_RANK: dict[str, int] = {
@@ -199,6 +205,7 @@ _LIFECYCLE_STAGE_RANK: dict[str, int] = {
     "publish": 7,
     "merge": 8,
     "rescoper": 9,
+    "block_resolver": 10,
 }
 
 
@@ -420,6 +427,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         "merge": 0,
         "rescope": 0,
     }
+    block_resolver_calls = 0
     local_uncached_tokens = 0
     frontier_uncached_tokens = 0
     local_total_tokens = 0
@@ -463,6 +471,8 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
                 frontier_by_purpose["plan"] += 1
             elif effective_role == RoleName.FALLBACK_UNBLOCK.value:
                 frontier_by_purpose["fallback_unblock"] += 1
+            elif effective_role in {RoleName.BLOCK_RESOLVER.value, "resolve_block"}:
+                block_resolver_calls += 1
             elif effective_role in {
                 RoleName.ADVERSARIAL_SECURITY.value,
                 "adversarial_security_review",
@@ -480,6 +490,9 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
             if model and model not in local_models:
                 local_models.append(model)
 
+    if block_resolver_calls > 0:
+        frontier_by_purpose["block_resolver"] = block_resolver_calls
+
     total_uncached = local_uncached_tokens + frontier_uncached_tokens
     total_llm_calls = local_calls + frontier_calls
     if total_uncached > 0:
@@ -494,11 +507,12 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
 
     used_frontier_plan = frontier_by_purpose["plan"] > 0
     used_fallback_unblock = frontier_by_purpose["fallback_unblock"] > 0
+    used_block_resolver = block_resolver_calls > 0
     used_adversarial_security = frontier_by_purpose["adversarial_security"] > 0
     used_frontier_merge = frontier_by_purpose["merge"] > 0
     used_frontier_rescope = frontier_by_purpose["rescope"] > 0
 
-    if used_fallback_unblock:
+    if used_fallback_unblock or used_block_resolver:
         badge: ProvenanceBadge = "frontier_unblocked"
     elif used_frontier_rescope:
         badge = "frontier_rescoped"
@@ -528,6 +542,7 @@ def compute_run_provenance(events: list[dict[str, Any]]) -> dict[str, Any]:
         "frontier_share_pct": frontier_share_pct,
         "used_frontier_plan": used_frontier_plan,
         "used_fallback_unblock": used_fallback_unblock,
+        "used_block_resolver": used_block_resolver,
         "used_adversarial_security": used_adversarial_security,
         "used_frontier_merge": used_frontier_merge,
         "used_frontier_rescope": used_frontier_rescope,
@@ -543,6 +558,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
     local_only_runs = 0
     frontier_planned_runs = 0
     fallback_unblocked_runs = 0
+    block_resolved_runs = 0
     adversarial_security_runs = 0
     frontier_merged_runs = 0
     frontier_rescoped_runs = 0
@@ -556,6 +572,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         "merge": 0,
         "rescope": 0,
     }
+    agg_block_resolver_calls = 0
     local_uncached_tokens = 0
     frontier_uncached_tokens = 0
 
@@ -566,6 +583,8 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
             frontier_planned_runs += 1
         if prov.get("used_fallback_unblock"):
             fallback_unblocked_runs += 1
+        if prov.get("used_block_resolver"):
+            block_resolved_runs += 1
         if prov.get("used_adversarial_security"):
             adversarial_security_runs += 1
         if prov.get("used_frontier_merge"):
@@ -577,10 +596,20 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         frontier_calls += int(prov.get("frontier_calls") or 0)
         deterministic_calls += int(prov.get("deterministic_calls") or 0)
         by_purpose = prov.get("frontier_calls_by_purpose") or {}
-        for key in ("plan", "fallback_unblock", "adversarial_security", "merge", "rescope"):
+        for key in (
+            "plan",
+            "fallback_unblock",
+            "adversarial_security",
+            "merge",
+            "rescope",
+        ):
             frontier_by_purpose[key] += int(by_purpose.get(key) or 0)
+        agg_block_resolver_calls += int(by_purpose.get("block_resolver") or 0)
         local_uncached_tokens += int(prov.get("local_uncached_tokens") or 0)
         frontier_uncached_tokens += int(prov.get("frontier_uncached_tokens") or 0)
+
+    if agg_block_resolver_calls > 0:
+        frontier_by_purpose["block_resolver"] = agg_block_resolver_calls
 
     total_uncached = local_uncached_tokens + frontier_uncached_tokens
     total_llm_calls = local_calls + frontier_calls
@@ -601,6 +630,7 @@ def aggregate_provenance_summaries(provenances: list[dict[str, Any]]) -> dict[st
         "local_only_runs": local_only_runs,
         "frontier_planned_runs": frontier_planned_runs,
         "fallback_unblocked_runs": fallback_unblocked_runs,
+        "block_resolved_runs": block_resolved_runs,
         "adversarial_security_runs": adversarial_security_runs,
         "frontier_merged_runs": frontier_merged_runs,
         "frontier_rescoped_runs": frontier_rescoped_runs,
@@ -1959,6 +1989,39 @@ class AuditStore:
                       AND created_at >= ?
                     """,
                     (RoleName.FALLBACK_UNBLOCK.value, cutoff),
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def count_block_resolutions_since(
+        self,
+        *,
+        hours: int = 24,
+        target_repo: str | None = None,
+    ) -> int:
+        """Count Frontier block-resolver (`block_resolver`) events in the trailing `hours` window."""
+        cutoff = (datetime.now(UTC) - timedelta(hours=max(1, hours))).isoformat()
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE lower(r.target_repo) = lower(?)
+                      AND lower(re.role) = ?
+                      AND re.created_at >= ?
+                    """,
+                    (target_repo, RoleName.BLOCK_RESOLVER.value, cutoff),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events
+                    WHERE lower(role) = ?
+                      AND created_at >= ?
+                    """,
+                    (RoleName.BLOCK_RESOLVER.value, cutoff),
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 

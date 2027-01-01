@@ -902,6 +902,15 @@ export interface OverviewPayload {
     child_pr_max_merge_tier?: 'fast' | 'standard' | 'deep'
   }
   external_uat?: ExternalUATOverview
+  block_resolver?: {
+    enabled: boolean
+    provider: string
+    model: string
+    effort: string
+    run_in_daemon: boolean
+    max_attempts_per_issue: number
+    max_daily_resolutions: number
+  }
   fallback?: {
     enabled: boolean
     provider: string
