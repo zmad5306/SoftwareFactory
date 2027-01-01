@@ -425,174 +425,270 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     >
       {/* Unified Glass-Cockpit Instrument Cluster */}
       <div className="cockpit-cluster">
-        {/* Band 1: Flight Mode Annunciator Bar (Issue identity, vital lamps, cockpit switches) */}
+        {/* Band 1: Flight Mode Annunciator Bar (Row 1: Identity & Actions | Row 2: Context & Runtime Metadata) */}
         <div className="cockpit-annunciator-bar">
-          <div className="monitor-run-title-group">
-            <div className="monitor-run-title-row">
-              {isBusy ? (
-                <Loader2
-                  size={16}
-                  className="spin"
-                  color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
-                  style={{ flexShrink: 0 }}
-                />
-              ) : (
-                <CheckCircle2
-                  size={16}
-                  color="var(--tone-emerald-fg)"
-                  style={{ flexShrink: 0 }}
-                />
-              )}
-              <h1 className="monitor-run-title">
-                {activeRun
-                  ? `#${activeRun.issue_number}: ${activeRun.issue_title}`
-                  : runtime.last_run
-                    ? `Last run #${runtime.last_run.issue_number} — ${runtime.last_run.issue_title}`
-                    : 'Standby — no active run'}
-              </h1>
-            </div>
+          {(() => {
+            const lastRunTone = runtime.last_run ? statusTone(runtime.last_run.final_status) : null
+            const hasActiveMeta = Boolean(
+              activeRun &&
+                (activeRun.router_decisions ||
+                  activeRun.profile ||
+                  activeRun.sandbox_backend ||
+                  isFallbackActive ||
+                  isAdversarialSecActive),
+            )
+            const hasLastRunMeta = Boolean(
+              !activeRun &&
+                runtime.last_run &&
+                (runtime.last_run.router_decisions ||
+                  runtime.last_run.sandbox_backend ||
+                  runtime.last_run.provenance),
+            )
+            const showSubRow = Boolean(monitoredParentStory || hasActiveMeta || hasLastRunMeta)
 
-            {monitoredParentStory && (
-              <div id="live-parent-story-ref" className="monitor-parent-story-ref">
-                <GitBranch
-                  size={13}
-                  color="var(--tone-teal-fg)"
-                  style={{ flexShrink: 0 }}
-                />
-                <span>Parent story:</span>
-                <button
-                  type="button"
-                  className="link-btn"
-                  style={{
-                    fontWeight: 600,
-                    textAlign: 'left',
-                    display: 'inline-flex',
-                    alignItems: 'center',
-                    gap: 5,
-                  }}
-                  onClick={() => onSelectIssue?.(monitoredParentStory.number)}
-                  title={`Open parent story #${monitoredParentStory.number}`}
-                >
-                  <span className="mono">#{monitoredParentStory.number}</span>
-                  <span>{monitoredParentStory.title}</span>
-                </button>
-                {monitoredParentStory.sub_issue_progress &&
-                  monitoredParentStory.sub_issue_progress.total > 0 && (
-                    <span className="badge badge-teal mono">
-                      {monitoredTaskIndex > 0
-                        ? `Task ${monitoredTaskIndex}/${monitoredParentStory.sub_issue_progress.total} · `
-                        : ''}
-                      {monitoredParentStory.sub_issue_progress.done}/
-                      {monitoredParentStory.sub_issue_progress.total} done
-                    </span>
+            return (
+              <>
+                <div className="cockpit-header-primary">
+                  <div className="cockpit-header-id">
+                    {isBusy ? (
+                      <Loader2
+                        size={15}
+                        className="spin"
+                        color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
+                        style={{ flexShrink: 0 }}
+                      />
+                    ) : runtime.last_run ? (
+                      lastRunTone === 'crimson' ? (
+                        <XCircle
+                          size={15}
+                          color="var(--tone-crimson-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
+                      ) : lastRunTone === 'amber' ? (
+                        <AlertTriangle
+                          size={15}
+                          color="var(--tone-amber-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
+                      ) : (
+                        <CheckCircle2
+                          size={15}
+                          color="var(--tone-emerald-fg)"
+                          style={{ flexShrink: 0 }}
+                        />
+                      )
+                    ) : (
+                      <CheckCircle2
+                        size={15}
+                        color="var(--text-muted)"
+                        style={{ flexShrink: 0 }}
+                      />
+                    )}
+
+                    {!activeRun && runtime.last_run && (
+                      <span className="cockpit-mode-tag">LAST RUN</span>
+                    )}
+
+                    {monitoredIssueNumber != null && (
+                      onSelectIssue ? (
+                        <button
+                          type="button"
+                          className="cockpit-issue-tag mono"
+                          onClick={() => onSelectIssue(monitoredIssueNumber)}
+                          title={`Open issue #${monitoredIssueNumber}`}
+                        >
+                          #{monitoredIssueNumber}
+                        </button>
+                      ) : (
+                        <span className="cockpit-issue-tag mono">#{monitoredIssueNumber}</span>
+                      )
+                    )}
+
+                    <h1
+                      className="monitor-run-title"
+                      title={
+                        activeRun
+                          ? `#${activeRun.issue_number}: ${activeRun.issue_title}`
+                          : runtime.last_run
+                            ? `#${runtime.last_run.issue_number}: ${runtime.last_run.issue_title}`
+                            : 'Standby — no active run'
+                      }
+                    >
+                      {activeRun
+                        ? activeRun.issue_title
+                        : runtime.last_run
+                          ? runtime.last_run.issue_title
+                          : 'Standby — no active run'}
+                    </h1>
+
+                    {activeRun ? (
+                      <>
+                        <span
+                          className={`badge badge-${heartbeatTone} mono`}
+                          id="live-heartbeat-badge"
+                          title="Time since last model response, tool call, or stage event"
+                        >
+                          <Activity size={11} />
+                          {heartbeatLabel}
+                        </span>
+                        <span className="cockpit-clock mono" title="Elapsed run wall time">
+                          {formatSecs(totalRunSecs)}
+                        </span>
+                      </>
+                    ) : runtime.last_run ? (
+                      <span
+                        className={`badge badge-${statusTone(runtime.last_run.final_status)}`}
+                      >
+                        {formatStatusLabel(runtime.last_run.final_status)}
+                      </span>
+                    ) : null}
+                  </div>
+
+                  {(activeRun || runtime.last_run) && (
+                    <div className="cockpit-header-actions">
+                      {activeRun
+                        ? hasPriorHistory &&
+                          monitoredIssueNumber != null && (
+                            <button
+                              id="btn-live-issue-history"
+                              type="button"
+                              className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
+                              onClick={toggleIssueHistory}
+                              title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
+                            >
+                              <History size={13} />
+                              <span>
+                                History
+                                {priorRunsForMonitored.length > 0
+                                  ? ` (${priorRunsForMonitored.length + 1})`
+                                  : ''}
+                              </span>
+                            </button>
+                          )
+                        : runtime.last_run && (
+                            <>
+                              {monitoredIssueNumber != null && (
+                                <button
+                                  id="btn-live-issue-history"
+                                  type="button"
+                                  className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
+                                  onClick={toggleIssueHistory}
+                                  title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
+                                >
+                                  <History size={13} />
+                                  <span>History</span>
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                className="btn btn-sm"
+                                onClick={() => onInspectRun(runtime.last_run!.run_id)}
+                              >
+                                View run
+                              </button>
+                            </>
+                          )}
+                    </div>
                   )}
-              </div>
-            )}
-          </div>
+                </div>
 
-          <div className="monitor-run-meta">
-            {activeRun ? (
-              <>
-                {isFallbackActive && (
-                  <span className="badge badge-amber" id="live-fallback-badge">
-                    <Sparkles size={11} />
-                    Frontier assist
-                  </span>
-                )}
-                {isAdversarialSecActive && (
-                  <span className="badge badge-ochre" id="live-adversarial-sec-badge">
-                    <ShieldAlert size={11} />
-                    Security audit
-                  </span>
-                )}
-                <RouterBadge
-                  id="live-router-badge"
-                  decisions={activeRun.router_decisions}
-                />
-                <span className="badge badge-cobalt mono">{activeRun.profile}</span>
-                {activeRun.sandbox_backend && (
-                  <SandboxBackendBadge
-                    backend={activeRun.sandbox_backend}
-                    services={activeRun.sandbox_services}
-                  />
-                )}
-                <span
-                  className={`badge badge-${heartbeatTone} mono`}
-                  id="live-heartbeat-badge"
-                  title="Time since last model response, tool call, or stage event"
-                >
-                  <Activity size={11} />
-                  {heartbeatLabel}
-                </span>
-                <span className="cockpit-clock mono" title="Elapsed run wall time">
-                  {formatSecs(totalRunSecs)}
-                </span>
-                {hasPriorHistory && monitoredIssueNumber != null && (
-                  <button
-                    id="btn-live-issue-history"
-                    type="button"
-                    className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
-                    onClick={toggleIssueHistory}
-                    title={`Show complete multi-run lifecycle for issue #${monitoredIssueNumber}`}
-                  >
-                    <History size={13} />
-                    <span>
-                      History
-                      {priorRunsForMonitored.length > 0
-                        ? ` (${priorRunsForMonitored.length + 1})`
-                        : ''}
-                    </span>
-                  </button>
+                {showSubRow && (
+                  <div className="cockpit-header-sub">
+                    {monitoredParentStory ? (
+                      <div id="live-parent-story-ref" className="cockpit-parent-crumb">
+                        <GitBranch
+                          size={12}
+                          color="var(--text-muted)"
+                          style={{ flexShrink: 0 }}
+                        />
+                        <span className="cockpit-parent-label">Parent</span>
+                        <button
+                          type="button"
+                          className="cockpit-parent-link"
+                          onClick={() => onSelectIssue?.(monitoredParentStory.number)}
+                          title={`Open parent story #${monitoredParentStory.number}: ${monitoredParentStory.title}`}
+                        >
+                          <span className="mono cockpit-parent-num">
+                            #{monitoredParentStory.number}
+                          </span>
+                          <span className="cockpit-parent-title">
+                            {monitoredParentStory.title}
+                          </span>
+                        </button>
+                        {monitoredParentStory.sub_issue_progress &&
+                          monitoredParentStory.sub_issue_progress.total > 0 && (
+                            <span className="cockpit-parent-progress mono">
+                              {monitoredTaskIndex > 0
+                                ? `Task ${monitoredTaskIndex}/${monitoredParentStory.sub_issue_progress.total} · `
+                                : ''}
+                              {monitoredParentStory.sub_issue_progress.done}/
+                              {monitoredParentStory.sub_issue_progress.total} done
+                            </span>
+                          )}
+                      </div>
+                    ) : (
+                      <span />
+                    )}
+
+                    <div className="cockpit-header-meta">
+                      {activeRun ? (
+                        <>
+                          <RouterBadge
+                            id="live-router-badge"
+                            decisions={activeRun.router_decisions}
+                          />
+                          <span className="badge badge-slate mono">{activeRun.profile}</span>
+                          {activeRun.sandbox_backend && (
+                            <SandboxBackendBadge
+                              backend={activeRun.sandbox_backend}
+                              services={activeRun.sandbox_services}
+                            />
+                          )}
+                          {isFallbackActive && (
+                            <span className="badge badge-amber" id="live-fallback-badge">
+                              <Sparkles size={11} />
+                              Frontier assist
+                            </span>
+                          )}
+                          {isAdversarialSecActive && (
+                            <span className="badge badge-ochre" id="live-adversarial-sec-badge">
+                              <ShieldAlert size={11} />
+                              Security audit
+                            </span>
+                          )}
+                        </>
+                      ) : runtime.last_run ? (
+                        <>
+                          <RouterBadge
+                            id="last-run-router-badge"
+                            decisions={runtime.last_run.router_decisions}
+                          />
+                          {runtime.last_run.sandbox_backend && (
+                            <SandboxBackendBadge
+                              backend={runtime.last_run.sandbox_backend}
+                              services={runtime.last_run.sandbox_services}
+                            />
+                          )}
+                          {runtime.last_run.provenance &&
+                            (() => {
+                              const b = formatProvenanceBadge(runtime.last_run.provenance.badge)
+                              return (
+                                <span className={`badge badge-${b.tone}`} title={b.description}>
+                                  {runtime.last_run.provenance.used_fallback_unblock && (
+                                    <Sparkles size={11} />
+                                  )}
+                                  {b.label}
+                                </span>
+                              )
+                            })()}
+                        </>
+                      ) : null}
+                    </div>
+                  </div>
                 )}
               </>
-            ) : runtime.last_run ? (
-              <>
-                <RouterBadge
-                  id="last-run-router-badge"
-                  decisions={runtime.last_run.router_decisions}
-                />
-                {runtime.last_run.sandbox_backend && (
-                  <SandboxBackendBadge
-                    backend={runtime.last_run.sandbox_backend}
-                    services={runtime.last_run.sandbox_services}
-                  />
-                )}
-                {runtime.last_run.provenance && (() => {
-                  const b = formatProvenanceBadge(runtime.last_run.provenance.badge)
-                  return (
-                    <span className={`badge badge-${b.tone}`} title={b.description}>
-                      {runtime.last_run.provenance.used_fallback_unblock && (
-                        <Sparkles size={11} />
-                      )}
-                      {b.label}
-                    </span>
-                  )
-                })()}
-                <span className={`badge badge-${statusTone(runtime.last_run.final_status)}`}>
-                  {formatStatusLabel(runtime.last_run.final_status)}
-                </span>
-                {monitoredIssueNumber != null && (
-                  <button
-                    id="btn-live-issue-history"
-                    type="button"
-                    className={`btn btn-sm ${showIssueHistory ? 'btn-primary' : ''}`}
-                    onClick={toggleIssueHistory}
-                    title={`Show complete lifecycle for issue #${monitoredIssueNumber}`}
-                  >
-                    <History size={13} />
-                    <span>History</span>
-                  </button>
-                )}
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onInspectRun(runtime.last_run!.run_id)}
-                >
-                  View run
-                </button>
-              </>
-            ) : null}
-          </div>
+            )
+          })()}
         </div>
 
         {/* Issue History modal */}
