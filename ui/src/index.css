@@ -3029,6 +3029,14 @@ button.cockpit-issue-tag:hover {
   padding: 12px 4px;
 }
 
+.cockpit-history-pane {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  padding-right: 2px;
+}
+
 /* Second-class muted Retries & Rework list inside the right-edge dock */
 .cockpit-retry-list {
   display: flex;
