@@ -131,23 +131,40 @@ def build_parent_story_context(
     issue: GitHubIssue,
     *,
     max_body_chars: int = 2400,
+    max_depth: int = 5,
 ) -> str:
-    """Build a compact, strictly boundary-framed parent User Story block for sub-task PRs.
+    """Build a compact, strictly boundary-framed issue ancestry block all the way up to the root User Story.
 
-    Returns an empty string when `issue` is not linked to a parent via `split_from`.
-    Adds zero extra LLM calls — gives Plan, Build, Accept, and Merge enough context to align
-    types, schemas, and seams with the parent User Story without triggering scope creep or
-    false rejections for sibling tasks.
+    Walks `split_from` upward (cycle-safe, up to `max_depth` hops) so deeply nested slices or
+    follow-up issues (`#55 -> #38 -> #15`) see both their immediate parent/sibling map AND the
+    top-level root User Story. Returns an empty string when `issue` has no `split_from` parent.
     """
-    parent_num = parse_split_from(issue)
-    if parent_num is None or parent_num == issue.number:
+    ancestors: list[GitHubIssue] = []
+    visited: set[int] = {issue.number}
+    current = issue
+    for _ in range(max_depth):
+        parent_num = parse_split_from(current)
+        if parent_num is None or parent_num in visited:
+            break
+        try:
+            parent_issue = github.get_issue(parent_num)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Could not load parent story #%d for #%d: %s",
+                parent_num,
+                current.number,
+                exc,
+            )
+            break
+        ancestors.append(parent_issue)
+        visited.add(parent_issue.number)
+        current = parent_issue
+
+    if not ancestors:
         return ""
 
-    try:
-        parent = github.get_issue(parent_num)
-    except Exception as exc:  # noqa: BLE001
-        logger.debug("Could not load parent story #%d for #%d: %s", parent_num, issue.number, exc)
-        return ""
+    parent = ancestors[0]
+    root_story = ancestors[-1]
 
     siblings: list[GitHubIssue] = []
     try:
@@ -156,26 +173,46 @@ def build_parent_story_context(
         sub_nums = extract_tracked_sub_issues(parent, all_issues)
         siblings = [issues_by_num[n] for n in sub_nums if n in issues_by_num]
     except Exception as exc:  # noqa: BLE001
-        logger.debug("Could not list sibling tasks for parent #%d: %s", parent_num, exc)
+        logger.debug("Could not list sibling tasks for parent #%d: %s", parent.number, exc)
 
-    parent_body = (parent.body or "").strip()
-    if len(parent_body) > max_body_chars:
-        parent_body = parent_body[:max_body_chars].rstrip() + "\n...(truncated)"
+    def _truncate(text: str, limit: int) -> str:
+        cleaned = (text or "").strip()
+        if len(cleaned) > limit:
+            return cleaned[:limit].rstrip() + "\n...(truncated)"
+        return cleaned
+
+    parent_body = _truncate(parent.body, max_body_chars)
+
+    chain_labels = [f"`#{issue.number}` (this PR)"] + [
+        f"`#{anc.number}` ({'Root User Story' if i == len(ancestors) - 1 else 'Parent Story'})"
+        for i, anc in enumerate(ancestors)
+    ]
 
     lines = [
         "## Parent User Story Context (Alignment Only — Do NOT Implement Sibling Tasks)",
         f"This task (`#{issue.number}`) is one implementation slice of parent User Story "
         f"**`#{parent.number}` — {parent.title}**.",
-        "",
-        "**Boundary Rules (Strict):**",
-        "- **For Plan / Build:** Ensure your types, APIs, schemas, error handling, and module seams "
-        "align with the parent User Story so sibling tasks connect cleanly. **Do NOT implement work "
-        "that belongs to other sibling tasks below.**",
-        "- **For Accept / Merge:** Verify this PR fits cleanly into the parent User Story's contracts "
-        "and does not contradict parent requirements. **Do NOT reject this PR for parent acceptance "
-        "criteria owned by upcoming sibling tasks** — a separate end-of-story Parent Acceptance "
-        "check runs once all sibling tasks have merged.",
     ]
+    if len(ancestors) > 1:
+        lines.append(
+            f"- **Full Issue Hierarchy (to Root User Story):** {' -> '.join(chain_labels)}"
+        )
+        lines.append(
+            f"- **Root User Story:** **`#{root_story.number}` — {root_story.title}**"
+        )
+    lines.extend(
+        [
+            "",
+            "**Boundary Rules (Strict):**",
+            "- **For Plan / Build:** Ensure your types, APIs, schemas, error handling, and module seams "
+            "align with the parent issue(s) and root User Story so sibling tasks connect cleanly. "
+            "**Do NOT implement work that belongs to other sibling tasks below.**",
+            "- **For Accept / Merge:** Verify this PR fits cleanly into the issue hierarchy all the way "
+            "up to the root User Story and does not contradict parent requirements. **Do NOT reject this "
+            "PR for parent acceptance criteria owned by upcoming sibling tasks** — a separate end-of-story "
+            "Parent Acceptance check runs once all sibling tasks have merged.",
+        ]
+    )
 
     if siblings:
         lines.extend(["", "### Sibling Task Map"])
@@ -190,6 +227,15 @@ def build_parent_story_context(
 
     if parent_body:
         lines.extend(["", f"### Parent User Story #{parent.number} Body", parent_body])
+
+    if len(ancestors) > 1:
+        anc_budget = max(1200, max_body_chars // max(1, len(ancestors) - 1))
+        for anc in ancestors[1:]:
+            anc_role = "Root User Story" if anc.number == root_story.number else "Ancestor Story"
+            anc_body = _truncate(anc.body, anc_budget)
+            lines.extend(["", f"### {anc_role} #{anc.number}: {anc.title}"])
+            if anc_body:
+                lines.append(anc_body)
 
     return "\n".join(lines).strip()
 

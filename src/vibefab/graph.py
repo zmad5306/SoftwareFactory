@@ -2723,6 +2723,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 previous_uat=previous_uat,
                 parent_story_context=ctx.parent_story_context,
                 target_config=ctx.target_config,
+                repo_instructions_source=ctx.repo_instructions_source,
+                repo_instructions=ctx.repo_instructions,
             )
             _record_role_step(
                 ctx,
@@ -2738,9 +2740,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 summary=output.summary,
             )
             logger.info(
-                "=== Accept done: decision=%s criteria=%d (tokens=%d) ===",
+                "=== Accept done: decision=%s criteria=%d alignment=%d (tokens=%d) ===",
                 output.decision,
                 len(output.criteria_results),
+                len(output.alignment_checks),
                 usage.total_tokens,
             )
             updates: FactoryGraphState = {
@@ -2749,16 +2752,30 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "uat_output": output.model_dump(),
             }
             if output.decision == "reject":
-                failed_criteria = [
-                    f"- UNMET: {c.criterion} ({c.evidence})"
-                    for c in output.criteria_results
-                    if not c.passed
-                ]
+                fix_items: list[str] = []
+                idx = 1
+                for label, items in (
+                    ("UNMET AC", output.criteria_results),
+                    ("REPO/STORY MISALIGNMENT", output.alignment_checks),
+                ):
+                    for c in items:
+                        if c.passed:
+                            continue
+                        loc = f" [{c.file_path}]" if c.file_path else ""
+                        line = f"{idx}. [{label}]{loc} {c.criterion}"
+                        if c.evidence:
+                            line += f"\n   - Finding: {c.evidence}"
+                        if c.required_fix:
+                            line += f"\n   - Required Fix: {c.required_fix}"
+                        fix_items.append(line)
+                        idx += 1
                 updates["last_rejecting_gate"] = "accept"
-                updates["rework_feedback"] = (
-                    f"[Accept Rejected]\n{output.summary}\n{output.feedback}\n"
-                    + "\n".join(failed_criteria)
-                )
+                feedback_parts = [f"[Accept Rejected]\n{output.summary}".strip()]
+                if fix_items:
+                    feedback_parts.append("### Required Fixes (Target Exactly These)\n" + "\n".join(fix_items))
+                if output.feedback.strip():
+                    feedback_parts.append(f"### Additional Context\n{output.feedback.strip()}")
+                updates["rework_feedback"] = "\n\n".join(feedback_parts)
             return updates
         except BudgetExceededError as exc:
             return {

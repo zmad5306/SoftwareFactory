@@ -2124,6 +2124,94 @@ def run_code_reviewer(
     )
 
 
+def _discover_repo_architecture_docs(worktree_path: Path, *, max_docs: int = 12) -> list[str]:
+    """List relative paths of top-level or docs/ architecture/design markdown files (paths only)."""
+    found: list[str] = []
+    seen: set[str] = set()
+
+    def _add(p: Path) -> None:
+        if len(found) >= max_docs or not p.is_file():
+            return
+        try:
+            rel = p.resolve().relative_to(worktree_path.resolve()).as_posix()
+        except ValueError:
+            return
+        if rel not in seen:
+            seen.add(rel)
+            found.append(rel)
+
+    for top_name in ("ARCHITECTURE.md", "DESIGN.md", "docs/ARCHITECTURE.md", "docs/DESIGN.md"):
+        _add(worktree_path / top_name)
+
+    for arch_dir_rel in ("docs/architecture", "docs/design", "docs/adr"):
+        arch_dir = worktree_path / arch_dir_rel
+        if arch_dir.is_dir():
+            for child in sorted(arch_dir.glob("*.md")):
+                _add(child)
+                if len(found) >= max_docs:
+                    break
+    return found
+
+
+def _format_repo_architecture_block(
+    handle: WorkspaceHandle,
+    target_config: TargetRepoConfig | None,
+    repo_instructions_source: str,
+    repo_instructions: str,
+    *,
+    max_instructions_chars: int = 6000,
+) -> str:
+    """Format compact target-repo architecture rules, layer order, invariants, and doc paths for Accept."""
+    sections: list[str] = []
+    if repo_instructions.strip():
+        src_label = repo_instructions_source or "AGENTS.md"
+        body = repo_instructions.strip()
+        if len(body) > max_instructions_chars:
+            body = body[:max_instructions_chars].rstrip() + "\n...(truncated)"
+        sections.append(f"### Repository Instructions (`{src_label}`)\n{body}")
+
+    if target_config is not None:
+        meta_lines: list[str] = [f"- **Detected Stack:** `{target_config.stack}`"]
+        if target_config.refinement.layer_order:
+            meta_lines.append(
+                "- **Layer / Dependency Order:** "
+                + " -> ".join(f"`{layer}`" for layer in target_config.refinement.layer_order)
+            )
+        if target_config.refinement.standing_invariants:
+            meta_lines.append("- **Standing Repository Invariants:**")
+            for inv in target_config.refinement.standing_invariants[:12]:
+                meta_lines.append(f"  - {inv}")
+        boundaries = list(
+            dict.fromkeys(
+                list(target_config.refinement.frozen_boundaries)
+                + list(target_config.protected_paths)
+            )
+        )
+        if boundaries:
+            meta_lines.append(
+                "- **Frozen / Protected Boundaries:** "
+                + ", ".join(f"`{p}`" for p in boundaries[:15])
+            )
+        if target_config.conformance_suites:
+            meta_lines.append(
+                "- **Conformance Suites:** "
+                + ", ".join(f"`{p}`" for p in target_config.conformance_suites[:8])
+            )
+        if len(meta_lines) > 1:
+            sections.append("### Target Repo Contract (`.vibefab.yml`)\n" + "\n".join(meta_lines))
+
+    arch_docs = _discover_repo_architecture_docs(handle.worktree_path)
+    if arch_docs:
+        sections.append(
+            "### Architecture & Design Docs Available (`read_file` if relevant)\n"
+            + "\n".join(f"- `{p}`" for p in arch_docs)
+        )
+
+    if not sections:
+        return ""
+    return "## Target Repository Architecture, Rules & Boundaries\n" + "\n\n".join(sections)
+
+
 def run_internal_uat(
     gateway: LLMGateway,
     config: FactoryConfig,
@@ -2141,6 +2229,8 @@ def run_internal_uat(
     previous_uat: InternalUATOutput | None = None,
     parent_story_context: str = "",
     target_config: TargetRepoConfig | None = None,
+    repo_instructions_source: str = "",
+    repo_instructions: str = "",
 ) -> tuple[InternalUATOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.INTERNAL_UAT
     toolbox = WorkspaceToolbox(
@@ -2153,6 +2243,12 @@ def run_internal_uat(
     ac_list = po_output.acceptance_criteria if po_output is not None else []
     sandbox_env_payload, sandbox_env_block = _format_sandbox_environment_block(
         handle, target_config
+    )
+    repo_arch_block = _format_repo_architecture_block(
+        handle,
+        target_config,
+        repo_instructions_source,
+        repo_instructions,
     )
     qa_compact: dict[str, Any] = {
         "decision": qa_output.decision,
@@ -2197,20 +2293,31 @@ def run_internal_uat(
     if rework_cycle >= 1 and previous_uat is not None and previous_uat.decision == "reject":
         unmet_lines = [
             f"- UNMET: {c.criterion} ({c.evidence})"
+            + (f" [file: {c.file_path}]" if c.file_path else "")
+            + (f" -> Fix: {c.required_fix}" if c.required_fix else "")
             for c in previous_uat.criteria_results
             if not c.passed
         ]
+        misaligned_lines = [
+            f"- MISALIGNED: {c.criterion} ({c.evidence})"
+            + (f" [file: {c.file_path}]" if c.file_path else "")
+            + (f" -> Fix: {c.required_fix}" if c.required_fix else "")
+            for c in previous_uat.alignment_checks
+            if not c.passed
+        ]
+        prior_lines = unmet_lines + misaligned_lines
         prior_uat_block = (
             f"## Previous Accept Findings (Rework Verification — Cycle {rework_cycle})\n"
             f"Prior Feedback: {previous_uat.feedback or previous_uat.summary}\n"
-            + ("\n".join(unmet_lines) + "\n" if unmet_lines else "")
-            + "\nVerify that every previously unmet criterion above is now satisfied without "
-            "moving the goalposts on criteria that already passed.\n\n"
+            + ("\n".join(prior_lines) + "\n" if prior_lines else "")
+            + "\nVerify that every previously unmet criterion or alignment issue above is now "
+            "satisfied without moving the goalposts on checks that already passed.\n\n"
         )
     user_prompt = (
-        f"# Internal UAT Gate for Issue #{issue.number}: {issue.title}\n\n"
+        f"# Accept & Alignment Gate for Issue #{issue.number}: {issue.title}\n\n"
         f"## Original Issue Body\n{issue.body}\n\n"
         + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
+        + (f"{repo_arch_block}\n\n" if repo_arch_block else "")
         + f"## Out-of-Band Review Feedback (if any)\n{_format_external_feedback(issue, existing_pr)}\n\n"
         + prior_uat_block
         + "## Acceptance Criteria\n"
@@ -2233,8 +2340,14 @@ def run_internal_uat(
             else ""
         )
         + f"{changed_files_block}\n\n{diff_block}\n\n"
-        "Verify every Acceptance Criterion strictly (using `read_file`/`search_code` for any files "
-        "beyond the inline diff preview) and output your InternalUATOutput JSON."
+        "Verify:\n"
+        "1. Every Acceptance Criterion strictly (`criteria_results`), AND\n"
+        "2. Fit against the full issue hierarchy (up to the root User Story), repository architecture, "
+        "layer boundaries, standing invariants, and surrounding repo wiring (`alignment_checks`).\n"
+        "Use `read_file`/`search_code`/`list_files` if you need to check callers, wiring, or "
+        "referenced architecture docs beyond the inline diff preview. If you reject, state the "
+        "exact `file_path` and minimal `required_fix` for every failed item so Build can fix it "
+        "directly without wandering. Output your InternalUATOutput JSON."
     )
     output, transcript, usage = run_structured_role_loop(
         gateway=gateway,
@@ -2247,6 +2360,8 @@ def run_internal_uat(
         toolbox=toolbox,
         on_event=on_event,
     )
-    if any(not item.passed for item in output.criteria_results):
+    if any(not item.passed for item in output.criteria_results) or any(
+        not item.passed for item in output.alignment_checks
+    ):
         output.decision = "reject"
     return output, transcript, usage

@@ -1662,3 +1662,146 @@ def test_failure_fingerprint_normalizes_shifting_line_numbers_across_languages()
         "src/app.py:48:9: E501 line too long (line 48)",
     )
     assert fp_py_1 == fp_py_2
+
+
+def test_build_parent_story_context_walks_multi_level_hierarchy_to_root_user_story() -> None:
+    """Nested sub-issues / follow-ups walk `split_from` all the way up to the Root User Story."""
+    from vibefab.rescope.executor import build_parent_story_context
+
+    gh = InMemoryGitHubControlPlane("sandbox/veil")
+    root = gh.create_issue(
+        title="[User Story] End-to-End Zero-Knowledge Workspace",
+        body="## Root Goal\nPlaintext must never leave the client.",
+        labels=[StatusLabel.TRACKING.value],
+    )
+    child = gh.create_issue(
+        title="[Story] Client Pin Verification",
+        body=f"<!-- vibefab-meta\nsplit_from: #{root.number}\n-->\nVerify pins before decrypt.",
+        labels=[StatusLabel.TRACKING.value],
+    )
+    followup = gh.create_issue(
+        title="[Fix] Enforce atomic pin persistence",
+        body=f"<!-- vibefab-meta\nsplit_from: #{child.number}\n-->\nMake pin advance atomic.",
+        labels=[StatusLabel.READY.value],
+    )
+
+    ctx = build_parent_story_context(gh, followup)
+    assert "Full Issue Hierarchy (to Root User Story):" in ctx
+    assert f"`#{followup.number}` (this PR)" in ctx
+    assert f"`#{child.number}` (Parent Story)" in ctx
+    assert f"`#{root.number}` (Root User Story)" in ctx
+    assert f"### Root User Story #{root.number}: {root.title}" in ctx
+    assert "Plaintext must never leave the client." in ctx
+
+
+def test_local_accept_injects_repo_architecture_and_enforces_alignment_checks(
+    tmp_path: Path,
+) -> None:
+    """Accept runs on local AI with AGENTS.md, .vibefab.yml architecture contract, doc paths,
+    and fails closed with file-anchored required_fix when alignment_checks fail."""
+    from vibefab.config import (
+        FactoryConfig,
+        TargetRepoConfig,
+        TargetRepoRefinementConfig,
+    )
+    from vibefab.models import (
+        GitHubIssue,
+        QATestOutput,
+        RoleName,
+        SpecialistReviewBundle,
+    )
+    from vibefab.roles.runner import run_internal_uat
+    from vibefab.safety import CostBudgetTracker
+    from vibefab.workspace import WorkspaceHandle
+
+    worktree = tmp_path / "repo"
+    (worktree / "docs" / "architecture").mkdir(parents=True)
+    (worktree / "ARCHITECTURE.md").write_text("# System Architecture\n", encoding="utf-8")
+    (worktree / "docs" / "architecture" / "01-layers.md").write_text("# Layers\n", encoding="utf-8")
+
+    class _FakeWS:
+        def get_diff(self, _handle: Any, against_base: bool = True) -> str:
+            return "diff --git a/crates/veil-cli/src/pin.rs b/crates/veil-cli/src/pin.rs\n+pub fn pin() {}\n"
+
+        def get_changed_files(self, _handle: Any, against_base: bool = True) -> list[str]:
+            return ["crates/veil-cli/src/pin.rs"]
+
+    captured_prompts: list[str] = []
+
+    def _scripted(role: RoleName, msgs: list[dict[str, Any]], _idx: int) -> Any:
+        assert role == RoleName.ACCEPT
+        captured_prompts.append(str(msgs[1].get("content") or ""))
+        return json_response(
+            {
+                "decision": "accept",  # intentionally inconsistent — alignment_checks must force reject
+                "summary": "ACs met, but crate layer order violated.",
+                "criteria_results": [
+                    {"criterion": "Pin helper added", "passed": True, "evidence": "pin.rs"}
+                ],
+                "alignment_checks": [
+                    {
+                        "criterion": "Repository architecture & layer boundaries",
+                        "passed": False,
+                        "evidence": "veil-core imported veil-cli, inverting layer_order.",
+                        "file_path": "crates/veil-core/src/lib.rs",
+                        "required_fix": "Move shared PinId type into veil-core and remove the veil-cli dependency.",
+                    }
+                ],
+                "feedback": "1. Remove veil-cli import from crates/veil-core/src/lib.rs.",
+            }
+        )
+
+    cfg = FactoryConfig(target_repo="sandbox/veil", state_dir=tmp_path / ".state")
+    target_cfg = TargetRepoConfig(
+        stack="rust",
+        protected_paths=["scripts/audit-unsafe.sh"],
+        conformance_suites=["**/conformance*.rs"],
+        refinement=TargetRepoRefinementConfig(
+            layer_order=["crates/veil-core", "crates/veil-crypto", "crates/veil-cli"],
+            standing_invariants=["Zero-knowledge end-to-end"],
+            frozen_boundaries=["deny.toml"],
+        ),
+    )
+    handle = WorkspaceHandle(
+        issue_number=39,
+        branch_name="vibefab/issue-39",
+        worktree_path=worktree,
+        base_branch="main",
+    )
+    issue = GitHubIssue(number=39, title="Pin store", body="Add pin store.")
+
+    out, _transcript, _usage = run_internal_uat(
+        gateway=ScriptedGateway(_scripted),
+        config=cfg,
+        workspace=_FakeWS(),  # type: ignore[arg-type]
+        handle=handle,
+        issue=issue,
+        po_output=None,
+        review_bundle=SpecialistReviewBundle(),
+        qa_output=QATestOutput(decision="pass", summary="ok"),
+        existing_pr=None,
+        budget=CostBudgetTracker(cfg.guardrails),
+        parent_story_context="## Parent User Story Context\nRoot User Story #15",
+        target_config=target_cfg,
+        repo_instructions_source="AGENTS.md",
+        repo_instructions="Respect strict downward layer order.",
+    )
+
+    assert len(captured_prompts) == 1
+    prompt = captured_prompts[0]
+    assert "## Target Repository Architecture, Rules & Boundaries" in prompt
+    assert "### Repository Instructions (`AGENTS.md`)" in prompt
+    assert "Respect strict downward layer order." in prompt
+    assert "`crates/veil-core` -> `crates/veil-crypto` -> `crates/veil-cli`" in prompt
+    assert "Zero-knowledge end-to-end" in prompt
+    assert "`deny.toml`" in prompt
+    assert "`scripts/audit-unsafe.sh`" in prompt
+    assert "`ARCHITECTURE.md`" in prompt
+    assert "`docs/architecture/01-layers.md`" in prompt
+    assert "Root User Story #15" in prompt
+
+    # Failed alignment check MUST force fail-closed rejection with exact file_path & required_fix
+    assert out.decision == "reject"
+    assert len(out.alignment_checks) == 1
+    assert out.alignment_checks[0].file_path == "crates/veil-core/src/lib.rs"
+    assert "Move shared PinId type" in out.alignment_checks[0].required_fix

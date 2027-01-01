@@ -280,12 +280,12 @@ PHASE_SKILL_CONTRACTS: dict[str, PhaseSkillContract] = {
         slug="accept",
         requirement="core",
         read_only=True,
-        max_chars=4000,
+        max_chars=4500,
         summary=(
-            "Defines final pre-PR acceptance verification criteria and required evidence "
-            "before opening a Pull Request."
+            "Defines local AI pre-PR acceptance, issue-to-User-Story alignment, repository "
+            "architecture/layer fit, and surgical file-anchored rejection feedback before opening a PR."
         ),
-        expected_sections=("Acceptance Checklist", "Evidence Standards"),
+        expected_sections=("Acceptance Checklist", "Repo & Story Fit", "Evidence Standards"),
         convention_paths=_default_conventions("accept"),
     ),
     "merge": PhaseSkillContract(
@@ -1203,8 +1203,16 @@ def _build_scaffold_body(
             "## Acceptance Checklist\n"
             "- Map every Acceptance Criterion to concrete diff hunks and passing verification commands.\n"
             f"{invariants_md}\n\n"
+            "## Repo & Story Fit\n"
+            "- Verify the diff aligns with the full issue hierarchy up to the root User Story without "
+            "contradicting upstream contracts (do not reject for upcoming sibling-owned criteria).\n"
+            "- Verify the work fits naturally into repository architecture, layer boundaries, "
+            f"`{instructions_source or 'AGENTS.md'}`, and surrounding callers/wiring.\n\n"
             "## Evidence Standards\n"
-            "- Reject if any required verification step was skipped or any criterion lacks concrete evidence.\n"
+            "- Reject if any required verification step was skipped, any criterion lacks concrete "
+            "evidence, or a concrete repo/architecture misalignment exists.\n"
+            "- Every rejection MUST cite exact `file_path` and a minimal `required_fix` so Build "
+            "fixes it directly without wandering.\n"
         )
     if contract.phase == "parent_accept":
         return (
@@ -2168,6 +2176,9 @@ def _build_frontier_onboarding_prompt(
         "per-test latency (>15s) awareness, and sandbox sidecars (`sandbox.services` / `DATABASE_URL`).\n"
         "   - For `security_review`, include adversarial threat-model checks: input binding/malleability (AAD/HKDF/envelopes), "
         "pre-auth CPU/memory DoS ceilings, concurrency/spray-eviction/TOCTOU races across `.await`/locks, and secret zeroization/lifetimes.\n"
+        "   - For `accept`, cover local-AI checking of both issue ACs AND fit against the full issue-to-User-Story hierarchy, "
+        "target repo architecture/layer boundaries, `AGENTS.md`, and standing invariants — requiring exact `file_path` + minimal "
+        "`required_fix` on every rejection so Build fixes it directly without wandering.\n"
         "   - For `merge`, include: trusting verified deterministic `CommandEvidence` on PR HEAD SHA (skip redundant full reruns), "
         "Mock-Echo protocol audits against real vendor/RFC wire specs, Conformance Anti-Carve-Out & end-to-end wiring, "
         "and consolidated Adversarial Security checks on high-risk paths.\n"
