@@ -500,13 +500,16 @@ def maybe_complete_tracking_parent(
                 for g in high_risk_globs
             )
         )
-        if parent_meta.priority == Priority.P0 or hits_high_risk:
+        if parent_meta.uat.tier is not None:
+            tier = parent_meta.uat.tier
+        elif parent_meta.priority == Priority.P0 or hits_high_risk:
             tier = "deep"
         elif prior_rounds >= 1:
             tier = escalate_frontier_tier(base_tier, steps=1)
 
         provider_name = (
-            config.rescope.provider
+            parent_meta.uat.provider
+            or config.rescope.provider
             or config.external_uat.provider
             or DEFAULT_UAT_PROVIDER
         ).strip().lower()
@@ -514,6 +517,7 @@ def maybe_complete_tracking_parent(
             tier,
             provider_name,
             tiers=config.router.frontier_tiers,
+            issue_metadata=parent_meta,
         )
 
         registry = frontier_registry or default_frontier_registry

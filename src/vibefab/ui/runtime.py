@@ -2553,6 +2553,8 @@ class FactoryRuntimeManager:
                     "consolidate_adversarial_and_merge": self.config.router.consolidate_adversarial_and_merge,
                     "skip_frontier_test_rerun_when_verified": self.config.router.skip_frontier_test_rerun_when_verified,
                     "escalate_tier_on_retry": self.config.router.escalate_tier_on_retry,
+                    "merge_max_tier": self.config.router.merge_max_tier,
+                    "child_pr_max_merge_tier": self.config.router.child_pr_max_merge_tier,
                 },
                 "external_uat": {
                     "enabled": ext_uat.enabled,

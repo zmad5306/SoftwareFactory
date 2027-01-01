@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 
@@ -23,12 +23,27 @@ _DEPENDS_LINE_RE = re.compile(
     r"(?im)^[\t >*-]*(?:depends[ _-]?on|blocked[ _-]?by|dependencies)\s*:\s*(.+)$"
 )
 _UAT_LINE_RE = re.compile(
-    r"(?im)^[\t >*-]*(?:merge|uat|review)[ _-]?(provider|agent|model|effort|skill)\s*:\s*(.+)$"
+    r"(?im)^[\t >*-]*(?:merge|uat|review)[ _-]?(provider|agent|tier|model|effort|skill)\s*:\s*(.+)$"
 )
 _UAT_LABEL_RE = re.compile(
-    r"^(?:merge|uat|review)[-:](provider|agent|model|effort|skill)\s*:\s*(.+)$",
+    r"^(?:merge|uat|review)[-:](provider|agent|tier|model|effort|skill)\s*:\s*(.+)$",
     re.IGNORECASE,
 )
+_VALID_TIERS = {"fast", "standard", "deep"}
+
+
+def _clean_optional_tier(value: Any) -> Literal["fast", "standard", "deep"] | None:
+    cleaned = _clean_optional_str(value)
+    if not cleaned:
+        return None
+    low = cleaned.lower()
+    if low == "fast":
+        return "fast"
+    if low == "standard":
+        return "standard"
+    if low == "deep":
+        return "deep"
+    return None
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
 _AC_HEADING_RE = re.compile(r"(?im)^#{2,4}\s+acceptance\s+criteria\s*$")
 _NEXT_HEADING_RE = re.compile(r"(?m)^#{1,4}\s+")
@@ -105,11 +120,12 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
     Precedence (highest wins): GitHub labels > structured meta block > plain markdown lines.
     """
     provider: str | None = None
+    tier: Literal["fast", "standard", "deep"] | None = None
     model: str | None = None
     effort: str | None = None
     skill: str | None = None
 
-    # 1. Lowest precedence: plain markdown lines (`Merge Model: neon`, `UAT Effort: high`, ...)
+    # 1. Lowest precedence: plain markdown lines (`Merge Tier: deep`, `Merge Model: neon`, ...)
     for match in _UAT_LINE_RE.finditer(issue.body):
         field = match.group(1).lower()
         val = _clean_optional_str(match.group(2))
@@ -117,6 +133,8 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
             continue
         if field in {"provider", "agent"}:
             provider = val
+        elif field == "tier":
+            tier = _clean_optional_tier(val) or tier
         elif field == "model":
             model = val
         elif field == "effort":
@@ -128,6 +146,7 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
     nested = meta.get("merge") or meta.get("merge_gate") or meta.get("uat") or meta.get("uat_agent") or meta.get("review")
     if isinstance(nested, dict):
         provider = _clean_optional_str(nested.get("provider") or nested.get("agent")) or provider
+        tier = _clean_optional_tier(nested.get("tier")) or tier
         model = _clean_optional_str(nested.get("model")) or model
         effort = _clean_optional_str(nested.get("effort")) or effort
         skill = _clean_optional_str(nested.get("skill") or nested.get("skill_path")) or skill
@@ -143,6 +162,10 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
         val = _clean_optional_str(meta.get(key))
         if val:
             provider = val
+    for key in ("merge_tier", "uat_tier", "review_tier"):
+        parsed_tier = _clean_optional_tier(meta.get(key))
+        if parsed_tier:
+            tier = parsed_tier
     for key in ("merge_model", "uat_model", "review_model"):
         val = _clean_optional_str(meta.get(key))
         if val:
@@ -156,7 +179,7 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
         if val:
             skill = val
 
-    # 3. Highest precedence: explicit GitHub labels (`merge-model:neon`, `uat-effort:high`, ...)
+    # 3. Highest precedence: explicit GitHub labels (`merge-tier:deep`, `merge-model:neon`, ...)
     for label in issue.labels:
         m = _UAT_LABEL_RE.match(label.strip())
         if not m:
@@ -167,6 +190,8 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
             continue
         if field in {"provider", "agent"}:
             provider = val
+        elif field == "tier":
+            tier = _clean_optional_tier(val) or tier
         elif field == "model":
             model = val
         elif field == "effort":
@@ -176,6 +201,7 @@ def _extract_uat_config(issue: GitHubIssue, meta: dict[str, Any]) -> IssueUATCon
 
     return IssueUATConfig(
         provider=provider,
+        tier=tier,
         model=model,
         effort=effort,
         skill=skill,
@@ -190,6 +216,7 @@ _CONSUMED_META_KEYS = {
     "merge_gate",
     "merge_provider",
     "merge_agent",
+    "merge_tier",
     "merge_model",
     "merge_effort",
     "merge_skill",
@@ -200,6 +227,8 @@ _CONSUMED_META_KEYS = {
     "uat_provider",
     "review_provider",
     "review_agent",
+    "uat_tier",
+    "review_tier",
     "uat_model",
     "review_model",
     "uat_effort",
