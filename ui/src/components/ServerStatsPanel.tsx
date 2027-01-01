@@ -1,4 +1,5 @@
 import {
+  ChevronRight,
   Cpu,
   Fan,
   Gauge,
@@ -7,9 +8,10 @@ import {
   RefreshCw,
   Server,
   Thermometer,
+  X,
   Zap,
 } from 'lucide-react'
-import { memo } from 'react'
+import { memo, useEffect, useState } from 'react'
 import { formatTimeShort } from '../format'
 import type { GpuStats, SystemStatsSnapshot } from '../types'
 
@@ -271,6 +273,8 @@ interface ServerStatsPanelProps {
   connected: boolean
   onRefresh?: () => void
   refreshing?: boolean
+  panelId?: string
+  onClose?: () => void
 }
 
 export function ServerStatsPanel({
@@ -278,16 +282,30 @@ export function ServerStatsPanel({
   connected,
   onRefresh,
   refreshing = false,
+  panelId = 'server-telemetry-panel',
+  onClose,
 }: ServerStatsPanelProps) {
   if (!stats) {
     return (
-      <div className="panel" id="server-telemetry-panel">
+      <div className="panel" id={panelId}>
         <div className="panel-header">
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <Server size={15} />
             <h2 className="panel-title">Server telemetry</h2>
           </div>
-          <span className="badge badge-slate">Waiting for metrics…</span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            <span className="badge badge-slate">Waiting for metrics…</span>
+            {onClose && (
+              <button
+                type="button"
+                className="btn btn-sm btn-icon btn-ghost"
+                onClick={onClose}
+                aria-label="Close server telemetry details"
+              >
+                <X size={14} />
+              </button>
+            )}
+          </div>
         </div>
         <div className="panel-body" style={{ color: 'var(--text-muted)', fontSize: 13 }}>
           Collecting host CPU, memory, thermal, and GPU readings…
@@ -306,7 +324,7 @@ export function ServerStatsPanel({
     : `${stats.cpu.logical_cores} cores`
 
   return (
-    <div className="panel" id="server-telemetry-panel" aria-label="Server telemetry">
+    <div className="panel" id={panelId} aria-label="Server telemetry">
       <div className="panel-header">
         <div style={{ display: 'flex', alignItems: 'center', gap: 8, minWidth: 0, flexWrap: 'wrap' }}>
           <Server size={15} />
@@ -346,6 +364,17 @@ export function ServerStatsPanel({
               aria-label="Refresh server telemetry"
             >
               <RefreshCw size={13} className={refreshing ? 'spin' : ''} />
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              className="btn btn-sm btn-icon btn-ghost"
+              onClick={onClose}
+              title="Close details"
+              aria-label="Close server telemetry details"
+            >
+              <X size={14} />
             </button>
           )}
         </div>
@@ -526,6 +555,341 @@ export function ServerStatsPanel({
     </div>
   )
 }
+
+const DIAL_START_DEG = -200
+const DIAL_END_DEG = 20
+const DIAL_SWEEP_DEG = DIAL_END_DEG - DIAL_START_DEG // 220 deg
+const DIAL_CX = 32
+const DIAL_CY = 32
+const DIAL_R = 22.5
+const DIAL_ARC_LEN = 2 * Math.PI * DIAL_R * (DIAL_SWEEP_DEG / 360)
+
+function dialPoint(r: number, deg: number): [number, number] {
+  const rad = (deg * Math.PI) / 180
+  return [DIAL_CX + r * Math.cos(rad), DIAL_CY + r * Math.sin(rad)]
+}
+
+function dialArcPath(r: number, startDeg: number, endDeg: number): string {
+  const [sx, sy] = dialPoint(r, startDeg)
+  const [ex, ey] = dialPoint(r, endDeg)
+  const largeArc = endDeg - startDeg > 180 ? 1 : 0
+  return `M ${sx.toFixed(2)} ${sy.toFixed(2)} A ${r} ${r} 0 ${largeArc} 1 ${ex.toFixed(2)} ${ey.toFixed(2)}`
+}
+
+const DIAL_TRACK_PATH = dialArcPath(DIAL_R, DIAL_START_DEG, DIAL_END_DEG)
+const DIAL_TICKS = [0, 0.25, 0.5, 0.75, 1].map((frac) => {
+  const deg = DIAL_START_DEG + frac * DIAL_SWEEP_DEG
+  const [x1, y1] = dialPoint(DIAL_R + 3.2, deg)
+  const [x2, y2] = dialPoint(DIAL_R + 5.2, deg)
+  return { frac, x1, y1, x2, y2 }
+})
+
+export function ClusterArcDial({
+  percent,
+  valueText,
+  tone,
+  label,
+}: {
+  percent: number | null | undefined
+  valueText?: string
+  tone: 'emerald' | 'cobalt' | 'amber' | 'crimson' | 'teal'
+  label: string
+}) {
+  const valid = percent != null && Number.isFinite(percent)
+  const clamped = valid ? Math.max(0, Math.min(100, percent)) : 0
+  const offset = DIAL_ARC_LEN * (1 - clamped / 100)
+  const tipDeg = DIAL_START_DEG + (clamped / 100) * DIAL_SWEEP_DEG
+  const [tipX, tipY] = dialPoint(DIAL_R, tipDeg)
+  const display = valueText ?? (valid ? `${Math.round(clamped)}%` : '—')
+
+  return (
+    <div
+      className="cluster-arc-dial"
+      aria-hidden="true"
+      title={`${label}: ${valid ? `${Math.round(clamped)}%` : 'N/A'}`}
+    >
+      <svg viewBox="0 0 64 48" className="cluster-arc-svg">
+        {DIAL_TICKS.map((t) => (
+          <line
+            key={t.frac}
+            x1={t.x1}
+            y1={t.y1}
+            x2={t.x2}
+            y2={t.y2}
+            className="cluster-arc-tick"
+          />
+        ))}
+        <path d={DIAL_TRACK_PATH} className="cluster-arc-track" />
+        <path
+          d={DIAL_TRACK_PATH}
+          className={`cluster-arc-fill tone-${tone}`}
+          strokeDasharray={DIAL_ARC_LEN}
+          strokeDashoffset={offset}
+        />
+        {clamped > 0 && (
+          <circle cx={tipX} cy={tipY} r={2.4} className={`cluster-arc-tip tone-${tone}`} />
+        )}
+        <text x={DIAL_CX} y={DIAL_CY + 3.5} className="cluster-arc-value" textAnchor="middle">
+          {display}
+        </text>
+      </svg>
+    </div>
+  )
+}
+
+function shortGpuLabel(gpu: GpuStats): string {
+  const cleaned = gpu.name
+    .replace(/^NVIDIA\s+GeForce\s+/i, '')
+    .replace(/^NVIDIA\s+/i, '')
+    .replace(/^AMD\s+Radeon\s+/i, '')
+    .trim()
+  return cleaned.length > 16 ? `${cleaned.slice(0, 15)}…` : cleaned
+}
+
+export const ServerTelemetryClusterPod = memo(function ServerTelemetryClusterPod({
+  stats,
+  connected,
+  onRefresh,
+  refreshing = false,
+}: Omit<ServerStatsPanelProps, 'panelId' | 'onClose'>) {
+  const [detailsOpen, setDetailsOpen] = useState(false)
+
+  useEffect(() => {
+    if (!detailsOpen) return
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.stopPropagation()
+        setDetailsOpen(false)
+      }
+    }
+    window.addEventListener('keydown', onKeyDown)
+    return () => window.removeEventListener('keydown', onKeyDown)
+  }, [detailsOpen])
+
+  if (!stats) {
+    return (
+      <div className="cockpit-bay cockpit-bay-engine" id="server-telemetry-panel">
+        <div className="cockpit-bay-head">
+          <span className="cockpit-bay-kicker">
+            <Server size={12} />
+            <span>Host / Engine</span>
+          </span>
+          <span className="mono cockpit-bay-sub">Waiting…</span>
+        </div>
+        <div className="cockpit-bay-empty">
+          Collecting CPU, memory, disk, and GPU readings…
+        </div>
+      </div>
+    )
+  }
+
+  const cpuPct = stats.cpu.usage_percent
+  const memPct = stats.memory.usage_percent
+  const diskPct = stats.disk.usage_percent
+  const cpuTemp = stats.cpu.temperature_c
+
+  return (
+    <>
+      <div
+        className="cockpit-bay cockpit-bay-engine"
+        id="server-telemetry-panel"
+        aria-label="Host and GPU engine gauges"
+      >
+        <div className="cockpit-bay-head">
+          <span className="cockpit-bay-kicker">
+            <Server size={12} />
+            <span>Host / Engine</span>
+            <span
+              className={`cockpit-live-lamp ${
+                stats.simulated ? 'is-demo' : connected ? 'is-live' : 'is-stale'
+              }`}
+              title={
+                stats.simulated
+                  ? 'Simulated telemetry in demo mode'
+                  : `${stats.hostname} · sampled ${formatTimeShort(stats.collected_at)}`
+              }
+            />
+          </span>
+          <button
+            id="btn-server-telemetry-details"
+            type="button"
+            className="cockpit-pod-action"
+            onClick={() => setDetailsOpen(true)}
+            aria-haspopup="dialog"
+            aria-expanded={detailsOpen}
+            title={`Inspect full telemetry for ${stats.hostname}`}
+          >
+            <span className="mono">{stats.simulated ? 'Demo' : stats.hostname}</span>
+            <ChevronRight size={12} />
+          </button>
+        </div>
+
+        <div className="cockpit-dial-grid">
+          {/* CPU Dial */}
+          <button
+            type="button"
+            className="cockpit-dial-cell is-interactive"
+            onClick={() => setDetailsOpen(true)}
+            title="Click for full CPU, memory, disk & GPU telemetry"
+          >
+            <ClusterArcDial percent={cpuPct} tone={usageTone(cpuPct)} label="CPU" />
+            <div className="cockpit-dial-info">
+              <div className="cockpit-dial-top">
+                <span className="cockpit-dial-label">
+                  <Cpu size={11} color="var(--tone-cobalt-fg)" />
+                  CPU
+                </span>
+                {cpuTemp != null && (
+                  <span className={`sys-mini-temp mono tone-${tempTone(cpuTemp)}`}>
+                    {Math.round(cpuTemp)}°C
+                  </span>
+                )}
+              </div>
+              <div className="cockpit-dial-sub mono">
+                {stats.cpu.physical_cores
+                  ? `${stats.cpu.physical_cores}c/${stats.cpu.logical_cores}t`
+                  : `${stats.cpu.logical_cores}c`}
+                {stats.cpu.frequency_mhz != null
+                  ? ` · ${(stats.cpu.frequency_mhz / 1000).toFixed(1)}G`
+                  : ''}
+              </div>
+            </div>
+          </button>
+
+          {/* Memory Dial */}
+          <button
+            type="button"
+            className="cockpit-dial-cell is-interactive"
+            onClick={() => setDetailsOpen(true)}
+            title="Click for full memory & swap details"
+          >
+            <ClusterArcDial percent={memPct} tone={usageTone(memPct)} label="RAM" />
+            <div className="cockpit-dial-info">
+              <div className="cockpit-dial-top">
+                <span className="cockpit-dial-label">
+                  <MemoryStick size={11} color="var(--tone-teal-fg)" />
+                  RAM
+                </span>
+              </div>
+              <div className="cockpit-dial-sub mono">
+                {formatBytesGiB(stats.memory.used_bytes, true)}/
+                {formatBytesGiB(stats.memory.total_bytes, true)}
+              </div>
+            </div>
+          </button>
+
+          {/* Disk Dial */}
+          <button
+            type="button"
+            className="cockpit-dial-cell is-interactive"
+            onClick={() => setDetailsOpen(true)}
+            title={`Disk ${stats.disk.path} — click for details`}
+          >
+            <ClusterArcDial percent={diskPct} tone={usageTone(diskPct)} label="Disk" />
+            <div className="cockpit-dial-info">
+              <div className="cockpit-dial-top">
+                <span className="cockpit-dial-label">
+                  <HardDrive size={11} color="var(--tone-slate-fg)" />
+                  DISK
+                </span>
+              </div>
+              <div className="cockpit-dial-sub mono">
+                {formatBytesGiB(stats.disk.free_bytes, true)} free
+              </div>
+            </div>
+          </button>
+
+          {/* GPU Dial(s) */}
+          {stats.gpus.length > 0 ? (
+            stats.gpus.map((gpu) => {
+              const vramPct =
+                gpu.memory_used_mb != null && gpu.memory_total_mb
+                  ? (gpu.memory_used_mb / gpu.memory_total_mb) * 100
+                  : null
+              const ringPct = gpu.utilization_percent ?? vramPct
+              return (
+                <button
+                  key={gpu.id}
+                  type="button"
+                  className="cockpit-dial-cell is-interactive"
+                  onClick={() => setDetailsOpen(true)}
+                  title={`${gpu.name} — click for full GPU telemetry`}
+                >
+                  <ClusterArcDial percent={ringPct} tone={usageTone(ringPct)} label={gpu.name} />
+                  <div className="cockpit-dial-info">
+                    <div className="cockpit-dial-top">
+                      <span className="cockpit-dial-label" title={gpu.name}>
+                        <Gauge size={11} color="var(--tone-emerald-fg)" />
+                        {stats.gpus.length > 1 ? `GPU${gpu.index}` : shortGpuLabel(gpu)}
+                      </span>
+                      {gpu.temperature_c != null && (
+                        <span
+                          className={`sys-mini-temp mono tone-${tempTone(
+                            gpu.temperature_c,
+                            gpu.temperature_sensor,
+                          )}`}
+                        >
+                          {Math.round(gpu.temperature_c)}°C
+                        </span>
+                      )}
+                    </div>
+                    <div className="cockpit-dial-sub mono">
+                      {gpu.memory_used_mb != null && gpu.memory_total_mb != null
+                        ? `${formatMbGiB(gpu.memory_used_mb, true)}/${formatMbGiB(gpu.memory_total_mb, true)}`
+                        : 'GPU'}
+                      {gpu.power_draw_w != null ? ` · ${Math.round(gpu.power_draw_w)}W` : ''}
+                    </div>
+                  </div>
+                </button>
+              )
+            })
+          ) : (
+            <button
+              type="button"
+              className="cockpit-dial-cell is-interactive is-muted"
+              onClick={() => setDetailsOpen(true)}
+              title="No NVIDIA or AMD GPU detected — click for full host details"
+            >
+              <ClusterArcDial percent={null} valueText="N/A" tone="cobalt" label="GPU" />
+              <div className="cockpit-dial-info">
+                <div className="cockpit-dial-top">
+                  <span className="cockpit-dial-label">
+                    <Gauge size={11} color="var(--text-muted)" />
+                    GPU
+                  </span>
+                </div>
+                <div className="cockpit-dial-sub mono">None detected</div>
+              </div>
+            </button>
+          )}
+        </div>
+      </div>
+
+      {detailsOpen && (
+        <div
+          className="modal-backdrop sys-telemetry-backdrop"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Server telemetry details"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setDetailsOpen(false)
+          }}
+        >
+          <div className="sys-telemetry-popover-card">
+            <ServerStatsPanel
+              stats={stats}
+              connected={connected}
+              onRefresh={onRefresh}
+              refreshing={refreshing}
+              panelId="server-telemetry-modal-panel"
+              onClose={() => setDetailsOpen(false)}
+            />
+          </div>
+        </div>
+      )}
+    </>
+  )
+})
 
 interface CompactServerStatsStripProps {
   stats: SystemStatsSnapshot | null

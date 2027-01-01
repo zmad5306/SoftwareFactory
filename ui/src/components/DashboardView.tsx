@@ -46,6 +46,7 @@ interface DashboardViewProps {
   onInspectRun: (runId: string) => void
   onNavigateBoard: () => void
   onNavigateMonitor: () => void
+  onNavigateAudit?: () => void
   onNavigateHistory: () => void
   onRunNext: () => void
   busyAction: boolean
@@ -361,6 +362,7 @@ export const DashboardView = memo(function DashboardView({
   onInspectRun,
   onNavigateBoard,
   onNavigateMonitor,
+  onNavigateAudit,
   onNavigateHistory,
   onRunNext,
   busyAction,
@@ -608,8 +610,8 @@ export const DashboardView = memo(function DashboardView({
                 <button
                   type="button"
                   className={`badge badge-${overview.factory_health?.status === 'critical' ? 'crimson' : 'amber'} dash-clickable-badge`}
-                  onClick={onNavigateMonitor}
-                  title="Systemic factory health alerts detected in recent runs"
+                  onClick={onNavigateAudit ?? onNavigateMonitor}
+                  title="Open Audit to inspect systemic factory health alerts"
                 >
                   <ShieldAlert size={11} />
                   {healthAlerts.length} Factory Health {healthAlerts.length === 1 ? 'alert' : 'alerts'}
@@ -637,13 +639,18 @@ export const DashboardView = memo(function DashboardView({
           <div className="dash-queue-card">
             <div className="dash-queue-head">
               <span className="dash-queue-title">Live Factory Queue</span>
-              <span className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'}`}>
+              <button
+                type="button"
+                className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
+                onClick={onNavigateMonitor}
+                title="Open Live monitor"
+              >
                 {runtime.worker_state === 'running'
                   ? 'Running'
                   : runtime.daemon.running
                     ? 'Auto-run on'
                     : 'Idle'}
-              </span>
+              </button>
             </div>
             <div className="dash-queue-grid">
               <button type="button" className="dash-queue-cell" onClick={onNavigateBoard}>
