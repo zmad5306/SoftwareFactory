@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from pathlib import Path
 from typing import Any
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, TargetRepoConfig
+from vibefab.coordination import RepoCoordinator, default_coordinator
 from vibefab.github_client import GitHubControlPlane
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import (
@@ -371,9 +372,14 @@ def maybe_complete_tracking_parent(
     frontier_registry: Any | None = None,
     frontier_provider_override: Any | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    coordinator: RepoCoordinator | None = None,
+    in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
     _visited: set[int] | None = None,
 ) -> list[int]:
     """Verify and auto-close an open `status:tracking` parent issue once all sub-issues complete.
+
+    Serialized per `(repo, parent_num)` via `RepoCoordinator.parent_accept_lock` so concurrent
+    sibling completions never trigger duplicate or premature Frontier parent acceptance reviews.
 
     When `config` (with `rescope.verify_parent_on_complete=True`) and `worktree_path` are provided,
     runs a mandatory read-only Frontier Parent-Acceptance & Integration Verification pass before
@@ -392,6 +398,48 @@ def maybe_complete_tracking_parent(
     if parent_num is None or parent_num in visited:
         return []
 
+    coord = coordinator or default_coordinator()
+    repo_key = (
+        config.target_repo if config is not None else str(getattr(github, "repo", "") or "default")
+    )
+    with coord.parent_accept_lock(repo_key, parent_num):
+        return _maybe_complete_tracking_parent_locked(
+            github=github,
+            completed_issue=completed_issue,
+            parent_num=parent_num,
+            config=config,
+            target_config=target_config,
+            worktree_path=worktree_path,
+            audit=audit,
+            run_id=run_id,
+            iteration=iteration,
+            frontier_registry=frontier_registry,
+            frontier_provider_override=frontier_provider_override,
+            on_event=on_event,
+            coordinator=coord,
+            in_flight_issues_provider=in_flight_issues_provider,
+            visited=visited,
+        )
+
+
+def _maybe_complete_tracking_parent_locked(
+    *,
+    github: GitHubControlPlane,
+    completed_issue: GitHubIssue,
+    parent_num: int,
+    config: FactoryConfig | None,
+    target_config: TargetRepoConfig | None,
+    worktree_path: Path | None,
+    audit: AuditStore | None,
+    run_id: str,
+    iteration: int,
+    frontier_registry: Any | None,
+    frontier_provider_override: Any | None,
+    on_event: Callable[[dict[str, Any]], None] | None,
+    coordinator: RepoCoordinator,
+    in_flight_issues_provider: Callable[[], Collection[int]] | None,
+    visited: set[int],
+) -> list[int]:
     try:
         parent = github.get_issue(parent_num)
     except Exception as exc:  # noqa: BLE001
@@ -419,6 +467,23 @@ def maybe_complete_tracking_parent(
     issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
     sub_nums = extract_tracked_sub_issues(parent, all_issues)
     if not sub_nums:
+        return []
+
+    # Under parallel execution, never trigger parent final review while another sibling
+    # sub-issue is still actively executing in the worker pool.
+    in_flight_others: set[int] = set()
+    if in_flight_issues_provider is not None:
+        try:
+            in_flight_others = {int(n) for n in in_flight_issues_provider()}
+            in_flight_others.discard(completed_issue.number)
+        except Exception:  # noqa: BLE001
+            in_flight_others = set()
+    if any(num in in_flight_others for num in sub_nums):
+        logger.info(
+            "Deferring parent acceptance for #%d: sibling sub-issue(s) still in flight (%s).",
+            parent_num,
+            sorted(num for num in sub_nums if num in in_flight_others),
+        )
         return []
 
     def _is_sub_complete(num: int) -> bool:
@@ -531,6 +596,8 @@ def maybe_complete_tracking_parent(
                 on_event(
                     {
                         "type": "parent_acceptance_started",
+                        "run_id": run_id,
+                        "issue_number": completed_issue.number,
                         "parent_issue": parent.number,
                         "parent_title": parent.title,
                         "completed_issue": completed_issue.number,
@@ -547,6 +614,8 @@ def maybe_complete_tracking_parent(
                 on_event(
                     {
                         "type": "parent_acceptance_completed",
+                        "run_id": run_id,
+                        "issue_number": completed_issue.number,
                         "parent_issue": parent.number,
                         "parent_title": parent.title,
                         "decision": verdict.decision,
@@ -586,6 +655,8 @@ def maybe_complete_tracking_parent(
                 on_event(
                     {
                         "type": "parent_acceptance_completed",
+                        "run_id": run_id,
+                        "issue_number": completed_issue.number,
                         "parent_issue": parent.number,
                         "parent_title": parent.title,
                         "decision": "error",
@@ -775,6 +846,8 @@ def maybe_complete_tracking_parent(
             frontier_registry=frontier_registry,
             frontier_provider_override=frontier_provider_override,
             on_event=on_event,
+            coordinator=coordinator,
+            in_flight_issues_provider=in_flight_issues_provider,
             _visited=visited,
         )
     )

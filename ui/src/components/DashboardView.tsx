@@ -1084,76 +1084,96 @@ export const DashboardView = memo(function DashboardView({
 
             {/* Compact Live Factory Queue Strip */}
             <div className="cockpit-dash-queue-inline">
-              <button
-                type="button"
-                className={`badge badge-${runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
-                onClick={onNavigateMonitor}
-                title="Open Live Monitor"
-              >
-                {runtime.worker_state === 'running'
-                  ? 'Running'
-                  : runtime.daemon.running
-                    ? 'Auto-run'
-                    : 'Idle'}
-              </button>
-              <button
-                type="button"
-                className="cockpit-kpi-pill"
-                onClick={onNavigateBoard}
-                title="Ready eligible issues"
-              >
-                <span>Ready</span>
-                <strong className="mono">{board.counts.ready_eligible}</strong>
-              </button>
-              <button
-                type="button"
-                className={`cockpit-kpi-pill ${board.counts.changes_requested > 0 ? 'tone-amber' : ''}`}
-                onClick={onNavigateBoard}
-                title="Changes requested / rework"
-              >
-                <span>Rework</span>
-                <strong className="mono">{board.counts.changes_requested}</strong>
-              </button>
-              <button
-                type="button"
-                className={`cockpit-kpi-pill ${board.counts.ready_for_merge > 0 ? 'tone-teal' : ''}`}
-                onClick={onNavigateBoard}
-                title="Ready for merge"
-              >
-                <span>Merge</span>
-                <strong className="mono">{board.counts.ready_for_merge}</strong>
-              </button>
-              <button
-                type="button"
-                className={`cockpit-kpi-pill ${board.counts.needs_human > 0 ? 'tone-crimson' : ''}`}
-                onClick={onNavigateBoard}
-                title="Needs human attention"
-              >
-                <span>Human</span>
-                <strong className="mono">{board.counts.needs_human}</strong>
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm"
-                onClick={onNavigateBoard}
-                title="Open Issue Board"
-              >
-                <KanbanSquare size={12} />
-                <span>Board</span>
-              </button>
-              <button
-                type="button"
-                className="btn btn-sm btn-primary"
-                onClick={onRunNext}
-                disabled={
-                  busyAction ||
-                  runtime.worker_state === 'running' ||
-                  board.totals.eligible_count === 0
-                }
-              >
-                <Sparkles size={12} />
-                <span>Run next</span>
-              </button>
+              {(() => {
+                const dashActiveRuns = Array.isArray(runtime.active_runs)
+                  ? runtime.active_runs
+                  : runtime.active_run
+                    ? [runtime.active_run]
+                    : []
+                const dashMaxParallel = Math.max(1, runtime.max_parallel_issues ?? 1)
+                const dashAtCapacity = dashActiveRuns.length >= dashMaxParallel
+                return (
+                  <>
+                    <button
+                      type="button"
+                      className={`badge badge-${dashActiveRuns.length > 0 || runtime.worker_state === 'running' ? 'cobalt' : runtime.daemon.running ? 'emerald' : 'slate'} dash-clickable-badge`}
+                      onClick={onNavigateMonitor}
+                      title="Open Live Monitor"
+                    >
+                      {dashActiveRuns.length > 1
+                        ? `${dashActiveRuns.length}/${dashMaxParallel} running`
+                        : runtime.worker_state === 'running'
+                          ? 'Running'
+                          : runtime.daemon.running
+                            ? 'Auto-run'
+                            : 'Idle'}
+                    </button>
+                    <button
+                      type="button"
+                      className="cockpit-kpi-pill"
+                      onClick={onNavigateBoard}
+                      title="Ready eligible issues"
+                    >
+                      <span>Ready</span>
+                      <strong className="mono">{board.counts.ready_eligible}</strong>
+                    </button>
+                    <button
+                      type="button"
+                      className={`cockpit-kpi-pill ${board.counts.changes_requested > 0 ? 'tone-amber' : ''}`}
+                      onClick={onNavigateBoard}
+                      title="Changes requested / rework"
+                    >
+                      <span>Rework</span>
+                      <strong className="mono">{board.counts.changes_requested}</strong>
+                    </button>
+                    <button
+                      type="button"
+                      className={`cockpit-kpi-pill ${board.counts.ready_for_merge > 0 ? 'tone-teal' : ''}`}
+                      onClick={onNavigateBoard}
+                      title="Ready for merge"
+                    >
+                      <span>Merge</span>
+                      <strong className="mono">{board.counts.ready_for_merge}</strong>
+                    </button>
+                    <button
+                      type="button"
+                      className={`cockpit-kpi-pill ${board.counts.needs_human > 0 ? 'tone-crimson' : ''}`}
+                      onClick={onNavigateBoard}
+                      title="Needs human attention"
+                    >
+                      <span>Human</span>
+                      <strong className="mono">{board.counts.needs_human}</strong>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={onNavigateBoard}
+                      title="Open Issue Board"
+                    >
+                      <KanbanSquare size={12} />
+                      <span>Board</span>
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-primary"
+                      onClick={onRunNext}
+                      disabled={
+                        busyAction ||
+                        dashAtCapacity ||
+                        board.totals.eligible_count === 0
+                      }
+                      title={
+                        dashAtCapacity
+                          ? `At concurrency cap (${dashActiveRuns.length}/${dashMaxParallel})`
+                          : 'Run the next eligible issue'
+                      }
+                    >
+                      <Sparkles size={12} />
+                      <span>Run next</span>
+                    </button>
+                  </>
+                )
+              })()}
             </div>
           </div>
         </header>

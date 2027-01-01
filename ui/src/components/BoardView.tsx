@@ -16,6 +16,8 @@ interface BoardViewProps {
   board: BoardPayload
   demoMode: boolean
   workerBusy: boolean
+  activeRunsByIssue?: Record<number, string>
+  onOpenRunInMonitor?: (runId: string) => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
   onDemoMergePr: (issueNumber: number) => void
@@ -25,6 +27,8 @@ export const BoardView = memo(function BoardView({
   board,
   demoMode,
   workerBusy,
+  activeRunsByIssue,
+  onOpenRunInMonitor,
   onSelectIssue,
   onRunIssue,
   onDemoMergePr,
@@ -332,24 +336,38 @@ export const BoardView = memo(function BoardView({
               </button>
             )}
 
-            {canRun && issue.bucket !== 'ready_for_merge' && (
+            {activeRunsByIssue?.[issue.number] && onOpenRunInMonitor ? (
               <button
-                id={`btn-run-issue-${issue.number}`}
+                id={`btn-watch-issue-${issue.number}`}
                 type="button"
-                className="btn btn-sm"
-                disabled={workerBusy}
-                onClick={() => onRunIssue(issue.number, isRework)}
-                title={
-                  isRework
-                    ? 'Run rework starting at Plan'
-                    : isWaiting
-                      ? 'Run this issue now despite open dependencies'
-                      : 'Run this issue'
-                }
+                className="btn btn-sm btn-primary"
+                onClick={() => onOpenRunInMonitor(activeRunsByIssue[issue.number])}
+                title="Open this active run in Live Monitor"
               >
-                <Play size={11} />
-                <span>{isRework ? 'Rework' : 'Run'}</span>
+                <span className="conn-dot running" />
+                <span>Live</span>
               </button>
+            ) : (
+              canRun &&
+              issue.bucket !== 'ready_for_merge' && (
+                <button
+                  id={`btn-run-issue-${issue.number}`}
+                  type="button"
+                  className="btn btn-sm"
+                  disabled={workerBusy || Boolean(activeRunsByIssue?.[issue.number])}
+                  onClick={() => onRunIssue(issue.number, isRework)}
+                  title={
+                    isRework
+                      ? 'Run rework starting at Plan'
+                      : isWaiting
+                        ? 'Run this issue now despite open dependencies'
+                        : 'Run this issue'
+                  }
+                >
+                  <Play size={11} />
+                  <span>{isRework ? 'Rework' : 'Run'}</span>
+                </button>
+              )
             )}
           </div>
         </div>

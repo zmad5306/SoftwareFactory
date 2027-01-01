@@ -9,16 +9,18 @@ import {
   Gauge,
   GitBranch,
   History,
+  Layers,
   Loader2,
   RotateCcw,
   ShieldAlert,
   Sparkles,
+  Square,
   Terminal,
   Wrench,
   X,
   XCircle,
 } from 'lucide-react'
-import { memo, useEffect, useRef, useState } from 'react'
+import { memo, useEffect, useMemo, useRef, useState } from 'react'
 import {
   PIPELINE_STAGES,
   buildActiveRunBriefing,
@@ -38,13 +40,27 @@ import {
   totalTokens,
   uncachedTokens,
 } from '../format'
-import type {
-  ActiveStageRecord,
-  BoardPayload,
-  OverviewPayload,
-  RunSummary,
-  RuntimeState,
-  SystemStatsSnapshot,
+import {
+  buildMonitorTabEntries,
+  computeFleetMetrics,
+  formatSchedulerPill,
+  getRunTabTone,
+  mergeSummaryActivities,
+  resolveMonitorEffectiveTab,
+  scopeLogsForMonitorTab,
+  secondsSinceIso,
+  truncateMonitorTitle,
+} from '../monitorState'
+import {
+  getActiveRuns,
+  type ActiveRunState,
+  type ActiveStageRecord,
+  type BoardPayload,
+  type CompletedMonitorRun,
+  type OverviewPayload,
+  type RunSummary,
+  type RuntimeState,
+  type SystemStatsSnapshot,
 } from '../types'
 import { EdgeDock, type EdgeDockTab } from './EdgeDock'
 import { HumanText } from './HumanText'
@@ -67,13 +83,15 @@ interface LiveMonitorViewProps {
   onRefreshSystemStats?: () => void
   onInspectRun: (runId: string, eventId?: number | null) => void
   onSelectIssue?: (issueNumber: number) => void
+  selectedRunId?: string | null
+  completedRuns?: Record<string, CompletedMonitorRun>
+  onSelectTab?: (tab: 'summary' | string) => void
+  onDismissCompletedRun?: (runId: string) => void
+  onCancelRun?: (runId: string) => void
 }
 
 function secondsSince(iso: string | undefined, nowMs: number): number {
-  if (!iso) return 0
-  const ts = Date.parse(iso)
-  if (Number.isNaN(ts)) return 0
-  return Math.max(0, Math.floor((nowMs - ts) / 1000))
+  return secondsSinceIso(iso, nowMs)
 }
 
 function formatSecs(secs: number): string {
@@ -120,6 +138,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   onRefreshSystemStats,
   onInspectRun,
   onSelectIssue,
+  selectedRunId = null,
+  completedRuns = {},
+  onSelectTab,
+  onDismissCompletedRun,
+  onCancelRun,
 }: LiveMonitorViewProps) {
   const [autoScroll, setAutoScroll] = useState(true)
   const [streamDrawerTab, setStreamDrawerTab] = useState<MonitorDockTab | null>(null)
@@ -128,6 +151,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   const [briefingExpanded, setBriefingExpanded] = useState(false)
   const [expandedReworkIdx, setExpandedReworkIdx] = useState<Record<number, boolean>>({})
   const [reworkContextExpanded, setReworkContextExpanded] = useState(false)
+  const [localTabSelection, setLocalTabSelection] = useState<{
+    forSelectedRunId: string | null
+    tab: 'summary' | string
+  } | null>(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
   const logRef = useRef<HTMLDivElement | null>(null)
 
@@ -135,8 +162,60 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     setStreamDrawerTab((prev) => (prev === tab ? null : tab))
   }
 
-  const activeRun = runtime.active_run
-  const isBusy = runtime.worker_state === 'running'
+  const activeRuns = useMemo(() => getActiveRuns(runtime), [runtime])
+  const maxParallel = Math.max(1, runtime.max_parallel_issues ?? 1)
+  const allTabRuns = useMemo(
+    () => buildMonitorTabEntries(activeRuns, completedRuns),
+    [activeRuns, completedRuns],
+  )
+  const retainedCompletedList = useMemo(
+    () => allTabRuns.filter((t) => Boolean(t.completed)).map((t) => t.completed!),
+    [allTabRuns],
+  )
+
+  const localTab =
+    localTabSelection && localTabSelection.forSelectedRunId === selectedRunId
+      ? localTabSelection.tab
+      : null
+
+  const effectiveTab: 'summary' | string = useMemo(
+    () =>
+      resolveMonitorEffectiveTab({
+        activeRuns,
+        allTabRuns,
+        selectedRunId,
+        localTab,
+      }),
+    [allTabRuns, selectedRunId, localTab, activeRuns],
+  )
+
+  const isSummaryTab = effectiveTab === 'summary'
+  const effectiveStreamDrawerTab: MonitorDockTab | null =
+    isSummaryTab && (streamDrawerTab === 'retries' || streamDrawerTab === 'history')
+      ? null
+      : streamDrawerTab
+
+  const handleChooseTab = (tab: 'summary' | string) => {
+    setLocalTabSelection({
+      forSelectedRunId: tab === 'summary' ? null : tab,
+      tab,
+    })
+    setSelectedStageKey(null)
+    setBriefingExpanded(false)
+    onSelectTab?.(tab)
+  }
+
+  const selectedTabEntry = !isSummaryTab
+    ? allTabRuns.find((t) => t.run.run_id === effectiveTab) ?? null
+    : null
+  const activeRun: ActiveRunState | null = selectedTabEntry
+    ? selectedTabEntry.run
+    : activeRuns.length === 1 && !isSummaryTab
+      ? activeRuns[0]
+      : null
+  const selectedCompleted = selectedTabEntry?.completed ?? null
+  const isViewingRunning = Boolean(activeRun && !selectedCompleted)
+  const isBusy = activeRuns.length > 0 || runtime.worker_state === 'running'
   const monitoredIssueNumber = activeRun?.issue_number ?? runtime.last_run?.issue_number ?? null
   const priorRunsForMonitored = monitoredIssueNumber
     ? runs.filter(
@@ -148,18 +227,56 @@ export const LiveMonitorView = memo(function LiveMonitorView({
       ? priorRunsForMonitored.length + (activeRun ? 1 : 0)
       : 0
 
-  // Live 1-second ticker while a run is active so timers & heartbeat update continuously.
+  // Map run_id -> issue_number across active, completed, and historical runs for Summary log badges
+  const runIdToIssueNum = useMemo(() => {
+    const map = new Map<string, number>()
+    for (const r of activeRuns) {
+      if (r.run_id && typeof r.issue_number === 'number') map.set(r.run_id, r.issue_number)
+    }
+    for (const c of retainedCompletedList) {
+      if (c.run_id && typeof c.run.issue_number === 'number') {
+        map.set(c.run_id, c.run.issue_number)
+      }
+    }
+    for (const r of runs) {
+      if (r.run_id && typeof r.issue_number === 'number' && !map.has(r.run_id)) {
+        map.set(r.run_id, r.issue_number)
+      }
+    }
+    if (runtime.last_run?.run_id && typeof runtime.last_run.issue_number === 'number') {
+      map.set(runtime.last_run.run_id, runtime.last_run.issue_number)
+    }
+    return map
+  }, [activeRuns, retainedCompletedList, runs, runtime.last_run])
+
+  // Strictly scope logs to selected run_id when inspecting a per-issue tab; show merged logs on Summary.
+  const scopedLogs = scopeLogsForMonitorTab(runtime.recent_logs, isSummaryTab, activeRun)
+
+  // Merged live activities across all active runs for the Summary tab's EdgeDock.
+  const mergedSummaryActivities = useMemo(
+    () => mergeSummaryActivities(activeRuns, 80),
+    [activeRuns],
+  )
+
+  // Fleet KPIs and HW scheduler status for the Summary tab
+  const fleetMetrics = useMemo(() => computeFleetMetrics(activeRuns, nowMs), [activeRuns, nowMs])
+  const schedulerPill = useMemo(
+    () => formatSchedulerPill(runtime.scheduler_status),
+    [runtime.scheduler_status],
+  )
+
+  // Live 1-second ticker while any run is active so timers & heartbeat update continuously.
   useEffect(() => {
-    if (!activeRun && !isBusy) return
+    if (activeRuns.length === 0 && !isBusy) return
     const id = window.setInterval(() => setNowMs(Date.now()), 1000)
     return () => window.clearInterval(id)
-  }, [activeRun, isBusy])
+  }, [activeRuns.length, isBusy])
 
   useEffect(() => {
     if (streamDrawerTab === 'logs' && autoScroll && logRef.current) {
       logRef.current.scrollTop = logRef.current.scrollHeight
     }
-  }, [runtime.recent_logs.length, autoScroll, streamDrawerTab])
+  }, [scopedLogs.length, autoScroll, streamDrawerTab])
 
   useEffect(() => {
     if (!streamDrawerTab && !selectedStageKey && !briefingExpanded) return
@@ -330,137 +447,666 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     >
       {/* Unified Glass-Cockpit Instrument Cluster */}
       <div className="cockpit-cluster">
-        {/* Band 1: Flight Mode Annunciator Bar (Row 1: Identity & Actions | Row 2: Context & Runtime Metadata) */}
-        <div className="cockpit-annunciator-bar">
-          {(() => {
-            const lastRunTone = runtime.last_run ? statusTone(runtime.last_run.final_status) : null
-            const hasActiveMeta = Boolean(
-              activeRun &&
-                (activeRun.router_decisions ||
-                  activeRun.profile ||
-                  activeRun.sandbox_backend ||
-                  isFallbackActive ||
-                  isAdversarialSecActive),
-            )
-            const hasLastRunMeta = Boolean(
-              !activeRun &&
-                runtime.last_run &&
-                (runtime.last_run.router_decisions ||
-                  runtime.last_run.sandbox_backend ||
-                  runtime.last_run.provenance),
-            )
-            const showSubRow = Boolean(monitoredParentStory || hasActiveMeta || hasLastRunMeta)
+        {/* Multi-Run Monitor Tab Bar */}
+        <div className="monitor-tabbar" role="tablist" aria-label="Live monitor tabs">
+          <button
+            type="button"
+            role="tab"
+            id="monitor-tab-summary"
+            aria-selected={isSummaryTab}
+            className={`monitor-tab ${isSummaryTab ? 'is-active' : ''}`}
+            onClick={() => handleChooseTab('summary')}
+          >
+            <Layers size={13} />
+            <span>Summary</span>
+            <span className="monitor-tab-count mono">
+              {activeRuns.length}/{maxParallel}
+            </span>
+          </button>
 
+          {allTabRuns.map(({ run, completed }) => {
+            const isTabActive = !isSummaryTab && effectiveTab === run.run_id
+            const tone = getRunTabTone(run, nowMs, completed)
+            const stageLabel = completed
+              ? completed.error
+                ? 'Error'
+                : formatStatusLabel(completed.summary?.final_status || 'status:done')
+              : formatRoleName(run.current_stage)
             return (
-              <>
-                <div className="cockpit-header-primary">
-                  <div className="cockpit-header-id">
-                    {isBusy ? (
-                      <Loader2
-                        size={15}
-                        className="spin"
-                        color={isFallbackActive ? 'var(--tone-amber-fg)' : 'var(--tone-cobalt-fg)'}
-                        style={{ flexShrink: 0 }}
-                      />
-                    ) : runtime.last_run ? (
-                      lastRunTone === 'crimson' ? (
-                        <XCircle
-                          size={15}
-                          color="var(--tone-crimson-fg)"
-                          style={{ flexShrink: 0 }}
-                        />
-                      ) : lastRunTone === 'amber' ? (
-                        <AlertTriangle
-                          size={15}
-                          color="var(--tone-amber-fg)"
-                          style={{ flexShrink: 0 }}
-                        />
-                      ) : (
-                        <CheckCircle2
-                          size={15}
-                          color="var(--tone-emerald-fg)"
-                          style={{ flexShrink: 0 }}
-                        />
-                      )
-                    ) : (
-                      <CheckCircle2
-                        size={15}
-                        color="var(--text-muted)"
-                        style={{ flexShrink: 0 }}
-                      />
-                    )}
+              <div
+                key={run.run_id}
+                className={`monitor-tab-item ${isTabActive ? 'is-active' : ''} ${completed ? 'is-completed' : ''}`}
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  id={`monitor-tab-run-${run.run_id}`}
+                  aria-selected={isTabActive}
+                  className="monitor-tab-trigger"
+                  onClick={() => handleChooseTab(run.run_id)}
+                  title={`#${run.issue_number}: ${run.issue_title} (${stageLabel})`}
+                >
+                  <span
+                    className={`monitor-tab-dot tone-${tone}`}
+                    aria-hidden="true"
+                  />
+                  <span className="mono monitor-tab-issue">#{run.issue_number}</span>
+                  <span className="monitor-tab-title">
+                    {truncateMonitorTitle(run.issue_title, 20)}
+                  </span>
+                </button>
+                {completed && onDismissCompletedRun && (
+                  <button
+                    type="button"
+                    className="monitor-tab-close"
+                    aria-label={`Close completed tab for issue #${run.issue_number}`}
+                    title="Close completed run tab"
+                    onClick={(e) => {
+                      e.stopPropagation()
+                      onDismissCompletedRun(run.run_id)
+                    }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            )
+          })}
+        </div>
 
-                    {!activeRun && runtime.last_run && (
-                      <span className="cockpit-mode-tag">LAST RUN</span>
-                    )}
+        {/* Fleet Summary Tab */}
+        {isSummaryTab && (
+          <div className="monitor-summary-body" id="live-monitor-summary">
+            {/* Fleet KPI Bar */}
+            <div className="monitor-fleet-kpi-bar" aria-label="Fleet telemetry summary">
+              <div className="monitor-kpi-cell">
+                <span className="monitor-kpi-label">ACTIVE RUNS</span>
+                <div className="monitor-kpi-value mono">
+                  <span className={activeRuns.length > 0 ? 'kpi-accent-cobalt' : ''}>
+                    {activeRuns.length}
+                  </span>
+                  <span className="monitor-kpi-sub"> / {maxParallel} running</span>
+                </div>
+              </div>
 
-                    {monitoredIssueNumber != null && (
-                      onSelectIssue ? (
-                        <button
-                          type="button"
-                          className="cockpit-issue-tag mono"
-                          onClick={() => onSelectIssue(monitoredIssueNumber)}
-                          title={`Open issue #${monitoredIssueNumber}`}
-                        >
-                          #{monitoredIssueNumber}
-                        </button>
-                      ) : (
-                        <span className="cockpit-issue-tag mono">#{monitoredIssueNumber}</span>
-                      )
-                    )}
+              <div className="monitor-kpi-cell">
+                <span className="monitor-kpi-label">FLEET THROUGHPUT</span>
+                <div className="monitor-kpi-value mono">
+                  <Gauge size={13} color="var(--tone-emerald-fg)" />
+                  <span>
+                    {fleetMetrics.combinedTps > 0
+                      ? `${formatTps(fleetMetrics.combinedTps)} tok/s`
+                      : '0 tok/s'}
+                  </span>
+                </div>
+              </div>
 
-                    <h1
-                      className="monitor-run-title"
-                      title={
-                        activeRun
-                          ? `#${activeRun.issue_number}: ${activeRun.issue_title}`
-                          : runtime.last_run
-                            ? `#${runtime.last_run.issue_number}: ${runtime.last_run.issue_title}`
-                            : 'Standby — no active run'
-                      }
-                    >
-                      {activeRun
-                        ? activeRun.issue_title
-                        : runtime.last_run
-                          ? runtime.last_run.issue_title
-                          : 'Standby — no active run'}
-                    </h1>
+              <div className="monitor-kpi-cell">
+                <span className="monitor-kpi-label">SESSION TOKENS &amp; SPEND</span>
+                <div className="monitor-kpi-value mono">
+                  <span>{formatTokens(fleetMetrics.combinedTokens)}</span>
+                  <span className="monitor-kpi-sub">
+                    {' '}
+                    · {formatUsd(fleetMetrics.combinedCost)}
+                  </span>
+                </div>
+              </div>
 
-                    {activeRun ? (
-                      <>
-                        <span
-                          className={`badge badge-${heartbeatTone} mono`}
-                          id="live-heartbeat-badge"
-                          title="Time since last model response, tool call, or stage event"
-                        >
-                          <Activity size={11} />
-                          {heartbeatLabel}
-                        </span>
-                        <span className="cockpit-clock mono" title="Elapsed run wall time">
-                          {formatSecs(totalRunSecs)}
-                        </span>
-                      </>
-                    ) : runtime.last_run ? (
-                      <span
-                        className={`badge badge-${statusTone(runtime.last_run.final_status)}`}
-                      >
-                        {formatStatusLabel(runtime.last_run.final_status)}
-                      </span>
-                    ) : null}
-                  </div>
+              <div className="monitor-kpi-cell">
+                <span className="monitor-kpi-label">ATTENTION</span>
+                <div className="monitor-kpi-value mono">
+                  <span
+                    className={
+                      fleetMetrics.attentionCount > 0 ? 'kpi-accent-amber' : 'kpi-accent-emerald'
+                    }
+                  >
+                    {fleetMetrics.attentionCount}
+                  </span>
+                  <span className="monitor-kpi-sub">
+                    {fleetMetrics.attentionCount === 0
+                      ? ' all healthy'
+                      : fleetMetrics.attentionCount === 1
+                        ? ' needs eye'
+                        : ' need eye'}
+                  </span>
+                </div>
+              </div>
 
-                  {!activeRun && runtime.last_run && (
-                    <div className="cockpit-header-actions">
-                      <button
-                        type="button"
-                        className="btn btn-sm"
-                        onClick={() => onInspectRun(runtime.last_run!.run_id)}
-                      >
-                        View run
-                      </button>
+              {schedulerPill && (
+                <div className="monitor-kpi-cell monitor-kpi-hw">
+                  <span className="monitor-kpi-label">HW SCHEDULER</span>
+                  <span
+                    className={`badge badge-${schedulerPill.tone} monitor-hw-pill mono`}
+                    title={schedulerPill.tooltip}
+                  >
+                    <Cpu size={11} />
+                    {schedulerPill.label}
+                  </span>
+                </div>
+              )}
+            </div>
+
+            {/* Active Runs Grid + Shared Host Telemetry */}
+            <div className="monitor-summary-main">
+              <div className="monitor-fleet-section">
+                {allTabRuns.length === 0 ? (
+                  <div className="monitor-standby-card" id="monitor-standby-card">
+                    <div className="monitor-standby-head">
+                      <CheckCircle2 size={16} color="var(--text-muted)" />
+                      <div>
+                        <div className="monitor-standby-title">Standby — no active runs</div>
+                        <div className="monitor-standby-sub">
+                          Launch an issue from the Board or use Run next / Daemon to schedule parallel work up to {maxParallel}{' '}
+                          {maxParallel === 1 ? 'slot' : 'slots'}.
+                        </div>
+                      </div>
                     </div>
+
+                    {runtime.last_run && (
+                      <div className="monitor-last-run-card">
+                        <div className="monitor-last-run-left">
+                          <span className="cockpit-mode-tag">LAST RUN</span>
+                          {onSelectIssue ? (
+                            <button
+                              type="button"
+                              className="cockpit-issue-tag mono"
+                              onClick={() => onSelectIssue(runtime.last_run!.issue_number)}
+                            >
+                              #{runtime.last_run.issue_number}
+                            </button>
+                          ) : (
+                            <span className="cockpit-issue-tag mono">
+                              #{runtime.last_run.issue_number}
+                            </span>
+                          )}
+                          <span className="monitor-last-run-title">
+                            {runtime.last_run.issue_title}
+                          </span>
+                          <span
+                            className={`badge badge-${statusTone(runtime.last_run.final_status)}`}
+                          >
+                            {formatStatusLabel(runtime.last_run.final_status)}
+                          </span>
+                        </div>
+                        <div className="monitor-last-run-right mono">
+                          <span>{formatTokens(uncachedTokens(runtime.last_run.usage))} tok</span>
+                          <span>{formatUsd(runtime.last_run.usage.estimated_cost_usd)}</span>
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onInspectRun(runtime.last_run!.run_id)}
+                          >
+                            View run
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                ) : (
+                  <div className="monitor-fleet-grid" id="monitor-fleet-grid">
+                    {allTabRuns.map(({ run, completed }) => {
+                      const tone = getRunTabTone(run, nowMs, completed)
+                      const runStageStates = resolvePipelineStageStates(
+                        run,
+                        completed?.summary ?? null,
+                      )
+                      const runElapsed = secondsSince(run.started_at, nowMs)
+                      const runIdle = secondsSince(run.last_activity_at || run.started_at, nowMs)
+                      const runHbTone =
+                        runIdle >= 180 ? 'crimson' : runIdle >= 75 ? 'amber' : 'emerald'
+                      const runTokens = uncachedTokens(run.usage)
+                      const runMaxTokens = run.max_tokens ?? overview.guardrails.max_tokens_per_issue
+                      const runCost = run.usage?.estimated_cost_usd ?? 0
+                      const runTps =
+                        run.throughput?.streaming_state === 'generating' &&
+                        run.throughput.current_tps > 0
+                          ? run.throughput.current_tps
+                          : 0
+                      const boardIssue = board.issues.find((i) => i.number === run.issue_number)
+                      const parentNum = boardIssue?.split_from ?? null
+
+                      return (
+                        <div
+                          key={run.run_id}
+                          className={`monitor-fleet-card tone-${tone} ${completed ? 'is-completed' : ''}`}
+                          role="button"
+                          tabIndex={0}
+                          onClick={() => handleChooseTab(run.run_id)}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter' || e.key === ' ') {
+                              e.preventDefault()
+                              handleChooseTab(run.run_id)
+                            }
+                          }}
+                        >
+                          <div className="monitor-fleet-card-head">
+                            <div className="monitor-fleet-card-id">
+                              {completed ? (
+                                tone === 'crimson' ? (
+                                  <XCircle size={14} color="var(--tone-crimson-fg)" />
+                                ) : tone === 'amber' ? (
+                                  <AlertTriangle size={14} color="var(--tone-amber-fg)" />
+                                ) : (
+                                  <CheckCircle2 size={14} color="var(--tone-emerald-fg)" />
+                                )
+                              ) : (
+                                <Loader2
+                                  size={14}
+                                  className="spin"
+                                  color={
+                                    tone === 'amber'
+                                      ? 'var(--tone-amber-fg)'
+                                      : tone === 'crimson'
+                                        ? 'var(--tone-crimson-fg)'
+                                        : 'var(--tone-cobalt-fg)'
+                                  }
+                                />
+                              )}
+                              <span className="mono monitor-fleet-issue">#{run.issue_number}</span>
+                              <span className="monitor-fleet-title" title={run.issue_title}>
+                                {run.issue_title}
+                              </span>
+                              {parentNum != null && (
+                                <span
+                                  className="badge badge-slate mono"
+                                  title={`Sub-task of parent story #${parentNum}`}
+                                >
+                                  <GitBranch size={10} />#{parentNum}
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className="monitor-fleet-card-actions"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              {!completed && onCancelRun && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm monitor-cancel-btn"
+                                  title={`Stop run for #${run.issue_number}`}
+                                  onClick={() => onCancelRun(run.run_id)}
+                                >
+                                  <Square size={10} />
+                                  Stop
+                                </button>
+                              )}
+                              {completed && (
+                                <>
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => onInspectRun(completed.run_id)}
+                                  >
+                                    History
+                                  </button>
+                                  {onDismissCompletedRun && (
+                                    <button
+                                      type="button"
+                                      className="btn btn-sm"
+                                      title="Dismiss completed tab"
+                                      aria-label={`Dismiss #${run.issue_number}`}
+                                      onClick={() => onDismissCompletedRun(completed.run_id)}
+                                    >
+                                      <X size={12} />
+                                    </button>
+                                  )}
+                                </>
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Mini PIPELINE_STAGES Stepper */}
+                          <div
+                            className="monitor-mini-stepper"
+                            aria-label={`Pipeline progress for #${run.issue_number}`}
+                          >
+                            {PIPELINE_STAGES.map((st) => {
+                              const stState = runStageStates[st.key]?.status ?? 'pending'
+                              return (
+                                <div
+                                  key={st.key}
+                                  className={`monitor-mini-step is-${stState}`}
+                                  title={`${st.label}: ${stState}`}
+                                >
+                                  <span className="monitor-mini-step-bar" />
+                                  <span className="monitor-mini-step-label">{st.label}</span>
+                                </div>
+                              )
+                            })}
+                          </div>
+
+                          {/* Current stage / action & telemetry footer */}
+                          <div className="monitor-fleet-card-foot">
+                            <div className="monitor-fleet-status">
+                              {completed ? (
+                                <span
+                                  className={`badge badge-${
+                                    completed.error
+                                      ? 'crimson'
+                                      : statusTone(completed.summary?.final_status || 'status:done')
+                                  }`}
+                                >
+                                  {completed.error
+                                    ? 'Error'
+                                    : formatStatusLabel(
+                                        completed.summary?.final_status || 'status:done',
+                                      )}
+                                </span>
+                              ) : (
+                                <>
+                                  <span className="badge badge-cobalt">
+                                    {formatRoleName(run.current_stage)}
+                                  </span>
+                                  {run.current_action && (
+                                    <span
+                                      className="monitor-fleet-action"
+                                      title={run.current_action}
+                                    >
+                                      {run.current_action}
+                                    </span>
+                                  )}
+                                </>
+                              )}
+                              {run.rework_cycles > 0 && (
+                                <span className="badge badge-amber">
+                                  <RotateCcw size={10} />
+                                  Rework ×{run.rework_cycles}
+                                </span>
+                              )}
+                              {(run.current_stage === 'fallback_unblock' ||
+                                Boolean(run.fallback_reason)) && (
+                                <span className="badge badge-amber">
+                                  <Sparkles size={10} />
+                                  Frontier assist
+                                </span>
+                              )}
+                            </div>
+
+                            <div className="monitor-fleet-metrics mono">
+                              {!completed && (
+                                <span
+                                  className={`monitor-fleet-hb tone-${runHbTone}`}
+                                  title={`Last activity ${formatSecs(runIdle)} ago`}
+                                >
+                                  <Activity size={11} />
+                                  {formatSecs(runIdle)}
+                                </span>
+                              )}
+                              {runTps > 0 && (
+                                <span className="monitor-fleet-tps">
+                                  {formatTps(runTps)} t/s
+                                </span>
+                              )}
+                              <span title="Elapsed wall time">
+                                <Clock size={11} /> {formatSecs(runElapsed)}
+                              </span>
+                              <span title="Uncached session tokens / cap">
+                                {formatTokens(runTokens)}/{formatTokens(runMaxTokens)}
+                              </span>
+                              <span title="Estimated USD spend">{formatUsd(runCost)}</span>
+                            </div>
+                          </div>
+                        </div>
+                      )
+                    })}
+                  </div>
+                )}
+              </div>
+
+              {/* Shared Host Telemetry Pod */}
+              <div className="monitor-summary-telemetry">
+                <ServerTelemetryClusterPod
+                  stats={systemStats}
+                  connected={connected}
+                  onRefresh={onRefreshSystemStats}
+                  refreshing={refreshingSystemStats}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Single-Issue Cockpit (Band 1..3) */}
+        {!isSummaryTab && (
+          <>
+            {selectedCompleted && (
+              <div
+                className={`monitor-completed-banner tone-${getRunTabTone(selectedCompleted.run, nowMs, selectedCompleted)}`}
+                id="monitor-completed-banner"
+              >
+                <div className="monitor-completed-banner-left">
+                  {selectedCompleted.error ? (
+                    <XCircle size={14} color="var(--tone-crimson-fg)" />
+                  ) : (
+                    <CheckCircle2 size={14} color="var(--tone-emerald-fg)" />
+                  )}
+                  <strong>
+                    Run finished:{' '}
+                    {selectedCompleted.error
+                      ? selectedCompleted.error
+                      : formatStatusLabel(selectedCompleted.summary?.final_status || 'status:done')}
+                  </strong>
+                  {selectedCompleted.summary?.reason && (
+                    <span className="monitor-completed-reason">
+                      — {selectedCompleted.summary.reason}
+                    </span>
                   )}
                 </div>
+                <div className="monitor-completed-banner-actions">
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onInspectRun(selectedCompleted.run_id)}
+                  >
+                    Inspect full run
+                  </button>
+                  {onDismissCompletedRun && (
+                    <button
+                      type="button"
+                      className="btn btn-sm"
+                      onClick={() => onDismissCompletedRun(selectedCompleted.run_id)}
+                    >
+                      <X size={12} />
+                      Close tab
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {/* Band 1: Flight Mode Annunciator Bar (Row 1: Identity & Actions | Row 2: Context & Runtime Metadata) */}
+            <div className="cockpit-annunciator-bar">
+              {(() => {
+                const lastRunTone = runtime.last_run
+                  ? statusTone(runtime.last_run.final_status)
+                  : null
+                const completedTone = selectedCompleted
+                  ? getRunTabTone(selectedCompleted.run, nowMs, selectedCompleted)
+                  : null
+                const hasActiveMeta = Boolean(
+                  activeRun &&
+                    (activeRun.router_decisions ||
+                      activeRun.profile ||
+                      activeRun.sandbox_backend ||
+                      isFallbackActive ||
+                      isAdversarialSecActive),
+                )
+                const hasLastRunMeta = Boolean(
+                  !activeRun &&
+                    runtime.last_run &&
+                    (runtime.last_run.router_decisions ||
+                      runtime.last_run.sandbox_backend ||
+                      runtime.last_run.provenance),
+                )
+                const showSubRow = Boolean(monitoredParentStory || hasActiveMeta || hasLastRunMeta)
+
+                return (
+                  <>
+                    <div className="cockpit-header-primary">
+                      <div className="cockpit-header-id">
+                        {isViewingRunning ? (
+                          <Loader2
+                            size={15}
+                            className="spin"
+                            color={
+                              isFallbackActive
+                                ? 'var(--tone-amber-fg)'
+                                : 'var(--tone-cobalt-fg)'
+                            }
+                            style={{ flexShrink: 0 }}
+                          />
+                        ) : selectedCompleted ? (
+                          completedTone === 'crimson' ? (
+                            <XCircle
+                              size={15}
+                              color="var(--tone-crimson-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : completedTone === 'amber' ? (
+                            <AlertTriangle
+                              size={15}
+                              color="var(--tone-amber-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : (
+                            <CheckCircle2
+                              size={15}
+                              color="var(--tone-emerald-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          )
+                        ) : runtime.last_run ? (
+                          lastRunTone === 'crimson' ? (
+                            <XCircle
+                              size={15}
+                              color="var(--tone-crimson-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : lastRunTone === 'amber' ? (
+                            <AlertTriangle
+                              size={15}
+                              color="var(--tone-amber-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          ) : (
+                            <CheckCircle2
+                              size={15}
+                              color="var(--tone-emerald-fg)"
+                              style={{ flexShrink: 0 }}
+                            />
+                          )
+                        ) : (
+                          <CheckCircle2
+                            size={15}
+                            color="var(--text-muted)"
+                            style={{ flexShrink: 0 }}
+                          />
+                        )}
+
+                        {!activeRun && runtime.last_run && (
+                          <span className="cockpit-mode-tag">LAST RUN</span>
+                        )}
+                        {selectedCompleted && (
+                          <span className="cockpit-mode-tag">COMPLETED</span>
+                        )}
+
+                        {monitoredIssueNumber != null &&
+                          (onSelectIssue ? (
+                            <button
+                              type="button"
+                              className="cockpit-issue-tag mono"
+                              onClick={() => onSelectIssue(monitoredIssueNumber)}
+                              title={`Open issue #${monitoredIssueNumber}`}
+                            >
+                              #{monitoredIssueNumber}
+                            </button>
+                          ) : (
+                            <span className="cockpit-issue-tag mono">
+                              #{monitoredIssueNumber}
+                            </span>
+                          ))}
+
+                        <h1
+                          className="monitor-run-title"
+                          title={
+                            activeRun
+                              ? `#${activeRun.issue_number}: ${activeRun.issue_title}`
+                              : runtime.last_run
+                                ? `#${runtime.last_run.issue_number}: ${runtime.last_run.issue_title}`
+                                : 'Standby — no active run'
+                          }
+                        >
+                          {activeRun
+                            ? activeRun.issue_title
+                            : runtime.last_run
+                              ? runtime.last_run.issue_title
+                              : 'Standby — no active run'}
+                        </h1>
+
+                        {isViewingRunning ? (
+                          <>
+                            <span
+                              className={`badge badge-${heartbeatTone} mono`}
+                              id="live-heartbeat-badge"
+                              title="Time since last model response, tool call, or stage event"
+                            >
+                              <Activity size={11} />
+                              {heartbeatLabel}
+                            </span>
+                            <span className="cockpit-clock mono" title="Elapsed run wall time">
+                              {formatSecs(totalRunSecs)}
+                            </span>
+                          </>
+                        ) : selectedCompleted ? (
+                          <span
+                            className={`badge badge-${
+                              selectedCompleted.error
+                                ? 'crimson'
+                                : statusTone(selectedCompleted.summary?.final_status || 'status:done')
+                            }`}
+                          >
+                            {selectedCompleted.error
+                              ? 'Error'
+                              : formatStatusLabel(
+                                  selectedCompleted.summary?.final_status || 'status:done',
+                                )}
+                          </span>
+                        ) : runtime.last_run ? (
+                          <span
+                            className={`badge badge-${statusTone(runtime.last_run.final_status)}`}
+                          >
+                            {formatStatusLabel(runtime.last_run.final_status)}
+                          </span>
+                        ) : null}
+                      </div>
+
+                      {isViewingRunning && activeRun && onCancelRun && (
+                        <div className="cockpit-header-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm monitor-cancel-btn"
+                            onClick={() => onCancelRun(activeRun.run_id)}
+                            title={`Stop active run for #${activeRun.issue_number}`}
+                          >
+                            <Square size={11} />
+                            Stop run
+                          </button>
+                        </div>
+                      )}
+
+                      {!activeRun && runtime.last_run && (
+                        <div className="cockpit-header-actions">
+                          <button
+                            type="button"
+                            className="btn btn-sm"
+                            onClick={() => onInspectRun(runtime.last_run!.run_id)}
+                          >
+                            View run
+                          </button>
+                        </div>
+                      )}
+                    </div>
 
                 {showSubRow && (
                   <div className="cockpit-header-sub">
@@ -1596,13 +2242,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
           />
           </div>
         </div>
+          </>
+        )}
       </div>
 
       {/* Right-Edge Anchored Vertical Pop-Out Tabs & Resizable Dock Panel */}
       <EdgeDock<MonitorDockTab>
         ariaLabel="Live streams and issue history dock"
         storageKey="vf-monitor-dock-width"
-        activeTab={streamDrawerTab}
+        activeTab={effectiveStreamDrawerTab}
         onActiveTabChange={setStreamDrawerTab}
         onResizingChange={setIsResizingDock}
         closeOnEscape={false}
@@ -1612,13 +2260,86 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               id: 'activity',
               buttonId: 'btn-open-activity-drawer',
               label: 'Activity',
+              panelTitle: isSummaryTab
+                ? 'Fleet Activity'
+                : activeRun
+                  ? `Activity · #${activeRun.issue_number}`
+                  : 'Activity',
               title: 'Toggle live activity stream panel',
               panelAriaLabel: 'Live activity stream',
               icon: <Activity size={13} />,
-              count: recentActivities.length,
+              count: isSummaryTab ? mergedSummaryActivities.length : recentActivities.length,
               headerRight: <span className="cockpit-dock-hint">Newest first</span>,
               render: () =>
-                recentActivities.length === 0 ? (
+                isSummaryTab ? (
+                  mergedSummaryActivities.length === 0 ? (
+                    <div className="cockpit-dock-empty">
+                      No live activity across active runs yet.
+                    </div>
+                  ) : (
+                    <div className="activity-feed monitor-drawer-activity" id="live-activity-feed">
+                      {mergedSummaryActivities.map(({ item, issueNumber, runId }, idx) => (
+                        <div key={`${runId}-${idx}`} className="activity-row">
+                          <div className="activity-left">
+                            <span className="mono activity-time">
+                              {formatTimeShort(item.timestamp)}
+                            </span>
+                            <button
+                              type="button"
+                              className="monitor-issue-chip mono"
+                              onClick={() => handleChooseTab(runId)}
+                              title={`Switch to #${issueNumber} tab`}
+                            >
+                              #{issueNumber}
+                            </button>
+                            <span
+                              className={`badge badge-${
+                                item.status === 'error'
+                                  ? 'crimson'
+                                  : item.kind === 'frontier' || item.status === 'warn'
+                                    ? 'amber'
+                                    : item.kind === 'tool'
+                                      ? 'slate'
+                                      : item.kind === 'qa' || item.kind === 'check'
+                                        ? 'teal'
+                                        : 'emerald'
+                              }`}
+                            >
+                              {item.kind === 'llm'
+                                ? 'model'
+                                : item.kind === 'tool'
+                                  ? 'tool'
+                                  : item.kind}
+                            </span>
+                            <span className="activity-role">{formatRoleName(item.role)}</span>
+                            <span className="mono activity-label" title={item.label}>
+                              {item.label}
+                            </span>
+                            {item.detail && (
+                              <span className="activity-detail" title={item.detail}>
+                                {item.detail}
+                              </span>
+                            )}
+                          </div>
+                          <div className="mono activity-right">
+                            {typeof item.tokens_per_second === 'number' &&
+                              item.tokens_per_second > 0 && (
+                                <span style={{ color: 'var(--tone-emerald-fg)', fontWeight: 600 }}>
+                                  {formatTps(item.tokens_per_second)} t/s
+                                </span>
+                              )}
+                            {typeof item.tokens === 'number' && item.tokens > 0 && (
+                              <span>+{formatTokens(item.tokens)} tok</span>
+                            )}
+                            {typeof item.elapsed_seconds === 'number' && (
+                              <span>{item.elapsed_seconds.toFixed(1)}s</span>
+                            )}
+                          </div>
+                        </div>
+                      ))}
+                    </div>
+                  )
+                ) : recentActivities.length === 0 ? (
                   <div className="cockpit-dock-empty">
                     No activity recorded for the active run yet.
                   </div>
@@ -1682,10 +2403,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               id: 'logs',
               buttonId: 'btn-open-logs-drawer',
               label: 'Logs',
+              panelTitle: isSummaryTab
+                ? 'Fleet Logs'
+                : activeRun
+                  ? `Logs · #${activeRun.issue_number}`
+                  : 'Logs',
               title: 'Toggle live logs panel',
               panelAriaLabel: 'Live logs',
               icon: <Terminal size={13} />,
-              count: runtime.recent_logs.length,
+              count: scopedLogs.length,
               headerRight: (
                 <label className="checkbox-row" style={{ fontSize: 12 }}>
                   <input
@@ -1698,23 +2424,40 @@ export const LiveMonitorView = memo(function LiveMonitorView({
               ),
               render: () => (
                 <div className="log-terminal monitor-drawer-logs" ref={logRef}>
-                  {runtime.recent_logs.length === 0 ? (
+                  {scopedLogs.length === 0 ? (
                     <div style={{ color: '#7b8498' }}>
-                      No logs yet. Select Run next or start an issue to see live output.
+                      {isSummaryTab
+                        ? 'No logs yet. Select Run next or start an issue to see live output.'
+                        : activeRun
+                          ? `No logs recorded for #${activeRun.issue_number} yet.`
+                          : 'No logs yet.'}
                     </div>
                   ) : (
-                    runtime.recent_logs.map((entry, idx) => (
-                      <div key={idx} className="log-line">
-                        <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
-                        <span className={`log-level ${entry.level}`}>{entry.level}</span>
-                        <span className="log-msg">{entry.message}</span>
-                      </div>
-                    ))
+                    scopedLogs.map((entry, idx) => {
+                      const entryIssueNum =
+                        typeof entry.issue_number === 'number'
+                          ? entry.issue_number
+                          : entry.run_id
+                            ? runIdToIssueNum.get(entry.run_id)
+                            : undefined
+                      return (
+                        <div key={idx} className="log-line">
+                          <span className="log-time">{formatTimeShort(entry.timestamp)}</span>
+                          {isSummaryTab && entryIssueNum != null && (
+                            <span className="monitor-log-issue-badge mono">
+                              #{entryIssueNum}
+                            </span>
+                          )}
+                          <span className={`log-level ${entry.level}`}>{entry.level}</span>
+                          <span className="log-msg">{entry.message}</span>
+                        </div>
+                      )
+                    })
                   )}
                 </div>
               ),
             },
-            ...(retryCount > 0 || Boolean(activeRun)
+            ...(!isSummaryTab && (retryCount > 0 || Boolean(activeRun))
               ? [
                   {
                     id: 'retries' as const,
@@ -1864,7 +2607,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   },
                 ]
               : []),
-            ...(monitoredIssueNumber != null
+            ...(!isSummaryTab && monitoredIssueNumber != null
               ? [
                   {
                     id: 'history' as const,

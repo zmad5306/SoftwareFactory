@@ -19,6 +19,8 @@ interface DependencyGraphViewProps {
   board: BoardPayload
   demoMode: boolean
   workerBusy: boolean
+  activeRunsByIssue?: Record<number, string>
+  onOpenRunInMonitor?: (runId: string) => void
   onSelectIssue: (issueNumber: number) => void
   onRunIssue: (issueNumber: number, forceRework: boolean) => void
   onDemoMergePr: (issueNumber: number) => void
@@ -133,6 +135,8 @@ export const DependencyGraphView = memo(function DependencyGraphView({
   board,
   demoMode,
   workerBusy,
+  activeRunsByIssue,
+  onOpenRunInMonitor,
   onSelectIssue,
   onRunIssue,
   onDemoMergePr,
@@ -945,11 +949,22 @@ export const DependencyGraphView = memo(function DependencyGraphView({
                             Not ready to run. Open issue details to mark it{' '}
                             <code className="mono">status:ready</code> first.
                           </div>
+                        ) : activeRunsByIssue?.[selectedIssue.number] && onOpenRunInMonitor ? (
+                          <button
+                            type="button"
+                            className="btn btn-primary"
+                            onClick={() =>
+                              onOpenRunInMonitor(activeRunsByIssue[selectedIssue.number])
+                            }
+                          >
+                            <span className="conn-dot running" />
+                            <span>Open in Live monitor</span>
+                          </button>
                         ) : (
                           <button
                             type="button"
                             className="btn btn-primary"
-                            disabled={workerBusy}
+                            disabled={workerBusy || Boolean(activeRunsByIssue?.[selectedIssue.number])}
                             onClick={() =>
                               onRunIssue(
                                 selectedIssue.number,

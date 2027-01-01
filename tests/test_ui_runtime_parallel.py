@@ -1,0 +1,250 @@
+"""Tests for multi-run UIRuntime state, per-run_id SSE routing, capacity gating, and cancellation."""
+
+from __future__ import annotations
+
+import threading
+import time
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from vibefab.config import ParallelExecutionConfig
+from vibefab.models import RunSummary, StatusLabel
+from vibefab.ui.demo import create_demo_runtime
+from vibefab.ui.server import create_app
+
+
+def test_ui_runtime_multi_run_state_per_run_events_and_scoped_finish() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    try:
+        runtime.config.parallel = ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=3,
+            max_local_llm_workers=2,
+        )
+        runtime._hw_controller.update_config(runtime.config.parallel)
+
+        # Simulate two concurrent active runs emitting pipeline events
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "run-101",
+                "issue_number": 4,
+                "issue_title": "Add webhook retries",
+                "branch_name": "factory/issue-4",
+                "profile": "local",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "run-102",
+                "issue_number": 5,
+                "issue_title": "Add idempotency key store",
+                "branch_name": "factory/issue-5",
+                "profile": "local",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_started",
+                "run_id": "run-101",
+                "stage": "build",
+                "role": "dev",
+            }
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "stage_started",
+                "run_id": "run-102",
+                "stage": "review",
+                "role": "review",
+            }
+        )
+
+        state = runtime.get_runtime_state()
+        assert state["worker_state"] == "running"
+        assert state["max_parallel_issues"] == 3
+        assert state["scheduler_status"] is not None
+        active_by_id = {r["run_id"]: r for r in state["active_runs"]}
+        assert set(active_by_id.keys()) == {"run-101", "run-102"}
+        assert active_by_id["run-101"]["current_stage"] == "build"
+        assert active_by_id["run-102"]["current_stage"] == "review"
+
+        # Finishing run-101 must clear ONLY run-101 while keeping run-102 active!
+        summary_101 = RunSummary(
+            run_id="run-101",
+            target_repo=runtime.config.target_repo,
+            issue_number=4,
+            issue_title="Add webhook retries",
+            is_rework=False,
+            final_status=StatusLabel.DONE.value,
+            branch_name="factory/issue-4",
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_finished",
+                "run_id": "run-101",
+                "summary": summary_101.model_dump(mode="json"),
+            }
+        )
+
+        state_after = runtime.get_runtime_state()
+        assert state_after["worker_state"] == "running"
+        assert [r["run_id"] for r in state_after["active_runs"]] == ["run-102"]
+        assert state_after["last_run"] is not None
+        assert state_after["last_run"]["run_id"] == "run-101"
+
+        # Finishing run-102 transitions worker_state back to idle
+        summary_102 = RunSummary(
+            run_id="run-102",
+            target_repo=runtime.config.target_repo,
+            issue_number=5,
+            issue_title="Add idempotency key store",
+            is_rework=False,
+            final_status=StatusLabel.DONE.value,
+            branch_name="factory/issue-5",
+        )
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_finished",
+                "run_id": "run-102",
+                "summary": summary_102.model_dump(mode="json"),
+            }
+        )
+        state_idle = runtime.get_runtime_state()
+        assert state_idle["worker_state"] == "idle"
+        assert state_idle["active_runs"] == []
+    finally:
+        runtime.close()
+
+
+def test_ui_api_parallel_launches_capacity_409_and_cancel_endpoint() -> None:
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    release = threading.Event()
+    started_runs: list[str] = []
+    started_cond = threading.Condition()
+
+    try:
+        runtime.config.parallel = ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=2,
+            max_local_llm_workers=2,
+        )
+        runtime._hw_controller.update_config(runtime.config.parallel)
+
+        class _BlockingOrchestrator:
+            def __init__(self, on_event: Any) -> None:
+                self._on_event = on_event
+
+            def run_issue(
+                self,
+                issue_number: int,
+                *,
+                allow_unready: bool = False,
+                run_id: str | None = None,
+                cancel_event: threading.Event | None = None,
+                **kwargs: Any,
+            ) -> RunSummary:
+                rid = run_id or f"run-{issue_number}"
+                if self._on_event:
+                    self._on_event(
+                        {
+                            "type": "run_started",
+                            "run_id": rid,
+                            "issue_number": issue_number,
+                            "issue_title": f"Issue #{issue_number}",
+                            "branch_name": f"factory/issue-{issue_number}",
+                            "profile": "local",
+                        }
+                    )
+                with started_cond:
+                    started_runs.append(rid)
+                    started_cond.notify_all()
+                while not release.is_set():
+                    if cancel_event is not None and cancel_event.is_set():
+                        break
+                    time.sleep(0.02)
+                was_cancelled = bool(cancel_event and cancel_event.is_set())
+                summary = RunSummary(
+                    run_id=rid,
+                    target_repo=runtime.config.target_repo,
+                    issue_number=issue_number,
+                    issue_title=f"Issue #{issue_number}",
+                    is_rework=False,
+                    final_status=StatusLabel.READY.value if was_cancelled else StatusLabel.DONE.value,
+                    branch_name=f"factory/issue-{issue_number}",
+                )
+                if self._on_event:
+                    self._on_event(
+                        {
+                            "type": "run_finished",
+                            "run_id": rid,
+                            "summary": summary.model_dump(mode="json"),
+                            "cancelled": was_cancelled,
+                        }
+                    )
+                return summary
+
+        runtime._custom_runner = None
+        runtime._orchestrator_factory = lambda _cfg, cb: _BlockingOrchestrator(cb)  # type: ignore[assignment,return-value]
+        client = TestClient(create_app(runtime))
+
+        # Launch first issue (#4) -> 200
+        r1 = client.post("/api/actions/run-issue", json={"issue_number": 4})
+        assert r1.status_code == 200
+        rid1 = r1.json()["run_id"]
+
+        # Duplicate launch of already-running issue #4 -> 409
+        r_dup = client.post("/api/actions/run-issue", json={"issue_number": 4})
+        assert r_dup.status_code == 409
+
+        # Launch second issue (#5) up to max_parallel_issues=2 -> 200
+        r2 = client.post("/api/actions/run-issue", json={"issue_number": 5})
+        assert r2.status_code == 200
+        rid2 = r2.json()["run_id"]
+
+        with started_cond:
+            deadline = time.monotonic() + 3.0
+            while len(started_runs) < 2 and time.monotonic() < deadline:
+                started_cond.wait(timeout=0.1)
+        assert len(started_runs) == 2
+
+        # Third concurrent issue (#3) exceeds max_parallel_issues=2 -> 409
+        r3 = client.post("/api/actions/run-issue", json={"issue_number": 3})
+        assert r3.status_code == 409
+
+        # Overview reports both active runs and max_parallel_issues=2
+        ov = client.get("/api/overview").json()
+        assert ov["runtime"]["max_parallel_issues"] == 2
+        assert len(ov["runtime"]["active_runs"]) == 2
+
+        # Cancel run 1 via POST /api/runs/{run_id}/cancel -> 200
+        cancel_resp = client.post(f"/api/runs/{rid1}/cancel")
+        assert cancel_resp.status_code == 200
+        assert cancel_resp.json()["cancelled"] is True
+
+        # Cancelling unknown run_id -> 404
+        assert client.post("/api/runs/does-not-exist/cancel").status_code == 404
+
+        # Wait for rid1 to finish while rid2 stays active
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            rt = client.get("/api/overview").json()["runtime"]
+            if [r["run_id"] for r in rt["active_runs"]] == [rid2]:
+                break
+            time.sleep(0.03)
+        assert [r["run_id"] for r in client.get("/api/overview").json()["runtime"]["active_runs"]] == [rid2]
+
+        # Release second run and wait for idle
+        release.set()
+        deadline = time.monotonic() + 3.0
+        while time.monotonic() < deadline:
+            rt = client.get("/api/overview").json()["runtime"]
+            if rt["worker_state"] == "idle":
+                break
+            time.sleep(0.03)
+        assert client.get("/api/overview").json()["runtime"]["worker_state"] == "idle"
+    finally:
+        release.set()
+        runtime.close()

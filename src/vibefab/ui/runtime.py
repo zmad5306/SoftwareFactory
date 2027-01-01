@@ -12,6 +12,7 @@ import secrets
 import subprocess
 import threading
 import time
+import uuid
 from collections import deque
 from collections.abc import Callable
 from datetime import UTC, datetime, timedelta
@@ -30,6 +31,12 @@ from vibefab.audit import (
     normalize_lifecycle_stage,
 )
 from vibefab.config import FactoryConfig, NotificationsConfig
+from vibefab.coordination import (
+    RepoCoordinator,
+    default_coordinator,
+    get_current_run_context,
+    run_log_context,
+)
 from vibefab.frontier import FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAppCredentialsStore,
@@ -47,6 +54,7 @@ from vibefab.github_client import (
     RestGitHubClient,
     ensure_default_labels_best_effort,
 )
+from vibefab.hw_scheduler import ActiveWorkerSnapshot, HardwareAdmissionController
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.llm import LLMGateway
 from vibefab.models import (
@@ -67,7 +75,10 @@ from vibefab.refinement import (
     RefinementEngine,
     RefinementStore,
 )
-from vibefab.scheduler import validate_direct_run_eligibility
+from vibefab.scheduler import (
+    select_next_work_items,
+    validate_direct_run_eligibility,
+)
 from vibefab.summarizer import HumanSummarizerService
 from vibefab.system_audit import SystemAuditEngine
 from vibefab.ui.board import build_board_payload, build_issue_detail_payload
@@ -405,6 +416,10 @@ class FactoryRuntimeManager:
         self._worker_running = False
         self._worker_thread: threading.Thread | None = None
         self._active_run: dict[str, Any] | None = None
+        self._active_runs: dict[str, dict[str, Any]] = {}
+        self._run_metrics: dict[str, dict[str, Any]] = {}
+        self._active_worker_slots: dict[str, dict[str, Any]] = {}
+        self._coordinator: RepoCoordinator = default_coordinator()
         self._in_flight_tier: str = "local"
         self._in_flight_uncached: int = 0
         self._committed_gen_seconds: float = 0.0
@@ -430,9 +445,15 @@ class FactoryRuntimeManager:
         self._system_stats = SystemStatsCollector(
             demo_mode=demo_mode,
             disk_path=config.state_dir,
-            is_busy_fn=lambda: self._worker_running,
+            is_busy_fn=lambda: bool(self._active_worker_slots or self._active_runs or self._worker_running),
         )
-        self._stats_interval_seconds: float = 2.0
+        self._hw_controller = HardwareAdmissionController(
+            config=config.parallel,
+            stats_collector=self._system_stats,
+        )
+        self._stats_interval_seconds: float = max(
+            1.0, float(config.parallel.telemetry_sample_interval_seconds)
+        )
         self._stats_stop = threading.Event()
         self._stats_thread: threading.Thread | None = None
         self._closed = False
@@ -562,13 +583,20 @@ class FactoryRuntimeManager:
         while True:
             self._stats_stop.wait(self._stats_interval_seconds)
             with self._lock:
-                if self._closed or not self._subscribers:
+                keep_alive = bool(
+                    self._subscribers
+                    or self._daemon_state.get("running")
+                    or self._active_worker_slots
+                    or self._active_runs
+                )
+                if self._closed or not keep_alive:
                     self._stats_thread = None
                     return
                 if self._stats_stop.is_set():
                     self._stats_stop.clear()
             try:
                 stats = self._system_stats.collect(force=True)
+                self._hw_controller.record_snapshot(stats)
                 self.broadcast({"type": "system_stats", "stats": stats})
             except Exception as exc:  # noqa: BLE001
                 logger.debug("System stats collection failed: %s", exc)
@@ -591,7 +619,7 @@ class FactoryRuntimeManager:
         with self._lock:
             if sub in self._subscribers:
                 self._subscribers.remove(sub)
-            if not self._subscribers:
+            if not self._subscribers and not self._daemon_state.get("running") and not self._active_worker_slots:
                 self._stats_stop.set()
 
     def broadcast(self, event: dict[str, Any]) -> None:
@@ -618,16 +646,27 @@ class FactoryRuntimeManager:
         logger_name: str,
         message: str,
         run_id: str | None = None,
+        issue_number: int | None = None,
     ) -> None:
-        entry = {
-            "type": "log",
-            "timestamp": datetime.now(UTC).isoformat(),
-            "level": level,
-            "logger": logger_name,
-            "message": message,
-            "run_id": run_id or (self._active_run["run_id"] if self._active_run else None),
-        }
+        ctx = get_current_run_context()
         with self._lock:
+            eff_run_id = run_id or ctx.run_id
+            if eff_run_id is None and len(self._active_runs) == 1:
+                eff_run_id = next(iter(self._active_runs.keys()))
+            eff_issue = issue_number if issue_number is not None else ctx.issue_number
+            if eff_issue is None and eff_run_id and eff_run_id in self._active_runs:
+                raw_num = self._active_runs[eff_run_id].get("issue_number")
+                if isinstance(raw_num, int):
+                    eff_issue = raw_num
+            entry = {
+                "type": "log",
+                "timestamp": datetime.now(UTC).isoformat(),
+                "level": level,
+                "logger": logger_name,
+                "message": message,
+                "run_id": eff_run_id,
+                "issue_number": eff_issue,
+            }
             self._logs.append(entry)
         self.broadcast(entry)
 
@@ -784,13 +823,124 @@ class FactoryRuntimeManager:
         if len(activities) > 45:
             del activities[:-45]
 
+    def _resolve_event_run_id_unlocked(self, event: dict[str, Any]) -> str:
+        rid = str(event.get("run_id") or "").strip()
+        if rid:
+            return rid
+        summary = event.get("summary")
+        if isinstance(summary, dict) and summary.get("run_id"):
+            return str(summary["run_id"]).strip()
+        issue_num = event.get("issue_number")
+        if isinstance(issue_num, int):
+            for candidate_rid, run_obj in self._active_runs.items():
+                if run_obj.get("issue_number") == issue_num:
+                    return candidate_rid
+        ctx = get_current_run_context()
+        if ctx.run_id:
+            return ctx.run_id
+        if len(self._active_runs) == 1:
+            return next(iter(self._active_runs.keys()))
+        return ""
+
+    @staticmethod
+    def _snapshot_active_run_unlocked(run_obj: dict[str, Any]) -> dict[str, Any]:
+        tp_raw = run_obj.get("throughput") or {}
+        rd_raw = run_obj.get("router_decisions")
+        return {
+            **run_obj,
+            "usage": dict(run_obj.get("usage") or {}),
+            "throughput": {
+                **tp_raw,
+                "recent_points": list(tp_raw.get("recent_points") or []),
+            },
+            "provenance": dict(run_obj.get("provenance") or {}),
+            "router_decisions": (
+                dict(rd_raw)
+                if isinstance(rd_raw, dict)
+                else {"plan": None, "pre_build": None, "pre_merge": None}
+            ),
+            "dev_commands": list(run_obj.get("dev_commands") or []),
+            "qa_commands": list(run_obj.get("qa_commands") or []),
+            "activities": list(run_obj.get("activities") or []),
+            "stages": list(run_obj.get("stages") or []),
+            "skipped_stages": dict(run_obj.get("skipped_stages") or {}),
+            "rework_events": list(run_obj.get("rework_events") or []),
+        }
+
+    def get_in_flight_issues(self) -> set[int]:
+        """Return issue numbers currently running or reserved across all active worker slots."""
+        with self._lock:
+            result: set[int] = set()
+            for slot in self._active_worker_slots.values():
+                if isinstance(slot.get("issue_number"), int):
+                    result.add(int(slot["issue_number"]))
+            for run_obj in self._active_runs.values():
+                if isinstance(run_obj.get("issue_number"), int):
+                    result.add(int(run_obj["issue_number"]))
+            return result
+
+    def _active_worker_snapshots_unlocked(self) -> list[ActiveWorkerSnapshot]:
+        snapshots: list[ActiveWorkerSnapshot] = []
+        seen_runs: set[str] = set()
+        for rid, run_obj in self._active_runs.items():
+            issue_num = run_obj.get("issue_number")
+            if not isinstance(issue_num, int):
+                continue
+            seen_runs.add(rid)
+            snapshots.append(
+                ActiveWorkerSnapshot(
+                    run_id=rid,
+                    issue_number=issue_num,
+                    current_stage=str(run_obj.get("current_stage") or "starting"),
+                    active_tier=(
+                        str(run_obj["active_tier"])
+                        if run_obj.get("active_tier") is not None
+                        else None
+                    ),
+                )
+            )
+        for slot_id, slot in self._active_worker_slots.items():
+            rid = str(slot.get("run_id") or "")
+            if rid and rid in seen_runs:
+                continue
+            issue_num = slot.get("issue_number")
+            snapshots.append(
+                ActiveWorkerSnapshot(
+                    run_id=rid or slot_id,
+                    issue_number=int(issue_num) if isinstance(issue_num, int) else 0,
+                    current_stage=str(slot.get("initial_stage") or "workspace_prep"),
+                    active_tier=(
+                        str(slot["initial_tier"])
+                        if slot.get("initial_tier") is not None
+                        else None
+                    ),
+                )
+            )
+        return snapshots
+
     def handle_pipeline_event(self, event: dict[str, Any]) -> None:
         ev_type = event.get("type", "")
         ts = str(event.get("timestamp") or datetime.now(UTC).isoformat())
         active_snapshot: dict[str, Any] | None = None
         enriched_summary: dict[str, Any] | None = None
+        effective_run_id = ""
+        active_runs_count = 0
 
         with self._lock:
+            target_run_id = self._resolve_event_run_id_unlocked(event)
+            self._active_run = self._active_runs.get(target_run_id) if target_run_id else None
+            metrics = self._run_metrics.get(target_run_id) if target_run_id else None
+            if metrics is not None:
+                self._in_flight_tier = str(metrics.get("in_flight_tier") or "local")
+                self._in_flight_uncached = int(metrics.get("in_flight_uncached") or 0)
+                self._committed_gen_seconds = float(metrics.get("committed_gen_seconds") or 0.0)
+                self._committed_comp_tokens = int(metrics.get("committed_comp_tokens") or 0)
+            else:
+                self._in_flight_tier = "local"
+                self._in_flight_uncached = 0
+                self._committed_gen_seconds = 0.0
+                self._committed_comp_tokens = 0
+
             if ev_type == "workspace_prep":
                 if self._active_run is None or self._active_run.get("run_id") != event.get("run_id"):
                     self._active_run = self._init_active_run_unlocked(event, ts)
@@ -1932,34 +2082,55 @@ class FactoryRuntimeManager:
                 self._invalidate_board_cache_unlocked()
 
             if self._active_run is not None:
-                tp_raw = self._active_run.get("throughput") or {}
-                rd_raw = self._active_run.get("router_decisions")
-                active_snapshot = {
-                    **self._active_run,
-                    "throughput": {
-                        **tp_raw,
-                        "recent_points": list(tp_raw.get("recent_points") or []),
-                    },
-                    "provenance": dict(self._active_run.get("provenance") or {}),
-                    "router_decisions": (
-                        dict(rd_raw)
-                        if isinstance(rd_raw, dict)
-                        else {"plan": None, "pre_build": None, "pre_merge": None}
-                    ),
-                    "dev_commands": list(self._active_run["dev_commands"]),
-                    "qa_commands": list(self._active_run["qa_commands"]),
-                    "activities": list(self._active_run["activities"]),
-                    "stages": list(self._active_run["stages"]),
-                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
-                    "rework_events": list(self._active_run["rework_events"]),
-                }
+                effective_run_id = str(self._active_run.get("run_id") or target_run_id or "")
+                if effective_run_id:
+                    self._active_runs[effective_run_id] = self._active_run
+                    self._run_metrics[effective_run_id] = {
+                        "in_flight_tier": self._in_flight_tier,
+                        "in_flight_uncached": self._in_flight_uncached,
+                        "committed_gen_seconds": self._committed_gen_seconds,
+                        "committed_comp_tokens": self._committed_comp_tokens,
+                    }
+                    # Bind run_id onto matching worker slot for per-run cancellation and tracking.
+                    issue_num_val = self._active_run.get("issue_number")
+                    for slot in self._active_worker_slots.values():
+                        if slot.get("run_id") == effective_run_id or (
+                            slot.get("run_id") is None
+                            and isinstance(issue_num_val, int)
+                            and slot.get("issue_number") == issue_num_val
+                        ):
+                            slot["run_id"] = effective_run_id
+                            break
+                active_snapshot = self._snapshot_active_run_unlocked(self._active_run)
+            else:
+                effective_run_id = target_run_id
+                if target_run_id:
+                    self._active_runs.pop(target_run_id, None)
+                    self._run_metrics.pop(target_run_id, None)
+
+            # Maintain legacy pointer to the primary active run.
+            self._active_run = next(iter(self._active_runs.values()), None)
+            active_runs_count = len(self._active_runs)
 
         if active_snapshot is not None:
-            outbound = {**event, "active_run": active_snapshot}
+            outbound = {
+                **event,
+                "run_id": effective_run_id or active_snapshot.get("run_id"),
+                "active_run": active_snapshot,
+                "active_runs_count": active_runs_count,
+            }
         elif ev_type == "run_finished" and enriched_summary is not None:
-            outbound = {**event, "summary": enriched_summary}
+            outbound = {
+                **event,
+                "run_id": effective_run_id or enriched_summary.get("run_id"),
+                "summary": enriched_summary,
+                "active_runs_count": active_runs_count,
+            }
         else:
-            outbound = event
+            outbound = {
+                **event,
+                "active_runs_count": active_runs_count,
+            }
         self.broadcast(outbound)
         if ev_type == "run_finished" and isinstance(event.get("summary"), dict):
             try:
@@ -2359,26 +2530,26 @@ class FactoryRuntimeManager:
 
     def get_runtime_state(self) -> dict[str, Any]:
         with self._lock:
-            active_copy: dict[str, Any] | None = None
-            if self._active_run is not None:
-                tp_raw = self._active_run.get("throughput") or {}
-                rd_raw = self._active_run.get("router_decisions")
-                active_copy = {
-                    **self._active_run,
-                    "throughput": {
-                        **tp_raw,
-                        "recent_points": list(tp_raw.get("recent_points") or []),
-                    },
-                    "router_decisions": (
-                        dict(rd_raw)
-                        if isinstance(rd_raw, dict)
-                        else {"plan": None, "pre_build": None, "pre_merge": None}
-                    ),
-                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
-                }
+            active_runs_list = [
+                self._snapshot_active_run_unlocked(run_obj)
+                for run_obj in self._active_runs.values()
+            ]
+            active_copy: dict[str, Any] | None = active_runs_list[0] if active_runs_list else None
+            max_parallel = self.config.parallel.effective_max_parallel
+            scheduler_decision = self._hw_controller.evaluate(
+                self._active_worker_snapshots_unlocked(),
+                sample_if_empty=False,
+            )
             return {
-                "worker_state": "running" if self._worker_running else "idle",
+                "worker_state": (
+                    "running"
+                    if (self._worker_running or bool(self._active_worker_slots) or bool(active_runs_list))
+                    else "idle"
+                ),
                 "active_run": active_copy,
+                "active_runs": active_runs_list,
+                "max_parallel_issues": max_parallel,
+                "scheduler_status": scheduler_decision.model_dump(),
                 "last_run": dict(self._last_run) if self._last_run is not None else None,
                 "last_error": self._last_error,
                 "daemon": dict(self._daemon_state),
@@ -2802,25 +2973,10 @@ class FactoryRuntimeManager:
 
         active_snapshot: dict[str, Any] | None = None
         with self._lock:
-            if (
-                self._active_run is not None
-                and self._active_run.get("issue_number") == issue_number
-            ):
-                rd_raw = self._active_run.get("router_decisions")
-                active_snapshot = {
-                    **self._active_run,
-                    "usage": dict(self._active_run.get("usage") or {}),
-                    "throughput": dict(self._active_run.get("throughput") or {}),
-                    "provenance": dict(self._active_run.get("provenance") or {}),
-                    "router_decisions": (
-                        dict(rd_raw)
-                        if isinstance(rd_raw, dict)
-                        else {"plan": None, "pre_build": None, "pre_merge": None}
-                    ),
-                    "stages": list(self._active_run.get("stages") or []),
-                    "skipped_stages": dict(self._active_run.get("skipped_stages") or {}),
-                    "rework_events": list(self._active_run.get("rework_events") or []),
-                }
+            for candidate_run in self._active_runs.values():
+                if candidate_run.get("issue_number") == issue_number:
+                    active_snapshot = self._snapshot_active_run_unlocked(candidate_run)
+                    break
 
         if issue is None and not audit_runs and not refinement_events and active_snapshot is None:
             raise KeyError(f"Issue #{issue_number} not found")
@@ -3081,13 +3237,10 @@ class FactoryRuntimeManager:
                     split_from = int(g_ev["superseded_source_issue"])
                     break
 
-        active_issue_num: int | None = None
-        with self._lock:
-            if self._active_run and self._active_run.get("issue_number") is not None:
-                active_issue_num = int(self._active_run["issue_number"])
+        active_issue_nums = self.get_in_flight_issues()
 
         def _child_status_label(known_issue: GitHubIssue | None, num: int) -> str | None:
-            if active_issue_num is not None and num == active_issue_num:
+            if num in active_issue_nums:
                 return StatusLabel.IN_PROGRESS.value
             if known_issue is None:
                 return None
@@ -3631,6 +3784,8 @@ class FactoryRuntimeManager:
         profile: str | None,
         *,
         allow_unready: bool = False,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunSummary | None:
         cfg = self._build_run_config(profile)
 
@@ -3654,6 +3809,9 @@ class FactoryRuntimeManager:
                 on_event=_event_wrapper,
                 auth=self.github_auth,
                 notifications=self.notifications,
+                coordinator=self._coordinator,
+                hw_controller=self._hw_controller,
+                in_flight_issues_provider=self.get_in_flight_issues,
             )
 
         if issue_number is not None:
@@ -3661,8 +3819,31 @@ class FactoryRuntimeManager:
                 issue_number,
                 force_rework=force_rework,
                 allow_unready=allow_unready,
+                run_id=run_id,
+                cancel_event=cancel_event,
             )
         return orchestrator.run_next()
+
+    def _broadcast_worker_state(self) -> None:
+        with self._lock:
+            is_running = bool(self._active_worker_slots or self._active_runs)
+            self._worker_running = is_running
+            active_count = len(self._active_runs)
+            max_parallel = self.config.parallel.effective_max_parallel
+            scheduler_status = self._hw_controller.evaluate(
+                self._active_worker_snapshots_unlocked(),
+                sample_if_empty=False,
+            ).model_dump()
+        self.broadcast(
+            {
+                "type": "worker_state",
+                "worker_state": "running" if is_running else "idle",
+                "active_runs_count": active_count,
+                "max_parallel_issues": max_parallel,
+                "scheduler_status": scheduler_status,
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
 
     def _launch_single_run(
         self,
@@ -3671,6 +3852,9 @@ class FactoryRuntimeManager:
         force_rework: bool = False,
         profile: str | None = None,
         allow_unready: bool = False,
+        from_daemon: bool = False,
+        initial_stage: str = "workspace_prep",
+        initial_tier: str | None = None,
     ) -> dict[str, Any]:
         # Validate profile and issue readiness upfront before spawning worker thread.
         cfg = self._build_run_config(profile)
@@ -3679,49 +3863,115 @@ class FactoryRuntimeManager:
         ):
             issue = self.github.get_issue(issue_number)
             validate_direct_run_eligibility(issue, allow_unready=allow_unready)
+
+        slot_id = f"slot-{uuid.uuid4().hex[:8]}"
+        pre_run_id: str | None = None
+        if issue_number is not None and self._custom_runner is None:
+            pre_run_id = (
+                f"issue-{issue_number}-"
+                f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
+                f"{uuid.uuid4().hex[:6]}"
+            )
+        cancel_ev = threading.Event()
+        max_parallel = cfg.parallel.effective_max_parallel
+
         with self._lock:
-            if self._worker_running:
-                active = self._active_run
-                msg = (
-                    f"Factory worker is already running issue #{active['issue_number']}"
-                    if active
-                    else "Factory worker is currently busy"
-                )
+            if issue_number is not None:
+                for slot in self._active_worker_slots.values():
+                    if slot.get("issue_number") == issue_number:
+                        raise RuntimeError(
+                            f"Factory worker is already running issue #{issue_number}"
+                        )
+                for run_obj in self._active_runs.values():
+                    if run_obj.get("issue_number") == issue_number:
+                        raise RuntimeError(
+                            f"Factory worker is already running issue #{issue_number}"
+                        )
+            active_slot_count = len(self._active_worker_slots)
+            if active_slot_count >= max_parallel:
+                if max_parallel == 1 and self._active_run is not None:
+                    msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
+                else:
+                    msg = (
+                        f"Factory worker pool is at capacity "
+                        f"({active_slot_count}/{max_parallel} active runs)"
+                    )
                 raise RuntimeError(msg)
+            self._active_worker_slots[slot_id] = {
+                "slot_id": slot_id,
+                "issue_number": issue_number,
+                "run_id": pre_run_id,
+                "cancel_event": cancel_ev,
+                "initial_stage": initial_stage,
+                "initial_tier": initial_tier,
+                "from_daemon": from_daemon,
+            }
             self._worker_running = True
             self._last_error = None
+            self._ensure_stats_sampler_unlocked()
 
-        self.broadcast(
-            {
-                "type": "worker_state",
-                "worker_state": "running",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        )
+        self._hw_controller.record_dispatch(is_local_llm=(initial_tier != "frontier"))
+        self._broadcast_worker_state()
 
         def _worker() -> None:
             try:
-                summary = self._execute_sync(
-                    issue_number=issue_number,
-                    force_rework=force_rework,
-                    profile=cfg.active_profile,
-                    allow_unready=allow_unready,
-                )
+                with run_log_context(run_id=pre_run_id, issue_number=issue_number):
+                    summary = self._execute_sync(
+                        issue_number=issue_number,
+                        force_rework=force_rework,
+                        profile=cfg.active_profile,
+                        allow_unready=allow_unready,
+                        run_id=pre_run_id,
+                        cancel_event=cancel_ev,
+                    )
                 if summary is None:
                     self.push_log(
                         level="info",
                         logger_name="vibefab.ui",
                         message="No eligible issues found in queue.",
                     )
+                elif from_daemon:
+                    with self._lock:
+                        self._daemon_state["completed_runs"] += 1
+                    try:
+                        self._maybe_auto_trigger_system_audit(summary)
+                    except Exception as audit_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Web UI daemon system audit auto-trigger failed: %s",
+                            audit_exc,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Factory run failed: %s", exc)
+                failed_run_id = ""
+                failed_issue_num: int | None = issue_number
+                prev_active: dict[str, Any] = {}
                 with self._lock:
-                    prev_active = dict(self._active_run) if self._active_run else {}
+                    slot_info = self._active_worker_slots.get(slot_id) or {}
+                    failed_run_id = str(slot_info.get("run_id") or pre_run_id or "")
+                    if failed_run_id and failed_run_id in self._active_runs:
+                        prev_active = dict(self._active_runs.pop(failed_run_id))
+                        self._run_metrics.pop(failed_run_id, None)
+                    elif issue_number is not None:
+                        for rid, run_obj in list(self._active_runs.items()):
+                            if run_obj.get("issue_number") == issue_number:
+                                failed_run_id = rid
+                                prev_active = dict(self._active_runs.pop(rid))
+                                self._run_metrics.pop(rid, None)
+                                break
+                    elif len(self._active_runs) == 1:
+                        only_rid = next(iter(self._active_runs.keys()))
+                        failed_run_id = only_rid
+                        prev_active = dict(self._active_runs.pop(only_rid))
+                        self._run_metrics.pop(only_rid, None)
+                    self._active_run = next(iter(self._active_runs.values()), None)
                     self._last_error = str(exc)
-                    self._active_run = None
+                    if isinstance(prev_active.get("issue_number"), int):
+                        failed_issue_num = int(prev_active["issue_number"])
                 self.broadcast(
                     {
                         "type": "run_error",
+                        "run_id": failed_run_id or None,
+                        "issue_number": failed_issue_num,
                         "error": str(exc),
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
@@ -3729,32 +3979,34 @@ class FactoryRuntimeManager:
                 self.notifications.notify_run_error(
                     str(exc),
                     target_repo=self.config.target_repo,
-                    issue_number=(
-                        prev_active.get("issue_number")
-                        if isinstance(prev_active.get("issue_number"), int)
-                        else issue_number
-                    ),
+                    issue_number=failed_issue_num,
                     issue_title=str(prev_active.get("issue_title") or ""),
-                    run_id=str(prev_active.get("run_id") or ""),
+                    run_id=failed_run_id,
                 )
             finally:
                 with self._lock:
-                    self._worker_running = False
+                    slot_info = self._active_worker_slots.pop(slot_id, {})
+                    stale_rid = str(slot_info.get("run_id") or pre_run_id or "")
+                    if stale_rid and stale_rid in self._active_runs:
+                        self._active_runs.pop(stale_rid, None)
+                        self._run_metrics.pop(stale_rid, None)
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self.broadcast(
-                    {
-                        "type": "worker_state",
-                        "worker_state": "idle",
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    }
-                )
+                self._broadcast_worker_state()
                 self._broadcast_board_updated()
+                self._daemon_wake.set()
 
-        thread = threading.Thread(target=_worker, name="factory-ui-worker", daemon=True)
+        thread = threading.Thread(
+            target=_worker,
+            name=f"factory-ui-worker-{issue_number or slot_id}",
+            daemon=True,
+        )
         self._worker_thread = thread
         thread.start()
         return {
             "started": True,
+            "run_id": pre_run_id,
             "issue_number": issue_number,
             "force_rework": force_rework,
             "profile": cfg.active_profile,
@@ -3777,6 +4029,50 @@ class FactoryRuntimeManager:
             allow_unready=allow_unready,
         )
 
+    def cancel_run(self, run_id: str) -> dict[str, Any]:
+        """Request cooperative cancellation of a single active run by `run_id`."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Missing run_id")
+        cancelled = False
+        issue_num: int | None = None
+        with self._lock:
+            for slot in self._active_worker_slots.values():
+                if slot.get("run_id") == rid:
+                    ev = slot.get("cancel_event")
+                    if isinstance(ev, threading.Event):
+                        ev.set()
+                        cancelled = True
+                    raw_num = slot.get("issue_number")
+                    if isinstance(raw_num, int):
+                        issue_num = raw_num
+                    break
+            if rid in self._active_runs:
+                run_obj = self._active_runs[rid]
+                if issue_num is None and isinstance(run_obj.get("issue_number"), int):
+                    issue_num = int(run_obj["issue_number"])
+                run_obj["current_action"] = "Cancelling run (stopping at next safe checkpoint)..."
+                run_obj["last_activity_at"] = datetime.now(UTC).isoformat()
+                if not cancelled:
+                    # Try matching by issue_number on slot when run_id wasn't pre-assigned
+                    for slot in self._active_worker_slots.values():
+                        if issue_num is not None and slot.get("issue_number") == issue_num:
+                            ev = slot.get("cancel_event")
+                            if isinstance(ev, threading.Event):
+                                ev.set()
+                                cancelled = True
+                            break
+        if not cancelled:
+            raise KeyError(f"Active run '{rid}' not found")
+        self.push_log(
+            level="warning",
+            logger_name="vibefab.ui",
+            message=f"Cancellation requested for run {rid}.",
+            run_id=rid,
+            issue_number=issue_num,
+        )
+        return {"cancelled": True, "run_id": rid, "issue_number": issue_num}
+
     def start_run_uat(
         self,
         issue_number: int,
@@ -3786,26 +4082,43 @@ class FactoryRuntimeManager:
         effort: str | None = None,
         skill: str | None = None,
         auto_merge: bool | None = None,
+        from_daemon: bool = False,
     ) -> dict[str, Any]:
+        slot_id = f"uat-slot-{uuid.uuid4().hex[:8]}"
+        cancel_ev = threading.Event()
+        max_parallel = self.config.parallel.effective_max_parallel
+
         with self._lock:
-            if self._worker_running:
-                active = self._active_run
-                msg = (
-                    f"Factory worker is already running issue #{active['issue_number']}"
-                    if active
-                    else "Factory worker is currently busy"
-                )
+            for slot in self._active_worker_slots.values():
+                if slot.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            active_slot_count = len(self._active_worker_slots)
+            if active_slot_count >= max_parallel:
+                if max_parallel == 1 and self._active_run is not None:
+                    msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
+                else:
+                    msg = (
+                        f"Factory worker pool is at capacity "
+                        f"({active_slot_count}/{max_parallel} active runs)"
+                    )
                 raise RuntimeError(msg)
+            self._active_worker_slots[slot_id] = {
+                "slot_id": slot_id,
+                "issue_number": issue_number,
+                "run_id": None,
+                "cancel_event": cancel_ev,
+                "initial_stage": "merge",
+                "initial_tier": "frontier",
+                "from_daemon": from_daemon,
+            }
             self._worker_running = True
             self._last_error = None
+            self._ensure_stats_sampler_unlocked()
 
-        self.broadcast(
-            {
-                "type": "worker_state",
-                "worker_state": "running",
-                "timestamp": datetime.now(UTC).isoformat(),
-            }
-        )
+        self._hw_controller.record_dispatch(is_local_llm=False)
+        self._broadcast_worker_state()
 
         def _uat_worker() -> None:
             try:
@@ -3814,45 +4127,74 @@ class FactoryRuntimeManager:
                 def _event_wrapper(ev: dict[str, Any]) -> None:
                     self.handle_pipeline_event(ev)
 
-                if self._custom_uat_runner is not None:
-                    self._custom_uat_runner(
-                        issue_number,
-                        provider,
-                        model,
-                        effort,
-                        skill,
-                        auto_merge,
-                        _event_wrapper,
-                    )
-                else:
-                    if self._orchestrator_factory is not None:
-                        orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
-                    else:
-                        orchestrator = FactoryOrchestrator(
-                            config=cfg,
-                            github=self.github,
-                            audit=self.audit,
-                            on_event=_event_wrapper,
-                            auth=self.github_auth,
-                            notifications=self.notifications,
+                with run_log_context(issue_number=issue_number):
+                    if self._custom_uat_runner is not None:
+                        summary = self._custom_uat_runner(
+                            issue_number,
+                            provider,
+                            model,
+                            effort,
+                            skill,
+                            auto_merge,
+                            _event_wrapper,
                         )
-                    orchestrator.run_uat(
-                        issue_number,
-                        provider=provider,
-                        model=model,
-                        effort=effort,
-                        skill=skill,
-                        auto_merge=auto_merge,
-                    )
+                    else:
+                        if self._orchestrator_factory is not None:
+                            orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                        else:
+                            orchestrator = FactoryOrchestrator(
+                                config=cfg,
+                                github=self.github,
+                                audit=self.audit,
+                                on_event=_event_wrapper,
+                                auth=self.github_auth,
+                                notifications=self.notifications,
+                                coordinator=self._coordinator,
+                                hw_controller=self._hw_controller,
+                                in_flight_issues_provider=self.get_in_flight_issues,
+                            )
+                        summary = orchestrator.run_uat(
+                            issue_number,
+                            provider=provider,
+                            model=model,
+                            effort=effort,
+                            skill=skill,
+                            auto_merge=auto_merge,
+                        )
+                if from_daemon and isinstance(summary, RunSummary):
+                    with self._lock:
+                        self._daemon_state["completed_runs"] += 1
+                    try:
+                        self._maybe_auto_trigger_system_audit(summary)
+                    except Exception as audit_exc:  # noqa: BLE001
+                        logger.warning(
+                            "Web UI daemon system audit auto-trigger failed: %s",
+                            audit_exc,
+                        )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("External UAT run failed: %s", exc)
+                failed_run_id = ""
+                prev_active: dict[str, Any] = {}
                 with self._lock:
-                    prev_active = dict(self._active_run) if self._active_run else {}
+                    slot_info = self._active_worker_slots.get(slot_id) or {}
+                    failed_run_id = str(slot_info.get("run_id") or "")
+                    if failed_run_id and failed_run_id in self._active_runs:
+                        prev_active = dict(self._active_runs.pop(failed_run_id))
+                        self._run_metrics.pop(failed_run_id, None)
+                    else:
+                        for rid, run_obj in list(self._active_runs.items()):
+                            if run_obj.get("issue_number") == issue_number:
+                                failed_run_id = rid
+                                prev_active = dict(self._active_runs.pop(rid))
+                                self._run_metrics.pop(rid, None)
+                                break
+                    self._active_run = next(iter(self._active_runs.values()), None)
                     self._last_error = str(exc)
-                    self._active_run = None
                 self.broadcast(
                     {
                         "type": "run_error",
+                        "run_id": failed_run_id or None,
+                        "issue_number": issue_number,
                         "error": str(exc),
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
@@ -3862,22 +4204,27 @@ class FactoryRuntimeManager:
                     target_repo=self.config.target_repo,
                     issue_number=issue_number,
                     issue_title=str(prev_active.get("issue_title") or ""),
-                    run_id=str(prev_active.get("run_id") or ""),
+                    run_id=failed_run_id,
                 )
             finally:
                 with self._lock:
-                    self._worker_running = False
+                    slot_info = self._active_worker_slots.pop(slot_id, {})
+                    stale_rid = str(slot_info.get("run_id") or "")
+                    if stale_rid and stale_rid in self._active_runs:
+                        self._active_runs.pop(stale_rid, None)
+                        self._run_metrics.pop(stale_rid, None)
+                    self._active_run = next(iter(self._active_runs.values()), None)
+                    self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self.broadcast(
-                    {
-                        "type": "worker_state",
-                        "worker_state": "idle",
-                        "timestamp": datetime.now(UTC).isoformat(),
-                    }
-                )
+                self._broadcast_worker_state()
                 self._broadcast_board_updated()
+                self._daemon_wake.set()
 
-        thread = threading.Thread(target=_uat_worker, name="factory-ui-uat-worker", daemon=True)
+        thread = threading.Thread(
+            target=_uat_worker,
+            name=f"factory-ui-uat-worker-{issue_number}",
+            daemon=True,
+        )
         self._worker_thread = thread
         thread.start()
         return {
@@ -3912,12 +4259,17 @@ class FactoryRuntimeManager:
                 "started_at": datetime.now(UTC).isoformat(),
                 "next_poll_at": None,
             }
+            self._ensure_stats_sampler_unlocked()
             snapshot = dict(self._daemon_state)
 
+        eff_parallel = cfg.parallel.effective_max_parallel
         self.push_log(
             level="info",
             logger_name="vibefab.daemon",
-            message=f"Daemon started (profile={cfg.active_profile}, interval={interval}s).",
+            message=(
+                f"Daemon started (profile={cfg.active_profile}, interval={interval}s, "
+                f"max_parallel={eff_parallel}, local_llm_slots={min(cfg.parallel.max_local_llm_workers, eff_parallel)})."
+            ),
         )
         self.broadcast(
             {
@@ -3930,99 +4282,106 @@ class FactoryRuntimeManager:
         def _daemon_loop() -> None:
             while not self._daemon_stop.is_set():
                 self._daemon_wake.clear()
-                ran_issue = False
+                dispatched = 0
+                decision_bottleneck: str | None = None
                 with self._lock:
                     self._daemon_state["polls"] += 1
                     self._daemon_state["next_poll_at"] = None
                     poll_profile = str(
                         self._daemon_state.get("profile") or self.config.active_profile
                     )
-                    busy = self._worker_running
-                    if not busy:
-                        self._worker_running = True
-                        self._last_error = None
+                    worker_snaps = self._active_worker_snapshots_unlocked()
 
-                if not busy:
+                try:
+                    self._hw_controller.update_config(self.config.parallel)
+                    decision = self._hw_controller.evaluate(worker_snaps)
+                    decision_bottleneck = decision.bottleneck
                     self.broadcast(
                         {
-                            "type": "worker_state",
-                            "worker_state": "running",
+                            "type": "scheduler_status",
+                            "scheduler_status": decision.model_dump(),
                             "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )
-                    try:
-                        summary = self._execute_sync(
-                            issue_number=None,
-                            force_rework=False,
-                            profile=poll_profile,
-                        )
-                        if summary is not None:
-                            ran_issue = True
-                            with self._lock:
-                                self._daemon_state["completed_runs"] += 1
-                            try:
-                                self._maybe_auto_trigger_system_audit(summary)
-                            except Exception as audit_exc:  # noqa: BLE001
-                                logger.warning(
-                                    "Web UI daemon system audit auto-trigger failed: %s",
-                                    audit_exc,
-                                )
-                    except Exception as exc:  # noqa: BLE001
-                        logger.exception("Daemon poll error: %s", exc)
-                        with self._lock:
-                            prev_active = dict(self._active_run) if self._active_run else {}
-                            self._last_error = str(exc)
-                            self._active_run = None
-                        self.broadcast(
-                            {
-                                "type": "run_error",
-                                "error": str(exc),
-                                "timestamp": datetime.now(UTC).isoformat(),
-                            }
-                        )
-                        self.notifications.notify_run_error(
-                            str(exc),
-                            target_repo=self.config.target_repo,
-                            issue_number=(
-                                prev_active.get("issue_number")
-                                if isinstance(prev_active.get("issue_number"), int)
-                                else None
-                            ),
-                            issue_title=str(prev_active.get("issue_title") or ""),
-                            run_id=str(prev_active.get("run_id") or ""),
-                        )
-                    finally:
-                        with self._lock:
-                            self._worker_running = False
-                            self._invalidate_board_cache_unlocked()
-                        self.broadcast(
-                            {
-                                "type": "worker_state",
-                                "worker_state": "idle",
-                                "timestamp": datetime.now(UTC).isoformat(),
-                            }
-                        )
-                        self._broadcast_board_updated()
+
+                    if decision.available_slots > 0 and (
+                        decision.admit_local or decision.admit_non_gpu
+                    ):
+                        if self._custom_runner is not None and self._github_instance is None:
+                            # Test/demo custom runner without a backing GitHub queue
+                            self._launch_single_run(
+                                issue_number=None,
+                                force_rework=False,
+                                profile=poll_profile,
+                                from_daemon=True,
+                            )
+                            dispatched += 1
+                        else:
+                            issues = self.github.list_issues(state="all")
+                            open_prs = self.github.list_open_prs()
+                            include_merge = bool(
+                                self.config.external_uat.enabled
+                                and self.config.external_uat.run_in_daemon
+                            )
+                            include_rescope = bool(
+                                self.config.rescope.enabled
+                                and self.config.rescope.run_in_daemon
+                            )
+                            candidates = select_next_work_items(
+                                issues,
+                                open_prs=open_prs,
+                                in_flight_issues=self.get_in_flight_issues(),
+                                max_items=decision.available_slots,
+                                include_merge=include_merge,
+                                include_rescope=include_rescope,
+                                allow_local_llm=decision.admit_local,
+                                allow_non_gpu=decision.admit_non_gpu,
+                                max_local_llm_items=decision.available_local_slots,
+                                story_affinity=self.config.parallel.story_affinity_enabled,
+                            )
+                            for cand in candidates:
+                                try:
+                                    if cand.kind == "merge":
+                                        self.start_run_uat(
+                                            cand.issue_number,
+                                            from_daemon=True,
+                                        )
+                                        dispatched += 1
+                                    elif cand.kind in {"rework", "ready"}:
+                                        self._launch_single_run(
+                                            issue_number=cand.issue_number,
+                                            force_rework=(cand.kind == "rework"),
+                                            profile=poll_profile,
+                                            from_daemon=True,
+                                        )
+                                        dispatched += 1
+                                    elif cand.kind == "rescope":
+                                        # Fallback to run_next slot for rescope
+                                        self._launch_single_run(
+                                            issue_number=None,
+                                            force_rework=False,
+                                            profile=poll_profile,
+                                            from_daemon=True,
+                                            initial_stage="rescope",
+                                            initial_tier="frontier",
+                                        )
+                                        dispatched += 1
+                                except RuntimeError:
+                                    break
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Daemon poll error: %s", exc)
 
                 if self._daemon_stop.is_set():
                     break
 
-                if ran_issue:
-                    # Immediately check for the next eligible item when work was completed.
-                    with self._lock:
-                        ds = dict(self._daemon_state)
-                    self.broadcast(
-                        {
-                            "type": "daemon_state",
-                            "daemon": ds,
-                            "timestamp": datetime.now(UTC).isoformat(),
-                        }
-                    )
-                    if self._daemon_stop.wait(1.0):
-                        break
-                    continue
+                with self._lock:
+                    has_active = bool(self._active_worker_slots or self._active_runs)
+                if dispatched > 0 or has_active or decision_bottleneck == "cooldown":
+                    wait_secs = min(float(interval), 3.0)
+                else:
+                    wait_secs = float(interval)
 
-                next_at = (datetime.now(UTC) + timedelta(seconds=interval)).isoformat()
+                next_at = (datetime.now(UTC) + timedelta(seconds=wait_secs)).isoformat()
                 with self._lock:
                     self._daemon_state["next_poll_at"] = next_at
                     ds = dict(self._daemon_state)
@@ -4033,7 +4392,7 @@ class FactoryRuntimeManager:
                         "timestamp": datetime.now(UTC).isoformat(),
                     }
                 )
-                self._daemon_wake.wait(interval)
+                self._daemon_wake.wait(wait_secs)
                 if self._daemon_stop.is_set():
                     break
 
@@ -4041,6 +4400,8 @@ class FactoryRuntimeManager:
                 self._daemon_state["running"] = False
                 self._daemon_state["next_poll_at"] = None
                 ds = dict(self._daemon_state)
+                if not self._subscribers and not self._active_worker_slots:
+                    self._stats_stop.set()
             self.push_log(
                 level="info",
                 logger_name="vibefab.daemon",
@@ -4066,6 +4427,8 @@ class FactoryRuntimeManager:
             self._daemon_state["running"] = False
             self._daemon_state["next_poll_at"] = None
             snapshot = dict(self._daemon_state)
+            if not self._subscribers and not self._active_worker_slots:
+                self._stats_stop.set()
         self.broadcast(
             {
                 "type": "daemon_state",

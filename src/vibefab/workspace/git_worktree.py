@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from vibefab.coordination import default_coordinator
 from vibefab.models import CommandEvidence, MergeConflictFile, MergeConflictInfo
 from vibefab.safety import SafetyViolationError, validate_shell_command
 from vibefab.workspace.base import WIP_CHECKPOINT_COMMIT_PREFIX, WorkspaceHandle
@@ -204,6 +205,7 @@ class GitWorktreeRunner:
         self._git_token_provider = git_token_provider
         self._git_author_provider = git_author_provider
         self._resolved_author: tuple[str, str] | None = None
+        self._git_lock = default_coordinator().git_lock(str(self.base_clone_path))
 
     def _resolve_git_author(self) -> tuple[str, str]:
         if self._resolved_author is not None:
@@ -279,21 +281,24 @@ class GitWorktreeRunner:
         )
 
     def _ensure_base_clone(self) -> None:
-        self.repo_root.mkdir(parents=True, exist_ok=True)
-        self.worktrees_dir.mkdir(parents=True, exist_ok=True)
-        if not (self.base_clone_path / ".git").exists():
-            self._run_git(
-                ["clone", self.clone_url, str(self.base_clone_path)],
-                cwd=self.repo_root,
-                use_network_auth=True,
-            )
-        else:
-            self._run_git(["remote", "set-url", "origin", self.clone_url], cwd=self.base_clone_path)
-            self._run_git(
-                ["fetch", "--all", "--prune"],
-                cwd=self.base_clone_path,
-                use_network_auth=True,
-            )
+        with self._git_lock:
+            self.repo_root.mkdir(parents=True, exist_ok=True)
+            self.worktrees_dir.mkdir(parents=True, exist_ok=True)
+            if not (self.base_clone_path / ".git").exists():
+                self._run_git(
+                    ["clone", self.clone_url, str(self.base_clone_path)],
+                    cwd=self.repo_root,
+                    use_network_auth=True,
+                )
+            else:
+                self._run_git(
+                    ["remote", "set-url", "origin", self.clone_url], cwd=self.base_clone_path
+                )
+                self._run_git(
+                    ["fetch", "--all", "--prune"],
+                    cwd=self.base_clone_path,
+                    use_network_auth=True,
+                )
 
     def _branch_exists(self, ref: str) -> bool:
         proc = self._run_git(
@@ -387,27 +392,65 @@ class GitWorktreeRunner:
         base_branch: str = "main",
         is_rework: bool = False,
     ) -> WorkspaceHandle:
-        self._ensure_base_clone()
         worktree_path = self.worktrees_dir / f"issue-{issue_number}"
-
-        # Clean up any stale worktree directory for this issue so we start from clean git state.
-        if worktree_path.exists():
-            self._run_git(
-                ["worktree", "remove", "--force", str(worktree_path)],
-                cwd=self.base_clone_path,
-                check=False,
-            )
-            if worktree_path.exists():
-                _force_rmtree(worktree_path)
-        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
-
         remote_branch = f"refs/remotes/origin/{branch_name}"
         local_branch = f"refs/heads/{branch_name}"
         base_ref = f"origin/{base_branch}"
         resumed_wip = False
 
-        if is_rework and (self._branch_exists(remote_branch) or self._branch_exists(local_branch)):
-            if self._branch_exists(remote_branch):
+        with self._git_lock:
+            self._ensure_base_clone()
+
+            # Clean up any stale worktree directory for this issue so we start from clean git state.
+            if worktree_path.exists():
+                self._run_git(
+                    ["worktree", "remove", "--force", str(worktree_path)],
+                    cwd=self.base_clone_path,
+                    check=False,
+                )
+                if worktree_path.exists():
+                    _force_rmtree(worktree_path)
+            self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+            if is_rework and (
+                self._branch_exists(remote_branch) or self._branch_exists(local_branch)
+            ):
+                if self._branch_exists(remote_branch):
+                    self._run_git(
+                        [
+                            "worktree",
+                            "add",
+                            "-B",
+                            branch_name,
+                            str(worktree_path),
+                            f"origin/{branch_name}",
+                        ],
+                        cwd=self.base_clone_path,
+                    )
+                else:
+                    self._run_git(
+                        ["worktree", "add", str(worktree_path), branch_name],
+                        cwd=self.base_clone_path,
+                    )
+            elif self._branch_exists(local_branch) and self._has_resumable_step_checkpoints(
+                branch_name, base_ref, include_wip_checkpoints=True
+            ):
+                logger.info(
+                    "Preserving resumable WIP/step checkpoints on local branch %s",
+                    branch_name,
+                )
+                self._run_git(
+                    ["worktree", "add", str(worktree_path), branch_name],
+                    cwd=self.base_clone_path,
+                )
+                resumed_wip = True
+            elif self._branch_exists(remote_branch) and self._has_resumable_step_checkpoints(
+                f"origin/{branch_name}", base_ref, include_wip_checkpoints=True
+            ):
+                logger.info(
+                    "Preserving resumable WIP/step checkpoints on remote branch origin/%s",
+                    branch_name,
+                )
                 self._run_git(
                     [
                         "worktree",
@@ -419,47 +462,12 @@ class GitWorktreeRunner:
                     ],
                     cwd=self.base_clone_path,
                 )
+                resumed_wip = True
             else:
                 self._run_git(
-                    ["worktree", "add", str(worktree_path), branch_name],
+                    ["worktree", "add", "-B", branch_name, str(worktree_path), base_ref],
                     cwd=self.base_clone_path,
                 )
-        elif self._branch_exists(local_branch) and self._has_resumable_step_checkpoints(
-            branch_name, base_ref, include_wip_checkpoints=True
-        ):
-            logger.info(
-                "Preserving resumable WIP/step checkpoints on local branch %s",
-                branch_name,
-            )
-            self._run_git(
-                ["worktree", "add", str(worktree_path), branch_name],
-                cwd=self.base_clone_path,
-            )
-            resumed_wip = True
-        elif self._branch_exists(remote_branch) and self._has_resumable_step_checkpoints(
-            f"origin/{branch_name}", base_ref, include_wip_checkpoints=True
-        ):
-            logger.info(
-                "Preserving resumable WIP/step checkpoints on remote branch origin/%s",
-                branch_name,
-            )
-            self._run_git(
-                [
-                    "worktree",
-                    "add",
-                    "-B",
-                    branch_name,
-                    str(worktree_path),
-                    f"origin/{branch_name}",
-                ],
-                cwd=self.base_clone_path,
-            )
-            resumed_wip = True
-        else:
-            self._run_git(
-                ["worktree", "add", "-B", branch_name, str(worktree_path), base_ref],
-                cwd=self.base_clone_path,
-            )
 
         conflict_info: MergeConflictInfo | None = None
         if resumed_wip and not is_rework:
@@ -518,41 +526,43 @@ class GitWorktreeRunner:
         base_branch: str = "main",
     ) -> WorkspaceHandle:
         """Check out an existing PR branch in a clean worktree for external UAT without merging main."""
-        self._ensure_base_clone()
         worktree_path = self.worktrees_dir / f"uat-issue-{issue_number}"
-
-        if worktree_path.exists():
-            self._run_git(
-                ["worktree", "remove", "--force", str(worktree_path)],
-                cwd=self.base_clone_path,
-                check=False,
-            )
-            if worktree_path.exists():
-                _force_rmtree(worktree_path)
-        self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
-
         remote_branch = f"refs/remotes/origin/{branch_name}"
         local_branch = f"refs/heads/{branch_name}"
-        if self._branch_exists(remote_branch):
-            self._run_git(
-                [
-                    "worktree",
-                    "add",
-                    "--detach",
-                    str(worktree_path),
-                    f"origin/{branch_name}",
-                ],
-                cwd=self.base_clone_path,
-            )
-        elif self._branch_exists(local_branch):
-            self._run_git(
-                ["worktree", "add", "--detach", str(worktree_path), branch_name],
-                cwd=self.base_clone_path,
-            )
-        else:
-            raise RuntimeError(
-                f"Cannot prepare UAT workspace: branch '{branch_name}' not found on origin or locally."
-            )
+
+        with self._git_lock:
+            self._ensure_base_clone()
+
+            if worktree_path.exists():
+                self._run_git(
+                    ["worktree", "remove", "--force", str(worktree_path)],
+                    cwd=self.base_clone_path,
+                    check=False,
+                )
+                if worktree_path.exists():
+                    _force_rmtree(worktree_path)
+            self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+            if self._branch_exists(remote_branch):
+                self._run_git(
+                    [
+                        "worktree",
+                        "add",
+                        "--detach",
+                        str(worktree_path),
+                        f"origin/{branch_name}",
+                    ],
+                    cwd=self.base_clone_path,
+                )
+            elif self._branch_exists(local_branch):
+                self._run_git(
+                    ["worktree", "add", "--detach", str(worktree_path), branch_name],
+                    cwd=self.base_clone_path,
+                )
+            else:
+                raise RuntimeError(
+                    f"Cannot prepare UAT workspace: branch '{branch_name}' not found on origin or locally."
+                )
 
         return WorkspaceHandle(
             issue_number=issue_number,
@@ -863,56 +873,96 @@ class GitWorktreeRunner:
             use_network_auth=True,
         )
 
+    def sync_branch_with_base(
+        self,
+        handle: WorkspaceHandle,
+    ) -> tuple[bool, bool, MergeConflictInfo | None]:
+        """Fetch latest `origin/<base_branch>` and merge it if the PR branch has drifted behind.
+
+        Returns `(drifted, clean, conflict_info)`:
+        - `(False, True, None)` when `origin/<base_branch>` is already an ancestor of `HEAD`.
+        - `(True, True, None)` when `origin/<base_branch>` moved ahead and merged cleanly.
+        - `(True, False, conflict_info)` when merging `origin/<base_branch>` produced conflicts
+          (aborts the in-progress merge so the worktree stays clean).
+        """
+        base_ref = f"origin/{handle.base_branch}"
+        with self._git_lock:
+            self._ensure_base_clone()
+        ancestor_proc = self._run_git(
+            ["merge-base", "--is-ancestor", base_ref, "HEAD"],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        if ancestor_proc.returncode == 0:
+            return (False, True, None)
+
+        merge_proc = self._run_git(
+            ["merge", "--no-edit", base_ref],
+            cwd=handle.worktree_path,
+            check=False,
+        )
+        if merge_proc.returncode == 0:
+            return (True, True, None)
+
+        captured = self._capture_conflicts(
+            handle.worktree_path,
+            base_branch=handle.base_branch,
+            merge_output=f"{merge_proc.stdout}\n{merge_proc.stderr}",
+        )
+        self._run_git(["merge", "--abort"], cwd=handle.worktree_path, check=False)
+        return (True, False, captured)
+
     def cleanup_workspace(self, handle: WorkspaceHandle) -> None:
         reclaimed_bytes = 0
-        if handle.worktree_path.exists():
-            reclaimed_bytes = _dir_size_bytes(handle.worktree_path)
-            if (self.base_clone_path / ".git").exists():
-                self._run_git(
-                    ["worktree", "remove", "--force", str(handle.worktree_path)],
-                    cwd=self.base_clone_path,
-                    check=False,
-                )
+        with self._git_lock:
             if handle.worktree_path.exists():
-                _force_rmtree(handle.worktree_path)
+                reclaimed_bytes = _dir_size_bytes(handle.worktree_path)
+                if (self.base_clone_path / ".git").exists():
+                    self._run_git(
+                        ["worktree", "remove", "--force", str(handle.worktree_path)],
+                        cwd=self.base_clone_path,
+                        check=False,
+                    )
+                if handle.worktree_path.exists():
+                    _force_rmtree(handle.worktree_path)
 
-        if (self.base_clone_path / ".git").exists():
-            self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
-            # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs,
-            # unless explicitly preserved (e.g. WIP checkpoint saved before escalation).
-            has_step_checkpoints = bool(
-                handle.branch_name
-                and handle.branch_name not in {"main", "master", handle.base_branch}
-                and self._has_resumable_step_checkpoints(
-                    handle.branch_name, f"origin/{handle.base_branch}"
+            if (self.base_clone_path / ".git").exists():
+                self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+                # Delete local tracking branch so git gc can reclaim objects for completed/abandoned runs,
+                # unless explicitly preserved (e.g. WIP checkpoint saved before escalation).
+                has_step_checkpoints = bool(
+                    handle.branch_name
+                    and handle.branch_name not in {"main", "master", handle.base_branch}
+                    and self._has_resumable_step_checkpoints(
+                        handle.branch_name, f"origin/{handle.base_branch}"
+                    )
                 )
-            )
-            if (
-                not handle.preserve_branch
-                and not has_step_checkpoints
-                and handle.branch_name
-                and handle.branch_name
-                not in {
-                    "main",
-                    "master",
-                    handle.base_branch,
-                }
-            ):
+                if (
+                    not handle.preserve_branch
+                    and not has_step_checkpoints
+                    and handle.branch_name
+                    and handle.branch_name
+                    not in {
+                        "main",
+                        "master",
+                        handle.base_branch,
+                    }
+                ):
+                    self._run_git(
+                        ["branch", "-D", handle.branch_name],
+                        cwd=self.base_clone_path,
+                        check=False,
+                    )
+                elif (handle.preserve_branch or has_step_checkpoints) and handle.branch_name:
+                    logger.info(
+                        "Preserved local WIP branch '%s' for recovery/rework after worktree removal",
+                        handle.branch_name,
+                    )
                 self._run_git(
-                    ["branch", "-D", handle.branch_name],
+                    ["gc", "--auto", "--quiet"],
                     cwd=self.base_clone_path,
                     check=False,
                 )
-            elif (handle.preserve_branch or has_step_checkpoints) and handle.branch_name:
-                logger.info(
-                    "Preserved local WIP branch '%s' for recovery/rework after worktree removal",
-                    handle.branch_name,
-                )
-            self._run_git(
-                ["gc", "--auto", "--quiet"],
-                cwd=self.base_clone_path,
-                check=False,
-            )
 
         if reclaimed_bytes > 0:
             logger.info(

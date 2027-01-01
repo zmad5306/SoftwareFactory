@@ -127,6 +127,12 @@ test('parseRouteFromLocation and formatRouteUrl round-trip canonical routes', ()
   assert.deepEqual(auditRoute, normalizeRoute({ view: 'audit', auditId: 'aud-99' }))
   assert.equal(formatRouteUrl(auditRoute), '/audit?audit=aud-99')
 
+  // Monitor view supports ?run=<run_id> deep-linking for per-issue tabs while stripping ?event=
+  const monitorRunRoute = parseRouteFromLocation('/monitor', '?run=run-42&event=5')
+  assert.deepEqual(monitorRunRoute, normalizeRoute({ view: 'monitor', runId: 'run-42' }))
+  assert.equal(formatRouteUrl(monitorRunRoute), '/monitor?run=run-42')
+  assert.equal(formatRouteUrl(normalizeRoute({ view: 'monitor' })), '/monitor')
+
   // Fallback ?view= param and invalid/unknown values
   assert.deepEqual(parseRouteFromLocation('/', '?view=monitor'), normalizeRoute({ view: 'monitor' }))
   assert.deepEqual(

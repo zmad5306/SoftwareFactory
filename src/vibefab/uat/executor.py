@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass
 from typing import Any
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, TargetRepoConfig
+from vibefab.coordination import RepoCoordinator, default_coordinator
 from vibefab.github_client import GitHubControlPlane, PRCIStatus
 from vibefab.integrity import format_integrity_violations, run_diff_integrity_guards
 from vibefab.models import (
@@ -235,6 +237,165 @@ def _format_ci_check_bullets(ci_status: PRCIStatus, *, kind: str) -> list[str]:
     return lines
 
 
+@dataclass(frozen=True)
+class _SerializedMergeResult:
+    merged: bool
+    merge_error: str = ""
+    drift_rework_reason: str = ""
+    drift_rework_details: str = ""
+    synced_with_main: bool = False
+
+
+def _is_merge_conflict_http_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(
+        needle in low
+        for needle in (
+            "not mergeable",
+            "merge conflict",
+            "head branch was modified",
+            "out of date",
+            "status 405",
+            "status 409",
+            "405 method not allowed",
+            "409 conflict",
+        )
+    )
+
+
+def _merge_pr_serialized(
+    *,
+    config: FactoryConfig,
+    target_config: TargetRepoConfig,
+    github: GitHubControlPlane,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    pr: PullRequestInfo,
+    settings: ResolvedUATSettings,
+    coordinator: RepoCoordinator | None = None,
+) -> _SerializedMergeResult:
+    """Serialize PR merges per repo, handling `main` drift with clean sync + QA re-verification."""
+    parallel_cfg = getattr(config, "parallel", None)
+    serialize = bool(getattr(parallel_cfg, "serialize_merges", True))
+    reverify = bool(getattr(parallel_cfg, "reverify_on_main_drift", True))
+    coord = coordinator or default_coordinator()
+    lock_ctx: Any = (
+        coord.merge_lock(config.target_repo) if serialize else contextlib.nullcontext()
+    )
+
+    with lock_ctx:
+        synced_with_main = False
+        sync_fn = getattr(workspace, "sync_branch_with_base", None)
+        if callable(sync_fn):
+            try:
+                drifted, clean, conflict_info = sync_fn(handle)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "Main-drift sync check failed for PR #%d (%s); proceeding to GitHub merge check.",
+                    pr.number,
+                    exc,
+                )
+                drifted, clean, conflict_info = (False, True, None)
+
+            if drifted and not clean:
+                conflict_files = (
+                    [f.path for f in conflict_info.conflicting_files]
+                    if conflict_info is not None
+                    and getattr(conflict_info, "conflicting_files", None)
+                    else []
+                )
+                files_desc = (
+                    ", ".join(f"`{p}`" for p in conflict_files[:10])
+                    if conflict_files
+                    else "one or more files"
+                )
+                return _SerializedMergeResult(
+                    merged=False,
+                    drift_rework_reason=(
+                        f"Branch drifted behind `{handle.base_branch}` after another PR merged "
+                        f"and produced merge conflicts in {files_desc}."
+                    ),
+                    drift_rework_details=(
+                        f"Conflicting files: {files_desc}\n"
+                        "Routing back to `status:changes-requested` for autonomous conflict resolution."
+                    ),
+                )
+
+            if drifted and clean:
+                synced_with_main = True
+                if reverify:
+                    verification_steps = target_config.commands.ordered_verification_steps()
+                    for step_name, cmd in verification_steps:
+                        timeout_s = target_config.timeouts.command_seconds
+                        try:
+                            ev = workspace.run_command(handle, cmd, timeout_seconds=timeout_s)
+                        except Exception as exc:  # noqa: BLE001
+                            return _SerializedMergeResult(
+                                merged=False,
+                                drift_rework_reason=(
+                                    f"Post-sync `{step_name}` check errored after merging latest "
+                                    f"`{handle.base_branch}`: {exc}"
+                                ),
+                                drift_rework_details=f"Command: `{cmd}`\nError: {exc}",
+                                synced_with_main=True,
+                            )
+                        if ev.exit_code != 0:
+                            tail = (ev.stderr or ev.stdout or "")[-1500:].strip()
+                            return _SerializedMergeResult(
+                                merged=False,
+                                drift_rework_reason=(
+                                    f"Post-sync `{step_name}` verification failed (exit {ev.exit_code}) "
+                                    f"after merging latest `{handle.base_branch}`."
+                                ),
+                                drift_rework_details=(
+                                    f"Command: `{cmd}`\n```\n{tail}\n```"
+                                    if tail
+                                    else f"Command: `{cmd}` exited with code {ev.exit_code}."
+                                ),
+                                synced_with_main=True,
+                            )
+                try:
+                    workspace.push_branch(handle)
+                except Exception as exc:  # noqa: BLE001
+                    return _SerializedMergeResult(
+                        merged=False,
+                        drift_rework_reason=(
+                            f"Failed to push synced branch `{handle.branch_name}` after merging "
+                            f"latest `{handle.base_branch}`: {exc}"
+                        ),
+                        synced_with_main=True,
+                    )
+
+        try:
+            github.merge_pr(
+                pr.number,
+                merge_method=settings.merge_method,
+                commit_title=f"{pr.title} (#{pr.number})",
+                delete_branch=settings.delete_branch_on_merge,
+            )
+            return _SerializedMergeResult(merged=True, synced_with_main=synced_with_main)
+        except Exception as exc:  # noqa: BLE001
+            err_str = str(exc)
+            if _is_merge_conflict_http_error(err_str):
+                return _SerializedMergeResult(
+                    merged=False,
+                    drift_rework_reason=(
+                        f"GitHub rejected merge of PR #{pr.number} due to branch drift/conflict: "
+                        f"{err_str}"
+                    ),
+                    drift_rework_details=(
+                        "Routing back to `status:changes-requested` so VibeFab can rebase/merge "
+                        f"latest `{handle.base_branch}` and re-verify."
+                    ),
+                    synced_with_main=synced_with_main,
+                )
+            return _SerializedMergeResult(
+                merged=False,
+                merge_error=err_str,
+                synced_with_main=synced_with_main,
+            )
+
+
 def execute_local_auto_merge(
     *,
     config: FactoryConfig,
@@ -252,6 +413,8 @@ def execute_local_auto_merge(
     qa_command_evidence: list[CommandEvidence] | None = None,
     sleep_fn: Callable[[float], None] = time.sleep,
     monotonic_fn: Callable[[], float] = time.monotonic,
+    coordinator: RepoCoordinator | None = None,
+    in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Deterministically merge a clean low-risk PR locally with 0 Frontier calls."""
     settings = resolve_uat_settings(
@@ -443,16 +606,56 @@ def execute_local_auto_merge(
     merged = False
     merge_error = ""
     if settings.auto_merge:
-        try:
-            github.merge_pr(
-                pr.number,
-                merge_method=settings.merge_method,
-                commit_title=f"{pr.title} (#{pr.number})",
-                delete_branch=settings.delete_branch_on_merge,
+        merge_res = _merge_pr_serialized(
+            config=config,
+            target_config=target_config,
+            github=github,
+            workspace=workspace,
+            handle=handle,
+            pr=pr,
+            settings=settings,
+            coordinator=coordinator,
+        )
+        if merge_res.drift_rework_reason:
+            audit.record_role_event(
+                run_id=run_id,
+                role=RoleName.MERGE,
+                model="deterministic-local-auto-merge",
+                iteration=iteration,
+                decision="request_changes",
+                usage=TokenUsage(),
+                transcript=[
+                    {
+                        "role": "system",
+                        "content": f"{merge_res.drift_rework_reason}\n{merge_res.drift_rework_details}",
+                    }
+                ],
+                structured_output={
+                    "local_auto_merge": True,
+                    "decision": "request_changes",
+                    "summary": merge_res.drift_rework_reason,
+                    "main_drift": True,
+                    "router_decision": pre_merge_decision.model_dump(),
+                },
             )
-            merged = True
-        except Exception as exc:  # noqa: BLE001
-            merge_error = str(exc)
+            github.add_pr_comment(
+                pr.number,
+                f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+                f"### Local Auto-Merge Deferred — **CHANGES REQUESTED (Main Drift)**\n"
+                f"{merge_res.drift_rework_reason}\n\n{merge_res.drift_rework_details}",
+            )
+            github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+            return ExternalUATExecutionOutcome(
+                final_status=StatusLabel.CHANGES_REQUESTED,
+                decision="request_changes",
+                merged=False,
+                local_auto_merged=False,
+                reason=merge_res.drift_rework_reason,
+                settings=settings,
+            )
+        merged = merge_res.merged
+        merge_error = merge_res.merge_error
+        if merge_error:
             logger.error("Local auto-merge failed for PR #%d: %s", pr.number, merge_error)
 
     summary_text = (
@@ -518,6 +721,8 @@ def execute_local_auto_merge(
                 audit=audit,
                 run_id=run_id,
                 iteration=iteration,
+                coordinator=coordinator,
+                in_flight_issues_provider=in_flight_issues_provider,
             )
         except Exception as exc:  # noqa: BLE001
             logger.warning(
@@ -574,6 +779,8 @@ def execute_external_uat(
     parent_story_context: str = "",
     extra_merge_rounds: int = 0,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    coordinator: RepoCoordinator | None = None,
+    in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
     eff_model = cli_model
@@ -806,16 +1013,35 @@ def execute_external_uat(
         merged = False
         merge_error = ""
         if settings.auto_merge:
-            try:
-                github.merge_pr(
+            merge_res = _merge_pr_serialized(
+                config=config,
+                target_config=target_config,
+                github=github,
+                workspace=workspace,
+                handle=handle,
+                pr=pr,
+                settings=settings,
+                coordinator=coordinator,
+            )
+            if merge_res.drift_rework_reason:
+                github.add_pr_comment(
                     pr.number,
-                    merge_method=settings.merge_method,
-                    commit_title=f"{pr.title} (#{pr.number})",
-                    delete_branch=settings.delete_branch_on_merge,
+                    f"{UAT_COMMENT_MARKER}\n{UAT_REJECTION_MARKER}\n"
+                    f"### Merge Gate Deferred — **CHANGES REQUESTED (Main Drift)**\n"
+                    f"{merge_res.drift_rework_reason}\n\n{merge_res.drift_rework_details}",
                 )
-                merged = True
-            except Exception as exc:  # noqa: BLE001
-                merge_error = str(exc)
+                github.set_status_label(issue.number, StatusLabel.CHANGES_REQUESTED)
+                return ExternalUATExecutionOutcome(
+                    final_status=StatusLabel.CHANGES_REQUESTED,
+                    decision="request_changes",
+                    merged=False,
+                    reason=merge_res.drift_rework_reason,
+                    settings=settings,
+                    result=result,
+                )
+            merged = merge_res.merged
+            merge_error = merge_res.merge_error
+            if merge_error:
                 logger.error("Failed to merge approved PR #%d: %s", pr.number, merge_error)
 
         comment_body = render_uat_pr_comment(
@@ -853,6 +1079,8 @@ def execute_external_uat(
                     run_id=run_id,
                     iteration=iteration,
                     on_event=on_event,
+                    coordinator=coordinator,
+                    in_flight_issues_provider=in_flight_issues_provider,
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning(

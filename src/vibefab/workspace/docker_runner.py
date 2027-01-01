@@ -1090,6 +1090,9 @@ class DockerWorkspaceRunner:
     def push_branch(self, handle: WorkspaceHandle) -> None:
         self._git.push_branch(handle)
 
+    def sync_branch_with_base(self, handle: WorkspaceHandle) -> tuple[bool, bool, Any]:
+        return self._git.sync_branch_with_base(handle)
+
     def cleanup_workspace(self, handle: WorkspaceHandle) -> None:
         try:
             self.stop_container(handle)

@@ -23,13 +23,15 @@ import {
 import { memo, useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
 import { useSummaryContext } from '../summaryStore'
-import type { OverviewPayload, SkillsStatusPayload } from '../types'
+import type { ActiveRunState, OverviewPayload, SkillsStatusPayload } from '../types'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface TopBarProps {
   overview: OverviewPayload | null
   workerBusy: boolean
   daemonRunning: boolean
+  activeRuns?: ActiveRunState[]
+  maxParallelIssues?: number
   activeRunIssueNumber: number | null
   activeRunStage?: string | null
   activeRunTitle?: string | null
@@ -60,6 +62,8 @@ export const TopBar = memo(function TopBar({
   overview,
   workerBusy,
   daemonRunning,
+  activeRuns = [],
+  maxParallelIssues = 1,
   activeRunIssueNumber,
   activeRunStage,
   activeRunTitle,
@@ -92,7 +96,10 @@ export const TopBar = memo(function TopBar({
   const workspaceWrapRef = useRef<HTMLDivElement | null>(null)
   const workspaceBtnRef = useRef<HTMLButtonElement | null>(null)
 
-  const isRunning = workerBusy
+  const activeCount = activeRuns.length > 0 ? activeRuns.length : workerBusy ? 1 : 0
+  const isRunning = activeCount > 0
+  const effectiveCap = Math.max(1, maxParallelIssues)
+  const atCapacity = activeCount >= effectiveCap
   const inAndroidApp = isAndroidApp()
   const { mode: summaryMode, toggleMode: toggleSummaryMode, summarizerStatus } = useSummaryContext()
   const ghAuth = overview?.github_auth
@@ -222,29 +229,45 @@ export const TopBar = memo(function TopBar({
     ? activeRunStage.charAt(0).toUpperCase() + activeRunStage.slice(1)
     : null
 
+  const multiRunTooltip =
+    activeRuns.length > 1
+      ? activeRuns
+          .map((r) => {
+            const st = r.current_stage
+              ? r.current_stage.charAt(0).toUpperCase() + r.current_stage.slice(1)
+              : 'Running'
+            return `#${r.issue_number} (${st})`
+          })
+          .join(' · ')
+      : ''
+
   const statusLabel = !connected
     ? 'Offline'
-    : isRunning
-      ? `${
-          activeRunParentIssueNumber != null
-            ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
-            : `Running #${activeRunIssueNumber ?? ''}`
-        }${stageBadge ? ` · ${stageBadge}` : ''}`
-      : daemonRunning
-        ? 'Polling'
-        : 'Idle'
+    : activeCount > 1
+      ? `${activeCount} running`
+      : isRunning
+        ? `${
+            activeRunParentIssueNumber != null
+              ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
+              : `Running #${activeRunIssueNumber ?? ''}`
+          }${stageBadge ? ` · ${stageBadge}` : ''}`
+        : daemonRunning
+          ? 'Polling'
+          : 'Idle'
 
   const statusTitle = !connected
     ? onReconnect
       ? 'Disconnected — click to reconnect now'
       : 'Disconnected — reconnecting to live updates...'
-    : isRunning
-      ? activeRunParentIssueNumber != null
-        ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-        : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-      : daemonRunning
-        ? 'Polling daemon active — connected to live updates'
-        : 'Idle — connected to live updates'
+    : activeCount > 1
+      ? `${activeCount}/${effectiveCap} issues running: ${multiRunTooltip} — click to open Live monitor Summary`
+      : isRunning
+        ? activeRunParentIssueNumber != null
+          ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+          : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+        : daemonRunning
+          ? 'Polling daemon active — connected to live updates'
+          : 'Idle — connected to live updates'
 
   const limitsSummary = overview
     ? `${
@@ -615,8 +638,12 @@ export const TopBar = memo(function TopBar({
             type="button"
             className="btn btn-primary"
             onClick={onRunNext}
-            disabled={isRunning || busyAction}
-            title="Run the next ready issue (rework runs first)"
+            disabled={atCapacity || busyAction}
+            title={
+              atCapacity
+                ? `At concurrency cap (${activeCount}/${effectiveCap} running)`
+                : 'Run the next ready issue (rework & active story siblings first)'
+            }
           >
             <Play size={14} />
             <span>Run next</span>

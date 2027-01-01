@@ -489,6 +489,7 @@ export interface LogEntry {
   logger: string
   message: string
   run_id: string | null
+  issue_number?: number | null
 }
 
 export interface RunSummary {
@@ -524,14 +525,64 @@ export interface RunsListPayload {
   target_repo?: string
 }
 
+export interface SchedulerStatus {
+  admit_local: boolean
+  admit_non_gpu: boolean
+  available_slots: number
+  available_local_slots: number
+  bottleneck:
+    | 'disabled'
+    | 'max_parallel'
+    | 'local_llm_slots'
+    | 'gpu_util'
+    | 'vram'
+    | 'cpu'
+    | 'ram'
+    | 'cooldown'
+    | null
+  reason: string
+  rolling_gpu_pct: number | null
+  gpu_vram_pct: number | null
+  rolling_cpu_pct: number | null
+  ram_pct: number | null
+  sample_count: number
+  window_seconds: number
+  active_runs: number
+  active_local_llm_workers: number
+  max_parallel_issues: number
+  max_local_llm_workers: number
+  cooldown_remaining_seconds: number
+  has_gpu: boolean
+}
+
+export interface CompletedMonitorRun {
+  run_id: string
+  run: ActiveRunState
+  summary?: RunSummary
+  error?: string
+  finished_at: string
+}
+
 export interface RuntimeState {
   worker_state: 'idle' | 'running'
   active_run: ActiveRunState | null
+  active_runs?: ActiveRunState[]
+  max_parallel_issues?: number
+  scheduler_status?: SchedulerStatus | null
   last_run: RunSummary | null
   last_error: string | null
   daemon: DaemonState
   recent_logs: LogEntry[]
   unread_notifications?: number
+}
+
+/** Normalize multi-run payload with fallback compatibility for legacy single `active_run`. */
+export function getActiveRuns(runtime: RuntimeState | null | undefined): ActiveRunState[] {
+  if (!runtime) return []
+  if (Array.isArray(runtime.active_runs)) {
+    return runtime.active_runs
+  }
+  return runtime.active_run ? [runtime.active_run] : []
 }
 
 export interface NotificationDeliveryResult {

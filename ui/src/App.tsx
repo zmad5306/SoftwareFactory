@@ -45,25 +45,29 @@ import {
 } from './navigation'
 import { createSseEventBatcher, type SseBatchFlush } from './sseBatcher'
 import { SummaryProvider } from './summaryStore'
-import type {
-  BoardPayload,
-  DaemonState,
-  GitHubAuthStatus,
-  RefinementActivity,
-  RefinementSessionSummary,
-  IssueThroughput,
-  NotificationItem,
-  NotificationSettings,
-  OverviewPayload,
-  ProvenanceSummary,
-  ReposPayload,
-  RunSummary,
-  RuntimeState,
-  SkillsStatusPayload,
-  StreamEvent,
-  SystemAuditActivity,
-  SystemAuditReport,
-  SystemStatsSnapshot,
+import {
+  getActiveRuns,
+  type ActiveRunState,
+  type BoardPayload,
+  type CompletedMonitorRun,
+  type DaemonState,
+  type GitHubAuthStatus,
+  type RefinementActivity,
+  type RefinementSessionSummary,
+  type IssueThroughput,
+  type NotificationItem,
+  type NotificationSettings,
+  type OverviewPayload,
+  type ProvenanceSummary,
+  type ReposPayload,
+  type RunSummary,
+  type RuntimeState,
+  type SchedulerStatus,
+  type SkillsStatusPayload,
+  type StreamEvent,
+  type SystemAuditActivity,
+  type SystemAuditReport,
+  type SystemStatsSnapshot,
 } from './types'
 
 interface BannerState {
@@ -143,6 +147,9 @@ export function App() {
   const [runScope, setRunScope] = useState<'repo' | 'all'>('repo')
   const [board, setBoard] = useState<BoardPayload | null>(null)
   const [runtime, setRuntime] = useState<RuntimeState | null>(null)
+  const [completedMonitorRuns, setCompletedMonitorRuns] = useState<
+    Record<string, CompletedMonitorRun>
+  >({})
   const [systemStats, setSystemStats] = useState<SystemStatsSnapshot | null>(null)
   const [refreshingSystemStats, setRefreshingSystemStats] = useState<boolean>(false)
   const [runs, setRuns] = useState<RunSummary[]>([])
@@ -647,28 +654,74 @@ export function App() {
 
   // Real-time SSE subscription (batched high-frequency stream + sleep/wake resilient resync)
   useEffect(() => {
+    const mergeActiveRuns = (
+      existing: ActiveRunState[],
+      updatesById: Record<string, ActiveRunState>,
+    ): ActiveRunState[] => {
+      const next = [...existing]
+      for (const updated of Object.values(updatesById)) {
+        const idx = next.findIndex(
+          (r) =>
+            (updated.run_id && r.run_id === updated.run_id) ||
+            (!updated.run_id && r.issue_number === updated.issue_number),
+        )
+        if (idx >= 0) {
+          next[idx] = updated
+        } else {
+          next.push(updated)
+        }
+      }
+      return next
+    }
+
     const flushBatch = (batch: SseBatchFlush) => {
-      if (batch.logs.length > 0 || batch.hasActiveRunUpdate) {
+      if (
+        batch.logs.length > 0 ||
+        batch.hasActiveRunUpdate ||
+        batch.latestSchedulerStatus !== null
+      ) {
         setRuntime((prev) => {
           if (!prev) return prev
           const nextLogs =
             batch.logs.length > 0
               ? [...prev.recent_logs, ...batch.logs].slice(-200)
               : prev.recent_logs
+          const nextScheduler = batch.latestSchedulerStatus ?? prev.scheduler_status
           if (batch.hasActiveRunUpdate) {
+            const currentList = getActiveRuns(prev)
+            const nextRuns = mergeActiveRuns(currentList, batch.activeRunsById)
             return {
               ...prev,
-              worker_state: 'running',
+              worker_state: nextRuns.length > 0 ? 'running' : prev.worker_state,
               last_error: null,
-              active_run: batch.latestActiveRun,
+              active_runs: nextRuns,
+              active_run: nextRuns[0] ?? batch.latestActiveRun,
+              scheduler_status: nextScheduler,
               recent_logs: nextLogs,
             }
           }
           return {
             ...prev,
+            scheduler_status: nextScheduler,
             recent_logs: nextLogs,
           }
         })
+        if (batch.hasActiveRunUpdate) {
+          const updatedIds = Object.keys(batch.activeRunsById)
+          if (updatedIds.length > 0) {
+            setCompletedMonitorRuns((prev) => {
+              let changed = false
+              const next = { ...prev }
+              for (const rid of updatedIds) {
+                if (rid in next) {
+                  delete next[rid]
+                  changed = true
+                }
+              }
+              return changed ? next : prev
+            })
+          }
+        }
       }
 
       if (batch.latestSystemStats) {
@@ -720,7 +773,12 @@ export function App() {
 
       if (type === 'snapshot' && ev.runtime) {
         const rt = ev.runtime as RuntimeState
-        setRuntime(rt)
+        const normalizedRuns = getActiveRuns(rt)
+        setRuntime({
+          ...rt,
+          active_runs: normalizedRuns,
+          active_run: normalizedRuns[0] ?? null,
+        })
         if (typeof rt.unread_notifications === 'number') {
           setUnreadNotifications(rt.unread_notifications)
         }
@@ -825,6 +883,7 @@ export function App() {
         setLiveRefineStartedAtById({})
         setLiveAuditsById({})
         setLiveAuditActivitiesById({})
+        setCompletedMonitorRuns({})
         sseHandlersRef.current.navigateRoute(
           { issue: null, runId: null, eventId: null, sessionId: null, auditId: null },
           { replace: true, ephemeralModal: navigator.isEphemeralModal() },
@@ -846,9 +905,24 @@ export function App() {
       }
 
       if (type === 'worker_state') {
-        setRuntime((prev) =>
-          prev ? { ...prev, worker_state: ev.worker_state as 'idle' | 'running' } : prev,
-        )
+        setRuntime((prev) => {
+          if (!prev) return prev
+          const nextWorkerState = ev.worker_state as 'idle' | 'running'
+          const nextMaxParallel =
+            typeof ev.max_parallel_issues === 'number'
+              ? ev.max_parallel_issues
+              : prev.max_parallel_issues
+          const nextScheduler =
+            ev.scheduler_status && typeof ev.scheduler_status === 'object'
+              ? (ev.scheduler_status as SchedulerStatus)
+              : prev.scheduler_status
+          return {
+            ...prev,
+            worker_state: nextWorkerState,
+            max_parallel_issues: nextMaxParallel,
+            scheduler_status: nextScheduler,
+          }
+        })
         return
       }
 
@@ -938,15 +1012,51 @@ export function App() {
 
       if (type === 'run_finished') {
         const summary = ev.summary as RunSummary | undefined
-        setRuntime((prev) =>
-          prev
-            ? {
-                ...prev,
-                active_run: null,
-                last_run: summary || prev.last_run,
-              }
-            : prev,
-        )
+        const finishedRunId =
+          (typeof ev.run_id === 'string' && ev.run_id.trim()) || summary?.run_id || ''
+        const finishedIssueNum =
+          typeof ev.issue_number === 'number'
+            ? ev.issue_number
+            : typeof summary?.issue_number === 'number'
+              ? summary.issue_number
+              : null
+        const finishedAt = summary?.finished_at || new Date().toISOString()
+
+        setRuntime((prev) => {
+          if (!prev) return prev
+          const currentList = getActiveRuns(prev)
+          const matched = currentList.find(
+            (r) =>
+              (finishedRunId && r.run_id === finishedRunId) ||
+              (!finishedRunId && finishedIssueNum !== null && r.issue_number === finishedIssueNum),
+          )
+          if (matched) {
+            const retainedId = matched.run_id || finishedRunId
+            if (retainedId) {
+              setCompletedMonitorRuns((prevCompleted) => ({
+                ...prevCompleted,
+                [retainedId]: {
+                  run_id: retainedId,
+                  run: matched,
+                  summary,
+                  finished_at: finishedAt,
+                },
+              }))
+            }
+          }
+          const remaining = finishedRunId
+            ? currentList.filter((r) => r.run_id !== finishedRunId)
+            : finishedIssueNum !== null
+              ? currentList.filter((r) => r.issue_number !== finishedIssueNum)
+              : []
+          return {
+            ...prev,
+            worker_state: remaining.length > 0 ? 'running' : 'idle',
+            active_runs: remaining,
+            active_run: remaining[0] ?? null,
+            last_run: summary || prev.last_run,
+          }
+        })
         if (summary && summary.final_status !== 'status:needs-human') {
           const isWarnOutcome =
             summary.final_status === 'status:changes-requested' ||
@@ -975,8 +1085,44 @@ export function App() {
 
       if (type === 'run_error') {
         const errMsg = String(ev.error || 'Run failed')
+        const erroredRunId = typeof ev.run_id === 'string' && ev.run_id.trim() ? ev.run_id.trim() : ''
+        const erroredIssueNum = typeof ev.issue_number === 'number' ? ev.issue_number : null
+        const finishedAt = new Date().toISOString()
+
         setBanner({ kind: 'error', message: errMsg })
-        setRuntime((prev) => (prev ? { ...prev, active_run: null, last_error: errMsg } : prev))
+        setRuntime((prev) => {
+          if (!prev) return prev
+          const currentList = getActiveRuns(prev)
+          const matched = currentList.find(
+            (r) =>
+              (erroredRunId && r.run_id === erroredRunId) ||
+              (!erroredRunId && erroredIssueNum !== null && r.issue_number === erroredIssueNum),
+          )
+          if (matched && (matched.run_id || erroredRunId)) {
+            const retainedId = matched.run_id || erroredRunId
+            setCompletedMonitorRuns((prevCompleted) => ({
+              ...prevCompleted,
+              [retainedId]: {
+                run_id: retainedId,
+                run: matched,
+                error: errMsg,
+                finished_at: finishedAt,
+              },
+            }))
+          }
+          const remaining = erroredRunId
+            ? currentList.filter((r) => r.run_id !== erroredRunId)
+            : erroredIssueNum !== null
+              ? currentList.filter((r) => r.issue_number !== erroredIssueNum)
+              : []
+          return {
+            ...prev,
+            worker_state: remaining.length > 0 ? 'running' : 'idle',
+            active_runs: remaining,
+            active_run: remaining[0] ?? null,
+            last_error: errMsg,
+          }
+        })
       }
     }
 
@@ -1369,8 +1515,74 @@ export function App() {
     setNotifications((prev) => prev.map((n) => ({ ...n, acknowledged: true })))
   }
 
-  const workerBusy = runtime?.worker_state === 'running'
-  const activeRunIssueNumber = runtime?.active_run?.issue_number ?? null
+  const activeRuns = useMemo(() => getActiveRuns(runtime), [runtime])
+  const maxParallelIssues = Math.max(1, runtime?.max_parallel_issues ?? 1)
+  const workerBusy = activeRuns.length > 0 || runtime?.worker_state === 'running'
+  const atCapacity = activeRuns.length >= maxParallelIssues
+  const primaryActiveRun = activeRuns[0] ?? runtime?.active_run ?? null
+  const activeRunIssueNumber = primaryActiveRun?.issue_number ?? null
+  const activeRunsByIssue = useMemo(() => {
+    const map: Record<number, string> = {}
+    for (const r of activeRuns) {
+      if (typeof r.issue_number === 'number' && r.run_id) {
+        map[r.issue_number] = r.run_id
+      }
+    }
+    return map
+  }, [activeRuns])
+
+  const monitorSelectedRunId = view === 'monitor' ? route.runId : null
+
+  const handleSelectMonitorTab = useCallback(
+    (tab: 'summary' | string) => {
+      navigateRoute(
+        {
+          view: 'monitor',
+          runId: tab === 'summary' ? null : tab,
+        },
+        { replace: false },
+      )
+    },
+    [navigateRoute],
+  )
+
+  const handleOpenRunInMonitor = useCallback(
+    (runId: string) => {
+      navigateToView('monitor', { runId })
+    },
+    [navigateToView],
+  )
+
+  const handleDismissCompletedRun = useCallback(
+    (runId: string) => {
+      setCompletedMonitorRuns((prev) => {
+        if (!(runId in prev)) return prev
+        const next = { ...prev }
+        delete next[runId]
+        return next
+      })
+      if (view === 'monitor' && route.runId === runId) {
+        navigateRoute({ view: 'monitor', runId: null }, { replace: true })
+      }
+    },
+    [view, route.runId, navigateRoute],
+  )
+
+  const handleCancelRun = useCallback(async (runId: string) => {
+    try {
+      await api.cancelRun(runId)
+      setBanner({
+        kind: 'warning',
+        message: `Cancellation requested for run ${runId}. It will stop at the next safe checkpoint.`,
+      })
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to cancel run',
+      })
+    }
+  }, [])
+
   const activeParentStory = useMemo(() => {
     if (activeRunIssueNumber == null || !board) return null
     const activeCard = board.issues.find((i) => i.number === activeRunIssueNumber)
@@ -1413,9 +1625,11 @@ export function App() {
         overview={overview}
         workerBusy={workerBusy}
         daemonRunning={daemonRunning}
+        activeRuns={activeRuns}
+        maxParallelIssues={maxParallelIssues}
         activeRunIssueNumber={activeRunIssueNumber}
-        activeRunStage={runtime?.active_run?.current_stage ?? null}
-        activeRunTitle={runtime?.active_run?.issue_title ?? null}
+        activeRunStage={primaryActiveRun?.current_stage ?? null}
+        activeRunTitle={primaryActiveRun?.issue_title ?? null}
         activeRunParentIssueNumber={activeParentStory?.number ?? null}
         activeRunParentTitle={activeParentStory?.title ?? null}
         skillsStatus={skillsStatus}
@@ -1521,7 +1735,12 @@ export function App() {
           >
             <Activity size={15} />
             <span>Live monitor</span>
-            {runtime?.active_run && <span className="conn-dot running" />}
+            {activeRuns.length > 0 && (
+              <>
+                <span className="conn-dot running" />
+                {activeRuns.length > 1 && <span className="tab-count">{activeRuns.length}</span>}
+              </>
+            )}
           </button>
 
           <button
@@ -1641,7 +1860,9 @@ export function App() {
               <BoardView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={workerBusy}
+                workerBusy={atCapacity}
+                activeRunsByIssue={activeRunsByIssue}
+                onOpenRunInMonitor={handleOpenRunInMonitor}
                 onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
@@ -1652,7 +1873,9 @@ export function App() {
               <DependencyGraphView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={workerBusy}
+                workerBusy={atCapacity}
+                activeRunsByIssue={activeRunsByIssue}
+                onOpenRunInMonitor={handleOpenRunInMonitor}
                 onSelectIssue={selectIssue}
                 onRunIssue={handleRunIssue}
                 onDemoMergePr={handleDemoMergePr}
@@ -1671,6 +1894,11 @@ export function App() {
                 onRefreshSystemStats={handleRefreshSystemStats}
                 onInspectRun={handleInspectRun}
                 onSelectIssue={selectIssue}
+                selectedRunId={monitorSelectedRunId}
+                completedRuns={completedMonitorRuns}
+                onSelectTab={handleSelectMonitorTab}
+                onDismissCompletedRun={handleDismissCompletedRun}
+                onCancelRun={handleCancelRun}
               />
             )}
 
@@ -1696,7 +1924,9 @@ export function App() {
         <IssueDrawer
           issueNumber={selectedIssue}
           demoMode={overview.demo_mode}
-          workerBusy={runtime.worker_state === 'running'}
+          workerBusy={atCapacity}
+          activeRunId={activeRunsByIssue[selectedIssue] ?? null}
+          onOpenRunInMonitor={handleOpenRunInMonitor}
           externalUatDefaults={overview.external_uat}
           onClose={() => selectIssue(null)}
           onSelectIssue={(num) => selectIssue(num)}

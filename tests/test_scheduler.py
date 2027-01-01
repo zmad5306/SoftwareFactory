@@ -194,3 +194,126 @@ def test_set_status_label_strips_status_backlog() -> None:
     assert StatusLabel.IN_PROGRESS.value in in_prog.labels
     assert StatusLabel.BACKLOG.value not in in_prog.labels
 
+
+def test_story_affinity_prioritizes_active_and_partial_parent_stories_and_spills_over() -> None:
+    from vibefab.scheduler import select_next_work_items
+
+    issues = [
+        # Parent story #100 has sibling #101 currently in-progress and #102 ready
+        GitHubIssue(
+            number=100,
+            title="Parent Story A",
+            labels=[StatusLabel.TRACKING.value, "priority:P1"],
+        ),
+        GitHubIssue(
+            number=101,
+            title="Story A - Task 1",
+            labels=[StatusLabel.IN_PROGRESS.value, "priority:P1"],
+            body="<!-- factory-meta\nsplit_from: 100\n-->",
+        ),
+        GitHubIssue(
+            number=102,
+            title="Story A - Task 2",
+            labels=[StatusLabel.READY.value, "priority:P1"],
+            body="<!-- factory-meta\nsplit_from: 100\n-->",
+        ),
+        # Parent story #200 has one task done (#201) and one ready (#202) -> partial story
+        GitHubIssue(
+            number=200,
+            title="Parent Story B",
+            labels=[StatusLabel.TRACKING.value, "priority:P1"],
+        ),
+        GitHubIssue(
+            number=201,
+            title="Story B - Task 1",
+            state="closed",
+            labels=[StatusLabel.DONE.value, "priority:P1"],
+            body="<!-- factory-meta\nsplit_from: 200\n-->",
+        ),
+        GitHubIssue(
+            number=202,
+            title="Story B - Task 2",
+            labels=[StatusLabel.READY.value, "priority:P1"],
+            body="<!-- factory-meta\nsplit_from: 200\n-->",
+        ),
+        # Standalone unrelated same-priority story with lower issue number
+        GitHubIssue(
+            number=50,
+            title="Unrelated Story C",
+            labels=[StatusLabel.READY.value, "priority:P1"],
+        ),
+    ]
+
+    snap = build_queue_snapshot(issues, in_flight_issues={101})
+    assert 100 in snap.active_parent_stories
+    assert 200 in snap.partial_parent_stories
+
+    # Story-affinity order: active parent sibling (#102) -> partial parent sibling (#202) -> unrelated (#50)
+    assert [w.issue.number for w in snap.ready_eligible] == [102, 202, 50]
+
+    # Batch selection fills multiple parallel slots, spilling over across unblocked stories
+    picked = select_next_work_items(
+        issues,
+        max_items=3,
+        in_flight_issues={101},
+        story_affinity=True,
+    )
+    assert [c.issue_number for c in picked] == [102, 202, 50]
+    assert picked[0].story_affinity_tier == 0
+    assert picked[1].story_affinity_tier == 1
+    assert picked[2].story_affinity_tier == 3
+
+    # Excluding #102 as in-flight immediately spills over to #202 then #50
+    picked_spill = select_next_work_items(
+        issues,
+        max_items=2,
+        in_flight_issues={101, 102},
+        story_affinity=True,
+    )
+    assert [c.issue_number for c in picked_spill] == [202, 50]
+
+
+def test_select_next_work_items_non_gpu_only_filters_out_local_llm_work() -> None:
+    from vibefab.scheduler import select_next_work_items
+
+    issues = [
+        GitHubIssue(
+            number=10,
+            title="Ready local build story",
+            labels=[StatusLabel.READY.value, "priority:P0"],
+        ),
+        GitHubIssue(
+            number=11,
+            title="Ready for Frontier UAT merge",
+            labels=[StatusLabel.READY_FOR_UAT.value, "priority:P1"],
+        ),
+        GitHubIssue(
+            number=12,
+            title="Needs Frontier rescope",
+            labels=[StatusLabel.NEEDS_RESCOPE.value, "priority:P1"],
+        ),
+    ]
+    open_prs = [
+        PullRequestInfo(
+            number=88,
+            title="[Factory #11] UAT PR",
+            head_branch="factory/issue-11",
+            body="Closes #11",
+        )
+    ]
+
+    # When GPU is busy (allow_local_llm=False), only non-GPU Frontier items are selected
+    picked = select_next_work_items(
+        issues,
+        open_prs=open_prs,
+        max_items=4,
+        allow_local_llm=False,
+        allow_non_gpu=True,
+        include_merge=True,
+        include_rescope=True,
+    )
+    assert [c.kind for c in picked] == ["merge", "rescope"]
+    assert [c.issue_number for c in picked] == [11, 12]
+    assert all(not c.requires_local_llm for c in picked)
+
+
