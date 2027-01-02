@@ -2209,6 +2209,45 @@ class AuditStore:
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 
+    def count_issue_block_resolver_errors_since(
+        self,
+        issue_number: int,
+        *,
+        hours: int = 24,
+        target_repo: str | None = None,
+    ) -> int:
+        """Count provider/timeout error block-resolver events for an issue in the trailing window."""
+        cutoff = (datetime.now(UTC) - timedelta(hours=max(1, hours))).isoformat()
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE lower(r.target_repo) = lower(?)
+                      AND r.issue_number = ?
+                      AND lower(re.role) = ?
+                      AND lower(COALESCE(re.decision, '')) = 'error'
+                      AND re.created_at >= ?
+                    """,
+                    (target_repo, issue_number, RoleName.BLOCK_RESOLVER.value, cutoff),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE r.issue_number = ?
+                      AND lower(re.role) = ?
+                      AND lower(COALESCE(re.decision, '')) = 'error'
+                      AND re.created_at >= ?
+                    """,
+                    (issue_number, RoleName.BLOCK_RESOLVER.value, cutoff),
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
     # ------------------------------------------------------------------
     # Human-readable UI summary cache (content-hashed, persistent)
     # ------------------------------------------------------------------
