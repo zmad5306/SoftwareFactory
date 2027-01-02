@@ -465,7 +465,7 @@ def _draw_card(
 
 
 class HudRenderer:
-    """Headless Pillow renderer producing 1920x462 (or custom) VibeFab HUD frames."""
+    """Headless Pillow renderer producing 1920x462 landscape or 462x1920 portrait HUD frames."""
 
     def __init__(
         self,
@@ -473,10 +473,12 @@ class HudRenderer:
         width: int = DEFAULT_WIDTH,
         height: int = DEFAULT_HEIGHT,
         layout: str = "cockpit",
+        portrait: bool | None = None,
     ) -> None:
-        self.width = max(320, int(width))
+        self.width = max(240, int(width))
         self.height = max(240, int(height))
         self.layout = layout if layout in SINGLE_VIEWS else "cockpit"
+        self.portrait = (self.height > self.width) if portrait is None else bool(portrait)
 
     def render(
         self,
@@ -495,12 +497,30 @@ class HudRenderer:
             if view_override in SINGLE_VIEWS
             else self.layout
         )
+        clock_dt = now or datetime.now()
+
+        if self.portrait:
+            from vibefab.hud.portrait_renderer import render_portrait_frame
+
+            img = render_portrait_frame(
+                snapshot,
+                active_view=active_view,
+                clock_dt=clock_dt,
+                jumbotron=jumbotron,
+            )
+            target_size = (
+                (self.width, self.height)
+                if self.height > self.width
+                else (self.height, self.width)
+            )
+            if img.size != target_size:
+                img = img.resize(target_size, Image.Resampling.LANCZOS)
+            return img
 
         base_w, base_h = DEFAULT_WIDTH, DEFAULT_HEIGHT
         img = Image.new("RGB", (base_w, base_h), BG_COLOR)
         draw = ImageDraw.Draw(img)
 
-        clock_dt = now or datetime.now()
         self._draw_header(draw, snapshot, clock_dt, base_w, jumbotron=jumbotron)
 
         if active_view == "compact":

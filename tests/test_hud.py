@@ -689,3 +689,40 @@ def test_cli_hud_preview_and_setup_linux(tmp_path: Path) -> None:
     assert res_setup.exit_code == 0, res_setup.output
     assert "0416" in res_setup.output
     assert "vibefab-hud.service" in res_setup.output
+
+    # Vertical portrait preview (--rotate 90) renders native 462x1920 upright canvas
+    out_vert = tmp_path / "preview_vert.png"
+    res_vert = runner.invoke(
+        cli_app,
+        [
+            "hud",
+            "preview",
+            "--demo",
+            "--layout",
+            "jumbotron",
+            "--rotate",
+            "90",
+            "--out",
+            str(out_vert),
+        ],
+    )
+    assert res_vert.exit_code == 0, res_vert.output
+    with Image.open(out_vert) as im:
+        assert im.size == (462, 1920)
+
+
+@pytest.mark.parametrize("layout", ["cockpit", "pipeline", "queue", "thermals", "compact"])
+def test_portrait_renderer_all_views_and_wire_rotation(layout: str) -> None:
+    from vibefab.hud.renderer import JumbotronIndicator
+
+    snap = _sample_active_snapshot()
+    renderer = HudRenderer(width=462, height=1920, layout=layout, portrait=True)
+    jb = JumbotronIndicator(view_name=layout, view_index=0, total_views=4, progress=0.4)
+    img = renderer.render(snap, jumbotron=jb)
+    assert img.size == (462, 1920)
+
+    # Wire encoding rotates the 462x1920 portrait image back to the panel's 1920x462 landscape buffer.
+    wire_jpeg = encode_jpeg_for_panel(img, quality=85, rotate=90)
+    assert wire_jpeg.startswith(b"\xff\xd8")
+    assert len(wire_jpeg) < MAX_FRAME_BYTES
+
