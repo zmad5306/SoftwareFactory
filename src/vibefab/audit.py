@@ -794,6 +794,7 @@ class AuditStore:
                 ("timed_completion_tokens", "INTEGER NOT NULL DEFAULT 0"),
                 ("tps_samples", "INTEGER NOT NULL DEFAULT 0"),
                 ("router_decisions_json", "TEXT NOT NULL DEFAULT ''"),
+                ("sandbox_tooling_gaps_json", "TEXT NOT NULL DEFAULT '[]'"),
             )
             for col_name, col_def in migrations:
                 if col_name not in cols:
@@ -908,6 +909,7 @@ class AuditStore:
             if summary.router_decisions is not None
             else ""
         )
+        gaps_json = json.dumps(list(summary.sandbox_tooling_gaps))
         with self._connect() as conn:
             conn.execute(
                 """
@@ -930,6 +932,7 @@ class AuditStore:
                     reason = ?,
                     sandbox_backend = ?,
                     sandbox_services_json = ?,
+                    sandbox_tooling_gaps_json = ?,
                     router_decisions_json = CASE WHEN ? != '' THEN ? ELSE router_decisions_json END,
                     started_at = ?,
                     finished_at = ?
@@ -955,6 +958,7 @@ class AuditStore:
                     summary.reason,
                     summary.sandbox_backend or "worktree",
                     json.dumps(list(summary.sandbox_services)),
+                    gaps_json,
                     router_json,
                     router_json,
                     summary.started_at,
@@ -974,6 +978,14 @@ class AuditStore:
                     raw_services = [str(item) for item in loaded if str(item).strip()]
             except (TypeError, ValueError):
                 raw_services = []
+        raw_gaps: list[dict[str, Any]] = []
+        if "sandbox_tooling_gaps_json" in keys and row["sandbox_tooling_gaps_json"]:
+            try:
+                loaded_gaps = json.loads(row["sandbox_tooling_gaps_json"])
+                if isinstance(loaded_gaps, list):
+                    raw_gaps = [item for item in loaded_gaps if isinstance(item, dict)]
+            except (TypeError, ValueError):
+                raw_gaps = []
         router_decisions: RunRouterDecisions | None = None
         if "router_decisions_json" in keys and row["router_decisions_json"]:
             try:
@@ -1019,6 +1031,7 @@ class AuditStore:
                 row["sandbox_backend"] if "sandbox_backend" in keys and row["sandbox_backend"] else "worktree"
             ),
             sandbox_services=raw_services,
+            sandbox_tooling_gaps=raw_gaps,
             router_decisions=router_decisions,
             started_at=row["started_at"],
             finished_at=row["finished_at"],

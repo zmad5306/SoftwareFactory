@@ -678,9 +678,55 @@ class FactoryGraphState(TypedDict, total=False):
     blocked_reason: str
     missing_prerequisites: list[str]
     escalation_reason: str
+    sandbox_tooling_gaps: list[dict[str, Any]]
     final_status: str
     pr_number: int | None
     pr_url: str
+
+
+def _merge_sandbox_tooling_gaps(
+    existing: list[dict[str, Any]] | None,
+    *new_gaps: dict[str, Any] | None,
+) -> list[dict[str, Any]]:
+    merged: list[dict[str, Any]] = [g for g in (existing or []) if isinstance(g, dict)]
+    seen = {
+        (
+            str(g.get("kind") or ""),
+            str(g.get("missing_item") or "").lower(),
+            bool(g.get("blocking", False)),
+        )
+        for g in merged
+    }
+    for gap in new_gaps:
+        if not isinstance(gap, dict):
+            continue
+        key = (
+            str(gap.get("kind") or ""),
+            str(gap.get("missing_item") or "").lower(),
+            bool(gap.get("blocking", False)),
+        )
+        if key not in seen:
+            seen.add(key)
+            merged.append(gap)
+    return merged
+
+
+def _extract_gaps_from_evidence(evidence: list[Any]) -> list[dict[str, Any]]:
+    gaps: list[dict[str, Any]] = []
+    for ev in evidence:
+        gap = getattr(ev, "sandbox_tooling_gap", None)
+        if isinstance(gap, dict):
+            gaps.append(gap)
+    return gaps
+
+
+def _extract_gap_from_exception(exc: BaseException) -> dict[str, Any] | None:
+    gap = getattr(exc, "sandbox_tooling_gap", None)
+    if gap is None:
+        return None
+    dumped = gap.model_dump() if hasattr(gap, "model_dump") else dict(gap)
+    dumped.setdefault("blocking", True)
+    return dumped
 
 
 @dataclass
@@ -2146,6 +2192,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "dev_retry_cycles": 0,
                     "rework_feedback": "",
                     "developer_output": aggregated_output.model_dump(),
+                    "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                        state.get("sandbox_tooling_gaps"),
+                        *_extract_gaps_from_evidence(latest_evidence),
+                    ),
                 }
                 done_updates.update(_clear_retry_ratchet_state())
                 return done_updates
@@ -2155,6 +2205,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "current_stage": "build",
                     "completed_build_step_ids": completed_ids,
                     "escalation_reason": str(exc),
+                    "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                        state.get("sandbox_tooling_gaps"),
+                        _extract_gap_from_exception(exc),
+                    ),
                 }
             except Exception as exc:  # noqa: BLE001
                 return {
@@ -2264,6 +2318,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "step_counter": step,
                 "current_stage": "build",
                 "developer_output": output.model_dump(),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    *_extract_gaps_from_evidence(output.command_evidence),
+                ),
             }
             if not output.local_checks_passed:
                 updates["last_rejecting_gate"] = "build_verification"
@@ -2302,6 +2360,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "step_counter": step,
                 "current_stage": "build",
                 "escalation_reason": str(exc),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    _extract_gap_from_exception(exc),
+                ),
             }
         except Exception as exc:  # noqa: BLE001
             return {
@@ -2394,6 +2456,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     if output.ui_verification is not None
                     else None
                 ),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    *_extract_gaps_from_evidence(output.command_evidence),
+                ),
             }
             if output.decision == "fail":
                 updates["last_rejecting_gate"] = "test"
@@ -2421,6 +2487,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "step_counter": step,
                 "current_stage": "test",
                 "escalation_reason": str(exc),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    _extract_gap_from_exception(exc),
+                ),
             }
         except Exception as exc:  # noqa: BLE001
             return {
@@ -3082,6 +3152,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 event_prefix="dev_command",
                 guardrails=ctx.config.guardrails,
                 on_event=_role_event_forwarder(ctx, state["run_id"]),
+                sandbox_config=ctx.sandbox_config,
             )
         except EnvironmentToolchainError as exc:
             return {
@@ -3090,6 +3161,10 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "fallback_attempts": attempts,
                 "trigger_fallback_unblock": False,
                 "escalation_reason": str(exc),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    _extract_gap_from_exception(exc),
+                ),
             }
 
         changed_files = ctx.workspace.get_changed_files(ctx.handle)
@@ -4268,6 +4343,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "blocked_reason": "",
         "missing_prerequisites": [],
         "escalation_reason": "",
+        "sandbox_tooling_gaps": [],
     }
 
     builder = _build_graph(ctx)
@@ -4369,6 +4445,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         reason=reason,
         sandbox_backend=sandbox_backend,
         sandbox_services=sandbox_services,
+        sandbox_tooling_gaps=list(final_state.get("sandbox_tooling_gaps") or []),
         router_decisions=router_decisions,
         started_at=started_at,
         finished_at=datetime.now(UTC).isoformat(),

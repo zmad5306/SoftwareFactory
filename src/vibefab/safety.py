@@ -15,9 +15,31 @@ import time
 import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel
 
 from vibefab.config import GuardrailsConfig, TargetRepoCommands
 from vibefab.models import CommandEvidence, ThroughputStats, TokenUsage
+
+SandboxToolingGapKind = Literal[
+    "missing_rust_target",
+    "missing_pkg_config",
+    "missing_c_header",
+    "missing_c_library",
+    "missing_cli_tool",
+]
+
+
+class SandboxToolingGap(BaseModel):
+    """Structured diagnosis of a missing toolchain component inside a sandbox container."""
+
+    kind: SandboxToolingGapKind
+    missing_item: str
+    summary: str
+    suggested_install: str
+    evidence_snippet: str = ""
+    dockerfile_path: str = ""
 
 
 class SafetyViolationError(RuntimeError):
@@ -29,7 +51,37 @@ class BudgetExceededError(RuntimeError):
 
 
 class EnvironmentToolchainError(RuntimeError):
-    """Raised when a required verification toolchain binary is missing from the host environment."""
+    """Raised when a required verification toolchain binary is missing from the environment."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        sandbox_tooling_gap: SandboxToolingGap | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.sandbox_tooling_gap = sandbox_tooling_gap
+
+
+class SandboxToolingGapError(EnvironmentToolchainError):
+    """Raised when a target repository's custom sandbox Dockerfile lacks required build/test tooling."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        gap: SandboxToolingGap,
+        dockerfile_path: str = "",
+    ) -> None:
+        eff_dockerfile = (dockerfile_path or gap.dockerfile_path or "").strip()
+        resolved_gap = (
+            gap.model_copy(update={"dockerfile_path": eff_dockerfile})
+            if eff_dockerfile and gap.dockerfile_path != eff_dockerfile
+            else gap
+        )
+        super().__init__(message, sandbox_tooling_gap=resolved_gap)
+        self.gap = resolved_gap
+        self.dockerfile_path = eff_dockerfile
 
 
 _SHELL_OPERATORS = {"&&", "||", ";", "|", "&"}
@@ -176,6 +228,416 @@ def extract_leading_executables(command: str) -> list[str]:
     return executables
 
 
+_RUST_MISSING_TARGET_E0463_RE = re.compile(
+    r"error\[E0463\]:\s*can't find crate for [`'\"]std[`'\"]",
+    re.IGNORECASE,
+)
+_RUSTUP_TARGET_ADD_RE = re.compile(
+    r"rustup\s+target\s+add\s+([A-Za-z0-9_.-]+)",
+    re.IGNORECASE,
+)
+_RUST_TARGET_NOT_INSTALLED_RE = re.compile(
+    r"the\s+[`'\"]?([A-Za-z0-9_]+-[A-Za-z0-9_]+-[A-Za-z0-9_.-]+)[`'\"]?\s+target\s+may\s+not\s+be\s+installed",
+    re.IGNORECASE,
+)
+_CARGO_TARGET_FLAG_RE = re.compile(
+    r"--target(?:=|\s+)([A-Za-z0-9_]+-[A-Za-z0-9_]+-[A-Za-z0-9_.-]+)",
+)
+
+_PKG_CONFIG_MISSING_BIN_RE = re.compile(
+    r"(?:could not run\s+[`'\"]pkg-config[`'\"].{0,200}?(?:no such file or directory|not found|os error 2)"
+    r"|failed to run\s+[`'\"]?pkg-config[`'\"]?.{0,200}?(?:no such file or directory|not found)"
+    r"|pkg-config:\s*(?:command\s+)?not\s+found)",
+    re.IGNORECASE | re.DOTALL,
+)
+_PKG_CONFIG_SYSTEM_LIB_RE = re.compile(
+    r"the system library\s+[`'\"]?([A-Za-z0-9_.+-]+)[`'\"]?\s+required by crate",
+    re.IGNORECASE,
+)
+_PKG_CONFIG_PACKAGE_NOT_FOUND_RE = re.compile(
+    r"(?:Package\s+([A-Za-z0-9_.+-]+)\s+was not found in the pkg-config search path"
+    r"|No package\s+['`\"]([A-Za-z0-9_.+-]+)['`\"]\s+found)",
+    re.IGNORECASE,
+)
+_PKG_CONFIG_FAILED_RE = re.compile(
+    r"(?:pkg-config\s+exited with status code|failed to run\s+[`'\"]?pkg-config|"
+    r"pkg-config\s+has not been configured)",
+    re.IGNORECASE,
+)
+_MISSING_C_HEADER_RE = re.compile(
+    r"fatal error:\s*([A-Za-z0-9_./+-]+\.h):\s*No such file or directory",
+    re.IGNORECASE,
+)
+_MISSING_LINKER_LIB_RE = re.compile(
+    r"(?:cannot find|unable to find library)\s+-l([A-Za-z0-9_+.-]+)",
+    re.IGNORECASE,
+)
+_SHELL_CMD_NOT_FOUND_RE = re.compile(
+    r"(?:^\s*(?:(?:bash|sh|zsh|dash|/bin/(?:ba|da)?sh):(?:\s*line\s*\d+:)?\s*|\S+:\s*\d+:\s*)"
+    r"([A-Za-z0-9_./-]+):\s*(?:command\s+)?not\s+found\b"
+    r"|^\s*([A-Za-z0-9_./-]+):\s*command\s+not\s+found\b)",
+    re.IGNORECASE | re.MULTILINE,
+)
+_TOOL_COULD_NOT_FIND_RE = re.compile(
+    r"(?:could not find|failed to (?:find|execute|invoke|spawn)|unable to find)\s+"
+    r"[`'\"]([A-Za-z0-9_.-]+)[`'\"]",
+    re.IGNORECASE,
+)
+_ENV_NO_SUCH_TOOL_RE = re.compile(
+    r"env:\s*['`\"]?([A-Za-z0-9_.-]+)['`\"]?:\s*No such file or directory",
+    re.IGNORECASE,
+)
+_RUST_LINKER_NOT_FOUND_RE = re.compile(
+    r"error:\s*linker\s+[`'\"]([A-Za-z0-9_.+-]+)[`'\"]\s+not\s+found",
+    re.IGNORECASE,
+)
+
+_KNOWN_BUILD_CLI_TOOLS: frozenset[str] = frozenset(
+    {
+        "autoconf",
+        "automake",
+        "bindgen",
+        "bison",
+        "buf",
+        "bun",
+        "cargo",
+        "cargo-audit",
+        "cargo-deny",
+        "cargo-nextest",
+        "cargo-tauri",
+        "cbindgen",
+        "cc",
+        "clang",
+        "clang++",
+        "clippy",
+        "cmake",
+        "cross",
+        "curl",
+        "deno",
+        "diesel",
+        "flatc",
+        "flex",
+        "g++",
+        "gcc",
+        "git",
+        "go",
+        "gradle",
+        "java",
+        "javac",
+        "jq",
+        "libtool",
+        "lld",
+        "llvm-config",
+        "m4",
+        "make",
+        "maturin",
+        "mold",
+        "mvn",
+        "nasm",
+        "ninja",
+        "node",
+        "npm",
+        "npx",
+        "openssl",
+        "perl",
+        "pip",
+        "pip3",
+        "pkg-config",
+        "playwright",
+        "pnpm",
+        "protoc",
+        "psql",
+        "python",
+        "python3",
+        "rustc",
+        "rustfmt",
+        "rustup",
+        "sqlite3",
+        "sqlx",
+        "swig",
+        "tauri",
+        "trunk",
+        "uv",
+        "wasm-bindgen",
+        "wasm-pack",
+        "wget",
+        "xvfb-run",
+        "yarn",
+        "yasm",
+    }
+)
+
+_CLI_INSTALL_HINTS: dict[str, str] = {
+    "protoc": "apt-get install -y --no-install-recommends protobuf-compiler",
+    "pkg-config": "apt-get install -y --no-install-recommends pkg-config",
+    "cmake": "apt-get install -y --no-install-recommends cmake",
+    "clang": "apt-get install -y --no-install-recommends clang",
+    "clang++": "apt-get install -y --no-install-recommends clang",
+    "gcc": "apt-get install -y --no-install-recommends build-essential",
+    "g++": "apt-get install -y --no-install-recommends build-essential",
+    "cc": "apt-get install -y --no-install-recommends build-essential",
+    "make": "apt-get install -y --no-install-recommends build-essential",
+    "ninja": "apt-get install -y --no-install-recommends ninja-build",
+    "wasm-pack": "cargo install --locked wasm-pack",
+    "wasm-bindgen": "cargo install --locked wasm-bindgen-cli",
+    "sqlx": "cargo install --locked sqlx-cli",
+    "diesel": "cargo install --locked diesel_cli",
+    "cargo-nextest": "cargo install --locked cargo-nextest",
+    "cargo-tauri": "cargo install --locked tauri-cli",
+    "tauri": "cargo install --locked tauri-cli",
+    "trunk": "cargo install --locked trunk",
+    "xvfb-run": "apt-get install -y --no-install-recommends xvfb",
+    "python3": "apt-get install -y --no-install-recommends python3 python3-pip",
+    "python": "apt-get install -y --no-install-recommends python3 python3-pip",
+    "pip3": "apt-get install -y --no-install-recommends python3-pip",
+    "pip": "apt-get install -y --no-install-recommends python3-pip",
+    "node": "Install Node.js/npm (e.g. nodejs npm via apt-get or NodeSource) in the sandbox Dockerfile",
+    "npm": "Install Node.js/npm (e.g. nodejs npm via apt-get or NodeSource) in the sandbox Dockerfile",
+    "npx": "Install Node.js/npm (e.g. nodejs npm via apt-get or NodeSource) in the sandbox Dockerfile",
+    "pnpm": "npm install -g pnpm (or corepack enable)",
+    "yarn": "npm install -g yarn (or corepack enable)",
+    "sqlite3": "apt-get install -y --no-install-recommends sqlite3 libsqlite3-dev",
+    "jq": "apt-get install -y --no-install-recommends jq",
+}
+
+_PKG_CONFIG_APT_HINTS: dict[str, str] = {
+    "openssl": "libssl-dev",
+    "libssl": "libssl-dev",
+    "libcrypto": "libssl-dev",
+    "sqlite3": "libsqlite3-dev",
+    "zlib": "zlib1g-dev",
+    "libudev": "libudev-dev",
+    "dbus-1": "libdbus-1-dev",
+    "alsa": "libasound2-dev",
+    "gtk+-3.0": "libgtk-3-dev",
+    "webkit2gtk-4.1": "libwebkit2gtk-4.1-dev",
+    "webkit2gtk-4.0": "libwebkit2gtk-4.0-dev",
+    "libsoup-3.0": "libsoup-3.0-dev",
+    "javascriptcoregtk-4.1": "libjavascriptcoregtk-4.1-dev",
+    "ayatana-appindicator3-0.1": "libayatana-appindicator3-dev",
+    "x11": "libx11-dev",
+    "libpq": "libpq-dev",
+    "libcurl": "libcurl4-openssl-dev",
+    "libffi": "libffi-dev",
+}
+
+_HEADER_APT_HINTS: dict[str, str] = {
+    "openssl/ssl.h": "libssl-dev",
+    "openssl/evp.h": "libssl-dev",
+    "sqlite3.h": "libsqlite3-dev",
+    "zlib.h": "zlib1g-dev",
+    "python.h": "python3-dev",
+    "ffi.h": "libffi-dev",
+    "libpq-fe.h": "libpq-dev",
+    "curl/curl.h": "libcurl4-openssl-dev",
+    "alsa/asoundlib.h": "libasound2-dev",
+    "dbus/dbus.h": "libdbus-1-dev",
+    "libudev.h": "libudev-dev",
+    "gtk/gtk.h": "libgtk-3-dev",
+    "x11/xlib.h": "libx11-dev",
+}
+
+_LINKER_LIB_APT_HINTS: dict[str, str] = {
+    "ssl": "libssl-dev",
+    "crypto": "libssl-dev",
+    "sqlite3": "libsqlite3-dev",
+    "z": "zlib1g-dev",
+    "pq": "libpq-dev",
+    "curl": "libcurl4-openssl-dev",
+    "ffi": "libffi-dev",
+    "asound": "libasound2-dev",
+    "dbus-1": "libdbus-1-dev",
+    "udev": "libudev-dev",
+}
+
+
+def _extract_evidence_snippet(text: str, match: re.Match[str] | None = None, *, max_len: int = 360) -> str:
+    cleaned = (text or "").strip()
+    if not cleaned:
+        return ""
+    if match is not None:
+        start = max(0, match.start() - 80)
+        end = min(len(cleaned), match.end() + 200)
+        snippet = cleaned[start:end].strip()
+    else:
+        snippet = cleaned[:max_len]
+    if len(snippet) > max_len:
+        snippet = snippet[: max_len - 1].rstrip() + "…"
+    return snippet
+
+
+def detect_sandbox_tooling_gap(
+    evidence: CommandEvidence,
+    *,
+    dockerfile_path: str = "",
+) -> SandboxToolingGap | None:
+    """Classify deterministic container toolchain gaps (missing Rust target, pkg-config/C libs, build CLIs)."""
+    if evidence.passed:
+        return None
+    combined = f"{evidence.stderr or ''}\n{evidence.stdout or ''}"
+    eff_dockerfile = dockerfile_path.strip()
+
+    # 1. Missing Rust rustup target (`error[E0463]: can't find crate for 'std'`)
+    e0463_match = _RUST_MISSING_TARGET_E0463_RE.search(combined)
+    if e0463_match is not None and (
+        "target may not be installed" in combined.lower()
+        or "rustup target add" in combined.lower()
+    ):
+        triple = ""
+        m_add = _RUSTUP_TARGET_ADD_RE.search(combined)
+        if m_add:
+            triple = m_add.group(1).strip()
+        if not triple:
+            m_not = _RUST_TARGET_NOT_INSTALLED_RE.search(combined)
+            if m_not:
+                triple = m_not.group(1).strip()
+        if not triple:
+            m_flag = _CARGO_TARGET_FLAG_RE.search(evidence.command or "")
+            if m_flag:
+                triple = m_flag.group(1).strip()
+        item = triple or "unknown-rust-target"
+        install_cmd = (
+            f"rustup target add {triple}" if triple else "rustup target add <target-triple>"
+        )
+        return SandboxToolingGap(
+            kind="missing_rust_target",
+            missing_item=item,
+            summary=f"Missing Rust target `{item}` in sandbox container (E0463: can't find crate for `std`).",
+            suggested_install=install_cmd,
+            evidence_snippet=_extract_evidence_snippet(combined, e0463_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    # 2. Missing `pkg-config` executable itself
+    pkg_bin_match = _PKG_CONFIG_MISSING_BIN_RE.search(combined)
+    if pkg_bin_match is not None:
+        return SandboxToolingGap(
+            kind="missing_cli_tool",
+            missing_item="pkg-config",
+            summary="Missing CLI tool `pkg-config` in sandbox container.",
+            suggested_install=_CLI_INSTALL_HINTS["pkg-config"],
+            evidence_snippet=_extract_evidence_snippet(combined, pkg_bin_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    # 3. Missing `pkg-config` system library
+    pkg_lib_match = _PKG_CONFIG_SYSTEM_LIB_RE.search(combined) or _PKG_CONFIG_PACKAGE_NOT_FOUND_RE.search(combined)
+    if pkg_lib_match is not None:
+        lib_name = next((g.strip() for g in pkg_lib_match.groups() if g and g.strip()), "")
+        if lib_name:
+            apt_pkg = _PKG_CONFIG_APT_HINTS.get(lib_name.lower(), f"lib{lib_name}-dev")
+            return SandboxToolingGap(
+                kind="missing_pkg_config",
+                missing_item=lib_name,
+                summary=f"Missing pkg-config system library `{lib_name}` in sandbox container.",
+                suggested_install=f"apt-get install -y --no-install-recommends pkg-config {apt_pkg}",
+                evidence_snippet=_extract_evidence_snippet(combined, pkg_lib_match),
+                dockerfile_path=eff_dockerfile,
+            )
+    pkg_fail_match = _PKG_CONFIG_FAILED_RE.search(combined)
+    if pkg_fail_match is not None:
+        return SandboxToolingGap(
+            kind="missing_pkg_config",
+            missing_item="pkg-config",
+            summary="pkg-config dependency lookup failed inside sandbox container.",
+            suggested_install="apt-get install -y --no-install-recommends pkg-config <required-dev-library>",
+            evidence_snippet=_extract_evidence_snippet(combined, pkg_fail_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    # 4. Missing C header (`fatal error: <header>.h: No such file or directory`)
+    hdr_match = _MISSING_C_HEADER_RE.search(combined)
+    if hdr_match is not None:
+        header = hdr_match.group(1).strip()
+        hdr_apt_pkg = _HEADER_APT_HINTS.get(header.lower())
+        suggested = (
+            f"apt-get install -y --no-install-recommends {hdr_apt_pkg}"
+            if hdr_apt_pkg
+            else f"Install the C development package providing `{header}` in the sandbox Dockerfile"
+        )
+        return SandboxToolingGap(
+            kind="missing_c_header",
+            missing_item=header,
+            summary=f"Missing C header `{header}` in sandbox container.",
+            suggested_install=suggested,
+            evidence_snippet=_extract_evidence_snippet(combined, hdr_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    # 5. Missing C/linker library (`cannot find -l<lib>`)
+    lib_match = _MISSING_LINKER_LIB_RE.search(combined)
+    if lib_match is not None:
+        lib = lib_match.group(1).strip()
+        apt_pkg = _LINKER_LIB_APT_HINTS.get(lib.lower(), f"lib{lib}-dev")
+        return SandboxToolingGap(
+            kind="missing_c_library",
+            missing_item=f"-l{lib}",
+            summary=f"Missing native linker library `-l{lib}` in sandbox container.",
+            suggested_install=f"apt-get install -y --no-install-recommends {apt_pkg}",
+            evidence_snippet=_extract_evidence_snippet(combined, lib_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    # 6. Missing known build/codegen CLI tool (exit 127, command not found, linker not found, tool finder)
+    tool_name = ""
+    tool_match: re.Match[str] | None = None
+
+    m_linker = _RUST_LINKER_NOT_FOUND_RE.search(combined)
+    if m_linker is not None:
+        cand = Path(m_linker.group(1).strip()).name.lower()
+        if cand in _KNOWN_BUILD_CLI_TOOLS:
+            tool_name = cand
+            tool_match = m_linker
+
+    if not tool_name:
+        m_shell = _SHELL_CMD_NOT_FOUND_RE.search(combined)
+        if m_shell is not None:
+            raw_tok = next((g.strip() for g in m_shell.groups() if g and g.strip()), "")
+            cand = Path(raw_tok).name.lower() if raw_tok else ""
+            if cand in _KNOWN_BUILD_CLI_TOOLS:
+                tool_name = cand
+                tool_match = m_shell
+
+    if not tool_name:
+        m_find = _TOOL_COULD_NOT_FIND_RE.search(combined)
+        if m_find is not None:
+            cand = Path(m_find.group(1).strip()).name.lower()
+            if cand in _KNOWN_BUILD_CLI_TOOLS:
+                tool_name = cand
+                tool_match = m_find
+
+    if not tool_name:
+        m_env = _ENV_NO_SUCH_TOOL_RE.search(combined)
+        if m_env is not None:
+            cand = Path(m_env.group(1).strip()).name.lower()
+            if cand in _KNOWN_BUILD_CLI_TOOLS:
+                tool_name = cand
+                tool_match = m_env
+
+    if not tool_name and evidence.exit_code == 127:
+        for exe in extract_leading_executables(evidence.command or ""):
+            cand = exe.lower()
+            if cand in _KNOWN_BUILD_CLI_TOOLS:
+                tool_name = cand
+                break
+
+    if tool_name:
+        suggested = _CLI_INSTALL_HINTS.get(
+            tool_name,
+            f"Install `{tool_name}` in the sandbox Dockerfile",
+        )
+        return SandboxToolingGap(
+            kind="missing_cli_tool",
+            missing_item=tool_name,
+            summary=f"Missing build/codegen CLI tool `{tool_name}` in sandbox container.",
+            suggested_install=suggested,
+            evidence_snippet=_extract_evidence_snippet(combined, tool_match),
+            dockerfile_path=eff_dockerfile,
+        )
+
+    return None
+
+
 def detect_environment_toolchain_error(evidence: CommandEvidence) -> str | None:
     """Return an actionable host-fix diagnosis if `evidence` failed due to a missing/broken toolchain."""
     if evidence.passed:
@@ -195,6 +657,7 @@ def detect_environment_toolchain_error(evidence: CommandEvidence) -> str | None:
 def is_missing_command_evidence(evidence: CommandEvidence) -> bool:
     """Return True when a verification command failed due to a missing command or host toolchain error."""
     return detect_environment_toolchain_error(evidence) is not None
+
 
 
 def _extract_cargo_config_linkers(cargo_home: Path) -> list[tuple[Path, str, str]]:

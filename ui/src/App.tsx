@@ -1997,6 +1997,8 @@ export function App() {
                 onOpenRefinementSession={handleOpenRefinementSession}
                 onSelectIssue={selectIssue}
                 onInspectRun={handleInspectRun}
+                onResolveBlock={handleResolveBlock}
+                blockResolverEnabled={overview.block_resolver?.enabled ?? true}
                 onFactoryHealthUpdated={(health) =>
                   setOverview((prev) => (prev ? { ...prev, factory_health: health } : prev))
                 }

@@ -19,6 +19,7 @@ FailureBucket = Literal[
     "transient_infra",
     "near_finish_code",
     "plan_or_scope_mismatch",
+    "sandbox_tooling_gap",
     "factory_harness_bug",
     "human_decision_required",
 ]
@@ -45,6 +46,12 @@ class SelfHealAssessment(BaseModel):
     prior_self_heals: int = 0
     max_self_heals: int = 1
 
+
+_SANDBOX_TOOLING_GAP_RE = re.compile(
+    r"(?:\[Sandbox Tooling Gap\]|sandbox[ _]tooling[ _]gap|"
+    r"missing (?:rust target|pkg-config|c header|native linker library|build/codegen cli tool) .* in sandbox container)",
+    re.I,
+)
 
 _TRANSIENT_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ("rate_limit", re.compile(r"\b(?:429|rate[ _-]?limit|quota exceeded|too many requests)\b", re.I)),
@@ -131,6 +138,25 @@ def assess_failure_for_self_heal(
     under_frontier_cap = (
         max_frontier_builds_per_day == 0 or frontier_builds_today < max_frontier_builds_per_day
     )
+
+    # 0. Target-repo custom sandbox Dockerfile tooling gap (distinct from VibeFab harness bugs).
+    if _SANDBOX_TOOLING_GAP_RE.search(text):
+        return SelfHealAssessment(
+            bucket="sandbox_tooling_gap",
+            heal_action="escalate_needs_human",
+            suspected_factory_bug=False,
+            factory_bug_signature="",
+            plain_english_diagnosis=(
+                "Target repository's custom sandbox Dockerfile is missing required build/test tooling."
+            ),
+            plain_english_action=(
+                "Paused without burning retries — run Frontier Block Resolver to open a "
+                "human-reviewable sandbox Dockerfile fix PR, or add the missing package/target "
+                "to the repo's sandbox Dockerfile."
+            ),
+            prior_self_heals=prior_self_heals,
+            max_self_heals=max_self_heals,
+        )
 
     # 1. Hard factory/harness bugs: always flag clearly so developers spot them immediately.
     for sig, diag, pat in _FACTORY_BUG_PATTERNS:
@@ -303,7 +329,15 @@ def format_needs_human_summary(
     raw_reason: str,
 ) -> tuple[str, str]:
     """Return `(short_plain_reason, markdown_comment_detail)` for a `needs-human` escalation."""
-    tag = "[Factory Bug]" if assessment.suspected_factory_bug else "[Human Decision]"
+    if assessment.suspected_factory_bug:
+        tag = "[Factory Bug]"
+        heading = "### Suspected VibeFab Factory Bug — Paused"
+    elif assessment.bucket == "sandbox_tooling_gap":
+        tag = "[Sandbox Tooling Gap]"
+        heading = "### Sandbox Dockerfile Tooling Gap — Human-Gated Fix Available"
+    else:
+        tag = "[Human Decision]"
+        heading = "### Human Decision Needed — Paused"
     short_raw = " ".join((raw_reason or "").split()).strip()
     if len(short_raw) > 260:
         short_raw = short_raw[:259].rsplit(" ", 1)[0] + "…"
@@ -311,11 +345,6 @@ def format_needs_human_summary(
     if short_raw and short_raw.lower() not in assessment.plain_english_diagnosis.lower():
         short_reason = f"{short_reason} ({short_raw})"
 
-    heading = (
-        "### Suspected VibeFab Factory Bug — Paused"
-        if assessment.suspected_factory_bug
-        else "### Human Decision Needed — Paused"
-    )
     lines = [
         heading,
         f"- **What happened:** {assessment.plain_english_diagnosis}",

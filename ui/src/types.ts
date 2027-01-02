@@ -824,13 +824,17 @@ export interface UIVerificationReport {
 export interface FactoryHealthAlert {
   id: string
   severity: 'warning' | 'critical'
-  category: 'factory_bug' | 'efficiency' | 'infra'
+  category: 'factory_bug' | 'efficiency' | 'infra' | 'sandbox_tooling'
   title: string
   plain_english_summary: string
   suggested_fix: string
   occurrences: number
   affected_issues: number[]
   run_ids: string[]
+  missing_items?: string[]
+  pr_number?: number | null
+  pr_url?: string
+  action_kind?: '' | 'open_pr' | 'resolve_block'
 }
 
 export interface FactoryHealthReport {

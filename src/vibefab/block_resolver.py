@@ -14,17 +14,26 @@ Follows VibeFab's deterministic state-machine paradigm:
 
 from __future__ import annotations
 
+import difflib
 import logging
 import re
+import shutil
+import subprocess
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Literal
 
 from pydantic import BaseModel, Field
 
 from vibefab.audit import AuditStore
-from vibefab.config import FactoryConfig, TargetRepoConfig
+from vibefab.config import (
+    FactoryConfig,
+    ResolvedSandboxConfig,
+    TargetRepoConfig,
+    validate_relative_dockerfile,
+)
 from vibefab.frontier import (
     FrontierProvider,
     FrontierProviderError,
@@ -34,7 +43,11 @@ from vibefab.frontier import (
     default_frontier_registry,
     discover_agent_files,
 )
-from vibefab.github_client import GitHubControlPlane, ensure_default_labels_best_effort
+from vibefab.github_client import (
+    GitHubControlPlane,
+    _pr_matches_issue,
+    ensure_default_labels_best_effort,
+)
 from vibefab.integrity import format_integrity_violations, run_diff_integrity_guards
 from vibefab.issue_parser import parse_issue_metadata
 from vibefab.models import (
@@ -47,11 +60,16 @@ from vibefab.models import (
 )
 from vibefab.plan_cache import invalidate_cached_plan
 from vibefab.routing import find_matching_paths
+from vibefab.safety import resolve_safe_path
 from vibefab.workspace.base import WorkspaceHandle, WorkspaceRunner
+from vibefab.workspace.docker_runner import compute_dockerfile_image_tag
 
 logger = logging.getLogger(__name__)
 
 BLOCK_RESOLVER_COMMENT_MARKER = "<!-- vibefab-block-resolver -->"
+SANDBOX_FIX_PR_MARKER = "<!-- vibefab-sandbox-fix-pr -->"
+SANDBOX_FIX_ISSUE_MARKER = "<!-- vibefab-sandbox-fix-issue -->"
+SANDBOX_FIX_BRANCH_PREFIX = "vibefab/sandbox-fix-"
 
 _META_BLOCK_RE = re.compile(
     r"<!--\s*(?:vibefab|factory)-meta\b.*?-->",
@@ -63,6 +81,10 @@ _DEPENDS_LINE_RE = re.compile(
 )
 _ISSUE_REF_RE = re.compile(r"#(\d+)")
 _ANY_INT_REF_RE = re.compile(r"#?(\d+)")
+_MISSING_ITEM_MARKER_RE = re.compile(
+    r"<!--\s*vibefab-sandbox-missing-item:\s*([^>]+?)\s*-->",
+    re.IGNORECASE,
+)
 
 BlockCategory = Literal[
     "code_or_test_failure",
@@ -72,6 +94,7 @@ BlockCategory = Literal[
     "oversized_scope",
     "already_implemented",
     "stale_plan_or_cache",
+    "sandbox_tooling_gap",
     "transient_environment",
     "factory_harness_bug",
     "human_decision_required",
@@ -79,6 +102,7 @@ BlockCategory = Literal[
 
 ResolutionAction = Literal[
     "code_fix_applied",
+    "propose_sandbox_fix_pr",
     "update_issue_and_requeue",
     "create_prerequisites_and_requeue",
     "route_to_rescope",
@@ -104,13 +128,17 @@ class BlockDiagnosisOutput(BaseModel):
     root_cause: str
     resolution_summary: str
     evidence: list[str] = Field(default_factory=list)
-    # Used for `code_fix_applied`
+    # Used for `code_fix_applied` and `propose_sandbox_fix_pr`
     commit_message: str = ""
     pr_title: str = ""
+    # Used for `propose_sandbox_fix_pr`
+    sandbox_dockerfile_path: str = ""
+    sandbox_fix_branch_slug: str = ""
+    sandbox_missing_item: str = ""
     # Used for `update_issue_and_requeue`
     updated_issue_title: str = ""
     updated_issue_body: str = ""
-    # Used for `create_prerequisites_and_requeue`
+    # Used for `create_prerequisites_and_requeue` and `propose_sandbox_fix_pr`
     prerequisites_to_create: list[PrerequisiteIssueSpec] = Field(default_factory=list)
     existing_prerequisite_numbers: list[int] = Field(default_factory=list)
     # Used for `route_to_rescope`
@@ -131,6 +159,9 @@ BLOCK_RESOLVER_JSON_SCHEMA: dict[str, Any] = {
         "evidence",
         "commit_message",
         "pr_title",
+        "sandbox_dockerfile_path",
+        "sandbox_fix_branch_slug",
+        "sandbox_missing_item",
         "updated_issue_title",
         "updated_issue_body",
         "prerequisites_to_create",
@@ -150,6 +181,7 @@ BLOCK_RESOLVER_JSON_SCHEMA: dict[str, Any] = {
                 "oversized_scope",
                 "already_implemented",
                 "stale_plan_or_cache",
+                "sandbox_tooling_gap",
                 "transient_environment",
                 "factory_harness_bug",
                 "human_decision_required",
@@ -159,6 +191,7 @@ BLOCK_RESOLVER_JSON_SCHEMA: dict[str, Any] = {
             "type": "string",
             "enum": [
                 "code_fix_applied",
+                "propose_sandbox_fix_pr",
                 "update_issue_and_requeue",
                 "create_prerequisites_and_requeue",
                 "route_to_rescope",
@@ -172,6 +205,9 @@ BLOCK_RESOLVER_JSON_SCHEMA: dict[str, Any] = {
         "evidence": {"type": "array", "items": {"type": "string"}},
         "commit_message": {"type": "string"},
         "pr_title": {"type": "string"},
+        "sandbox_dockerfile_path": {"type": "string"},
+        "sandbox_fix_branch_slug": {"type": "string"},
+        "sandbox_missing_item": {"type": "string"},
         "updated_issue_title": {"type": "string"},
         "updated_issue_body": {"type": "string"},
         "prerequisites_to_create": {
@@ -210,6 +246,8 @@ class BlockResolutionOutcome:
     created_issue_numbers: list[int] = field(default_factory=list)
     verification_passed: bool | None = None
     provider_error: str | None = None
+    sandbox_prereq_issue_number: int | None = None
+    sandbox_fix_pr_created: bool = False
 
 
 def is_issue_blocked_or_needs_human(issue: GitHubIssue) -> bool:
@@ -387,6 +425,364 @@ def _format_recent_runs_context(
     return "\n".join(lines)
 
 
+_DOCKERFILE_USER_RE = re.compile(r"^\s*USER\s+([^\s#]+)", re.IGNORECASE)
+_SANDBOX_DOCKERFILE_FORBIDDEN_ADDED_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(r"--privileged\b", re.IGNORECASE),
+        "disallowed `--privileged` flag in sandbox Dockerfile",
+    ),
+    (
+        re.compile(r"(?:--cap-add\b|--cap-drop\s*=?\s*none\b|cap[_-]?drop)", re.IGNORECASE),
+        "disallowed capability escalation or `--cap-drop` tampering in sandbox Dockerfile",
+    ),
+    (
+        re.compile(r"(?:--security-opt\b|seccomp\s*=\s*unconfined|apparmor\s*=\s*unconfined)", re.IGNORECASE),
+        "disallowed `--security-opt` / unconfined security profile in sandbox Dockerfile",
+    ),
+    (
+        re.compile(r"\b(?:curl|wget)\b[^\n|]*\|\s*(?:/\S*/)?(?:ba|da|z)?sh\b", re.IGNORECASE),
+        "piping remote scripts (`curl|sh` / `wget|sh`) is forbidden in sandbox Dockerfile",
+    ),
+    (
+        re.compile(r"\bchmod\s+(?:-[a-zA-Z]+\s+)*(?:0?777|a\+rwx)\b", re.IGNORECASE),
+        "world-writable `chmod 777` / `a+rwx` weakens sandbox permissions",
+    ),
+    (
+        re.compile(r"(?:\bNOPASSWD\b|/etc/sudoers)", re.IGNORECASE),
+        "passwordless sudo / `/etc/sudoers` modification is forbidden in sandbox Dockerfile",
+    ),
+)
+_SANDBOX_FIX_BRANCH_ISSUE_RE = re.compile(r"^vibefab/sandbox-fix-issue-(\d+)\b")
+_CLOSES_ISSUE_RE = re.compile(r"(?i)\b(?:closes|fixes|resolves)\s+#(\d+)\b")
+_SANDBOX_EPHEMERAL_PREFIXES: tuple[str, ...] = (
+    "target/",
+    "node_modules/",
+    ".venv/",
+    "__pycache__/",
+    ".pytest_cache/",
+    ".mypy_cache/",
+    ".ruff_cache/",
+)
+
+
+def is_sandbox_fix_pr(pr: PullRequestInfo) -> bool:
+    """Return True when `pr` is a human-gated sandbox Dockerfile fix PR."""
+    return (pr.head_branch or "").startswith(SANDBOX_FIX_BRANCH_PREFIX) or (
+        SANDBOX_FIX_PR_MARKER in (pr.body or "")
+    )
+
+
+def resolve_configured_sandbox_dockerfile(
+    target_config: TargetRepoConfig,
+    sandbox_config: ResolvedSandboxConfig | None = None,
+) -> str:
+    """Return the normalized repo-relative sandbox Dockerfile path (default `.vibefab/Dockerfile`)."""
+    raw = (
+        (sandbox_config.dockerfile if sandbox_config is not None else "")
+        or (target_config.sandbox.dockerfile if target_config.sandbox is not None else "")
+        or ""
+    ).strip()
+    if raw:
+        return validate_relative_dockerfile(raw)
+    return ".vibefab/Dockerfile"
+
+
+def _last_dockerfile_user(content: str) -> str:
+    last_user = ""
+    for line in (content or "").splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        m = _DOCKERFILE_USER_RE.match(stripped)
+        if m:
+            last_user = m.group(1).strip().lower()
+    return last_user
+
+
+def validate_sandbox_dockerfile_changes(
+    *,
+    original_text: str,
+    new_text: str,
+    diff_text: str,
+) -> list[str]:
+    """Return deterministic security violations for a proposed sandbox Dockerfile edit."""
+    violations: list[str] = []
+    added_lines = [
+        line[1:]
+        for line in (diff_text or "").splitlines()
+        if line.startswith("+") and not line.startswith("+++")
+    ]
+    for added in added_lines:
+        stripped = added.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        for pat, reason in _SANDBOX_DOCKERFILE_FORBIDDEN_ADDED_PATTERNS:
+            if pat.search(stripped):
+                violations.append(f"{reason}: `{stripped[:140]}`")
+
+    orig_user = _last_dockerfile_user(original_text)
+    new_user = _last_dockerfile_user(new_text)
+    root_users = {"root", "0", "0:0"}
+    if orig_user and orig_user not in root_users and new_user in root_users:
+        violations.append(
+            f"Dockerfile weakened final `USER` directive from non-root `{orig_user}` to `{new_user}`"
+        )
+    return violations
+
+
+def validate_sandbox_dockerfile_build(
+    *,
+    repo_slug: str,
+    context_dir: Path,
+    dockerfile_rel: str,
+    sandbox_config: ResolvedSandboxConfig | None,
+    timeout_seconds: int = 600,
+) -> tuple[bool, str]:
+    """Validate an edited sandbox Dockerfile via `docker build` when a container runtime is active."""
+    if sandbox_config is None or not sandbox_config.is_containerized:
+        return True, "Skipped docker build check (containerized sandbox is not active)."
+    runtime_bin = sandbox_config.runtime_binary
+    if shutil.which(runtime_bin) is None:
+        return True, f"Skipped docker build check (`{runtime_bin}` not found on PATH)."
+    try:
+        image_tag = compute_dockerfile_image_tag(repo_slug, context_dir, dockerfile_rel)
+        dockerfile_path = resolve_safe_path(context_dir, dockerfile_rel)
+    except Exception as exc:  # noqa: BLE001
+        return False, f"Invalid sandbox Dockerfile path `{dockerfile_rel}`: {exc}"
+    try:
+        proc = subprocess.run(
+            [
+                runtime_bin,
+                "build",
+                "-f",
+                str(dockerfile_path),
+                "-t",
+                image_tag,
+                str(context_dir),
+            ],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout_seconds,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"`{runtime_bin} build` for `{dockerfile_rel}` timed out after {timeout_seconds}s."
+    except OSError as exc:
+        return False, f"Failed to invoke `{runtime_bin} build` for `{dockerfile_rel}`: {exc}"
+
+    if proc.returncode != 0:
+        tail = (proc.stderr or proc.stdout or "").strip()[-800:]
+        return (
+            False,
+            f"`{runtime_bin} build` failed for `{dockerfile_rel}` (exit {proc.returncode}): {tail}",
+        )
+    return True, f"`{runtime_bin} build` succeeded for `{dockerfile_rel}` (tag `{image_tag}`)."
+
+
+def _read_git_head_sha(worktree_path: Path) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "rev-parse", "HEAD"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        return proc.stdout.strip() if proc.returncode == 0 else ""
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+
+
+def _read_git_file_at_ref(worktree_path: Path, ref: str, rel_path: str) -> str:
+    try:
+        proc = subprocess.run(
+            ["git", "show", f"{ref}:{rel_path}"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if proc.returncode == 0:
+            return proc.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+    return ""
+
+
+def _normalize_rel_posix(raw: str) -> str:
+    cleaned = raw.strip().strip('"').replace("\\", "/")
+    while cleaned.startswith("./"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def _is_ephemeral_rel_path(rel_path: str) -> bool:
+    norm = _normalize_rel_posix(rel_path)
+    return any(
+        norm.startswith(prefix) or f"/{prefix}" in norm
+        for prefix in _SANDBOX_EPHEMERAL_PREFIXES
+    )
+
+
+def _collect_turn_modified_paths(worktree_path: Path, pre_turn_head_sha: str) -> list[str]:
+    """Return every file touched during this resolver turn (committed or uncommitted)."""
+    touched: list[str] = []
+    seen: set[str] = set()
+
+    def _add(raw_path: str) -> None:
+        norm = _normalize_rel_posix(raw_path)
+        if norm and not _is_ephemeral_rel_path(norm) and norm not in seen:
+            seen.add(norm)
+            touched.append(norm)
+
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "-uall"],
+            cwd=str(worktree_path),
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=15,
+        )
+        if status.returncode == 0:
+            for line in status.stdout.splitlines():
+                if len(line) < 4:
+                    continue
+                payload = line[3:].strip()
+                if " -> " in payload:
+                    old_p, new_p = payload.split(" -> ", 1)
+                    _add(old_p)
+                    _add(new_p)
+                else:
+                    _add(payload)
+    except (OSError, subprocess.TimeoutExpired):
+        pass
+
+    post_head = _read_git_head_sha(worktree_path)
+    if pre_turn_head_sha and post_head and post_head != pre_turn_head_sha:
+        try:
+            diff_names = subprocess.run(
+                ["git", "diff", "--name-only", f"{pre_turn_head_sha}..HEAD"],
+                cwd=str(worktree_path),
+                capture_output=True,
+                text=True,
+                check=False,
+                timeout=15,
+            )
+            if diff_names.returncode == 0:
+                for line in diff_names.stdout.splitlines():
+                    _add(line)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+    return touched
+
+
+def _text_mentions_missing_item(text: str, missing_item: str) -> bool:
+    item = (missing_item or "").strip().lower()
+    if not item:
+        return False
+    low = (text or "").lower()
+    if item in low:
+        return True
+    # Also match bare token without leading `-l` for linker libs.
+    if item.startswith("-l") and len(item) > 2:
+        return item[2:] in low
+    return False
+
+
+def _find_existing_sandbox_fix(
+    *,
+    all_issues: list[GitHubIssue],
+    open_prs: list[PullRequestInfo],
+    issue_number: int,
+    missing_item: str,
+    dockerfile_path: str,
+    candidate_titles: list[str],
+    explicit_prereq_nums: list[int],
+) -> tuple[int | None, PullRequestInfo | None]:
+    """Find an already-open sandbox-fix prerequisite issue or PR to avoid duplicates."""
+    open_issues_by_num = {
+        i.number: i
+        for i in all_issues
+        if i.state == "open" and not i.is_pull_request and i.number != issue_number
+    }
+    norm_candidates = {
+        _normalize_title_key(t) for t in candidate_titles if t and t.strip()
+    }
+    norm_item = (missing_item or "").strip().lower()
+    norm_df = _normalize_rel_posix(dockerfile_path).lower()
+
+    def _pr_for_issue(iss_num: int) -> PullRequestInfo | None:
+        for pr in open_prs:
+            if _pr_matches_issue(pr, iss_num):
+                return pr
+            m_branch = _SANDBOX_FIX_BRANCH_ISSUE_RE.match(pr.head_branch or "")
+            if m_branch and int(m_branch.group(1)) == iss_num:
+                return pr
+        return None
+
+    # 1. Explicit existing prerequisite issue numbers suggested by Frontier
+    for num in explicit_prereq_nums:
+        if num in open_issues_by_num and not _would_create_dependency_cycle(
+            issue_number, num, all_issues
+        ):
+            return num, _pr_for_issue(num)
+
+    # 2. Existing open sandbox-fix prerequisite issues
+    for iss in sorted(open_issues_by_num.values(), key=lambda x: x.number):
+        if _would_create_dependency_cycle(issue_number, iss.number, all_issues):
+            continue
+        is_sandbox_issue = (
+            SANDBOX_FIX_ISSUE_MARKER in (iss.body or "")
+            or iss.has_label("sandbox")
+            or (
+                iss.has_label("chore")
+                and ("dockerfile" in (iss.title + " " + iss.body).lower() or norm_df in (iss.body or "").lower())
+            )
+        )
+        if not is_sandbox_issue:
+            continue
+        if _normalize_title_key(iss.title) in norm_candidates:
+            return iss.number, _pr_for_issue(iss.number)
+        m_item = _MISSING_ITEM_MARKER_RE.search(iss.body or "")
+        if m_item and norm_item and m_item.group(1).strip().lower() == norm_item:
+            return iss.number, _pr_for_issue(iss.number)
+        if norm_item and _text_mentions_missing_item(f"{iss.title}\n{iss.body}", norm_item):
+            return iss.number, _pr_for_issue(iss.number)
+
+    # 3. Existing open sandbox-fix PRs (even if issue metadata was minimal)
+    for pr in sorted(open_prs, key=lambda p: p.number):
+        if not is_sandbox_fix_pr(pr):
+            continue
+        pr_blob = f"{pr.title}\n{pr.body}"
+        pr_matches = (
+            (_normalize_title_key(pr.title) in norm_candidates)
+            or (norm_item and _text_mentions_missing_item(pr_blob, norm_item))
+        )
+        if not pr_matches:
+            continue
+        linked_num: int | None = None
+        m_br = _SANDBOX_FIX_BRANCH_ISSUE_RE.match(pr.head_branch or "")
+        if m_br:
+            linked_num = int(m_br.group(1))
+        if linked_num is None:
+            m_close = _CLOSES_ISSUE_RE.search(pr.body or "")
+            if m_close:
+                linked_num = int(m_close.group(1))
+        if (
+            linked_num is not None
+            and linked_num in open_issues_by_num
+            and not _would_create_dependency_cycle(issue_number, linked_num, all_issues)
+        ):
+            return linked_num, pr
+        return None, pr
+
+    return None, None
+
+
 def build_block_resolver_prompt(
     *,
     issue: GitHubIssue,
@@ -404,6 +800,8 @@ def build_block_resolver_prompt(
     allow_create_prerequisites: bool,
     allow_close_already_done: bool,
     max_prerequisite_issues: int,
+    sandbox_dockerfile: str = "",
+    open_prs: list[PullRequestInfo] | None = None,
 ) -> str:
     """Build a focused diagnostic & remediation prompt for the Frontier block resolver."""
     issues_by_num = {i.number: i for i in all_issues if not i.is_pull_request}
@@ -414,8 +812,9 @@ def build_block_resolver_prompt(
         "1. Diagnose the exact root cause of the block by inspecting the issue history, comments, "
         "PR/CI feedback, git worktree state, and codebase.",
         "2. Automate the cleanest, safest fix directly — either by editing code in this worktree "
-        "and running all verification commands until they pass, OR by returning a structured "
-        "remediation plan that VibeFab will apply deterministically.",
+        "and running all verification commands until they pass, proposing a human-gated sandbox "
+        "Dockerfile fix PR when the repo's container image is missing toolchain components, OR "
+        "returning a structured remediation plan that VibeFab will apply deterministically.",
         "",
         f"## Blocked Issue #{issue.number}: {issue.title}",
         f"- **State:** `{issue.state}`",
@@ -478,10 +877,20 @@ def build_block_resolver_prompt(
     ]
     if open_others:
         inv_lines = [
-            f"- #{i.number} [{', '.join(lbl for lbl in i.labels if lbl.startswith('status:')) or 'unlabeled'}]: {i.title}"
+            f"- #{i.number} [{', '.join(lbl for lbl in i.labels if lbl.startswith('status:') or lbl in {'chore', 'sandbox'}) or 'unlabeled'}]: {i.title}"
             for i in sorted(open_others, key=lambda x: x.number)[:40]
         ]
         sections.append("\n### Other Open Issues in Repository\n" + "\n".join(inv_lines))
+
+    open_sandbox_prs = [pr for pr in (open_prs or []) if is_sandbox_fix_pr(pr)]
+    if open_sandbox_prs:
+        sections.append(
+            "\n### Existing Open Sandbox-Fix PRs (Deduplicate Against These)\n"
+            + "\n".join(
+                f"- PR #{pr.number} (`{pr.head_branch}`): {pr.title}"
+                for pr in open_sandbox_prs[:10]
+            )
+        )
 
     if repo_instructions.strip():
         sections.append("\n### Repository Instructions\n" + repo_instructions.strip()[:3000])
@@ -507,6 +916,15 @@ def build_block_resolver_prompt(
             + "\n".join(f"- `{p}`" for p in restricted_paths[:20])
         )
 
+    eff_sandbox_df = sandbox_dockerfile.strip()
+    if eff_sandbox_df:
+        sections.append(
+            f"\n### Target Repository Sandbox Dockerfile\n"
+            f"- Configured sandbox Dockerfile: `{eff_sandbox_df}`\n"
+            "- This file builds as root and is a trusted security boundary — any fix PR MUST be "
+            "human-reviewed and NEVER auto-merged."
+        )
+
     allowed_actions: list[str] = []
     if allow_code_fix:
         allowed_actions.append(
@@ -515,6 +933,22 @@ def build_block_resolver_prompt(
             "required verification command above until all exit 0, and leave clean changes in the "
             "worktree. Do NOT run `git push`. VibeFab will deterministically re-verify, commit, "
             "push, open/update the PR, and transition the issue to `status:ready-for-merge`."
+        )
+    if eff_sandbox_df:
+        allowed_actions.append(
+            f"- `propose_sandbox_fix_pr`: Use ONLY when `category=\"sandbox_tooling_gap\"` — i.e., "
+            f"the repo's sandbox container (`{eff_sandbox_df}`) is missing a required Rust target "
+            f"(`rustup target add ...`), `pkg-config`/C dev library, or build CLI (`protoc`, `cmake`, "
+            f"`wasm-pack`, etc.). Edit **ONLY** `{eff_sandbox_df}` (VibeFab enforces a strict "
+            f"server-side allowlist and rejects edits to any other file). Install ONLY the minimal "
+            f"missing package/target and NEVER weaken sandbox security (no `--privileged`, no "
+            f"disabling `--cap-drop`, no `curl|sh`, no `chmod 777`, no ending as `USER root`). "
+            f"Set `sandbox_dockerfile_path=\"{eff_sandbox_df}\"`, `sandbox_missing_item` (exact "
+            f"missing target/lib/CLI), `commit_message`, `pr_title`, and one `[Chore]` entry in "
+            f"`prerequisites_to_create` (or `existing_prerequisite_numbers` if an open sandbox-fix "
+            f"issue already exists). VibeFab will validate/build the Dockerfile, push a dedicated "
+            f"branch, open a **Human Review Required — Do Not Auto-Merge** PR, wire `Depends on` "
+            f"onto #{issue.number}, and re-queue #{issue.number} as `status:ready`."
         )
     if allow_issue_updates:
         allowed_actions.append(
@@ -559,7 +993,9 @@ def build_block_resolver_prompt(
         + "\n".join(allowed_actions)
         + "\n\n## Strict Rules\n"
         "1. Prefer the highest-leverage safe fix: if this is a code/test/merge/UAT failure with a "
-        "clear fix in the codebase, apply and verify the code fix directly (`code_fix_applied`).\n"
+        "clear fix in the codebase, apply and verify the code fix directly (`code_fix_applied`). "
+        "If the repo's custom sandbox Dockerfile is missing a required toolchain component, use "
+        "`propose_sandbox_fix_pr` and edit ONLY the configured sandbox Dockerfile.\n"
         "2. NEVER weaken, delete, or skip tests to make checks pass. Preserve good existing WIP.\n"
         "3. NEVER run `git push`, `gh pr merge`, or modify files outside this worktree.\n"
         "4. If choosing a non-code action (`update_issue_and_requeue`, `create_prerequisites_and_requeue`, "
@@ -681,6 +1117,10 @@ def execute_block_resolution(
     cli_effort: str | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
     cancel_event: threading.Event | None = None,
+    sandbox_config: ResolvedSandboxConfig | None = None,
+    notifications: Any = None,
+    dockerfile_validator: Callable[[Path, str, ResolvedSandboxConfig | None], tuple[bool, str]]
+    | None = None,
 ) -> BlockResolutionOutcome:
     """Run one bounded Frontier diagnosis + deterministic resolution pass on a blocked issue."""
     br_cfg = config.block_resolver
@@ -689,6 +1129,14 @@ def execute_block_resolution(
     model_name = (cli_model or br_cfg.model).strip()
     effort_name = (cli_effort or br_cfg.effort).strip()
     metadata = parse_issue_metadata(issue)
+
+    configured_dockerfile = resolve_configured_sandbox_dockerfile(target_config, sandbox_config)
+    has_explicit_dockerfile = bool(
+        (sandbox_config is not None and (sandbox_config.dockerfile or "").strip())
+        or (target_config.sandbox is not None and (target_config.sandbox.dockerfile or "").strip())
+        or (handle.worktree_path / configured_dockerfile).is_file()
+    )
+    prompt_sandbox_dockerfile = configured_dockerfile if has_explicit_dockerfile else ""
 
     _emit(
         on_event,
@@ -719,6 +1167,11 @@ def execute_block_resolution(
                 pr_ci_summary = ", ".join(parts)
             except Exception as exc:  # noqa: BLE001
                 logger.debug("Could not fetch PR CI status for #%d: %s", existing_pr.number, exc)
+
+    try:
+        open_prs_snapshot = github.list_open_prs()
+    except Exception:  # noqa: BLE001
+        open_prs_snapshot = []
 
     recent_runs_text = _format_recent_runs_context(audit, issue.number, config.target_repo)
     try:
@@ -762,7 +1215,11 @@ def execute_block_resolution(
         allow_create_prerequisites=br_cfg.allow_create_prerequisites,
         allow_close_already_done=br_cfg.allow_close_already_done,
         max_prerequisite_issues=br_cfg.max_prerequisite_issues,
+        sandbox_dockerfile=prompt_sandbox_dockerfile,
+        open_prs=open_prs_snapshot,
     )
+
+    pre_turn_head_sha = _read_git_head_sha(handle.worktree_path)
 
     try:
         provider = provider_override or reg.create(
@@ -846,6 +1303,8 @@ def execute_block_resolution(
     verification_passed: bool | None = None
     verification_note = ""
     reason = f"[{diagnosis.category}] {diagnosis.resolution_summary}"
+    sandbox_prereq_issue_number: int | None = None
+    sandbox_fix_pr_created = False
 
     def _checkpoint_failed_wip() -> None:
         if config.guardrails.preserve_wip_on_escalation:
@@ -1022,6 +1481,483 @@ def execute_block_resolution(
                         f"Frontier resolved `{diagnosis.category}` on PR #{pr_info.number} "
                         f"({verify_msg}); moved to {StatusLabel.READY_FOR_MERGE.value}."
                     )
+
+    elif action == "propose_sandbox_fix_pr":
+        turn_changed = _collect_turn_modified_paths(handle.worktree_path, pre_turn_head_sha)
+        declared_df = (
+            _normalize_rel_posix(diagnosis.sandbox_dockerfile_path)
+            if diagnosis.sandbox_dockerfile_path.strip()
+            else configured_dockerfile
+        )
+        disallowed_files = [p for p in turn_changed if p != configured_dockerfile]
+        missing_item = diagnosis.sandbox_missing_item.strip()
+        candidate_titles = [
+            spec.title.strip()
+            for spec in diagnosis.prerequisites_to_create
+            if spec.title and spec.title.strip()
+        ]
+        if diagnosis.pr_title.strip():
+            candidate_titles.append(diagnosis.pr_title.strip())
+
+        try:
+            fresh_open_prs = github.list_open_prs()
+        except Exception:  # noqa: BLE001
+            fresh_open_prs = list(open_prs_snapshot)
+
+        if declared_df != configured_dockerfile or disallowed_files:
+            verification_passed = False
+            bad_paths = list(
+                dict.fromkeys(
+                    [
+                        *disallowed_files,
+                        *(
+                            [declared_df]
+                            if declared_df != configured_dockerfile
+                            else []
+                        ),
+                    ]
+                )
+            )
+            verification_note = (
+                f"Failed closed: `propose_sandbox_fix_pr` may only edit configured sandbox "
+                f"Dockerfile `{configured_dockerfile}`, but touched/targeted disallowed path(s): "
+                + ", ".join(f"`{p}`" for p in bad_paths)
+            )
+            _emit(
+                on_event,
+                "block_resolver_verification",
+                run_id=run_id,
+                issue_number=issue.number,
+                passed=False,
+                summary=verification_note[:500],
+                steps=[],
+            )
+            action_taken = "sandbox_fix_disallowed_file_edit"
+            final_status = StatusLabel.NEEDS_HUMAN
+            reason = verification_note
+            github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+        else:
+            existing_prereq_num, existing_fix_pr = _find_existing_sandbox_fix(
+                all_issues=all_issues,
+                open_prs=fresh_open_prs,
+                issue_number=issue.number,
+                missing_item=missing_item,
+                dockerfile_path=configured_dockerfile,
+                candidate_titles=candidate_titles,
+                explicit_prereq_nums=list(diagnosis.existing_prerequisite_numbers),
+            )
+            if existing_prereq_num is not None:
+                updated_body = merge_depends_on_into_body(
+                    issue.body or "",
+                    [existing_prereq_num],
+                    self_number=issue.number,
+                )
+                if updated_body != (issue.body or ""):
+                    github.update_issue(issue.number, body=updated_body)
+                invalidate_cached_plan(
+                    config.plan_cache_dir,
+                    target_repo=config.target_repo,
+                    issue_number=issue.number,
+                )
+                github.set_status_label(issue.number, StatusLabel.READY)
+                created_issues.append(existing_prereq_num)
+                sandbox_prereq_issue_number = existing_prereq_num
+                if existing_fix_pr is not None:
+                    pr_number = existing_fix_pr.number
+                    pr_url = existing_fix_pr.html_url
+                action_taken = "propose_sandbox_fix_pr_deduplicated"
+                final_status = StatusLabel.READY
+                resolved = True
+                verification_passed = True
+                pr_note = (
+                    f" (open PR #{existing_fix_pr.number}: {existing_fix_pr.html_url})"
+                    if existing_fix_pr is not None
+                    else ""
+                )
+                verification_note = (
+                    f"Deduplicated against existing sandbox prerequisite #{existing_prereq_num}{pr_note}."
+                )
+                reason = (
+                    f"[Sandbox Tooling Gap] Linked existing prerequisite #{existing_prereq_num}"
+                    f"{pr_note} and moved #{issue.number} to `{StatusLabel.READY.value}`."
+                )
+            elif existing_fix_pr is not None:
+                action_taken = "propose_sandbox_fix_pr_deduplicated_no_issue"
+                final_status = StatusLabel.NEEDS_HUMAN
+                resolved = False
+                pr_number = existing_fix_pr.number
+                pr_url = existing_fix_pr.html_url
+                verification_note = (
+                    f"Existing open sandbox-fix PR #{existing_fix_pr.number} "
+                    f"({existing_fix_pr.html_url}) already addresses this gap without a linked open issue."
+                )
+                reason = f"[Sandbox Tooling Gap] {verification_note}"
+                github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+            else:
+                dockerfile_abs = resolve_safe_path(handle.worktree_path, configured_dockerfile)
+                orig_dockerfile_text = _read_git_file_at_ref(
+                    handle.worktree_path,
+                    f"origin/{config.default_branch}",
+                    configured_dockerfile,
+                )
+                new_dockerfile_text = (
+                    dockerfile_abs.read_text(encoding="utf-8", errors="replace")
+                    if dockerfile_abs.is_file()
+                    else ""
+                )
+                dockerfile_diff = "".join(
+                    difflib.unified_diff(
+                        orig_dockerfile_text.splitlines(keepends=True),
+                        new_dockerfile_text.splitlines(keepends=True),
+                        fromfile=f"a/{configured_dockerfile}",
+                        tofile=f"b/{configured_dockerfile}",
+                    )
+                )
+                if not dockerfile_abs.is_file() or not dockerfile_diff.strip():
+                    verification_passed = False
+                    verification_note = (
+                        f"Failed closed: `propose_sandbox_fix_pr` produced no diff in "
+                        f"`{configured_dockerfile}` against `origin/{config.default_branch}`."
+                    )
+                    action_taken = "sandbox_fix_empty_diff"
+                    final_status = StatusLabel.NEEDS_HUMAN
+                    reason = verification_note
+                    github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+                else:
+                    try:
+                        audit.save_diff_artifact(run_id, dockerfile_diff)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Failed saving sandbox fix diff artifact: %s", exc)
+
+                    security_violations = validate_sandbox_dockerfile_changes(
+                        original_text=orig_dockerfile_text,
+                        new_text=new_dockerfile_text,
+                        diff_text=dockerfile_diff,
+                    )
+                    integrity_report = run_diff_integrity_guards(
+                        dockerfile_diff,
+                        conformance_suites=target_config.conformance_suites,
+                        ban_production_stubs=target_config.ban_production_stubs,
+                        worktree_path=handle.worktree_path,
+                    )
+                    if security_violations:
+                        verification_passed = False
+                        verification_note = (
+                            "Failed closed: proposed sandbox Dockerfile edit violates security guardrails:\n"
+                            + "\n".join(f"- {v}" for v in security_violations)
+                        )
+                        _emit(
+                            on_event,
+                            "block_resolver_verification",
+                            run_id=run_id,
+                            issue_number=issue.number,
+                            passed=False,
+                            summary=verification_note[:500],
+                            steps=[],
+                        )
+                        action_taken = "sandbox_fix_security_violation"
+                        final_status = StatusLabel.NEEDS_HUMAN
+                        reason = verification_note
+                        github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+                    elif not integrity_report.passed:
+                        violation_lines = format_integrity_violations(integrity_report)
+                        integrity_detail = "\n".join(f"- {line}" for line in violation_lines)
+                        verification_passed = False
+                        verification_note = (
+                            f"{integrity_report.summary}\n{integrity_detail}"
+                            if integrity_detail
+                            else integrity_report.summary
+                        )
+                        _emit(
+                            on_event,
+                            "block_resolver_verification",
+                            run_id=run_id,
+                            issue_number=issue.number,
+                            passed=False,
+                            summary=verification_note[:500],
+                            steps=[],
+                        )
+                        action_taken = "sandbox_fix_integrity_failed"
+                        final_status = StatusLabel.NEEDS_HUMAN
+                        reason = (
+                            f"Proposed sandbox Dockerfile fix failed diff integrity guards: "
+                            f"{verification_note[:400]}"
+                        )
+                        github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+                    else:
+                        git_ws: Any = getattr(workspace, "_git", workspace)
+                        stage_branch = f"{SANDBOX_FIX_BRANCH_PREFIX}stage-{re.sub(r'[^a-z0-9-]+', '-', run_id.lower())[:24]}"
+                        stage_handle: WorkspaceHandle | None = None
+                        build_ok = False
+                        build_note = ""
+                        try:
+                            stage_handle = git_ws.prepare_issue_workspace(
+                                issue_number=issue.number,
+                                branch_name=stage_branch,
+                                base_branch=config.default_branch,
+                                is_rework=False,
+                            )
+                            stage_df = resolve_safe_path(
+                                stage_handle.worktree_path, configured_dockerfile
+                            )
+                            stage_df.parent.mkdir(parents=True, exist_ok=True)
+                            stage_df.write_text(new_dockerfile_text, encoding="utf-8")
+                            if dockerfile_validator is not None:
+                                build_ok, build_note = dockerfile_validator(
+                                    stage_handle.worktree_path,
+                                    configured_dockerfile,
+                                    sandbox_config,
+                                )
+                            else:
+                                build_ok, build_note = validate_sandbox_dockerfile_build(
+                                    repo_slug=config.target_repo,
+                                    context_dir=stage_handle.worktree_path,
+                                    dockerfile_rel=configured_dockerfile,
+                                    sandbox_config=sandbox_config,
+                                )
+                        finally:
+                            if stage_handle is not None:
+                                try:
+                                    git_ws.cleanup_workspace(stage_handle)
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug("Failed cleaning staging sandbox worktree: %s", exc)
+
+                        verification_passed = build_ok
+                        verification_note = build_note
+                        _emit(
+                            on_event,
+                            "block_resolver_verification",
+                            run_id=run_id,
+                            issue_number=issue.number,
+                            passed=build_ok,
+                            summary=build_note[:500],
+                            steps=[
+                                {
+                                    "name": "docker_build",
+                                    "command": f"docker build -f {configured_dockerfile} .",
+                                    "passed": build_ok,
+                                    "output_tail": build_note[-800:],
+                                }
+                            ],
+                        )
+
+                        if not build_ok:
+                            action_taken = "sandbox_fix_build_failed"
+                            final_status = StatusLabel.NEEDS_HUMAN
+                            reason = (
+                                f"[Sandbox Tooling Gap] Proposed `{configured_dockerfile}` fix "
+                                f"failed container build validation: {build_note[:400]}"
+                            )
+                            github.set_status_label(issue.number, StatusLabel.NEEDS_HUMAN)
+                        else:
+                            ensure_default_labels_best_effort(
+                                github, repo_name=config.target_repo
+                            )
+                            first_spec = (
+                                diagnosis.prerequisites_to_create[0]
+                                if diagnosis.prerequisites_to_create
+                                else None
+                            )
+                            raw_prereq_title = (
+                                first_spec.title.strip()
+                                if first_spec is not None and first_spec.title.strip()
+                                else (
+                                    f"[Chore] Install `{missing_item}` in sandbox Dockerfile"
+                                    if missing_item
+                                    else f"[Chore] Update sandbox Dockerfile (`{configured_dockerfile}`)"
+                                )
+                            )
+                            if not raw_prereq_title.lower().startswith("[chore]"):
+                                prereq_title = f"[Chore] {raw_prereq_title}"
+                            else:
+                                prereq_title = raw_prereq_title
+                            prereq_prio = first_spec.priority if first_spec is not None else "P1"
+                            item_marker = (
+                                f"<!-- vibefab-sandbox-missing-item: {missing_item} -->\n"
+                                if missing_item
+                                else ""
+                            )
+                            spec_body = (
+                                first_spec.body.strip()
+                                if first_spec is not None and first_spec.body.strip()
+                                else (
+                                    f"Missing sandbox tooling detected while running #{issue.number}.\n\n"
+                                    f"- **Dockerfile:** `{configured_dockerfile}`\n"
+                                    + (
+                                        f"- **Missing item:** `{missing_item}`\n"
+                                        if missing_item
+                                        else ""
+                                    )
+                                    + f"- **Root cause:** {diagnosis.root_cause.strip()}\n\n"
+                                    f"## Acceptance Criteria\n"
+                                    f"- Human reviews and merges the linked `{configured_dockerfile}` PR.\n"
+                                    f"- Blocked story #{issue.number} resumes automatically once merged."
+                                )
+                            )
+                            prereq_body = (
+                                f"{SANDBOX_FIX_ISSUE_MARKER}\n"
+                                f"{item_marker}"
+                                "> **Human Review Required — Do Not Auto-Merge.** "
+                                "This chore tracks a sandbox Dockerfile update opened by VibeFab's "
+                                "Frontier Block Resolver. It intentionally carries neither `status:ready` "
+                                "nor `status:ready-for-merge`.\n\n"
+                                f"{spec_body}"
+                            )
+                            # NEVER attach `status:ready` or `status:ready-for-merge` so VibeFab
+                            # neither rebuilds this chore nor auto-merges its Dockerfile PR.
+                            prereq_issue = github.create_issue(
+                                title=prereq_title,
+                                body=prereq_body,
+                                labels=["chore", "sandbox", f"priority:{prereq_prio}"],
+                            )
+                            prereq_num = prereq_issue.number
+                            created_issues.append(prereq_num)
+                            sandbox_prereq_issue_number = prereq_num
+
+                            fix_branch = f"{SANDBOX_FIX_BRANCH_PREFIX}issue-{prereq_num}"
+                            commit_msg = (
+                                diagnosis.commit_message.strip()
+                                or (
+                                    f"chore(sandbox): add {missing_item} to {configured_dockerfile}"
+                                    if missing_item
+                                    else f"chore(sandbox): update {configured_dockerfile} (#{prereq_num})"
+                                )
+                            )
+                            fix_handle: WorkspaceHandle | None = None
+                            try:
+                                fix_handle = git_ws.prepare_issue_workspace(
+                                    issue_number=prereq_num,
+                                    branch_name=fix_branch,
+                                    base_branch=config.default_branch,
+                                    is_rework=False,
+                                )
+                                fix_df = resolve_safe_path(
+                                    fix_handle.worktree_path, configured_dockerfile
+                                )
+                                fix_df.parent.mkdir(parents=True, exist_ok=True)
+                                fix_df.write_text(new_dockerfile_text, encoding="utf-8")
+                                fix_changed = [
+                                    _normalize_rel_posix(p)
+                                    for p in git_ws.get_changed_files(fix_handle)
+                                    if not _is_ephemeral_rel_path(p)
+                                ]
+                                if fix_changed != [configured_dockerfile]:
+                                    raise RuntimeError(
+                                        f"Sandbox fix branch allowlist violation: expected only "
+                                        f"`{configured_dockerfile}`, found {fix_changed}"
+                                    )
+                                git_ws.commit_all(fix_handle, commit_msg)
+                                git_ws.push_branch(fix_handle, force_with_lease=False)
+                            finally:
+                                if fix_handle is not None:
+                                    try:
+                                        git_ws.cleanup_workspace(fix_handle)
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.debug(
+                                            "Failed cleaning sandbox fix worktree: %s", exc
+                                        )
+
+                            pr_title = (
+                                diagnosis.pr_title.strip()
+                                or f"chore(sandbox): {prereq_title.removeprefix('[Chore]').strip()}"
+                            )
+                            pr_body_lines = [
+                                SANDBOX_FIX_PR_MARKER,
+                                f"Closes #{prereq_num}",
+                                "",
+                                "> **Human Review Required — Do Not Auto-Merge**",
+                                ">",
+                                f"> `{configured_dockerfile}` builds as root and defines the container "
+                                "security boundary. VibeFab will **never** auto-merge this PR. "
+                                "Once a human reviews and merges it, waiting stories will automatically "
+                                "rebuild the content-hashed image and resume.",
+                                "",
+                                "## Sandbox Tooling Gap Diagnosis",
+                                f"- **Affected story:** #{issue.number} ({issue.title})",
+                                f"- **Prerequisite issue:** #{prereq_num}",
+                                f"- **Dockerfile:** `{configured_dockerfile}`",
+                                *(
+                                    [f"- **Missing tooling:** `{missing_item}`"]
+                                    if missing_item
+                                    else []
+                                ),
+                                f"- **Root cause:** {diagnosis.root_cause.strip()}",
+                                f"- **Summary:** {diagnosis.resolution_summary.strip()}",
+                                f"- **Validation:** {build_note}",
+                                "",
+                                "### Diff Summary",
+                                "```diff",
+                                dockerfile_diff.strip()[:3000],
+                                "```",
+                            ]
+                            pr_info = github.open_or_update_pr(
+                                head_branch=fix_branch,
+                                base_branch=config.default_branch,
+                                title=pr_title,
+                                body="\n".join(pr_body_lines),
+                            )
+                            add_pr_labels_fn = getattr(github, "add_pr_labels", None)
+                            if callable(add_pr_labels_fn):
+                                try:
+                                    add_pr_labels_fn(
+                                        pr_info.number,
+                                        ["chore", "sandbox", "human-review-required"],
+                                    )
+                                except Exception as exc:  # noqa: BLE001
+                                    logger.debug(
+                                        "Best-effort PR labeling skipped for #%d: %s",
+                                        pr_info.number,
+                                        exc,
+                                    )
+
+                            pr_number = pr_info.number
+                            pr_url = pr_info.html_url
+                            sandbox_fix_pr_created = True
+
+                            if not _would_create_dependency_cycle(
+                                issue.number, prereq_num, all_issues
+                            ):
+                                updated_body = merge_depends_on_into_body(
+                                    issue.body or "",
+                                    [prereq_num],
+                                    self_number=issue.number,
+                                )
+                                if updated_body != (issue.body or ""):
+                                    github.update_issue(issue.number, body=updated_body)
+                            invalidate_cached_plan(
+                                config.plan_cache_dir,
+                                target_repo=config.target_repo,
+                                issue_number=issue.number,
+                            )
+                            github.set_status_label(issue.number, StatusLabel.READY)
+                            final_status = StatusLabel.READY
+                            resolved = True
+                            reason = (
+                                f"[Sandbox Tooling Gap] Opened human-review sandbox fix PR "
+                                f"#{pr_info.number} ({pr_info.html_url}) for prerequisite #{prereq_num} "
+                                f"and moved #{issue.number} to `{StatusLabel.READY.value}` "
+                                f"(waiting for human merge)."
+                            )
+
+                            if notifications is not None:
+                                notify_fn = getattr(notifications, "notify_sandbox_fix_pr", None)
+                                if callable(notify_fn):
+                                    try:
+                                        notify_fn(
+                                            target_repo=config.target_repo,
+                                            affected_issue_number=issue.number,
+                                            prereq_issue_number=prereq_num,
+                                            pr_number=pr_info.number,
+                                            pr_url=pr_info.html_url,
+                                            dockerfile_path=configured_dockerfile,
+                                            missing_item=missing_item,
+                                            root_cause=diagnosis.root_cause.strip(),
+                                            run_id=run_id,
+                                        )
+                                    except Exception as exc:  # noqa: BLE001
+                                        logger.debug(
+                                            "Failed emitting sandbox_fix_pr notification: %s", exc
+                                        )
 
     elif action == "update_issue_and_requeue" and br_cfg.allow_issue_updates:
         new_title = diagnosis.updated_issue_title.strip() or None
@@ -1229,7 +2165,10 @@ def execute_block_resolution(
             "final_status": final_status.value,
             "resolved": resolved,
             "pr_number": pr_number,
+            "pr_url": pr_url,
             "created_issue_numbers": created_issues,
+            "sandbox_prereq_issue_number": sandbox_prereq_issue_number,
+            "sandbox_fix_pr_created": sandbox_fix_pr_created,
             "verification_passed": verification_passed,
             "verification_note": verification_note,
             "summary": reason[:500],
@@ -1259,7 +2198,10 @@ def execute_block_resolution(
         final_status=final_status.value,
         resolved=resolved,
         pr_number=pr_number,
+        pr_url=pr_url,
         created_issue_numbers=created_issues,
+        sandbox_prereq_issue_number=sandbox_prereq_issue_number,
+        sandbox_fix_pr_created=sandbox_fix_pr_created,
         reason=reason[:400],
     )
 
@@ -1274,4 +2216,6 @@ def execute_block_resolution(
         pr_url=pr_url,
         created_issue_numbers=created_issues,
         verification_passed=verification_passed,
+        sandbox_prereq_issue_number=sandbox_prereq_issue_number,
+        sandbox_fix_pr_created=sandbox_fix_pr_created,
     )
