@@ -565,6 +565,28 @@ notifications:
   #    format: "discord"         # generic | slack | discord
   #    url_env: "DISCORD_WEBHOOK_URL"
 
+# Headless Thermalright Trofeo Vision 9.16" USB LCD HUD (Ubuntu Server / no desktop env):
+# Requires optional dependencies: `pip install -e ".[hud]"` and `sudo apt install libusb-1.0-0 fonts-dejavu-core`
+hud:
+  enabled: false                 # Set true (or pass `vibefab ui --hud`) to auto-start with `vibefab ui`
+  device_vid: 0x0416             # Winbond / Thermalright USB Vendor ID
+  # device_pid: 0x5408           # Omit to auto-detect 0x5408 (LY) and 0x5409 (LY1)
+  width: 1920
+  height: 462                    # Native Trofeo Vision 9.16" canvas (advertised as 1920x480)
+  rotate: 0                      # 0, 90, 180, or 270 degrees (e.g. 180 for upside-down magnetic mount)
+  fps: 1.5                       # Redraw rate (0.2 - 10.0)
+  keepalive_seconds: 1.0         # Re-send frame at least every 1s to prevent ~2-3s boot-logo revert
+  jpeg_quality: 85               # Adaptive quality capped below the 450 KB firmware payload limit
+  brightness: 1.0                # Software brightness multiplier (0.05 - 1.0)
+  layout: "jumbotron"            # jumbotron (auto-cycles views) | cockpit | pipeline | queue | thermals | compact
+  jumbotron_views:               # Slide sequence when layout == "jumbotron"
+    - "cockpit"
+    - "pipeline"
+    - "queue"
+    - "thermals"
+  jumbotron_interval_seconds: 12.0  # Seconds per slide (2.0 - 300.0)
+  # api_url: "http://127.0.0.1:8420"  # Used when running standalone `vibefab hud run`
+
 # Optional override for target repo build/lint/test commands if the target repo
 # does not contain a `.vibefab.yml` file.
 # target_repo_config_override: "./target-repo.vibefab.yml"

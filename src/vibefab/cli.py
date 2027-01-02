@@ -1287,6 +1287,44 @@ def cmd_ui(
         bool,
         typer.Option("--no-open", help="Do not automatically open the browser"),
     ] = False,
+    hud: Annotated[
+        bool,
+        typer.Option(
+            "--hud",
+            help="Also drive a connected Thermalright Trofeo Vision 9.16\" USB LCD HUD",
+        ),
+    ] = False,
+    hud_rotate: Annotated[
+        int | None,
+        typer.Option("--hud-rotate", help="Override HUD rotation in degrees (0, 90, 180, 270)"),
+    ] = None,
+    hud_layout: Annotated[
+        str | None,
+        typer.Option(
+            "--hud-layout",
+            help="Override HUD layout (jumbotron, cockpit, pipeline, queue, thermals, compact)",
+        ),
+    ] = None,
+    hud_views: Annotated[
+        str | None,
+        typer.Option(
+            "--hud-views",
+            help="Comma-separated jumbotron slide order (e.g. cockpit,pipeline,queue,thermals or all)",
+        ),
+    ] = None,
+    hud_cycle_seconds: Annotated[
+        float | None,
+        typer.Option(
+            "--hud-cycle-seconds",
+            min=2.0,
+            max=300.0,
+            help="Seconds per slide in jumbotron mode",
+        ),
+    ] = None,
+    hud_brightness: Annotated[
+        float | None,
+        typer.Option("--hud-brightness", min=0.05, max=1.0, help="Override HUD brightness (0.05-1.0)"),
+    ] = None,
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Launch the local VibeFab web dashboard."""
@@ -1325,7 +1363,72 @@ def cmd_ui(
             f"max_parallel={cfg.parallel.effective_max_parallel})"
         )
 
-    web_app = create_app(runtime)
+    hud_service = None
+    hud_enabled = hud or runtime.config.hud.enabled
+    if hud_enabled:
+        from vibefab.hud.collector import RuntimeHudCollector
+        from vibefab.hud.renderer import VALID_LAYOUTS
+        from vibefab.hud.service import (
+            HudRuntimeOptions,
+            HudService,
+            normalize_jumbotron_views,
+        )
+
+        hud_cfg = runtime.config.hud
+        rotate_val = hud_rotate if hud_rotate is not None else hud_cfg.rotate
+        if rotate_val not in (0, 90, 180, 270):
+            console.print("[red]Invalid --hud-rotate value. Choose one of: 0, 90, 180, 270.[/red]")
+            runtime.close()
+            raise typer.Exit(code=2)
+        layout_val = (hud_layout or hud_cfg.layout).strip().lower()
+        if layout_val not in VALID_LAYOUTS:
+            console.print(
+                f"[red]Invalid --hud-layout value. Choose one of: {', '.join(VALID_LAYOUTS)}.[/red]"
+            )
+            runtime.close()
+            raise typer.Exit(code=2)
+        raw_views = (
+            [v.strip() for v in hud_views.split(",") if v.strip()]
+            if hud_views
+            else list(hud_cfg.jumbotron_views)
+        )
+        views_tuple = normalize_jumbotron_views(raw_views)
+        cycle_val = (
+            hud_cycle_seconds
+            if hud_cycle_seconds is not None
+            else hud_cfg.jumbotron_interval_seconds
+        )
+        opts = HudRuntimeOptions(
+            vid=hud_cfg.device_vid,
+            pid=hud_cfg.device_pid,
+            serial=hud_cfg.serial,
+            width=hud_cfg.width,
+            height=hud_cfg.height,
+            rotate=rotate_val,
+            fps=hud_cfg.fps,
+            keepalive_seconds=hud_cfg.keepalive_seconds,
+            jpeg_quality=hud_cfg.jpeg_quality,
+            brightness=hud_brightness if hud_brightness is not None else hud_cfg.brightness,
+            layout=layout_val,
+            jumbotron_views=views_tuple,
+            jumbotron_interval_seconds=cycle_val,
+            dry_run=hud_cfg.dry_run,
+            preview_out=hud_cfg.preview_out,
+        )
+        hud_service = HudService(RuntimeHudCollector(runtime), options=opts)
+        hud_service.start()
+        mode_desc = (
+            f"jumbotron[{','.join(views_tuple)} @ {cycle_val:.0f}s]"
+            if layout_val == "jumbotron"
+            else layout_val
+        )
+        console.print(
+            f"[cyan]VibeFab USB LCD HUD[/cyan] enabled "
+            f"({opts.width}x{opts.height}, mode={mode_desc}, rotate={opts.rotate}°, "
+            f"preview=http://{host}:{port}/api/hud/preview.png)"
+        )
+
+    web_app = create_app(runtime, hud_service=hud_service)
     url = f"http://{host}:{port}"
 
     if not no_open:
@@ -1365,6 +1468,8 @@ def cmd_ui(
     try:
         server.run()
     finally:
+        if hud_service is not None:
+            hud_service.stop()
         if demo:
             runtime.close()
         else:
@@ -2697,6 +2802,505 @@ def cmd_dataset_export(
     )
     table.add_row("Manifest", result.manifest_path)
     console.print(table)
+
+
+# ---------------------------------------------------------------------------
+# Headless USB LCD HUD Subcommands (`vibefab hud ...`)
+# ---------------------------------------------------------------------------
+
+hud_cli = typer.Typer(
+    help="Drive a Thermalright Trofeo Vision 9.16\" USB LCD HUD on headless Ubuntu Server.",
+    no_args_is_help=True,
+)
+app.add_typer(hud_cli, name="hud")
+
+
+def _build_hud_collector(
+    *,
+    api_url: str | None,
+    config: Path | None,
+    demo: bool,
+) -> tuple[Any, Any | None]:
+    """Construct the HUD snapshot collector and an optional cleanup hook."""
+    from vibefab.hud.collector import HttpHudCollector, LocalHudCollector, RuntimeHudCollector
+
+    if demo:
+        from vibefab.ui.demo import create_demo_runtime
+
+        demo_rt = create_demo_runtime()
+        return RuntimeHudCollector(demo_rt), demo_rt.close
+
+    if api_url:
+        http_col = HttpHudCollector(api_url)
+        return http_col, http_col.close
+
+    cfg = None
+    if config is not None:
+        cfg = _load_config(config)
+    else:
+        for candidate in (Path("vibefab.yml"), Path("factory.yml")):
+            if candidate.is_file():
+                cfg = _load_config(candidate)
+                break
+
+    if cfg is not None and cfg.hud.api_url:
+        http_col = HttpHudCollector(cfg.hud.api_url)
+        return http_col, http_col.close
+
+    return LocalHudCollector(cfg), None
+
+
+@hud_cli.command("run")
+def cmd_hud_run(
+    api_url: Annotated[
+        str | None,
+        typer.Option(
+            "--api-url",
+            help="Poll a running `vibefab ui` server (e.g. http://127.0.0.1:8420)",
+        ),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml for local standalone mode"),
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option("--demo", help="Stream synthetic VibeFab demo telemetry to the LCD"),
+    ] = False,
+    width: Annotated[
+        int,
+        typer.Option("--width", min=320, max=3840, help="Panel canvas width (default 1920)"),
+    ] = 1920,
+    height: Annotated[
+        int,
+        typer.Option(
+            "--height",
+            min=240,
+            max=2160,
+            help="Panel canvas height (Trofeo Vision 9.16 native is 462)",
+        ),
+    ] = 462,
+    rotate: Annotated[
+        int,
+        typer.Option("--rotate", "-r", help="Rotate output degrees: 0, 90, 180, or 270"),
+    ] = 0,
+    fps: Annotated[
+        float,
+        typer.Option("--fps", min=0.2, max=10.0, help="HUD redraw rate in frames per second"),
+    ] = 1.5,
+    keepalive: Annotated[
+        float,
+        typer.Option(
+            "--keepalive",
+            min=0.25,
+            max=2.0,
+            help="Max seconds between USB frames to prevent boot-logo revert",
+        ),
+    ] = 1.0,
+    quality: Annotated[
+        int,
+        typer.Option("--quality", "-q", min=30, max=95, help="Initial JPEG quality (30-95)"),
+    ] = 85,
+    brightness: Annotated[
+        float,
+        typer.Option("--brightness", min=0.05, max=1.0, help="Software brightness (0.05-1.0)"),
+    ] = 1.0,
+    layout: Annotated[
+        str,
+        typer.Option(
+            "--layout",
+            help="HUD mode: jumbotron (cycles views) or pin cockpit|pipeline|queue|thermals|compact",
+        ),
+    ] = "jumbotron",
+    views: Annotated[
+        str | None,
+        typer.Option(
+            "--views",
+            help="Comma-separated views for jumbotron cycling (default: cockpit,pipeline,queue,thermals; or 'all')",
+        ),
+    ] = None,
+    cycle_seconds: Annotated[
+        float,
+        typer.Option(
+            "--cycle-seconds",
+            min=2.0,
+            max=300.0,
+            help="Seconds per slide when --layout jumbotron is active",
+        ),
+    ] = 12.0,
+    vid: Annotated[
+        str,
+        typer.Option("--vid", help="USB Vendor ID in hex (default 0416)"),
+    ] = "0416",
+    pid: Annotated[
+        str | None,
+        typer.Option("--pid", help="USB Product ID in hex (default: auto 5408/5409)"),
+    ] = None,
+    serial: Annotated[
+        str | None,
+        typer.Option("--serial", help="Optional USB serial number when multiple LCDs are attached"),
+    ] = None,
+    preview_out: Annotated[
+        Path | None,
+        typer.Option("--preview-out", help="Continuously save latest PNG frame to this path"),
+    ] = None,
+    dry_run: Annotated[
+        bool,
+        typer.Option("--dry-run", help="Render HUD frames without opening the USB LCD device"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Run the headless VibeFab USB LCD HUD daemon."""
+    from vibefab.hud.renderer import VALID_LAYOUTS
+    from vibefab.hud.service import (
+        HudRuntimeOptions,
+        HudService,
+        normalize_jumbotron_views,
+    )
+
+    _configure_logging(verbose=verbose)
+    if rotate not in (0, 90, 180, 270):
+        console.print("[red]Invalid --rotate value. Choose one of: 0, 90, 180, 270.[/red]")
+        raise typer.Exit(code=2)
+    layout_clean = layout.strip().lower()
+    if layout_clean not in VALID_LAYOUTS:
+        console.print(
+            f"[red]Invalid --layout value. Choose one of: {', '.join(VALID_LAYOUTS)}.[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    try:
+        vid_int = int(vid, 16)
+        pid_int = int(pid, 16) if pid else None
+    except ValueError as exc:
+        console.print(f"[red]Invalid hex USB ID: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    views_tuple = normalize_jumbotron_views(
+        [v.strip() for v in views.split(",") if v.strip()] if views else None
+    )
+    collector, cleanup = _build_hud_collector(api_url=api_url, config=config, demo=demo)
+    opts = HudRuntimeOptions(
+        vid=vid_int,
+        pid=pid_int,
+        serial=serial,
+        width=width,
+        height=height,
+        rotate=rotate,
+        fps=fps,
+        keepalive_seconds=keepalive,
+        jpeg_quality=quality,
+        brightness=brightness,
+        layout=layout_clean,
+        jumbotron_views=views_tuple,
+        jumbotron_interval_seconds=cycle_seconds,
+        dry_run=dry_run,
+        preview_out=preview_out,
+    )
+    service = HudService(collector, options=opts)
+    mode_label = (
+        "DEMO" if demo else (f"HTTP {api_url}" if api_url else "LOCAL STANDALONE")
+    )
+    layout_desc = (
+        f"jumbotron[{','.join(views_tuple)} @ {cycle_seconds:.0f}s]"
+        if layout_clean == "jumbotron"
+        else layout_clean
+    )
+    console.print(
+        f"[green]VibeFab Trofeo Vision HUD[/green] starting "
+        f"(mode={mode_label}, {width}x{height}, layout={layout_desc}, "
+        f"rotate={rotate}°, fps={fps}, dry_run={dry_run})"
+    )
+    try:
+        service.run_forever()
+    finally:
+        if cleanup is not None:
+            cleanup()
+
+
+@hud_cli.command("probe")
+def cmd_hud_probe(
+    vid: Annotated[str, typer.Option("--vid", help="USB Vendor ID in hex")] = "0416",
+    pid: Annotated[str | None, typer.Option("--pid", help="USB Product ID in hex")] = None,
+    no_handshake: Annotated[
+        bool,
+        typer.Option("--no-handshake", help="Only enumerate USB descriptors without handshaking"),
+    ] = False,
+) -> None:
+    """Detect connected Thermalright Trofeo Vision USB LCDs and verify permissions/handshake."""
+    from vibefab.hud.trofeo_usb import TrofeoDependencyError, probe_trofeo_devices
+
+    try:
+        vid_int = int(vid, 16)
+        pid_int = int(pid, 16) if pid else None
+    except ValueError as exc:
+        console.print(f"[red]Invalid hex USB ID: {exc}[/red]")
+        raise typer.Exit(code=2) from exc
+
+    try:
+        results = probe_trofeo_devices(
+            vid=vid_int,
+            pid=pid_int,
+            perform_handshake=not no_handshake,
+        )
+    except TrofeoDependencyError as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    except Exception as exc:  # noqa: BLE001
+        console.print(f"[red]USB probe failed: {exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    if not results:
+        console.print(
+            "[yellow]No Thermalright Trofeo Vision USB LCD detected "
+            "(expected 0416:5408 or 0416:5409).[/yellow]\n"
+            "Check cable connection with: [bold]lsusb | grep -i 0416[/bold]"
+        )
+        raise typer.Exit(code=1)
+
+    table = Table(title="Detected Thermalright Trofeo Vision USB LCDs")
+    table.add_column("USB ID", style="cyan")
+    table.add_column("Bus:Addr")
+    table.add_column("Endpoints")
+    table.add_column("Protocol / PM / SUB")
+    table.add_column("Native Canvas")
+    table.add_column("Status")
+
+    has_error = False
+    for r in results:
+        bus_addr = f"{r.bus:03d}:{r.address:03d}" if (r.bus and r.address) else "--"
+        ep_str = (
+            f"if{r.interface_number} OUT=0x{r.ep_out:02x} IN=0x{r.ep_in:02x}"
+            if (r.ep_out is not None and r.ep_in is not None)
+            else "--"
+        )
+        if r.handshake is not None:
+            proto = f"{r.handshake.variant} (PM={r.handshake.pm}, SUB={r.handshake.sub})"
+            canvas = f"{r.handshake.resolution[0]}x{r.handshake.resolution[1]}"
+            status = "[green]READY[/green]"
+        elif r.error:
+            has_error = True
+            proto = "--"
+            canvas = "--"
+            status = f"[red]{r.error}[/red]"
+        else:
+            proto = "detected (no handshake)"
+            canvas = "1920x462"
+            status = "[yellow]ENUMERATED[/yellow]"
+        table.add_row(r.usb_id, bus_addr, ep_str, proto, canvas, status)
+
+    console.print(table)
+    if has_error:
+        console.print(
+            "\n[yellow]Hint:[/yellow] If you see a permission error on Ubuntu Server, run:\n"
+            "  [bold]sudo vibefab hud setup-linux --install[/bold]  and replug the USB cable."
+        )
+        raise typer.Exit(code=1)
+
+
+@hud_cli.command("preview")
+def cmd_hud_preview(
+    out: Annotated[
+        Path,
+        typer.Option("--out", "-o", help="Output image path (.png or .jpg)"),
+    ] = Path("vibefab-hud-preview.png"),
+    api_url: Annotated[
+        str | None,
+        typer.Option("--api-url", help="Fetch live telemetry from a running `vibefab ui` server"),
+    ] = None,
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml for local telemetry"),
+    ] = None,
+    demo: Annotated[
+        bool,
+        typer.Option("--demo", help="Render using realistic demo factory telemetry"),
+    ] = False,
+    width: Annotated[int, typer.Option("--width", min=320, max=3840)] = 1920,
+    height: Annotated[int, typer.Option("--height", min=240, max=2160)] = 462,
+    rotate: Annotated[int, typer.Option("--rotate", "-r")] = 0,
+    brightness: Annotated[float, typer.Option("--brightness", min=0.05, max=1.0)] = 1.0,
+    quality: Annotated[int, typer.Option("--quality", "-q", min=30, max=95)] = 85,
+    layout: Annotated[
+        str,
+        typer.Option(
+            "--layout",
+            help="View to preview: cockpit, pipeline, queue, thermals, compact, or jumbotron",
+        ),
+    ] = "cockpit",
+) -> None:
+    """Render a single 1920x462 HUD preview image without requiring the USB screen."""
+    from vibefab.hud.renderer import (
+        DEFAULT_JUMBOTRON_VIEWS,
+        VALID_LAYOUTS,
+        HudRenderer,
+        JumbotronIndicator,
+    )
+    from vibefab.hud.trofeo_usb import encode_jpeg_for_panel
+
+    if rotate not in (0, 90, 180, 270):
+        console.print("[red]Invalid --rotate value. Choose one of: 0, 90, 180, 270.[/red]")
+        raise typer.Exit(code=2)
+    layout_clean = layout.strip().lower()
+    if layout_clean not in VALID_LAYOUTS:
+        console.print(
+            f"[red]Invalid --layout value. Choose one of: {', '.join(VALID_LAYOUTS)}.[/red]"
+        )
+        raise typer.Exit(code=2)
+
+    jb_indicator = (
+        JumbotronIndicator(
+            view_name=DEFAULT_JUMBOTRON_VIEWS[0],
+            view_index=0,
+            total_views=len(DEFAULT_JUMBOTRON_VIEWS),
+            progress=0.35,
+        )
+        if layout_clean == "jumbotron"
+        else None
+    )
+    resolved_view = DEFAULT_JUMBOTRON_VIEWS[0] if layout_clean == "jumbotron" else layout_clean
+
+    collector, cleanup = _build_hud_collector(api_url=api_url, config=config, demo=demo)
+    try:
+        snap = collector.collect()
+        renderer = HudRenderer(width=width, height=height, layout=resolved_view)
+        img = renderer.render(snap, jumbotron=jb_indicator)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        suffix = out.suffix.lower()
+        if suffix in {".jpg", ".jpeg"}:
+            jpeg_bytes = encode_jpeg_for_panel(
+                img, quality=quality, rotate=rotate, brightness=brightness
+            )
+            out.write_bytes(jpeg_bytes)
+            console.print(
+                f"[green]Saved HUD JPEG preview[/green] -> [bold]{out}[/bold] "
+                f"({len(jpeg_bytes):,} bytes, limit 450,000)"
+            )
+        else:
+            from PIL import Image as PilImage
+            from PIL import ImageEnhance
+
+            work = img
+            if brightness < 0.999:
+                work = ImageEnhance.Brightness(work).enhance(brightness)
+            if rotate == 90:
+                work = work.transpose(PilImage.Transpose.ROTATE_90)
+            elif rotate == 180:
+                work = work.transpose(PilImage.Transpose.ROTATE_180)
+            elif rotate == 270:
+                work = work.transpose(PilImage.Transpose.ROTATE_270)
+            work.save(out, format="PNG")
+            console.print(
+                f"[green]Saved HUD PNG preview[/green] -> [bold]{out}[/bold] "
+                f"({work.size[0]}x{work.size[1]}, layout={layout_clean})"
+            )
+    finally:
+        if cleanup is not None:
+            cleanup()
+
+
+@hud_cli.command("setup-linux")
+def cmd_hud_setup_linux(
+    install: Annotated[
+        bool,
+        typer.Option(
+            "--install",
+            help="Write udev rules (and optional systemd service) to /etc (requires sudo)",
+        ),
+    ] = False,
+    systemd: Annotated[
+        bool,
+        typer.Option(
+            "--systemd",
+            help="Also generate/install /etc/systemd/system/vibefab-hud.service",
+        ),
+    ] = False,
+    user: Annotated[
+        str | None,
+        typer.Option("--user", help="Linux user for systemd service (defaults to current user)"),
+    ] = None,
+    api_url: Annotated[
+        str | None,
+        typer.Option("--api-url", help="VibeFab UI URL for systemd unit"),
+    ] = "http://127.0.0.1:8420",
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Optional vibefab.yml path instead of --api-url"),
+    ] = None,
+    rotate: Annotated[int, typer.Option("--rotate", "-r")] = 0,
+    layout: Annotated[str, typer.Option("--layout")] = "jumbotron",
+    views: Annotated[str | None, typer.Option("--views")] = None,
+    cycle_seconds: Annotated[float, typer.Option("--cycle-seconds", min=2.0, max=300.0)] = 12.0,
+    fps: Annotated[float, typer.Option("--fps", min=0.2, max=10.0)] = 1.5,
+    brightness: Annotated[float, typer.Option("--brightness", min=0.05, max=1.0)] = 1.0,
+) -> None:
+    """Print or install headless Ubuntu Server udev rules and systemd service unit."""
+    import subprocess
+
+    from vibefab.hud.service import (
+        SYSTEMD_SERVICE_PATH,
+        UDEV_RULE_PATH,
+        render_systemd_unit,
+        render_udev_rules,
+    )
+
+    udev_content = render_udev_rules()
+    unit_content = render_systemd_unit(
+        user=user,
+        api_url=None if config is not None else api_url,
+        config_path=config,
+        rotate=rotate,
+        fps=fps,
+        layout=layout,
+        views=views,
+        cycle_seconds=cycle_seconds,
+        brightness=brightness,
+    )
+
+    if not install:
+        console.print(f"[bold cyan]# 1. Udev rule -> {UDEV_RULE_PATH}[/bold cyan]")
+        console.print(udev_content.rstrip())
+        if systemd:
+            console.print(f"\n[bold cyan]# 2. Systemd service -> {SYSTEMD_SERVICE_PATH}[/bold cyan]")
+            console.print(unit_content.rstrip())
+        console.print(
+            "\n[dim]Run with [bold]sudo vibefab hud setup-linux --install"
+            + (" --systemd" if systemd else "")
+            + "[/bold] to write these files automatically.[/dim]"
+        )
+        return
+
+    try:
+        UDEV_RULE_PATH.parent.mkdir(parents=True, exist_ok=True)
+        UDEV_RULE_PATH.write_text(udev_content, encoding="utf-8")
+        console.print(f"[green]Wrote udev rule:[/green] {UDEV_RULE_PATH}")
+        subprocess.run(["udevadm", "control", "--reload-rules"], check=False)
+        subprocess.run(["udevadm", "trigger"], check=False)
+    except PermissionError as exc:
+        console.print(
+            f"[red]Permission denied writing {UDEV_RULE_PATH}. Re-run with sudo.[/red]"
+        )
+        raise typer.Exit(code=1) from exc
+
+    if systemd:
+        try:
+            SYSTEMD_SERVICE_PATH.write_text(unit_content, encoding="utf-8")
+            console.print(f"[green]Wrote systemd unit:[/green] {SYSTEMD_SERVICE_PATH}")
+            subprocess.run(["systemctl", "daemon-reload"], check=False)
+            console.print(
+                "[cyan]Enable & start on boot:[/cyan] "
+                "[bold]sudo systemctl enable --now vibefab-hud.service[/bold]"
+            )
+        except PermissionError as exc:
+            console.print(
+                f"[red]Permission denied writing {SYSTEMD_SERVICE_PATH}. Re-run with sudo.[/red]"
+            )
+            raise typer.Exit(code=1) from exc
+
+    console.print(
+        "[yellow]Unplug and replug the Trofeo Vision USB cable[/yellow], then verify with "
+        "[bold]vibefab hud probe[/bold]."
+    )
 
 
 if __name__ == "__main__":

@@ -18,6 +18,7 @@ from fastapi.responses import (
     HTMLResponse,
     PlainTextResponse,
     RedirectResponse,
+    Response,
     StreamingResponse,
 )
 from fastapi.staticfiles import StaticFiles
@@ -169,6 +170,7 @@ def create_app(
     runtime: FactoryRuntimeManager,
     static_dir: Path | None = None,
     sse_heartbeat_interval_seconds: float = 10.0,
+    hud_service: Any | None = None,
 ) -> FastAPI:
     """Create the FastAPI application bound to a `FactoryRuntimeManager`."""
 
@@ -201,6 +203,7 @@ def create_app(
     )
 
     app.state.runtime = runtime
+    app.state.hud_service = hud_service
 
     # ------------------------------------------------------------------
     # Overview, GitHub App Auth, Webhooks, Repositories, Board & Issues
@@ -227,6 +230,118 @@ def create_app(
     @app.get("/api/system/stats")
     def api_system_stats(refresh: bool = Query(default=False)) -> dict[str, Any]:
         return runtime.get_system_stats(force=refresh)
+
+    @app.get("/api/hud/status")
+    def api_hud_status() -> dict[str, Any]:
+        svc = app.state.hud_service
+        if svc is not None:
+            return dict(svc.get_status())
+        cfg_hud = runtime.config.hud
+        views = list(cfg_hud.jumbotron_views)
+        return {
+            "running": False,
+            "connected": False,
+            "enabled": bool(cfg_hud.enabled),
+            "layout": cfg_hud.layout,
+            "active_view": views[0] if cfg_hud.layout == "jumbotron" and views else cfg_hud.layout,
+            "jumbotron_enabled": cfg_hud.layout == "jumbotron" and len(views) > 1,
+            "jumbotron_views": views,
+            "jumbotron_interval_seconds": cfg_hud.jumbotron_interval_seconds,
+            "view_index": 0,
+            "seconds_until_next_view": None,
+            "resolution": {"width": cfg_hud.width, "height": cfg_hud.height},
+            "rotate": cfg_hud.rotate,
+            "fps": cfg_hud.fps,
+            "frames_rendered": 0,
+            "frames_sent": 0,
+            "last_ack_ms": None,
+            "last_error": None,
+        }
+
+    @app.post("/api/hud/view")
+    async def api_hud_set_view(request: Request) -> dict[str, Any]:
+        svc = app.state.hud_service
+        if svc is None:
+            raise HTTPException(
+                status_code=409,
+                detail="HUD service is not active in this process. Start `vibefab ui --hud`.",
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        action = str(body.get("action") or "").strip().lower()
+        view = str(body.get("view") or "").strip().lower()
+        try:
+            if action == "next" or not view:
+                svc.next_view()
+            else:
+                svc.set_view(view)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return dict(svc.get_status())
+
+    @app.get("/api/hud/preview.png")
+    def api_hud_preview(
+        layout: str | None = Query(default=None),
+        width: int | None = Query(default=None, ge=320, le=3840),
+        height: int | None = Query(default=None, ge=240, le=2160),
+    ) -> Response:
+        svc = app.state.hud_service
+        try:
+            if svc is not None and layout is None and width is None and height is None:
+                png_bytes = svc.get_latest_png(render_if_empty=True)
+            else:
+                import io
+
+                from vibefab.hud.collector import RuntimeHudCollector
+                from vibefab.hud.renderer import (
+                    SINGLE_VIEWS,
+                    HudRenderer,
+                    JumbotronIndicator,
+                )
+
+                cfg_hud = runtime.config.hud
+                req_layout = (layout or cfg_hud.layout).strip().lower()
+                views: list[str] = list(cfg_hud.jumbotron_views) or ["cockpit"]
+                jb_ind: JumbotronIndicator | None = None
+                resolved_view: str
+                if req_layout == "jumbotron":
+                    resolved_view = views[0]
+                    if len(views) > 1:
+                        jb_ind = JumbotronIndicator(
+                            view_name=resolved_view,
+                            view_index=0,
+                            total_views=len(views),
+                            progress=0.35,
+                        )
+                elif req_layout in SINGLE_VIEWS:
+                    resolved_view = req_layout
+                else:
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"Invalid HUD layout '{req_layout}'.",
+                    )
+
+                collector = RuntimeHudCollector(runtime)
+                renderer = HudRenderer(
+                    width=width or cfg_hud.width,
+                    height=height or cfg_hud.height,
+                    layout=resolved_view,
+                )
+                img = renderer.render(collector.collect(), jumbotron=jb_ind)
+                buf = io.BytesIO()
+                img.save(buf, format="PNG")
+                png_bytes = buf.getvalue()
+        except HTTPException:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
+        return Response(
+            content=png_bytes,
+            media_type="image/png",
+            headers={"Cache-Control": "no-store"},
+        )
 
     @app.post("/api/profile/select")
     def api_select_profile(body: SelectProfileRequest) -> dict[str, Any]:
