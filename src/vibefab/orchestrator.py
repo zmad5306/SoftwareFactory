@@ -1513,6 +1513,10 @@ class FactoryOrchestrator:
             self.audit.finish_run(summary)
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
+            try:
+                self.maybe_refresh_lessons(target_repo=summary.target_repo or self.config.target_repo)
+            except Exception as les_exc:  # noqa: BLE001
+                logger.debug("Skipping post-merge-gate lessons refresh: %s", les_exc)
             return summary
         except RunSuspendedError:
             suspended = True
@@ -2372,6 +2376,22 @@ class FactoryOrchestrator:
         thread.start()
         return thread
 
+    def maybe_refresh_lessons(
+        self,
+        *,
+        target_repo: str | None = None,
+        force: bool = False,
+    ) -> list[Any] | None:
+        """Deterministically refresh standing repo lessons when merge/audit cadence thresholds are met."""
+        from vibefab.lessons import maybe_refresh_repo_lessons
+
+        return maybe_refresh_repo_lessons(
+            self.audit,
+            self.config,
+            target_repo=target_repo or self.config.target_repo,
+            force=force,
+        )
+
     def _execute_persisted_run(
         self,
         meta: dict[str, Any],
@@ -2544,6 +2564,14 @@ class FactoryOrchestrator:
                 except Exception as audit_exc:  # noqa: BLE001
                     logger.warning(
                         "Failed to auto-trigger holistic system audit: %s", audit_exc
+                    )
+                try:
+                    self.maybe_refresh_lessons(
+                        target_repo=summary.target_repo or self.config.target_repo
+                    )
+                except Exception as les_exc:  # noqa: BLE001
+                    logger.debug(
+                        "Failed to refresh standing repo lessons: %s", les_exc
                     )
                 if (
                     (
