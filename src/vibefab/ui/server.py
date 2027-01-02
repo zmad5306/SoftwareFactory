@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -170,10 +171,19 @@ def create_app(
     sse_heartbeat_interval_seconds: float = 10.0,
 ) -> FastAPI:
     """Create the FastAPI application bound to a `FactoryRuntimeManager`."""
+
+    @asynccontextmanager
+    async def _lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
+        try:
+            yield
+        finally:
+            runtime.close_sse_streams()
+
     app = FastAPI(
         title="VibeFab UI",
         description="Control plane and live observability dashboard for VibeFab.",
         version="0.1.0",
+        lifespan=_lifespan,
     )
 
     # Allow Vite dev server during local UI development.
@@ -1260,7 +1270,7 @@ def create_app(
     @app.get("/api/stream")
     async def api_stream(request: Request) -> StreamingResponse:
         async def _event_gen() -> AsyncGenerator[str, None]:
-            if runtime.is_closed or await request.is_disconnected():
+            if runtime.is_sse_closing or await request.is_disconnected():
                 return
             sub = runtime.subscribe()
             _, queue = sub
@@ -1269,7 +1279,7 @@ def create_app(
                 yield "retry: 2000\n\n"
                 # Immediately push full runtime state and host telemetry snapshot upon connect.
                 initial_stats = await asyncio.to_thread(runtime.get_system_stats)
-                if runtime.is_closed or await request.is_disconnected():
+                if runtime.is_sse_closing or await request.is_disconnected():
                     return
                 init_payload = {
                     "type": "snapshot",
@@ -1277,7 +1287,7 @@ def create_app(
                     "system_stats": initial_stats,
                 }
                 yield f"data: {json.dumps(init_payload)}\n\n"
-                while not runtime.is_closed:
+                while not runtime.is_sse_closing:
                     if await request.is_disconnected():
                         break
                     try:
@@ -1289,7 +1299,7 @@ def create_app(
                             break
                         yield f"data: {json.dumps(event)}\n\n"
                     except TimeoutError:
-                        if runtime.is_closed or await request.is_disconnected():
+                        if runtime.is_sse_closing or await request.is_disconnected():
                             break
                         heartbeat_payload = {
                             "type": "heartbeat",

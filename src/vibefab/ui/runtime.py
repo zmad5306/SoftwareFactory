@@ -657,6 +657,9 @@ class FactoryRuntimeManager:
         self._pause_controller.add_listener(self._on_pause_state_changed)
         self._suspended_runs: dict[str, dict[str, Any]] = {}
         self._saved_daemon_resume: dict[str, Any] = {}
+        self._sse_closing = False
+        self._shutdown_lock = threading.Lock()
+        self._shutdown_done = False
         self._in_flight_tier: str = "local"
         self._in_flight_uncached: int = 0
         self._committed_gen_seconds: float = 0.0
@@ -745,6 +748,22 @@ class FactoryRuntimeManager:
                         prune_orphaned_containers(runtime_binary=backend)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Startup orphaned %s container cleanup failed: %s", backend, exc)
+
+        # If the previous server instance drained cleanly on SIGTERM (`auto_resume_on_start=True`),
+        # automatically resume all checkpointed runs and restart the daemon now that worktree GC
+        # has finished safely preserving their worktrees.
+        if (
+            not demo_mode
+            and saved_pause.get("paused")
+            and saved_pause.get("auto_resume_on_start")
+        ):
+            logger.info(
+                "Auto-resuming factory state saved during graceful shutdown "
+                "(%d parked run(s), daemon_was_running=%s).",
+                len(self._suspended_runs),
+                bool(self._saved_daemon_resume.get("was_running")),
+            )
+            self.resume_factory()
 
     def _build_hydrated_paused_run_card(
         self,
@@ -883,11 +902,232 @@ class FactoryRuntimeManager:
     def is_closed(self) -> bool:
         return self._closed
 
-    def close(self) -> None:
+    @property
+    def is_sse_closing(self) -> bool:
+        return self._closed or self._sse_closing
+
+    def close_sse_streams(self) -> None:
+        """Immediately signal all open `/api/stream` SSE streams to close so uvicorn can shut down cleanly."""
+        with self._lock:
+            self._sse_closing = True
+            subscribers = list(self._subscribers)
+        for loop, queue in subscribers:
+            if loop.is_closed():
+                continue
+
+            def _notify_shutdown(q: asyncio.Queue[dict[str, Any]] = queue) -> None:
+                if q.full():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        q.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    q.put_nowait({"type": "_shutdown"})
+
+            with contextlib.suppress(RuntimeError):
+                loop.call_soon_threadsafe(_notify_shutdown)
+
+    def _collect_live_worker_run_ids(self) -> list[str]:
+        with self._lock:
+            ids: list[str] = []
+            seen: set[str] = set()
+            for slot in self._active_worker_slots.values():
+                rid = str(slot.get("run_id") or "")
+                if rid and rid not in seen:
+                    ids.append(rid)
+                    seen.add(rid)
+            for rid in self._active_runs:
+                if rid and rid not in self._suspended_runs and rid not in seen:
+                    ids.append(rid)
+                    seen.add(rid)
+            return ids
+
+    def graceful_shutdown(
+        self,
+        *,
+        reason: str = "Graceful shutdown (SIGTERM)",
+        timeout_seconds: float | None = None,
+        abort_event: threading.Event | None = None,
+    ) -> dict[str, Any]:
+        """Gracefully drain active runs on service stop (`SIGTERM`), checkpointing for auto-resume on restart.
+
+        - If the user already manually paused the factory, preserves `auto_resume_on_start=False`
+          so the server remains paused after restart until explicitly resumed.
+        - If the factory is actively running (active runs or running daemon), engages the pause
+          barrier with `auto_resume_on_start=True`, waits up to `timeout_seconds` for in-flight
+          turns/commands to finish and persist `wip(pause):` + mid-step checkpoints, then unwinds
+          workers cleanly via `RunSuspendedError` (preserving worktrees and `status:in-progress`).
+        """
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                return {
+                    "already_shutdown": True,
+                    "all_parked": True,
+                    "auto_resume_on_start": False,
+                    "suspended_runs": 0,
+                    "daemon_was_running": False,
+                }
+            self._shutdown_done = True
+
+        self.close_sse_streams()
+
+        eff_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else float(self.config.guardrails.graceful_shutdown_timeout_seconds)
+        )
+        already_paused = self._pause_controller.is_paused
+        with self._lock:
+            daemon_was_running = bool(self._daemon_state.get("running")) or bool(
+                self._saved_daemon_resume.get("was_running")
+            )
+            daemon_interval = self._daemon_state.get(
+                "interval_seconds"
+            ) or self._saved_daemon_resume.get("interval_seconds")
+            daemon_profile = self._daemon_state.get("profile") or self._saved_daemon_resume.get(
+                "profile"
+            )
+            has_live_workers = bool(self._active_worker_slots)
+            has_active_runs = bool(self._active_runs)
+
+        # Immediately prevent daemon from dispatching any new work during drain.
+        self._daemon_stop.set()
+        self._daemon_wake.set()
+
+        all_parked = True
+        auto_resume_flag = False
+        should_persist_pause = already_paused or has_live_workers or has_active_runs or daemon_was_running
+
+        if should_persist_pause:
+            if not already_paused:
+                auto_resume_flag = True
+                logger.info(
+                    "Graceful shutdown requested (%s): pausing new work and draining active runs "
+                    "(timeout=%.1fs, auto_resume_on_start=True)...",
+                    reason,
+                    eff_timeout,
+                )
+                self._pause_controller.pause(reason=reason)
+            else:
+                # Preserve manual pause semantics (do NOT auto-resume on restart).
+                existing_disk = self._pause_store.load()
+                auto_resume_flag = bool(existing_disk.get("auto_resume_on_start", False))
+                logger.info(
+                    "Graceful shutdown while already paused (%s): preserving paused state on disk "
+                    "(auto_resume_on_start=%s)...",
+                    reason,
+                    auto_resume_flag,
+                )
+
+            snap_state = self._pause_controller.snapshot()
+            self._pause_store.set_paused(
+                True,
+                paused_at=snap_state.get("paused_at"),
+                reason=str(snap_state.get("reason") or reason),
+                auto_resume_on_start=auto_resume_flag,
+                daemon_was_running=daemon_was_running,
+                daemon_interval_seconds=(
+                    int(daemon_interval) if daemon_interval is not None else None
+                ),
+                daemon_profile=(str(daemon_profile) if daemon_profile else None),
+            )
+
+            # Wait for every live worker to finish its current turn/command and park cleanly.
+            all_parked = self._pause_controller.wait_until_all_parked(
+                self._collect_live_worker_run_ids,
+                timeout=eff_timeout,
+                abort_event=abort_event,
+            )
+            if not all_parked:
+                logger.warning(
+                    "Graceful shutdown drain timed out after %.1fs with active worker(s) still in flight; "
+                    "suspending parked runs and stopping remaining workers.",
+                    eff_timeout,
+                )
+
+            with self._lock:
+                active_snaps = {
+                    rid: self._snapshot_active_run_unlocked(run_obj)
+                    for rid, run_obj in self._active_runs.items()
+                }
+                worker_threads = [
+                    th
+                    for slot in self._active_worker_slots.values()
+                    if isinstance((th := slot.get("thread")), threading.Thread) and th.is_alive()
+                ]
+                unparked_cancel_events: list[threading.Event] = []
+                if not all_parked:
+                    parked_ids = set(self._pause_controller.snapshot().get("paused_run_ids") or [])
+                    for slot in self._active_worker_slots.values():
+                        rid = str(slot.get("run_id") or "")
+                        ev = slot.get("cancel_event")
+                        if isinstance(ev, threading.Event) and (not rid or rid not in parked_ids):
+                            unparked_cancel_events.append(ev)
+
+            for rid, run_snap in active_snaps.items():
+                self._pause_store.update_active_run_snapshot(rid, run_snap)
+
+            self._pause_controller.remove_listener(self._on_pause_state_changed)
+            self._pause_controller.suspend_for_shutdown()
+            for ev in unparked_cancel_events:
+                ev.set()
+
+            join_deadline = time.monotonic() + 3.0
+            for th in worker_threads:
+                remaining = join_deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                th.join(timeout=remaining)
+
+        with self._lock:
+            self._closed = True
+            pending_timer = self._board_updated_timer
+            self._board_updated_timer = None
+            self._board_updated_pending_payload = None
+        self._pause_controller.remove_listener(self._on_pause_state_changed)
+        if pending_timer is not None:
+            pending_timer.cancel()
+        self.close_sse_streams()
+        self._stop_stats_sampler()
+        self.stop_daemon()
+        logging.getLogger("vibefab").removeHandler(self._log_handler)
+
+        suspended_count = len(self._pause_store.list_paused_runs()) if should_persist_pause else 0
+        if should_persist_pause and not already_paused and not daemon_was_running and suspended_count == 0:
+            self._pause_store.set_paused(False)
+            auto_resume_flag = False
+        logger.info(
+            "Graceful shutdown complete (all_parked=%s, suspended_runs=%d, "
+            "daemon_was_running=%s, auto_resume_on_start=%s).",
+            all_parked,
+            suspended_count,
+            daemon_was_running,
+            auto_resume_flag,
+        )
+        return {
+            "already_shutdown": False,
+            "all_parked": all_parked,
+            "auto_resume_on_start": auto_resume_flag,
+            "suspended_runs": suspended_count,
+            "daemon_was_running": daemon_was_running,
+        }
+
+    def close(
+        self,
+        *,
+        graceful: bool = False,
+        reason: str = "Graceful shutdown",
+        timeout_seconds: float | None = None,
+    ) -> None:
+        if graceful:
+            self.graceful_shutdown(reason=reason, timeout_seconds=timeout_seconds)
+            return
+        with self._shutdown_lock:
+            if self._shutdown_done:
+                return
+            self._shutdown_done = True
         is_paused = self._pause_controller.is_paused
         with self._lock:
             self._closed = True
-            subscribers = list(self._subscribers)
+            self._sse_closing = True
             pending_timer = self._board_updated_timer
             self._board_updated_timer = None
             self._board_updated_pending_payload = None
@@ -942,19 +1182,7 @@ class FactoryRuntimeManager:
             self._pause_controller.wake_all()
         if pending_timer is not None:
             pending_timer.cancel()
-        for loop, queue in subscribers:
-            if loop.is_closed():
-                continue
-
-            def _notify_shutdown(q: asyncio.Queue[dict[str, Any]] = queue) -> None:
-                if q.full():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        q.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    q.put_nowait({"type": "_shutdown"})
-
-            with contextlib.suppress(RuntimeError):
-                loop.call_soon_threadsafe(_notify_shutdown)
+        self.close_sse_streams()
         self._stop_stats_sampler()
         self.stop_daemon()
         logging.getLogger("vibefab").removeHandler(self._log_handler)
@@ -3254,6 +3482,7 @@ class FactoryRuntimeManager:
             True,
             paused_at=state.get("paused_at"),
             reason=str(state.get("reason") or ""),
+            auto_resume_on_start=False,
             daemon_was_running=(
                 True
                 if daemon_running

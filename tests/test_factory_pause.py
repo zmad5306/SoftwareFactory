@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import hmac
 import json
@@ -11,6 +12,7 @@ import time
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -28,6 +30,7 @@ from vibefab.coordination import (
     RunCancelledError,
     RunSuspendedError,
     check_pause_or_cancel,
+    get_current_execution_control,
     run_execution_control,
 )
 from vibefab.github_client import InMemoryGitHubControlPlane
@@ -1456,4 +1459,529 @@ def test_cancel_single_durably_paused_run_after_restart_leaves_other_paused_runs
         assert _wait_until(lambda: resumed_issues == [11], timeout=5.0)
     finally:
         rt.close()
+
+
+def test_graceful_shutdown_drains_active_runs_and_auto_resumes_on_restart(tmp_path: Path) -> None:
+    """SIGTERM while running drains in-flight turns, checkpoints with auto_resume_on_start=True, and auto-resumes on restart."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    for num in (1, 2, 3):
+        github.create_issue(
+            title=f"Story #{num}",
+            body="## Acceptance Criteria\n- ok",
+            labels=[StatusLabel.READY.value],
+            number=num,
+        )
+
+    step1_entered = {1: threading.Event(), 2: threading.Event()}
+    allow_turn1_finish = threading.Event()
+    completed: list[int] = []
+
+    def _make_runner(phase_tag: str) -> Any:
+        def _runner(
+            issue_number: int | None,
+            force_rework: bool,
+            profile: str,
+            emit: Any,
+        ) -> RunSummary | None:
+            assert issue_number is not None
+            rid = f"sigterm-issue-{issue_number}"
+            github.set_status_label(issue_number, StatusLabel.IN_PROGRESS)
+            emit(
+                {
+                    "type": "run_started",
+                    "run_id": rid,
+                    "issue_number": issue_number,
+                    "issue_title": f"Story #{issue_number}",
+                    "branch_name": f"vibefab/issue-{issue_number}",
+                    "profile": profile,
+                }
+            )
+            emit(
+                {
+                    "type": "stage_started",
+                    "run_id": rid,
+                    "issue_number": issue_number,
+                    "stage": "build",
+                }
+            )
+            if phase_tag == "before_sigterm" and issue_number in step1_entered:
+                step1_entered[issue_number].set()
+                allow_turn1_finish.wait(timeout=5.0)
+            check_pause_or_cancel(
+                stage="build",
+                detail=f"Checkpointed before turn 2 (issue #{issue_number})",
+                run_id=rid,
+                issue_number=issue_number,
+                on_event=emit,
+                turn_checkpoint_fn=lambda: {
+                    "checkpoint_kind": "sigterm_test",
+                    "issue_number": issue_number,
+                    "turn": 2,
+                },
+            )
+            completed.append(issue_number)
+            github.set_status_label(issue_number, StatusLabel.DONE)
+            summary = RunSummary(
+                run_id=rid,
+                target_repo="acme/demo",
+                issue_number=issue_number,
+                issue_title=f"Story #{issue_number}",
+                is_rework=force_rework,
+                final_status=StatusLabel.DONE,
+                branch_name=f"vibefab/issue-{issue_number}",
+            )
+            emit({"type": "run_finished", "run_id": rid, "summary": summary.model_dump(mode="json")})
+            return summary
+
+        return _runner
+
+    def _make_cfg() -> FactoryConfig:
+        return FactoryConfig(
+            target_repo="acme/demo",
+            state_dir=state_dir,
+            poll_interval_seconds=2,
+            parallel=ParallelExecutionConfig(
+                enabled=True,
+                max_parallel_issues=2,
+                max_local_llm_workers=2,
+                spawn_cooldown_seconds=0.0,
+            ),
+        )
+
+    # Server Process #1: daemon actively running 2 workers (NOT manually paused).
+    rt1 = FactoryRuntimeManager(
+        config=_make_cfg(),
+        github=github,
+        custom_runner=_make_runner("before_sigterm"),
+    )
+    c1 = TestClient(create_app(rt1))
+    shutdown_result: dict[str, Any] = {}
+    try:
+        assert c1.post("/api/actions/daemon/start", json={}).status_code == 200
+        assert step1_entered[1].wait(timeout=4.0)
+        assert step1_entered[2].wait(timeout=4.0)
+
+        # Trigger graceful_shutdown while turn 1 is still in progress.
+        def _do_shutdown() -> None:
+            shutdown_result.update(
+                rt1.graceful_shutdown(
+                    reason="Graceful shutdown (SIGTERM)",
+                    timeout_seconds=5.0,
+                )
+            )
+
+        sh_thread = threading.Thread(target=_do_shutdown, daemon=True)
+        sh_thread.start()
+
+        # Wait for pause barrier to engage, then let turn 1 finish and hit its checkpoint.
+        assert _wait_until(lambda: rt1.get_pause_state()["paused"] is True, timeout=3.0)
+        allow_turn1_finish.set()
+        sh_thread.join(timeout=6.0)
+        assert not sh_thread.is_alive()
+    finally:
+        rt1.close()
+
+    assert shutdown_result["all_parked"] is True
+    assert shutdown_result["auto_resume_on_start"] is True
+    assert shutdown_result["suspended_runs"] == 2
+    assert shutdown_result["daemon_was_running"] is True
+    assert completed == []
+
+    persisted = PauseStore(state_dir).load()
+    assert persisted["paused"] is True
+    assert persisted["auto_resume_on_start"] is True
+    assert persisted["daemon_was_running"] is True
+    assert set(persisted["paused_runs"].keys()) == {"sigterm-issue-1", "sigterm-issue-2"}
+    assert PauseStore(state_dir).load_turn_checkpoint("sigterm-issue-1") == {
+        "checkpoint_kind": "sigterm_test",
+        "issue_number": 1,
+        "turn": 2,
+    }
+
+    # Server Process #2: starts up and AUTOMATICALLY resumes both runs + restarts daemon
+    # WITHOUT requiring POST /api/actions/resume!
+    rt2 = FactoryRuntimeManager(
+        config=_make_cfg(),
+        github=github,
+        custom_runner=_make_runner("after_restart"),
+    )
+    try:
+        assert _wait_until(lambda: sorted(completed) == [1, 2, 3], timeout=8.0)
+        assert _wait_until(lambda: len(PauseStore(state_dir).list_paused_runs()) == 0, timeout=4.0)
+        post_disk = PauseStore(state_dir).load()
+        assert post_disk["paused"] is False
+        assert post_disk["auto_resume_on_start"] is False
+        assert rt2.get_runtime_state()["daemon"]["running"] is True
+    finally:
+        rt2.close()
+
+
+def test_graceful_shutdown_preserves_manual_pause_without_auto_resume(tmp_path: Path) -> None:
+    """SIGTERM while manually paused preserves auto_resume_on_start=False so restart stays paused."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Manual Pause Story",
+        body="## Acceptance Criteria\n- ok",
+        labels=[StatusLabel.READY.value],
+        number=1,
+    )
+
+    entered = threading.Event()
+    release = threading.Event()
+    completed: list[int] = []
+
+    def _runner(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        emit: Any,
+    ) -> RunSummary | None:
+        assert issue_number is not None
+        rid = f"manual-pause-{issue_number}"
+        github.set_status_label(issue_number, StatusLabel.IN_PROGRESS)
+        emit(
+            {
+                "type": "run_started",
+                "run_id": rid,
+                "issue_number": issue_number,
+                "issue_title": "Manual Pause Story",
+                "branch_name": f"vibefab/issue-{issue_number}",
+                "profile": profile,
+            }
+        )
+        entered.set()
+        release.wait(timeout=5.0)
+        check_pause_or_cancel(
+            stage="build",
+            detail="Manually paused mid-build",
+            run_id=rid,
+            issue_number=issue_number,
+            on_event=emit,
+        )
+        completed.append(issue_number)
+        github.set_status_label(issue_number, StatusLabel.DONE)
+        summary = RunSummary(
+            run_id=rid,
+            target_repo="acme/demo",
+            issue_number=issue_number,
+            issue_title="Manual Pause Story",
+            is_rework=force_rework,
+            final_status=StatusLabel.DONE,
+            branch_name=f"vibefab/issue-{issue_number}",
+        )
+        emit({"type": "run_finished", "run_id": rid, "summary": summary.model_dump(mode="json")})
+        return summary
+
+    cfg = FactoryConfig(target_repo="acme/demo", state_dir=state_dir)
+    rt1 = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_runner)
+    c1 = TestClient(create_app(rt1))
+    try:
+        assert c1.post("/api/actions/run-issue", json={"issue_number": 1}).status_code == 200
+        assert entered.wait(timeout=4.0)
+        # User manually pauses first.
+        assert c1.post("/api/actions/pause", json={"reason": "Manual hold"}).status_code == 200
+        release.set()
+        assert _wait_until(
+            lambda: c1.get("/api/actions/pause").json()["state"] == "paused"
+            and c1.get("/api/actions/pause").json()["paused_count"] == 1,
+            timeout=4.0,
+        )
+        # Now SIGTERM arrives while manually paused.
+        res = rt1.graceful_shutdown(reason="Graceful shutdown (SIGTERM)", timeout_seconds=5.0)
+        assert res["auto_resume_on_start"] is False
+        assert res["suspended_runs"] == 1
+    finally:
+        rt1.close()
+
+    disk = PauseStore(state_dir).load()
+    assert disk["paused"] is True
+    assert disk["auto_resume_on_start"] is False
+    assert completed == []
+
+    # Restart MUST remain paused and NOT auto-resume!
+    rt2 = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_runner)
+    try:
+        time.sleep(0.25)
+        assert rt2.get_pause_state()["state"] == "paused"
+        assert rt2.get_pause_state()["paused_run_ids"] == ["manual-pause-1"]
+        assert completed == []
+    finally:
+        rt2.close()
+
+
+def test_graceful_shutdown_closes_sse_streams_and_times_out_stuck_worker(tmp_path: Path) -> None:
+    """close_sse_streams terminates open /api/stream clients immediately, and stuck workers cancel on timeout."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Hung Worker Story",
+        body="## Acceptance Criteria\n- ok",
+        labels=[StatusLabel.READY.value],
+        number=1,
+    )
+
+    stuck_started = threading.Event()
+    cancel_seen = threading.Event()
+
+    def _stuck_runner(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        emit: Any,
+    ) -> RunSummary | None:
+        assert issue_number is not None
+        rid = f"stuck-issue-{issue_number}"
+        emit(
+            {
+                "type": "run_started",
+                "run_id": rid,
+                "issue_number": issue_number,
+                "issue_title": "Hung Worker Story",
+                "branch_name": f"vibefab/issue-{issue_number}",
+                "profile": profile,
+            }
+        )
+        ctrl = get_current_execution_control()
+        stuck_started.set()
+        # Simulate a stuck subprocess/worker that ignores pause checkpoints and only exits on cancel_event.
+        assert ctrl.cancel_event is not None
+        if ctrl.cancel_event.wait(timeout=5.0):
+            cancel_seen.set()
+            raise RunCancelledError("Cancelled after shutdown timeout")
+        return None
+
+    cfg = FactoryConfig(
+        target_repo="acme/demo",
+        state_dir=state_dir,
+        guardrails=GuardrailsConfig(graceful_shutdown_timeout_seconds=1),
+    )
+    rt = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_stuck_runner)
+    app = create_app(rt, sse_heartbeat_interval_seconds=30.0)
+
+    # 1. Open an SSE /api/stream connection and verify close_sse_streams() terminates
+    #    the idle stream immediately (long before the 30s heartbeat or runtime.close()).
+    async def _verify_sse_closes_fast() -> float:
+        async def _trigger_close() -> None:
+            while not rt._subscribers:
+                await asyncio.sleep(0.01)
+            # Allow initial snapshot to be sent before closing the idle SSE stream.
+            await asyncio.sleep(0.15)
+            rt.close_sse_streams()
+
+        t0 = time.monotonic()
+        transport = httpx.ASGITransport(app=app)
+        closer = asyncio.create_task(_trigger_close())
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                resp = await client.get("/api/stream")
+                assert resp.status_code == 200
+                event_types = [
+                    str(json.loads(line[len("data: ") :]).get("type"))
+                    for line in resp.text.splitlines()
+                    if line.startswith("data: ")
+                ]
+                assert event_types[0] == "snapshot"
+                assert "_shutdown" not in event_types
+        finally:
+            await closer
+        return time.monotonic() - t0
+
+    try:
+        elapsed = asyncio.run(_verify_sse_closes_fast())
+        assert elapsed < 3.0
+        assert rt.is_sse_closing is True
+        assert rt._subscribers == []
+
+        # 2. Launch a stuck worker and verify graceful_shutdown times out cleanly and sets cancel_event.
+        rt.start_run_issue(1)
+        assert stuck_started.wait(timeout=4.0)
+
+        t_sh = time.monotonic()
+        res = rt.graceful_shutdown(
+            reason="Graceful shutdown (SIGTERM)",
+            timeout_seconds=0.25,
+        )
+        sh_elapsed = time.monotonic() - t_sh
+        assert res["all_parked"] is False
+        assert sh_elapsed < 4.0
+        assert cancel_seen.wait(timeout=2.0)
+    finally:
+        rt.close()
+
+
+def test_orchestrator_daemon_graceful_shutdown_drain_and_auto_resume_on_restart(
+    tmp_path: Path,
+) -> None:
+    """Standalone FactoryOrchestrator.run_daemon drains active workers on SIGTERM and auto-resumes on restart."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Daemon Story #1",
+        body="## Acceptance Criteria\n- ok",
+        labels=[StatusLabel.READY.value],
+        number=1,
+    )
+
+    cfg = FactoryConfig(
+        target_repo="acme/demo",
+        state_dir=state_dir,
+        poll_interval_seconds=1,
+        parallel=ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=2,
+            max_local_llm_workers=2,
+            spawn_cooldown_seconds=0.0,
+        ),
+    )
+
+    entered_turn1 = threading.Event()
+    release_turn1 = threading.Event()
+    resumed_with_metadata: list[dict[str, Any]] = []
+    completed_issues: list[int] = []
+
+    def _make_stub_run_issue(orch: FactoryOrchestrator, *, phase: str) -> Any:
+        def _fake_run_issue(
+            issue_number: int,
+            *,
+            force_rework: bool = False,
+            run_id: str | None = None,
+            cancel_event: threading.Event | None = None,
+            resume_metadata: dict[str, Any] | None = None,
+            **_kwargs: Any,
+        ) -> RunSummary:
+            rid = run_id or f"daemon-run-{issue_number}"
+            store = orch._get_pause_store()
+            if resume_metadata is not None:
+                resumed_with_metadata.append(dict(resume_metadata))
+            github.set_status_label(issue_number, StatusLabel.IN_PROGRESS)
+
+            def _save_cp(stage: str, detail: str, turn_cp: dict[str, Any] | None) -> None:
+                if store is not None:
+                    store.upsert_paused_run(
+                        rid,
+                        {
+                            "kind": "issue",
+                            "issue_number": issue_number,
+                            "issue_title": f"Daemon Story #{issue_number}",
+                            "branch_name": f"vibefab/issue-{issue_number}",
+                            "is_rework": force_rework,
+                            "stage": stage,
+                            "detail": detail,
+                        },
+                        turn_checkpoint=turn_cp,
+                    )
+
+            with run_execution_control(
+                run_id=rid,
+                issue_number=issue_number,
+                cancel_event=cancel_event,
+                pause_controller=orch._get_pause_controller(),
+                checkpoint_saver=_save_cp,
+            ):
+                if phase == "first":
+                    entered_turn1.set()
+                    release_turn1.wait(timeout=5.0)
+                check_pause_or_cancel(
+                    stage="build",
+                    detail="Checkpointed on daemon SIGTERM",
+                    run_id=rid,
+                    issue_number=issue_number,
+                    turn_checkpoint_fn=lambda: {"checkpoint_kind": "daemon_test", "turn": 2},
+                )
+            completed_issues.append(issue_number)
+            github.set_status_label(issue_number, StatusLabel.DONE)
+            return RunSummary(
+                run_id=rid,
+                target_repo="acme/demo",
+                issue_number=issue_number,
+                issue_title=f"Daemon Story #{issue_number}",
+                is_rework=force_rework,
+                final_status=StatusLabel.DONE,
+                branch_name=f"vibefab/issue-{issue_number}",
+            )
+
+        return _fake_run_issue
+
+    # Daemon process #1: start run_daemon, let worker enter turn 1, then run graceful_shutdown_drain.
+    orch1 = FactoryOrchestrator(config=cfg, github=github, pause_controller=FactoryPauseController())
+    stub1 = _make_stub_run_issue(orch1, phase="first")
+
+    def _fake_exec_candidate(
+        candidate: Any,
+        *,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
+    ) -> RunSummary:
+        return stub1(
+            candidate.issue_number,
+            force_rework=False,
+            run_id=run_id,
+            cancel_event=cancel_event,
+        )
+
+    orch1._execute_candidate = _fake_exec_candidate  # type: ignore[method-assign]
+    stop1 = threading.Event()
+    daemon1_thread = threading.Thread(
+        target=orch1.run_daemon,
+        kwargs={"stop_event": stop1, "sleep_fn": lambda _s: None},
+        daemon=True,
+    )
+    daemon1_thread.start()
+    assert entered_turn1.wait(timeout=5.0)
+
+    drain_ok: list[bool] = []
+
+    def _drain() -> None:
+        drain_ok.append(
+            orch1.graceful_shutdown_drain(
+                reason="Graceful shutdown (SIGTERM)",
+                timeout_seconds=5.0,
+                stop_event=stop1,
+            )
+        )
+
+    drain_thread = threading.Thread(target=_drain, daemon=True)
+    drain_thread.start()
+    assert _wait_until(lambda: orch1.get_pause_state()["paused"] is True, timeout=3.0)
+    release_turn1.set()
+    drain_thread.join(timeout=6.0)
+    daemon1_thread.join(timeout=6.0)
+
+    assert drain_ok == [True]
+    assert not daemon1_thread.is_alive()
+    assert completed_issues == []
+    disk = PauseStore(state_dir).load()
+    assert disk["paused"] is True
+    assert disk["auto_resume_on_start"] is True
+    assert len(disk["paused_runs"]) == 1
+
+    # Daemon process #2: fresh FactoryOrchestrator auto-resumes the checkpointed run on startup!
+    orch2 = FactoryOrchestrator(config=cfg, github=github, pause_controller=FactoryPauseController())
+    orch2.run_issue = _make_stub_run_issue(orch2, phase="second")  # type: ignore[method-assign]
+    stop2 = threading.Event()
+    daemon2_thread = threading.Thread(
+        target=orch2.run_daemon,
+        kwargs={"max_polls": 2, "stop_event": stop2, "sleep_fn": lambda _s: None},
+        daemon=True,
+    )
+    daemon2_thread.start()
+    assert _wait_until(lambda: completed_issues == [1], timeout=6.0)
+    stop2.set()
+    daemon2_thread.join(timeout=6.0)
+
+    assert len(resumed_with_metadata) == 1
+    assert resumed_with_metadata[0]["issue_number"] == 1
+    assert resumed_with_metadata[0]["turn_checkpoint"] == {
+        "checkpoint_kind": "daemon_test",
+        "turn": 2,
+    }
+    post_disk = PauseStore(state_dir).load()
+    assert post_disk["paused"] is False
+    assert post_disk["auto_resume_on_start"] is False
+    assert post_disk["paused_runs"] == {}
+
 

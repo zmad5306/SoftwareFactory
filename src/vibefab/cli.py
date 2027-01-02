@@ -574,8 +574,14 @@ def cmd_daemon(
     )
     import os
     import signal
+    import threading
 
     orchestrator = FactoryOrchestrator(cfg)
+    stop_event = threading.Event()
+    force_abort = threading.Event()
+    drain_started = threading.Event()
+    prev_handlers: dict[signal.Signals, Any] = {}
+
     if hasattr(signal, "SIGUSR1") and hasattr(signal, "SIGUSR2"):
         def _on_pause_sig(_signum: int, _frame: Any) -> None:
             orchestrator.pause(reason="Paused via SIGUSR1")
@@ -585,13 +591,51 @@ def cmd_daemon(
             orchestrator.resume()
             console.print("[green]VibeFab daemon resumed (SIGUSR2).[/green]")
 
-        signal.signal(signal.SIGUSR1, _on_pause_sig)
-        signal.signal(signal.SIGUSR2, _on_resume_sig)
+        prev_handlers[signal.SIGUSR1] = signal.signal(signal.SIGUSR1, _on_pause_sig)
+        prev_handlers[signal.SIGUSR2] = signal.signal(signal.SIGUSR2, _on_resume_sig)
         console.print(
             f"[dim]Tip: kill -USR1 {os.getpid()} to pause all work, "
             f"kill -USR2 {os.getpid()} to resume.[/dim]"
         )
-    orchestrator.run_daemon(max_polls=max_polls, on_summary=_print_run_summary)
+
+    def _on_shutdown_sig(signum: int, _frame: Any) -> None:
+        try:
+            sig_name = signal.Signals(signum).name
+        except ValueError:
+            sig_name = f"signal {signum}"
+        if not drain_started.is_set():
+            drain_started.set()
+            console.print(
+                f"[yellow]Received {sig_name} — draining active runs and saving checkpoints "
+                f"(send again to force stop)...[/yellow]"
+            )
+            threading.Thread(
+                target=orchestrator.graceful_shutdown_drain,
+                kwargs={
+                    "reason": f"Graceful shutdown ({sig_name})",
+                    "stop_event": stop_event,
+                    "abort_event": force_abort,
+                },
+                name="vibefab-daemon-shutdown",
+                daemon=True,
+            ).start()
+        else:
+            force_abort.set()
+            stop_event.set()
+            orchestrator._get_pause_controller().suspend_for_shutdown()
+
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        prev_handlers[sig] = signal.signal(sig, _on_shutdown_sig)
+
+    try:
+        orchestrator.run_daemon(
+            max_polls=max_polls,
+            on_summary=_print_run_summary,
+            stop_event=stop_event,
+        )
+    finally:
+        for sig, prev in prev_handlers.items():
+            signal.signal(sig, prev)
 
 
 @app.command("status")
@@ -1246,9 +1290,11 @@ def cmd_ui(
     verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
 ) -> None:
     """Launch the local VibeFab web dashboard."""
+    import signal
     import threading
     import time
     import webbrowser
+    from types import FrameType
 
     import uvicorn
 
@@ -1289,16 +1335,55 @@ def cmd_ui(
 
         threading.Thread(target=_open_later, daemon=True).start()
 
+    exit_signal_name: list[str] = []
+    force_abort = threading.Event()
+
+    class _VibeFabUvicornServer(uvicorn.Server):
+        def handle_exit(self, sig: int, frame: FrameType | None) -> None:
+            if not exit_signal_name:
+                try:
+                    exit_signal_name.append(signal.Signals(sig).name)
+                except ValueError:
+                    exit_signal_name.append(f"signal {sig}")
+            else:
+                force_abort.set()
+            # Close open `/api/stream` SSE connections immediately so uvicorn exits
+            # right away instead of hanging until timeout_graceful_shutdown or SIGKILL.
+            runtime.close_sse_streams()
+            super().handle_exit(sig, frame)
+
+    uv_config = uvicorn.Config(
+        web_app,
+        host=host,
+        port=port,
+        log_level="info" if verbose else "warning",
+        access_log=verbose,
+        timeout_graceful_shutdown=5,
+    )
+    server = _VibeFabUvicornServer(uv_config)
+
     try:
-        uvicorn.run(
-            web_app,
-            host=host,
-            port=port,
-            log_level="info" if verbose else "warning",
-            access_log=verbose,
-        )
+        server.run()
     finally:
-        runtime.close()
+        if demo:
+            runtime.close()
+        else:
+            sig_label = exit_signal_name[0] if exit_signal_name else "exit"
+            prev_drain_handlers: dict[signal.Signals, Any] = {}
+
+            def _on_force_abort(_signum: int, _frame: FrameType | None) -> None:
+                force_abort.set()
+
+            for sig in (signal.SIGTERM, signal.SIGINT):
+                prev_drain_handlers[sig] = signal.signal(sig, _on_force_abort)
+            try:
+                runtime.graceful_shutdown(
+                    reason=f"Graceful shutdown ({sig_label})",
+                    abort_event=force_abort,
+                )
+            finally:
+                for sig, prev in prev_drain_handlers.items():
+                    signal.signal(sig, prev)
 
 
 # ---------------------------------------------------------------------------

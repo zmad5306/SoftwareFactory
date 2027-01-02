@@ -197,6 +197,9 @@ class GuardrailsConfig(BaseModel):
     # Stop running remaining specialist reviewers (e.g., security_review) in the same cycle
     # once an earlier reviewer (e.g., code_review) has already rejected the diff.
     short_circuit_reviewers_on_reject: bool = True
+    # Maximum seconds to wait for in-flight turns/commands to park and checkpoint on SIGTERM
+    # before suspending/stopping (keep below systemd TimeoutStopSec, typically 90s).
+    graceful_shutdown_timeout_seconds: int = Field(default=60, ge=1, le=600)
 
     @field_validator("fail_on_silent_skip_patterns")
     @classmethod
