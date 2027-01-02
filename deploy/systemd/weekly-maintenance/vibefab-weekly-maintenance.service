@@ -1,0 +1,10 @@
+[Unit]
+Description=VibeFab Weekly Drain, OS Upgrade, and Reboot
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vibefab-weekly-maintenance.sh
+# Allow up to 4h drain + upgrade time
+TimeoutStartSec=5h

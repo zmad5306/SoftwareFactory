@@ -1,0 +1,18 @@
+[Unit]
+Description=VibeFab Web UI Dashboard
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/SoftwareFactory
+EnvironmentFile=-%h/.config/software-factory/env
+Environment=PATH=%h/SoftwareFactory/.venv/bin:%h/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+ExecStart=%h/SoftwareFactory/.venv/bin/vibefab ui --config %h/SoftwareFactory/factory.yml --host 0.0.0.0 --port 8420 --no-open
+TimeoutStopSec=15
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+Alias=software-factory-ui.service

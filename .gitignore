@@ -18,6 +18,8 @@ vibefab.yml
 factory.yml
 .env
 .env.*
+vibefab-maintenance.env
+deploy/systemd/user/env
 *.pem
 *.db
 *.sqlite

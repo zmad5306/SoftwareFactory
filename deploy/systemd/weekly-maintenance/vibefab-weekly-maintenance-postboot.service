@@ -1,0 +1,13 @@
+[Unit]
+Description=VibeFab Weekly Maintenance Post-Reboot Daemon Restart and Healthcheck
+ConditionPathExists=/var/lib/vibefab-maintenance/pending-postboot.json
+Wants=network-online.target
+After=network-online.target docker.service ollama.service systemd-user-sessions.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/vibefab-weekly-maintenance-postboot.sh
+TimeoutStartSec=10min
+
+[Install]
+WantedBy=multi-user.target
