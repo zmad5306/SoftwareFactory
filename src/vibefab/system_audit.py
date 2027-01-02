@@ -15,7 +15,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 from vibefab.config import FactoryConfig
 from vibefab.frontier import (
@@ -40,6 +40,7 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 AuditSeverity = Literal["critical", "high", "medium", "low"]
+AuditFindingStatus = Literal["open", "in_refinement", "pending_fix", "resolved"]
 AuditCategory = Literal[
     "integration_drift",
     "conformance_parity",
@@ -113,6 +114,17 @@ def _normalize_severity(raw: Any) -> AuditSeverity:
     return "medium"
 
 
+def _normalize_finding_status(raw: Any) -> AuditFindingStatus:
+    val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
+    if val in {"pending_fix", "pending", "queued", "issue_created"}:
+        return "pending_fix"
+    if val in {"in_refinement", "refining", "refinement"}:
+        return "in_refinement"
+    if val in {"resolved", "fixed", "done", "closed"}:
+        return "resolved"
+    return "open"
+
+
 def _normalize_category(raw: Any) -> AuditCategory:
     val = str(raw or "").strip().lower().replace("-", "_").replace(" ", "_")
     mapping: dict[str, AuditCategory] = {
@@ -153,8 +165,29 @@ class SystemAuditFinding(BaseModel):
     evidence_paths: list[str] = Field(default_factory=list)
     reproduction_or_impact: str = ""
     recommended_fix: str = ""
+    status: AuditFindingStatus = "open"
     refinement_session_id: str | None = None
     published_issue_numbers: list[int] = Field(default_factory=list)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _infer_legacy_status(cls, data: Any) -> Any:
+        if not isinstance(data, dict):
+            return data
+        raw_status = data.get("status")
+        if raw_status is not None and str(raw_status).strip():
+            out = dict(data)
+            out["status"] = _normalize_finding_status(raw_status)
+            return out
+        out = dict(data)
+        pub_nums = out.get("published_issue_numbers")
+        if isinstance(pub_nums, list) and len(pub_nums) > 0:
+            out["status"] = "pending_fix"
+        elif out.get("refinement_session_id"):
+            out["status"] = "in_refinement"
+        else:
+            out["status"] = "open"
+        return out
 
     @field_validator("severity", mode="before")
     @classmethod
@@ -165,6 +198,11 @@ class SystemAuditFinding(BaseModel):
     @classmethod
     def _coerce_category(cls, v: Any) -> AuditCategory:
         return _normalize_category(v)
+
+    @field_validator("status", mode="before")
+    @classmethod
+    def _coerce_status(cls, v: Any) -> AuditFindingStatus:
+        return _normalize_finding_status(v)
 
 
 class ComponentScorecard(BaseModel):
@@ -1856,7 +1894,11 @@ class SystemAuditEngine:
         for finding in report.findings:
             if finding.severity not in allowed_sevs:
                 continue
-            if finding.refinement_session_id or finding.published_issue_numbers:
+            if (
+                finding.refinement_session_id
+                or finding.published_issue_numbers
+                or finding.status in {"pending_fix", "resolved"}
+            ):
                 summary.skipped_existing_session.append(finding.id)
                 continue
             dup_issue = find_duplicate_open_issue_for_finding(
@@ -1950,6 +1992,8 @@ class SystemAuditEngine:
                     adr_policy="inline_with_stories",
                     grill_enabled=False,
                     repo_full_name=report.target_repo,
+                    source_audit_id=report.audit_id,
+                    source_audit_finding_ids=batch_fids,
                 )
                 batch_res.session_id = session.id
                 summary.sessions_created.append(session.id)
@@ -1957,6 +2001,8 @@ class SystemAuditEngine:
                 for fid in batch_fids:
                     if fid in findings_by_id:
                         findings_by_id[fid].refinement_session_id = session.id
+                        if findings_by_id[fid].status == "open":
+                            findings_by_id[fid].status = "in_refinement"
                 self.audit_store.save_system_audit(report)
 
                 session = eff_refinement.run_fast_refine(
@@ -1998,12 +2044,27 @@ class SystemAuditEngine:
                     batch_res.status = "published"
                     summary.published_issue_numbers.extend(created_nums)
                     remaining_budget = max(0, remaining_budget - len(created_nums))
+                    # Refresh in-memory findings from the persisted audit updated by publish_session
+                    # (and ensure every finding in this batch has published_issue_numbers + pending_fix).
+                    reloaded_after_pub = self.audit_store.get_system_audit(report.audit_id)
+                    reloaded_by_id = (
+                        {f.id: f for f in reloaded_after_pub.findings}
+                        if reloaded_after_pub is not None
+                        else {}
+                    )
                     for fid in batch_fids:
                         if fid in findings_by_id:
-                            existing_nums = findings_by_id[fid].published_issue_numbers
+                            persisted_f = reloaded_by_id.get(fid)
+                            existing_nums = (
+                                persisted_f.published_issue_numbers
+                                if persisted_f is not None and persisted_f.published_issue_numbers
+                                else findings_by_id[fid].published_issue_numbers
+                            )
                             findings_by_id[fid].published_issue_numbers = list(
                                 dict.fromkeys([*existing_nums, *created_nums])
                             )
+                            if findings_by_id[fid].published_issue_numbers:
+                                findings_by_id[fid].status = "pending_fix"
                     self._record_activity(
                         report.audit_id,
                         {
@@ -2167,6 +2228,9 @@ class SystemAuditEngine:
                 uncovered: list[SystemAuditFinding] = []
                 already_covered_notes: list[str] = []
                 for finding in selected:
+                    if finding.status == "resolved":
+                        already_covered_notes.append(f"{finding.id} (resolved)")
+                        continue
                     if finding.published_issue_numbers:
                         refs = ", ".join(f"#{n}" for n in finding.published_issue_numbers)
                         already_covered_notes.append(f"{finding.id} ({refs})")
@@ -2199,6 +2263,7 @@ class SystemAuditEngine:
             )
             eff_mode = normalize_refinement_mode_override(mode) or inferred_mode
             eff_title = (title or "").strip() or default_title
+            selected_ids = [f.id for f in selected]
 
             session = refinement_engine.create_session(
                 title=eff_title,
@@ -2208,10 +2273,12 @@ class SystemAuditEngine:
                 adr_policy="inline_with_stories",
                 grill_enabled=False,
                 repo_full_name=report.target_repo,
+                source_audit_id=report.audit_id,
+                source_audit_finding_ids=selected_ids,
             )
             updated = self.audit_store.link_system_audit_findings_to_refinement(
                 audit_id,
-                [f.id for f in selected],
+                selected_ids,
                 session.id,
             )
             return session, updated or report
@@ -2219,6 +2286,7 @@ class SystemAuditEngine:
 
 __all__ = [
     "AuditCategory",
+    "AuditFindingStatus",
     "AuditSeverity",
     "AuditStatus",
     "AuditTrigger",

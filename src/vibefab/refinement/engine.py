@@ -68,7 +68,11 @@ from vibefab.refinement.models import (
     SequenceCounter,
     StoryDoRReport,
 )
-from vibefab.refinement.publisher import build_publish_plan, publish_refinement_session
+from vibefab.refinement.publisher import (
+    build_finding_issue_map,
+    build_publish_plan,
+    publish_refinement_session,
+)
 from vibefab.refinement.store import RefinementStore
 
 logger = logging.getLogger(__name__)
@@ -996,6 +1000,7 @@ class RefinementEngine:
         audit_store: AuditStore | None = None,
         registry: FrontierProviderRegistry | None = None,
         local_gateway: LLMGateway | None = None,
+        on_system_audit_updated: Callable[[Any], None] | None = None,
         demo_mode: bool = False,
     ) -> None:
         self.config = config
@@ -1005,6 +1010,7 @@ class RefinementEngine:
         self.audit_store = audit_store
         self.registry = registry or default_frontier_registry
         self._local_gateway = local_gateway
+        self._on_system_audit_updated = on_system_audit_updated
         self.demo_mode = demo_mode
         self._cancel_events: dict[str, threading.Event] = {}
         self._lock = threading.RLock()
@@ -1122,6 +1128,8 @@ class RefinementEngine:
         mode: RefinementMode = "idea",
         refinement_depth: RefinementDepth | None = None,
         source_issue_number: int | None = None,
+        source_audit_id: str | None = None,
+        source_audit_finding_ids: list[str] | None = None,
         adr_policy: ADRPolicyMode = "auto",
         sanitization_enabled: bool = False,
         grill_enabled: bool | None = None,
@@ -1172,6 +1180,12 @@ class RefinementEngine:
             if grill_enabled is None
             else bool(grill_enabled)
         )
+        cleaned_audit_id = (source_audit_id or "").strip() or None
+        cleaned_audit_fids = list(
+            dict.fromkeys(
+                fid.strip() for fid in (source_audit_finding_ids or []) if fid and fid.strip()
+            )
+        )
 
         session = RefinementSession(
             id=f"refine-{uuid.uuid4().hex[:10]}",
@@ -1183,6 +1197,8 @@ class RefinementEngine:
             refinement_depth=eff_depth,
             raw_input=eff_input,
             source_issue_number=source_issue_number,
+            source_audit_id=cleaned_audit_id,
+            source_audit_finding_ids=cleaned_audit_fids,
             adr_policy=adr_policy,
             sanitization_enabled=sanitization_enabled,
             grill_enabled=eff_grill,
@@ -3603,18 +3619,78 @@ class RefinementEngine:
                 link_sub_issues=self.config.refinement.link_github_sub_issues,
                 dry_run=False,
             )
+            updated_audits: list[Any] = []
+            created_nums = [ref.number for ref in result.story_issues]
+            if self.audit_store is not None and created_nums:
+                finding_issue_map = (
+                    build_finding_issue_map(
+                        session.draft.stories,
+                        result.story_issues,
+                        session.source_audit_finding_ids,
+                    )
+                    if (session.draft is not None and session.source_audit_finding_ids)
+                    else None
+                )
+                try:
+                    updated_audits = self.audit_store.link_system_audit_findings_to_issues(
+                        refinement_session_id=session.id,
+                        issue_numbers=created_nums,
+                        audit_id=session.source_audit_id,
+                        finding_ids=session.source_audit_finding_ids or None,
+                        finding_issue_map=finding_issue_map or None,
+                    )
+                except Exception as audit_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not link published issues %s back to system audit for session %s: %s",
+                        created_nums,
+                        session.id,
+                        audit_exc,
+                    )
+                if updated_audits:
+                    primary_audit = updated_audits[0]
+                    result.linked_audit_id = primary_audit.audit_id
+                    if not session.source_audit_id:
+                        session.source_audit_id = primary_audit.audit_id
+                    linked_fids = [
+                        f.id
+                        for f in primary_audit.findings
+                        if f.refinement_session_id == session.id
+                        or f.id in session.source_audit_finding_ids
+                    ]
+                    if linked_fids:
+                        result.linked_audit_finding_ids = linked_fids
+                        if not session.source_audit_finding_ids:
+                            session.source_audit_finding_ids = list(linked_fids)
+
             session.publish_result = result
             session.stage = "published"
+            pub_label = (
+                f"Published {len(result.story_issues)} stories"
+                f"{' (+ Epic)' if result.epic_issue is not None else ''} to {session.repo_full_name}"
+            )
+            if result.linked_audit_id:
+                fids_note = (
+                    f" ({', '.join(result.linked_audit_finding_ids)})"
+                    if result.linked_audit_finding_ids
+                    else ""
+                )
+                pub_label += f" · linked audit {result.linked_audit_id}{fids_note} -> pending_fix"
             session.activities.append(
                 {
                     "stage": "published",
                     "kind": "stage",
-                    "label": f"Published {len(result.story_issues)} stories (+ Epic) to {session.repo_full_name}",
+                    "label": pub_label,
                     "status": "ok",
                     "timestamp": datetime.now(UTC).isoformat(),
                 }
             )
             self._finish_stage(session)
+            if updated_audits and self._on_system_audit_updated is not None:
+                for updated_report in updated_audits:
+                    try:
+                        self._on_system_audit_updated(updated_report)
+                    except Exception:  # noqa: BLE001
+                        logger.debug("Ignoring on_system_audit_updated callback error", exc_info=True)
             return session, result
         except Exception as exc:  # noqa: BLE001
             self._finish_stage(session, error=str(exc))

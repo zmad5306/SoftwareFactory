@@ -1308,6 +1308,8 @@ export interface PublishResult {
   sub_issues_linked: number
   milestone_number: number | null
   labels_created: string[]
+  linked_audit_id?: string | null
+  linked_audit_finding_ids?: string[]
 }
 
 export interface RefinementActivity {
@@ -1328,6 +1330,8 @@ export interface RefinementSession {
   refinement_depth?: RefinementDepth
   raw_input: string
   source_issue_number: number | null
+  source_audit_id?: string | null
+  source_audit_finding_ids?: string[]
   adr_policy: ADRPolicyMode
   sanitization_enabled: boolean
   grill_enabled: boolean
@@ -1360,6 +1364,8 @@ export interface RefinementSessionSummary {
   active_stage_running: string | null
   repo_full_name: string
   source_issue_number: number | null
+  source_audit_id?: string | null
+  source_audit_finding_ids?: string[]
   provider: string
   model: string
   effort: string
@@ -1720,6 +1726,8 @@ export interface IssueLifecyclePayload {
 
 export type SystemAuditSeverity = 'critical' | 'high' | 'medium' | 'low'
 
+export type SystemAuditFindingStatus = 'open' | 'in_refinement' | 'pending_fix' | 'resolved'
+
 export type SystemAuditCategory =
   | 'integration_drift'
   | 'conformance_parity'
@@ -1742,6 +1750,7 @@ export interface SystemAuditFinding {
   evidence_paths: string[]
   reproduction_or_impact: string
   recommended_fix: string
+  status?: SystemAuditFindingStatus
   refinement_session_id: string | null
   published_issue_numbers?: number[]
 }

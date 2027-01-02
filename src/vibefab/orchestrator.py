@@ -1750,7 +1750,19 @@ class FactoryOrchestrator:
         blocking: bool = False,
         repo_path: Path | None = None,
     ) -> threading.Thread | SystemAuditReport | None:
-        """Spawn a non-blocking background holistic audit when periodic or epic thresholds are met."""
+        """Resolve linked audit findings on DONE and spawn a background holistic audit when thresholds are met."""
+        if summary.final_status == StatusLabel.DONE:
+            try:
+                self.audit.resolve_system_audit_findings_for_issue(
+                    summary.target_repo or self.config.target_repo,
+                    summary.issue_number,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Could not resolve linked system audit findings for #%s: %s",
+                    summary.issue_number,
+                    exc,
+                )
         pause_ctrl = getattr(self, "pause_controller", None)
         if pause_ctrl is not None and pause_ctrl.is_paused:
             return None

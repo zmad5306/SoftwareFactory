@@ -271,6 +271,7 @@ class PublishMutationItem(BaseModel):
         "link_sub_issue",
         "update_epic_checklist",
         "supersede_source_issue",
+        "link_audit_findings",
     ]
     label: str
     detail: str = ""
@@ -300,6 +301,8 @@ class PublishResult(BaseModel):
     updated_source_issue: int | None = None
     superseded_source_issue: int | None = None
     rewired_dependents: list[int] = Field(default_factory=list)
+    linked_audit_id: str | None = None
+    linked_audit_finding_ids: list[str] = Field(default_factory=list)
 
 
 class RefinementLesson(BaseModel):
@@ -351,6 +354,8 @@ class RefinementSession(BaseModel):
     refinement_depth: RefinementDepth = "fast"
     raw_input: str = ""
     source_issue_number: int | None = None
+    source_audit_id: str | None = None
+    source_audit_finding_ids: list[str] = Field(default_factory=list)
     adr_policy: ADRPolicyMode = "auto"
     sanitization_enabled: bool = False
     grill_enabled: bool = False
@@ -382,6 +387,8 @@ def render_story_markdown(
     epic_title: str = "",
     resolved_deps: list[int] | None = None,
     adr_reference: str = "",
+    source_audit_id: str | None = None,
+    source_audit_finding_ids: list[str] | None = None,
 ) -> str:
     """Render a DraftStory into the Canonical VibeFab GitHub Issue Card Markdown."""
     dep_tokens: list[str] = []
@@ -392,7 +399,16 @@ def render_story_markdown(
             f"#{n}" for n in story.depends_on_issues
         ]
 
+    cleaned_audit_id = (source_audit_id or "").strip() or None
+    cleaned_fids = list(
+        dict.fromkeys(fid.strip() for fid in (source_audit_finding_ids or []) if fid and fid.strip())
+    )
+
     meta_lines = ["<!-- vibefab-meta", f"depends_on: [{', '.join(dep_tokens)}]"]
+    if cleaned_audit_id:
+        meta_lines.append(f"audit_id: {cleaned_audit_id}")
+    if cleaned_fids:
+        meta_lines.append(f"audit_findings: [{', '.join(cleaned_fids)}]")
     if story.merge_model or story.merge_effort:
         meta_lines.append("merge:")
         if story.merge_model:
@@ -408,10 +424,21 @@ def render_story_markdown(
         header_parts.append(f"Parent Epic: #<epic> ({epic_title})")
     header_parts.append(f"Depends on: {', '.join(dep_tokens) if dep_tokens else 'None'}")
 
+    audit_header_lines: list[str] = []
+    if cleaned_audit_id or cleaned_fids:
+        parts: list[str] = []
+        if cleaned_audit_id:
+            parts.append(f"`{cleaned_audit_id}`")
+        if cleaned_fids:
+            fids_md = ", ".join(f"`{fid}`" for fid in cleaned_fids)
+            parts.append(f"Findings: {fids_md}")
+        audit_header_lines.append(f"Source Audit: {' · '.join(parts)}")
+
     lines: list[str] = [
         *meta_lines,
         "",
         " ".join(header_parts),
+        *audit_header_lines,
         "",
         "## Problem / Goal",
         story.problem_goal.strip() or story.title,
@@ -466,9 +493,23 @@ def render_epic_markdown(
     story_refs: list[CreatedIssueRef] | None = None,
     stories: list[DraftStory] | None = None,
     adr_pr_url: str = "",
+    source_audit_id: str | None = None,
+    source_audit_finding_ids: list[str] | None = None,
 ) -> str:
     """Render the Parent Epic body with live Markdown sub-issue task checklist."""
     lines = ["## Overview", epic.summary.strip() or epic.title]
+    cleaned_audit_id = (source_audit_id or "").strip() or None
+    cleaned_fids = list(
+        dict.fromkeys(fid.strip() for fid in (source_audit_finding_ids or []) if fid and fid.strip())
+    )
+    if cleaned_audit_id or cleaned_fids:
+        parts: list[str] = []
+        if cleaned_audit_id:
+            parts.append(f"`{cleaned_audit_id}`")
+        if cleaned_fids:
+            fids_md = ", ".join(f"`{fid}`" for fid in cleaned_fids)
+            parts.append(f"Findings: {fids_md}")
+        lines.extend(["", f"**Source Audit:** {' · '.join(parts)}"])
     if epic.adr_reference or adr_pr_url:
         adr_link = adr_pr_url or f"`{epic.adr_reference}`"
         lines.extend(["", f"**Design ADR:** {adr_link}"])

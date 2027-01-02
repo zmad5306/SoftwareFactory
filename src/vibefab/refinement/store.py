@@ -48,6 +48,8 @@ class RefinementStore:
                     refinement_depth TEXT NOT NULL DEFAULT 'auto',
                     raw_input TEXT NOT NULL DEFAULT '',
                     source_issue_number INTEGER,
+                    source_audit_id TEXT,
+                    source_audit_finding_ids_json TEXT NOT NULL DEFAULT '[]',
                     adr_policy TEXT NOT NULL DEFAULT 'auto',
                     sanitization_enabled INTEGER NOT NULL DEFAULT 0,
                     grill_enabled INTEGER NOT NULL DEFAULT 0,
@@ -128,6 +130,14 @@ class RefinementStore:
                 conn.execute(
                     "ALTER TABLE refinement_sessions ADD COLUMN refinement_depth TEXT NOT NULL DEFAULT 'auto'"
                 )
+            if "source_audit_id" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE refinement_sessions ADD COLUMN source_audit_id TEXT"
+                )
+            if "source_audit_finding_ids_json" not in existing_cols:
+                conn.execute(
+                    "ALTER TABLE refinement_sessions ADD COLUMN source_audit_finding_ids_json TEXT NOT NULL DEFAULT '[]'"
+                )
 
     @staticmethod
     def _dump_opt(model: Any) -> str | None:
@@ -144,6 +154,11 @@ class RefinementStore:
             return cls.model_validate(json.loads(raw))
 
         row_keys = set(row.keys())
+        raw_audit_fids = (
+            json.loads(row["source_audit_finding_ids_json"] or "[]")
+            if "source_audit_finding_ids_json" in row_keys
+            else []
+        )
         return RefinementSession(
             id=row["id"],
             repo_full_name=row["repo_full_name"],
@@ -156,6 +171,12 @@ class RefinementStore:
             ),
             raw_input=row["raw_input"],
             source_issue_number=row["source_issue_number"],
+            source_audit_id=row["source_audit_id"] if "source_audit_id" in row_keys else None,
+            source_audit_finding_ids=(
+                [str(fid) for fid in raw_audit_fids if str(fid).strip()]
+                if isinstance(raw_audit_fids, list)
+                else []
+            ),
             adr_policy=row["adr_policy"],
             sanitization_enabled=bool(row["sanitization_enabled"]),
             grill_enabled=bool(row["grill_enabled"]) if "grill_enabled" in row_keys else False,
@@ -194,14 +215,15 @@ class RefinementStore:
                 """
                 INSERT OR REPLACE INTO refinement_sessions (
                     id, repo_full_name, base_branch, base_sha, title, mode, refinement_depth, raw_input,
-                    source_issue_number, adr_policy, sanitization_enabled, grill_enabled, stage,
+                    source_issue_number, source_audit_id, source_audit_finding_ids_json,
+                    adr_policy, sanitization_enabled, grill_enabled, stage,
                     active_stage_running, last_error, provider, model, effort,
                     overlay_skill, frontier_conversation_id, grounding_json,
                     refinement_json, adr_mode_selected, draft_json, dor_report_json,
                     dor_fix_history_json, publish_result_json, activities_json, total_usage_json,
                     created_at, updated_at
                 ) VALUES (
-                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+                    ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
                 )
                 """,
                 (
@@ -214,6 +236,8 @@ class RefinementStore:
                     session.refinement_depth,
                     session.raw_input,
                     session.source_issue_number,
+                    session.source_audit_id,
+                    json.dumps(list(session.source_audit_finding_ids)),
                     session.adr_policy,
                     1 if session.sanitization_enabled else 0,
                     1 if session.grill_enabled else 0,
@@ -274,6 +298,8 @@ class RefinementStore:
                 "active_stage_running": session.active_stage_running,
                 "repo_full_name": session.repo_full_name,
                 "source_issue_number": session.source_issue_number,
+                "source_audit_id": session.source_audit_id,
+                "source_audit_finding_ids": list(session.source_audit_finding_ids),
                 "provider": session.provider,
                 "model": session.model,
                 "effort": session.effort,
@@ -317,6 +343,7 @@ class RefinementStore:
             if isinstance(raw_usage, dict)
             else TokenUsage().model_dump(mode="json")
         )
+        raw_audit_fids = session.get("source_audit_finding_ids")
 
         return {
             "id": session.get("id", ""),
@@ -327,6 +354,12 @@ class RefinementStore:
             "active_stage_running": session.get("active_stage_running"),
             "repo_full_name": session.get("repo_full_name", ""),
             "source_issue_number": session.get("source_issue_number"),
+            "source_audit_id": session.get("source_audit_id"),
+            "source_audit_finding_ids": (
+                [str(fid) for fid in raw_audit_fids if str(fid).strip()]
+                if isinstance(raw_audit_fids, list)
+                else []
+            ),
             "provider": session.get("provider", "antigravity"),
             "model": session.get("model", "gemini-4-neon"),
             "effort": session.get("effort", "high"),
@@ -381,6 +414,8 @@ class RefinementStore:
             active_stage_running,
             repo_full_name,
             source_issue_number,
+            source_audit_id,
+            source_audit_finding_ids_json,
             provider,
             model,
             effort,
@@ -434,6 +469,7 @@ class RefinementStore:
         for row in rows:
             raw_dor = row["dor_passed"]
             usage = TokenUsage.model_validate(json.loads(row["total_usage_json"] or "{}"))
+            raw_audit_fids = json.loads(row["source_audit_finding_ids_json"] or "[]")
             summaries.append(
                 {
                     "id": row["id"],
@@ -444,6 +480,12 @@ class RefinementStore:
                     "active_stage_running": row["active_stage_running"],
                     "repo_full_name": row["repo_full_name"],
                     "source_issue_number": row["source_issue_number"],
+                    "source_audit_id": row["source_audit_id"],
+                    "source_audit_finding_ids": (
+                        [str(fid) for fid in raw_audit_fids if str(fid).strip()]
+                        if isinstance(raw_audit_fids, list)
+                        else []
+                    ),
                     "provider": row["provider"],
                     "model": row["model"],
                     "effort": row["effort"],

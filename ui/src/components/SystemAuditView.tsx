@@ -21,6 +21,7 @@ import {
   Sparkles,
   Square,
   Terminal,
+  Wrench,
   X,
   Zap,
 } from 'lucide-react'
@@ -33,6 +34,7 @@ import type {
   SystemAuditActivity,
   SystemAuditCategory,
   SystemAuditFinding,
+  SystemAuditFindingStatus,
   SystemAuditReport,
   SystemAuditSeverity,
   SystemAuditsListPayload,
@@ -67,6 +69,48 @@ const SEVERITY_META: Record<
   high: { label: 'High', badgeClass: 'badge-amber', order: 1 },
   medium: { label: 'Medium', badgeClass: 'badge-cobalt', order: 2 },
   low: { label: 'Low', badgeClass: 'badge-slate', order: 3 },
+}
+
+const FINDING_STATUS_META: Record<
+  SystemAuditFindingStatus,
+  { label: string; badgeClass: string }
+> = {
+  open: { label: 'Open', badgeClass: 'badge-slate' },
+  in_refinement: { label: 'In Refinement', badgeClass: 'badge-cobalt' },
+  pending_fix: { label: 'Pending Fix', badgeClass: 'badge-amber' },
+  resolved: { label: 'Resolved', badgeClass: 'badge-emerald' },
+}
+
+const ALL_FINDING_STATUSES: SystemAuditFindingStatus[] = [
+  'open',
+  'in_refinement',
+  'pending_fix',
+  'resolved',
+]
+
+function getFindingStatus(finding: SystemAuditFinding): SystemAuditFindingStatus {
+  if (finding.status) return finding.status
+  if (finding.published_issue_numbers && finding.published_issue_numbers.length > 0) {
+    return 'pending_fix'
+  }
+  if (finding.refinement_session_id) return 'in_refinement'
+  return 'open'
+}
+
+function countByFindingStatus(
+  findings: SystemAuditFinding[],
+): Record<SystemAuditFindingStatus, number> {
+  const counts: Record<SystemAuditFindingStatus, number> = {
+    open: 0,
+    in_refinement: 0,
+    pending_fix: 0,
+    resolved: 0,
+  }
+  for (const f of findings) {
+    const st = getFindingStatus(f)
+    counts[st] = (counts[st] || 0) + 1
+  }
+  return counts
 }
 
 const CATEGORY_LABELS: Record<SystemAuditCategory, string> = {
@@ -155,6 +199,7 @@ export const SystemAuditView = memo(function SystemAuditView({
 
   // Filtering & selection state
   const [severityFilter, setSeverityFilter] = useState<SystemAuditSeverity | 'all'>('all')
+  const [statusFilter, setStatusFilter] = useState<SystemAuditFindingStatus | 'all'>('all')
   const [categoryFilter, setCategoryFilter] = useState<SystemAuditCategory | 'all'>('all')
   const [componentFilter, setComponentFilter] = useState<string | null>(null)
   const [searchQuery, setSearchQuery] = useState<string>('')
@@ -294,6 +339,11 @@ export const SystemAuditView = memo(function SystemAuditView({
     [activeAudit],
   )
 
+  const statusCounts = useMemo(
+    () => countByFindingStatus(activeAudit?.findings ?? []),
+    [activeAudit],
+  )
+
   const criticalHighCount = severityCounts.critical + severityCounts.high
 
   const filteredFindings = useMemo(() => {
@@ -301,6 +351,7 @@ export const SystemAuditView = memo(function SystemAuditView({
     const q = searchQuery.trim().toLowerCase()
     return activeAudit.findings.filter((f) => {
       if (severityFilter !== 'all' && f.severity !== severityFilter) return false
+      if (statusFilter !== 'all' && getFindingStatus(f) !== statusFilter) return false
       if (categoryFilter !== 'all' && f.category !== categoryFilter) return false
       if (componentFilter && f.component !== componentFilter) return false
       if (q) {
@@ -310,6 +361,8 @@ export const SystemAuditView = memo(function SystemAuditView({
           f.description,
           f.component,
           f.category,
+          getFindingStatus(f),
+          ...(f.published_issue_numbers ?? []).map((n) => `#${n}`),
           ...f.evidence_paths,
           f.recommended_fix,
         ]
@@ -319,7 +372,7 @@ export const SystemAuditView = memo(function SystemAuditView({
       }
       return true
     })
-  }, [activeAudit, severityFilter, categoryFilter, componentFilter, searchQuery])
+  }, [activeAudit, severityFilter, statusFilter, categoryFilter, componentFilter, searchQuery])
 
   const toggleExpand = (id: string) => {
     setExpandedIds((prev) => {
@@ -983,6 +1036,22 @@ export const SystemAuditView = memo(function SystemAuditView({
                   )}
                   <Filter size={12} className="audit-filter-icon" />
                   <select
+                    aria-label="Filter by finding status"
+                    className="select"
+                    style={{ fontSize: 11.5 }}
+                    value={statusFilter}
+                    onChange={(e) =>
+                      setStatusFilter(e.target.value as SystemAuditFindingStatus | 'all')
+                    }
+                  >
+                    <option value="all">All statuses</option>
+                    {ALL_FINDING_STATUSES.map((st) => (
+                      <option key={st} value={st}>
+                        {FINDING_STATUS_META[st].label} ({statusCounts[st]})
+                      </option>
+                    ))}
+                  </select>
+                  <select
                     aria-label="Filter by audit lens category"
                     className="select"
                     style={{ fontSize: 11.5 }}
@@ -1003,7 +1072,7 @@ export const SystemAuditView = memo(function SystemAuditView({
                     <input
                       type="text"
                       className="input audit-search-input"
-                      placeholder="Search findings or paths..."
+                      placeholder="Search findings, paths, or #issue..."
                       value={searchQuery}
                       onChange={(e) => setSearchQuery(e.target.value)}
                     />
@@ -1052,17 +1121,19 @@ export const SystemAuditView = memo(function SystemAuditView({
                         <span>Zero findings reported in this holistic audit.</span>
                       </>
                     ) : (
-                      <span>No findings match the current severity/category filters.</span>
+                      <span>No findings match the current severity/status/category filters.</span>
                     )}
                   </div>
                 ) : (
                   filteredFindings.map((f) => {
                     const isExpanded = expandedIds.has(f.id)
                     const isChecked = selectedFindingIds.has(f.id)
+                    const findingStatus = getFindingStatus(f)
+                    const linkedIssues = f.published_issue_numbers ?? []
                     return (
                       <div
                         key={f.id}
-                        className={`audit-finding-card sev-${f.severity} ${
+                        className={`audit-finding-card sev-${f.severity} status-${findingStatus} ${
                           isChecked ? 'is-checked' : ''
                         }`}
                       >
@@ -1101,27 +1172,67 @@ export const SystemAuditView = memo(function SystemAuditView({
                             <span className="audit-finding-title">{f.title}</span>
                           </button>
 
-                          {f.published_issue_numbers && f.published_issue_numbers.length > 0 && (
-                            <span
-                              className="badge badge-emerald mono"
-                              title={`Queued via autonomous remediation: ${f.published_issue_numbers.map((n) => `#${n}`).join(', ')}`}
-                            >
-                              {f.published_issue_numbers.map((n) => `#${n}`).join(' ')}
-                            </span>
-                          )}
+                          <div className="audit-finding-status-group">
+                            {findingStatus === 'pending_fix' && (
+                              <span
+                                className="badge badge-amber audit-finding-status-badge"
+                                title={
+                                  linkedIssues.length > 0
+                                    ? `Fix issue(s) created and pending merge: ${linkedIssues.map((n) => `#${n}`).join(', ')}`
+                                    : 'Fix issue created and pending resolution'
+                                }
+                              >
+                                <Wrench size={11} />
+                                <span>Pending Fix</span>
+                              </span>
+                            )}
 
-                          {f.refinement_session_id && (
-                            <button
-                              type="button"
-                              className="badge badge-emerald mono audit-refinement-link"
-                              onClick={() => onOpenRefinementSession(f.refinement_session_id!)}
-                              title={`Open linked Refinement Studio session ${f.refinement_session_id}`}
-                            >
-                              <Sparkles size={11} />
-                              <span>In Refinement</span>
-                              <ArrowUpRight size={11} />
-                            </button>
-                          )}
+                            {findingStatus === 'resolved' && (
+                              <span
+                                className="badge badge-emerald audit-finding-status-badge"
+                                title="Linked remediation issue(s) completed"
+                              >
+                                <CheckCircle2 size={11} />
+                                <span>Resolved</span>
+                              </span>
+                            )}
+
+                            {linkedIssues.map((num) =>
+                              onSelectIssue ? (
+                                <button
+                                  key={`find-iss-${f.id}-${num}`}
+                                  type="button"
+                                  className="badge badge-cobalt mono audit-issue-link"
+                                  onClick={() => onSelectIssue(num)}
+                                  title={`Open linked GitHub issue #${num}`}
+                                >
+                                  <span>#{num}</span>
+                                  <ArrowUpRight size={10} />
+                                </button>
+                              ) : (
+                                <span
+                                  key={`find-iss-${f.id}-${num}`}
+                                  className="badge badge-cobalt mono"
+                                  title={`Linked GitHub issue #${num}`}
+                                >
+                                  #{num}
+                                </span>
+                              ),
+                            )}
+
+                            {findingStatus === 'in_refinement' && f.refinement_session_id && (
+                              <button
+                                type="button"
+                                className="badge badge-cobalt mono audit-refinement-link"
+                                onClick={() => onOpenRefinementSession(f.refinement_session_id!)}
+                                title={`Open linked Refinement Studio session ${f.refinement_session_id}`}
+                              >
+                                <Sparkles size={11} />
+                                <span>In Refinement</span>
+                                <ArrowUpRight size={11} />
+                              </button>
+                            )}
+                          </div>
                         </div>
 
                         {isExpanded && (() => {
@@ -1175,7 +1286,27 @@ export const SystemAuditView = memo(function SystemAuditView({
                             )}
 
                             <div className="audit-finding-footer">
-                              {f.refinement_session_id ? (
+                              {linkedIssues.map((num) =>
+                                onSelectIssue ? (
+                                  <button
+                                    key={`footer-iss-${f.id}-${num}`}
+                                    type="button"
+                                    className="btn btn-sm"
+                                    onClick={() => onSelectIssue(num)}
+                                  >
+                                    <span className="mono">Open Issue #{num}</span>
+                                    <ArrowUpRight size={12} />
+                                  </button>
+                                ) : (
+                                  <span
+                                    key={`footer-iss-${f.id}-${num}`}
+                                    className="badge badge-cobalt mono"
+                                  >
+                                    #{num}
+                                  </span>
+                                ),
+                              )}
+                              {f.refinement_session_id && (
                                 <button
                                   type="button"
                                   className="btn btn-sm btn-ghost"
@@ -1186,7 +1317,8 @@ export const SystemAuditView = memo(function SystemAuditView({
                                     Open Refinement Session ({f.refinement_session_id})
                                   </span>
                                 </button>
-                              ) : (
+                              )}
+                              {findingStatus === 'open' && !f.refinement_session_id && (
                                 <button
                                   type="button"
                                   className="btn btn-sm"
@@ -1520,11 +1652,24 @@ export const SystemAuditView = memo(function SystemAuditView({
                                 <span className="mono" style={{ color: 'var(--text-muted)', fontSize: 11.5 }}>
                                   {b.finding_ids.join(', ')}
                                 </span>
-                                {b.published_issue_numbers.map((num) => (
-                                  <span key={num} className="badge badge-emerald mono">
-                                    #{num}
-                                  </span>
-                                ))}
+                                {b.published_issue_numbers.map((num) =>
+                                  onSelectIssue ? (
+                                    <button
+                                      key={num}
+                                      type="button"
+                                      className="badge badge-cobalt mono audit-issue-link"
+                                      onClick={() => onSelectIssue(num)}
+                                      title={`Open linked GitHub issue #${num}`}
+                                    >
+                                      <span>#{num}</span>
+                                      <ArrowUpRight size={10} />
+                                    </button>
+                                  ) : (
+                                    <span key={num} className="badge badge-emerald mono">
+                                      #{num}
+                                    </span>
+                                  ),
+                                )}
                                 {b.error && (
                                   <span className="badge badge-crimson" title={b.error}>
                                     error: {b.error}

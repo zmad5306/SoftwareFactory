@@ -1576,37 +1576,88 @@ def test_system_audit_api_demo_and_refinement_handoff() -> None:
         assert "FIND-001" in handoff["session"]["raw_input"]
         assert "FIND-002" in handoff["session"]["raw_input"]
 
-        # Verify refinement_session_id persisted back onto the findings
+        # Verify refinement_session_id and status persisted back onto the findings
         linked_ids = {
             f["id"]: f["refinement_session_id"] for f in handoff["audit"]["findings"]
+        }
+        statuses_after_handoff = {
+            f["id"]: f["status"] for f in handoff["audit"]["findings"]
+        }
+        assert handoff["session"]["source_audit_id"] == new_audit_id
+        assert set(handoff["session"]["source_audit_finding_ids"]) == {
+            "FIND-001",
+            "FIND-002",
+            "FIND-003",
+            "FIND-004",
         }
         assert linked_ids["FIND-001"] == session_id
         assert linked_ids["FIND-002"] == session_id
         assert linked_ids["FIND-003"] == session_id
         assert linked_ids["FIND-004"] == session_id
         assert linked_ids["FIND-005"] is None
+        assert statuses_after_handoff["FIND-001"] == "in_refinement"
+        assert statuses_after_handoff["FIND-005"] == "open"
 
         # Verify the newly created Refinement Studio session is retrievable via API
         sess_resp = client.get(f"/api/refinement/sessions/{session_id}")
         assert sess_resp.status_code == 200
         assert sess_resp.json()["id"] == session_id
+        assert sess_resp.json()["source_audit_id"] == new_audit_id
 
-        # 5. Also verify explicit finding_ids + bug_report mode alias
+        # 5. Fast-refine & publish the session -> links created issues & moves findings to pending_fix
+        fast_resp = client.post(
+            f"/api/refinement/sessions/{session_id}/fast-refine",
+            json={"async_run": False, "auto_publish": False},
+        )
+        assert fast_resp.status_code == 200, fast_resp.text
+
+        pub_resp = client.post(
+            f"/api/refinement/sessions/{session_id}/publish",
+            json={"queue_label": "status:ready", "dry_run": False, "allow_dor_override": True},
+        )
+        assert pub_resp.status_code == 200, pub_resp.text
+        pub_data = pub_resp.json()
+        created_nums = [s["number"] for s in pub_data["publish_result"]["story_issues"]]
+        assert len(created_nums) >= 1
+        assert pub_data["publish_result"]["linked_audit_id"] == new_audit_id
+
+        audit_after_pub = client.get(f"/api/system-audits/{new_audit_id}").json()["audit"]
+        by_id_after_pub = {f["id"]: f for f in audit_after_pub["findings"]}
+        for fid in ("FIND-001", "FIND-002", "FIND-003", "FIND-004"):
+            assert by_id_after_pub[fid]["status"] == "pending_fix"
+            assert len(by_id_after_pub[fid]["published_issue_numbers"]) >= 1
+            assert set(by_id_after_pub[fid]["published_issue_numbers"]).issubset(set(created_nums))
+        assert by_id_after_pub["FIND-005"]["status"] == "open"
+
+        # 6. Also verify explicit finding_ids + bug_report mode alias, then deleting unpublished
+        # session restores FIND-005 back to open
         handoff_single = client.post(
             f"/api/system-audits/{new_audit_id}/send-to-refinement",
             json={"finding_ids": ["FIND-005"], "mode": "bug_report"},
         )
         assert handoff_single.status_code == 200
+        single_sid = handoff_single.json()["session_id"]
         assert handoff_single.json()["session"]["mode"] == "bug"
         assert (
             {
                 f["id"]: f["refinement_session_id"]
                 for f in handoff_single.json()["audit"]["findings"]
             }["FIND-005"]
-            == handoff_single.json()["session_id"]
+            == single_sid
+        )
+        assert (
+            {f["id"]: f["status"] for f in handoff_single.json()["audit"]["findings"]}["FIND-005"]
+            == "in_refinement"
         )
 
-        # 6. Unknown audit returns 404
+        del_resp = client.delete(f"/api/refinement/sessions/{single_sid}")
+        assert del_resp.status_code == 200
+        audit_after_del = client.get(f"/api/system-audits/{new_audit_id}").json()["audit"]
+        f5_after_del = {f["id"]: f for f in audit_after_del["findings"]}["FIND-005"]
+        assert f5_after_del["refinement_session_id"] is None
+        assert f5_after_del["status"] == "open"
+
+        # 7. Unknown audit returns 404
         assert client.get("/api/system-audits/nonexistent-id").status_code == 404
     finally:
         runtime.close()

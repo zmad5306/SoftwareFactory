@@ -756,25 +756,39 @@ def _print_system_audit_report(report: Any) -> None:
         f_table = Table(title="Audit Findings")
         f_table.add_column("ID", style="cyan")
         f_table.add_column("Severity")
+        f_table.add_column("Status")
         f_table.add_column("Category")
         f_table.add_column("Component")
         f_table.add_column("Title")
-        f_table.add_column("Refinement")
+        f_table.add_column("Tracking")
         sev_colors = {
             "critical": "bold red",
             "high": "yellow",
             "medium": "cyan",
             "low": "dim",
         }
+        status_styles = {
+            "open": ("dim", "OPEN"),
+            "in_refinement": ("cyan", "IN REFINEMENT"),
+            "pending_fix": ("yellow", "PENDING FIX"),
+            "resolved": ("green", "RESOLVED"),
+        }
         for f in report.findings:
             style = sev_colors.get(f.severity, "white")
+            st_style, st_label = status_styles.get(f.status, ("dim", f.status.upper()))
+            tracking_parts: list[str] = []
+            if f.published_issue_numbers:
+                tracking_parts.append(" ".join(f"#{n}" for n in f.published_issue_numbers))
+            if f.refinement_session_id:
+                tracking_parts.append(f.refinement_session_id)
             f_table.add_row(
                 f.id,
                 f"[{style}]{f.severity.upper()}[/{style}]",
+                f"[{st_style}]{st_label}[/{st_style}]",
                 f.category,
                 f.component,
                 f.title,
-                f.refinement_session_id or "-",
+                " · ".join(tracking_parts) if tracking_parts else "-",
             )
         console.print(f_table)
 
@@ -1071,9 +1085,12 @@ def cmd_audit_show(
     _print_system_audit_report(report)
     for f in report.findings:
         ev = ", ".join(f.evidence_paths) or "(none)"
+        issues_str = ", ".join(f"#{n}" for n in f.published_issue_numbers) or "-"
         console.print(
-            f"\n[bold cyan]{f.id}[/bold cyan] [{f.severity.upper()}] ({f.category}) — [bold]{f.title}[/bold]\n"
+            f"\n[bold cyan]{f.id}[/bold cyan] [{f.severity.upper()}] ({f.category}) "
+            f"[{f.status.upper()}] — [bold]{f.title}[/bold]\n"
             f"  Component: {f.component}\n"
+            f"  Issues: {issues_str} · Refinement: {f.refinement_session_id or '-'}\n"
             f"  Evidence: {ev}\n"
             f"  Impact: {f.reproduction_or_impact or f.description}\n"
             f"  Fix: {f.recommended_fix or '-'}"
