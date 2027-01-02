@@ -157,6 +157,7 @@ class GitHubIssue(BaseModel):
     title: str
     body: str = ""
     state: Literal["open", "closed"] = "open"
+    state_reason: str | None = None
     labels: list[str] = Field(default_factory=list)
     html_url: str = ""
     database_id: int | None = None
