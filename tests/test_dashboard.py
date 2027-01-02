@@ -521,3 +521,380 @@ def test_dashboard_in_progress_cli_plan_is_not_negative_roi(tmp_path: Path) -> N
     assert payload.verdict.tone == "slate"
     assert "In Progress" in payload.verdict.label
     assert payload.stories[0].net_savings_usd == 0.0
+
+
+def test_dashboard_preserved_work_on_delivered_story_is_not_waste(tmp_path: Path) -> None:
+    """Prior runs whose committed checkpoints/PR work are preserved and fixed in rework are NOT waste."""
+    store = _make_store(tmp_path)
+    now = datetime.now(UTC)
+
+    # Attempt 1 builds 90% of the feature (1 failed build retry + 1 passing build + merge request_changes).
+    _record_run(
+        store,
+        run_id="run-20-initial",
+        issue_number=20,
+        title="Add persistent checkpoint store",
+        status=StatusLabel.CHANGES_REQUESTED,
+        is_rework=False,
+        rework_cycles=0,
+        started_at=now - timedelta(hours=3),
+        events=[
+            {
+                "role": RoleName.BUILD,
+                "model": "openai/qwen4:latest",
+                "decision": "fail",
+                "prompt_tokens": 60_000,
+                "cached_tokens": 10_000,
+                "completion_tokens": 0,  # 50k uncached failed retry
+                "cost": 0.0,
+            },
+            {
+                "role": RoleName.BUILD,
+                "model": "openai/qwen4:latest",
+                "decision": "completed",
+                "prompt_tokens": 900_000,
+                "cached_tokens": 100_000,
+                "completion_tokens": 100_000,  # 900k uncached preserved build work
+                "cost": 0.0,
+            },
+            {
+                "role": RoleName.MERGE,
+                "model": "claude/claude-sonnet-4-6",
+                "decision": "request_changes",
+                "prompt_tokens": 20_000,
+                "cached_tokens": 0,
+                "completion_tokens": 1_000,
+                "cost": 0.08,
+            },
+        ],
+    )
+    # Attempt 2 (rework) fixes the merge feedback incrementally and ships.
+    _record_run(
+        store,
+        run_id="run-20-rework",
+        issue_number=20,
+        title="Add persistent checkpoint store",
+        status=StatusLabel.DONE,
+        is_rework=True,
+        rework_cycles=0,
+        started_at=now - timedelta(hours=1),
+        events=[
+            {
+                "role": RoleName.BUILD,
+                "model": "openai/qwen4:latest",
+                "decision": "completed",
+                "prompt_tokens": 100_000,
+                "cached_tokens": 10_000,
+                "completion_tokens": 10_000,  # 100k uncached rework build
+                "cost": 0.0,
+            },
+            {
+                "role": RoleName.MERGE,
+                "model": "claude/claude-sonnet-4-6",
+                "decision": "approve",
+                "prompt_tokens": 10_000,
+                "cached_tokens": 0,
+                "completion_tokens": 500,  # 10.5k uncached rework merge
+                "cost": 0.04,
+            },
+        ],
+    )
+
+    payload = compute_dashboard(store, scope="repo", target_repo="acme/app", days=30)
+    cc = payload.cost_comparison
+
+    # Story shipped: zero unrecovered/stalled waste.
+    assert cc.stalled_cost_usd == 0.0
+    assert cc.stalled_uncached_tokens == 0
+    assert cc.stalled_tokens_pct == 0.0
+    assert cc.wasted_cost_usd == 0.0
+    assert cc.wasted_tokens_pct == 0.0
+
+    # Incremental rework overhead counts ONLY the failed build retry (50k) + Run 2 (110.5k),
+    # excluding Run 1's 900k preserved build + 21k initial merge.
+    assert cc.rework_uncached_tokens == 50_000 + 100_000 + 10_500
+    assert cc.rework_cost_usd == pytest.approx(0.04, abs=1e-6)
+    assert cc.rework_tokens_pct < 20.0
+
+
+def test_dashboard_standalone_merge_does_not_inflate_attempts_or_break_first_pass(
+    tmp_path: Path,
+) -> None:
+    """Standalone uat-* merge runs and pending_ci polls do not inflate attempts or break 1st-pass."""
+    store = _make_store(tmp_path)
+    now = datetime.now(UTC)
+
+    _record_run(
+        store,
+        run_id="run-21-build",
+        issue_number=21,
+        title="Add health endpoint",
+        status=StatusLabel.READY_FOR_MERGE,
+        started_at=now - timedelta(hours=2),
+        events=[
+            {
+                "role": RoleName.BUILD,
+                "model": "openai/qwen4:latest",
+                "decision": "completed",
+                "prompt_tokens": 120_000,
+                "cached_tokens": 20_000,
+                "completion_tokens": 8_000,
+                "cost": 0.0,
+            },
+            {
+                "role": RoleName.TEST,
+                "model": "deterministic-gate",
+                "decision": "pass",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "cost": 0.0,
+            },
+        ],
+    )
+    _record_run(
+        store,
+        run_id="uat-21-pending",
+        issue_number=21,
+        title="Add health endpoint",
+        status=StatusLabel.READY_FOR_MERGE,
+        started_at=now - timedelta(hours=1, minutes=30),
+        events=[
+            {
+                "role": RoleName.MERGE,
+                "model": "deterministic-local-auto-merge",
+                "decision": "pending_ci",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "cost": 0.0,
+            },
+        ],
+    )
+    _record_run(
+        store,
+        run_id="uat-21-merge",
+        issue_number=21,
+        title="Add health endpoint",
+        status=StatusLabel.DONE,
+        started_at=now - timedelta(hours=1),
+        events=[
+            {
+                "role": RoleName.MERGE,
+                "model": "antigravity/gemini-4-neon (high)",
+                "decision": "approve",
+                "prompt_tokens": 15_000,
+                "cached_tokens": 5_000,
+                "completion_tokens": 800,
+                "cost": 0.0,
+            },
+        ],
+    )
+
+    payload = compute_dashboard(store, scope="repo", target_repo="acme/app", days=30)
+    assert payload.effectiveness.total_stories == 1
+    assert payload.effectiveness.delivered_stories == 1
+    assert payload.effectiveness.first_pass_story_rate_pct == 100.0
+    assert payload.effectiveness.avg_attempts_per_story == 1.0
+    assert payload.stories[0].run_attempts == 1
+    assert payload.stories[0].merge_rounds == 1
+    assert payload.stories[0].first_pass is True
+
+    test_stage = next(s for s in payload.stage_friction if s.stage == "test")
+    assert test_stage.tier_primary == "deterministic"
+    merge_stage = next(s for s in payload.stage_friction if s.stage == "merge")
+    assert merge_stage.total_calls == 1
+    assert merge_stage.fail_calls == 0
+
+
+def test_dashboard_reconciles_timeline_and_repos_with_settled_spend(tmp_path: Path) -> None:
+    """In-progress story spend must not cause timeline or repos Net Savings to contradict KPI cards."""
+    store = _make_store(tmp_path)
+    now = datetime.now(UTC)
+
+    # Story #30 delivered yesterday
+    _record_run(
+        store,
+        run_id="run-30",
+        issue_number=30,
+        title="Delivered feature",
+        status=StatusLabel.DONE,
+        started_at=now - timedelta(days=1),
+        events=[
+            {
+                "role": RoleName.BUILD,
+                "model": "openai/qwen4:latest",
+                "decision": "completed",
+                "prompt_tokens": 1_000_000,
+                "cached_tokens": 0,
+                "completion_tokens": 50_000,
+                "cost": 0.0,
+            },
+            {
+                "role": RoleName.MERGE,
+                "model": "antigravity/gemini-4-neon (high)",
+                "decision": "approve",
+                "prompt_tokens": 50_000,
+                "cached_tokens": 0,
+                "completion_tokens": 2_000,
+                "cost": 0.0,
+            },
+        ],
+    )
+    # Story #31 actively in progress today with heavy Frontier spend
+    _record_run(
+        store,
+        run_id="run-31",
+        issue_number=31,
+        title="In-flight feature",
+        status=StatusLabel.IN_PROGRESS,
+        started_at=now - timedelta(hours=1),
+        events=[
+            {
+                "role": RoleName.PLAN,
+                "model": "antigravity/gemini-4-neon (high)",
+                "decision": "proceed",
+                "prompt_tokens": 400_000,
+                "cached_tokens": 0,
+                "completion_tokens": 20_000,
+                "cost": 0.0,
+            },
+        ],
+    )
+
+    payload = compute_dashboard(store, scope="repo", target_repo="acme/app", days=30)
+    cc = payload.cost_comparison
+
+    assert cc.in_progress_frontier_equiv_cost_usd > 0.0
+    assert cc.settled_actual_cost_usd < cc.actual_total_cost_usd
+    assert payload.timeline[-1].cumulative_actual_cost_usd == pytest.approx(
+        cc.settled_actual_cost_usd, abs=1e-5
+    )
+    assert payload.timeline[-1].cumulative_frontier_adjusted_cost_usd == pytest.approx(
+        cc.frontier_adjusted_cost_usd, abs=1e-5
+    )
+    chart_gap = (
+        payload.timeline[-1].cumulative_frontier_adjusted_cost_usd
+        - payload.timeline[-1].cumulative_actual_cost_usd
+    )
+    assert chart_gap == pytest.approx(cc.net_savings_usd, abs=1e-5)
+    assert payload.repos[0].net_savings_usd == pytest.approx(cc.net_savings_usd, abs=1e-5)
+    assert cc.cost_per_delivered_story_usd == pytest.approx(cc.settled_actual_cost_usd, abs=1e-5)
+
+
+def test_dashboard_block_resolver_merge_failures_and_nested_subissue_rollup(
+    tmp_path: Path,
+) -> None:
+    """Block Resolver failures, approve_merge_failed, and flattened nested sub-issues are tracked accurately."""
+    store = _make_store(tmp_path)
+    now = datetime.now(UTC)
+
+    # Grandchild #102 whose direct split_from=#101 was closed/superseded and omitted from board_issues,
+    # while root #100 lists #102 in its flattened `sub_issues`.
+    _record_run(
+        store,
+        run_id="resolve-102-1",
+        issue_number=102,
+        title="Nested leaf sub-task",
+        status=StatusLabel.NEEDS_HUMAN,
+        is_rework=True,
+        started_at=now - timedelta(hours=2),
+        events=[
+            {
+                "role": RoleName.BLOCK_RESOLVER,
+                "model": "antigravity/gemini-4-neon (high)",
+                "decision": "code_fix_verification_failed",
+                "prompt_tokens": 50_000,
+                "cached_tokens": 0,
+                "completion_tokens": 4_000,
+                "cost": 0.0,
+            },
+        ],
+    )
+    _record_run(
+        store,
+        run_id="uat-102-1",
+        issue_number=102,
+        title="Nested leaf sub-task",
+        status=StatusLabel.CHANGES_REQUESTED,
+        started_at=now - timedelta(hours=1),
+        events=[
+            {
+                "role": RoleName.MERGE,
+                "model": "deterministic-local-auto-merge",
+                "decision": "approve_merge_failed",
+                "prompt_tokens": 0,
+                "cached_tokens": 0,
+                "completion_tokens": 0,
+                "cost": 0.0,
+            },
+        ],
+    )
+
+    board_issues = [
+        {
+            "number": 100,
+            "title": "Root epic story",
+            "bucket": "needs_human",
+            "split_from": None,
+            "sub_issues": [{"number": 102, "title": "Nested leaf sub-task"}],
+        },
+        {
+            "number": 102,
+            "title": "Nested leaf sub-task",
+            "bucket": "needs_human",
+            "split_from": 101,  # intermediate #101 omitted from board_issues
+        },
+    ]
+
+    payload = compute_dashboard(
+        store,
+        scope="repo",
+        target_repo="acme/app",
+        days=30,
+        board_issues=board_issues,
+    )
+
+    assert payload.effectiveness.total_stories == 1
+    story = payload.stories[0]
+    assert story.story_number == 100
+    assert story.block_resolutions == 1
+    assert story.rework_rounds == 0  # block_resolver is not double-counted as PR rework
+
+    br_stage = next(s for s in payload.stage_friction if s.stage == "block_resolver")
+    assert br_stage.label == "Block Resolver"
+    assert br_stage.fail_calls == 1
+    assert br_stage.fail_rate_pct == 100.0
+
+    merge_stage = next(s for s in payload.stage_friction if s.stage == "merge")
+    assert merge_stage.fail_calls == 1
+    assert payload.effectiveness.merge_first_pass_rate_pct == 0.0
+
+
+def test_hud_collector_reads_live_dashboard_effectiveness_fields() -> None:
+    """HUD snapshot_from_payloads reads live /api/dashboard `effectiveness` metrics accurately."""
+    from vibefab.hud.collector import snapshot_from_payloads
+
+    snap = snapshot_from_payloads(
+        source_mode="http",
+        overview={"target_repo": "acme/app", "active_profile": "local"},
+        dashboard={
+            "effectiveness": {
+                "delivered_stories": 6,
+                "story_delivery_rate_pct": 85.7,
+                "avg_tokens_per_second": 51.9,
+            },
+            "cost_comparison": {
+                "actual_total_cost_usd": 12.5,
+                "net_savings_usd": 48.2,
+            },
+            "tokens": {"local_share_pct": 83.0},
+        },
+        factory_online=True,
+    )
+    assert snap.delivered_count == 6
+    assert snap.success_rate_pct == pytest.approx(85.7)
+    assert snap.avg_tps == pytest.approx(51.9)
+    assert snap.local_share_pct == pytest.approx(83.0)
+    assert snap.net_savings_usd == pytest.approx(48.2)
+
