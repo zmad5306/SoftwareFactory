@@ -11,6 +11,8 @@ import {
   History,
   Layers,
   Loader2,
+  Pause,
+  Play,
   RotateCcw,
   ShieldAlert,
   Sparkles,
@@ -89,6 +91,7 @@ interface LiveMonitorViewProps {
   onSelectTab?: (tab: 'summary' | string) => void
   onDismissCompletedRun?: (runId: string) => void
   onCancelRun?: (runId: string) => void
+  onTogglePause?: () => void
 }
 
 function secondsSince(iso: string | undefined, nowMs: number): number {
@@ -144,7 +147,9 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   onSelectTab,
   onDismissCompletedRun,
   onCancelRun,
+  onTogglePause,
 }: LiveMonitorViewProps) {
+  const factoryPaused = Boolean(runtime.pause?.paused)
   const [autoScroll, setAutoScroll] = useState(true)
   const [streamDrawerTab, setStreamDrawerTab] = useState<MonitorDockTab | null>(null)
   const [isResizingDock, setIsResizingDock] = useState(false)
@@ -708,6 +713,8 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                 ) : (
                                   <CheckCircle2 size={14} color="var(--tone-emerald-fg)" />
                                 )
+                              ) : run.paused ? (
+                                <Pause size={14} color="var(--tone-amber-fg)" />
                               ) : (
                                 <Loader2
                                   size={14}
@@ -725,6 +732,22 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               <span className="monitor-fleet-title" title={run.issue_title}>
                                 {run.issue_title}
                               </span>
+                              {!completed && run.paused && (
+                                <span
+                                  className="badge badge-amber"
+                                  title={run.paused_detail || 'Paused cleanly at step boundary'}
+                                >
+                                  Paused
+                                </span>
+                              )}
+                              {!completed && factoryPaused && !run.paused && (
+                                <span
+                                  className="badge badge-amber"
+                                  title="Waiting for current turn/command to finish before pausing"
+                                >
+                                  Pausing…
+                                </span>
+                              )}
                               {parentNum != null && (
                                 <span
                                   className="badge badge-slate mono"
@@ -1105,17 +1128,51 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         ) : null}
                       </div>
 
-                      {isViewingRunning && activeRun && onCancelRun && (
+                      {isViewingRunning && activeRun && (onTogglePause || onCancelRun) && (
                         <div className="cockpit-header-actions">
-                          <button
-                            type="button"
-                            className="btn btn-sm monitor-cancel-btn"
-                            onClick={() => onCancelRun(activeRun.run_id)}
-                            title={`Stop active run for #${activeRun.issue_number}`}
-                          >
-                            <Square size={11} />
-                            Stop run
-                          </button>
+                          {activeRun.paused && (
+                            <span
+                              className="badge badge-amber"
+                              title={activeRun.paused_detail || 'Paused cleanly at step boundary'}
+                            >
+                              <Pause size={10} />
+                              Paused
+                            </span>
+                          )}
+                          {factoryPaused && !activeRun.paused && (
+                            <span
+                              className="badge badge-amber"
+                              title="Waiting for current turn/command to finish before pausing"
+                            >
+                              Pausing…
+                            </span>
+                          )}
+                          {onTogglePause && (
+                            <button
+                              type="button"
+                              className={`btn btn-sm ${factoryPaused ? 'btn-pause-active' : ''}`}
+                              onClick={onTogglePause}
+                              title={
+                                factoryPaused
+                                  ? 'Resume all paused runs and re-enable new work'
+                                  : 'Pause all in-progress work after current turn/step'
+                              }
+                            >
+                              {factoryPaused ? <Play size={11} /> : <Pause size={11} />}
+                              {factoryPaused ? 'Resume' : 'Pause'}
+                            </button>
+                          )}
+                          {onCancelRun && (
+                            <button
+                              type="button"
+                              className="btn btn-sm monitor-cancel-btn"
+                              onClick={() => onCancelRun(activeRun.run_id)}
+                              title={`Stop active run for #${activeRun.issue_number}`}
+                            >
+                              <Square size={11} />
+                              Stop run
+                            </button>
+                          )}
                         </div>
                       )}
 

@@ -60,6 +60,10 @@ class DaemonStartRequest(BaseModel):
     profile: str | None = None
 
 
+class PauseFactoryRequest(BaseModel):
+    reason: str = ""
+
+
 class SelectProfileRequest(BaseModel):
     profile: str
 
@@ -494,10 +498,25 @@ def create_app(
             )
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
 
     @app.post("/api/actions/daemon/stop")
     def api_daemon_stop() -> dict[str, Any]:
         return runtime.stop_daemon()
+
+    @app.get("/api/actions/pause")
+    def api_get_pause_state() -> dict[str, Any]:
+        return runtime.get_pause_state()
+
+    @app.post("/api/actions/pause")
+    def api_pause_factory(body: PauseFactoryRequest | None = None) -> dict[str, Any]:
+        req = body or PauseFactoryRequest()
+        return runtime.pause_factory(reason=req.reason)
+
+    @app.post("/api/actions/resume")
+    def api_resume_factory() -> dict[str, Any]:
+        return runtime.resume_factory()
 
     @app.post("/api/runs/{run_id}/cancel")
     def api_cancel_run(run_id: str) -> dict[str, Any]:

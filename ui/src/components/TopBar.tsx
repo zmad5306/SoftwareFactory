@@ -10,6 +10,7 @@ import {
   Lock,
   MessageSquareText,
   Moon,
+  Pause,
   Play,
   Radio,
   RefreshCw,
@@ -23,13 +24,19 @@ import {
 import { memo, useEffect, useRef, useState } from 'react'
 import { isAndroidApp, openAndroidServerSettings } from '../androidBridge'
 import { useSummaryContext } from '../summaryStore'
-import type { ActiveRunState, OverviewPayload, SkillsStatusPayload } from '../types'
+import type {
+  ActiveRunState,
+  FactoryPauseState,
+  OverviewPayload,
+  SkillsStatusPayload,
+} from '../types'
 import { SandboxBackendBadge } from './UIVerificationPanel'
 
 interface TopBarProps {
   overview: OverviewPayload | null
   workerBusy: boolean
   daemonRunning: boolean
+  pauseState?: FactoryPauseState | null
   activeRuns?: ActiveRunState[]
   maxParallelIssues?: number
   activeRunIssueNumber: number | null
@@ -52,6 +59,7 @@ interface TopBarProps {
   unreadNotifications: number
   onRunNext: () => void
   onToggleDaemon: () => void
+  onTogglePause: () => void
   onRefresh: () => void
   refreshing: boolean
   busyAction: boolean
@@ -63,6 +71,7 @@ export const TopBar = memo(function TopBar({
   overview,
   workerBusy,
   daemonRunning,
+  pauseState = null,
   activeRuns = [],
   maxParallelIssues = 1,
   activeRunIssueNumber,
@@ -85,6 +94,7 @@ export const TopBar = memo(function TopBar({
   unreadNotifications,
   onRunNext,
   onToggleDaemon,
+  onTogglePause,
   onRefresh,
   refreshing,
   busyAction,
@@ -243,35 +253,52 @@ export const TopBar = memo(function TopBar({
           .join(' · ')
       : ''
 
+  const factoryPaused = Boolean(pauseState?.paused)
+  const isPausing = pauseState?.state === 'pausing'
+  const pausedRunCount = pauseState?.paused_count ?? 0
+  const pauseTotalActive = pauseState?.active_count ?? activeCount
+
   const statusLabel = !connected
     ? 'Offline'
-    : activeCount > 1
-      ? `${activeCount} running`
-      : isRunning
-        ? `${
-            activeRunParentIssueNumber != null
-              ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
-              : `Running #${activeRunIssueNumber ?? ''}`
-          }${stageBadge ? ` · ${stageBadge}` : ''}`
-        : daemonRunning
-          ? 'Polling'
-          : 'Idle'
+    : isPausing
+      ? `Pausing (${pausedRunCount}/${pauseTotalActive})`
+      : factoryPaused
+        ? activeCount > 0
+          ? `Paused (${activeCount})`
+          : 'Paused'
+        : activeCount > 1
+          ? `${activeCount} running`
+          : isRunning
+            ? `${
+                activeRunParentIssueNumber != null
+                  ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
+                  : `Running #${activeRunIssueNumber ?? ''}`
+              }${stageBadge ? ` · ${stageBadge}` : ''}`
+            : daemonRunning
+              ? 'Polling'
+              : 'Idle'
 
   const statusTitle = !connected
     ? onReconnect
       ? 'Disconnected — click to reconnect now'
       : 'Disconnected — reconnecting to live updates...'
-    : activeCount > 1
-      ? `${activeCount}/${effectiveCap} issues running: ${multiRunTooltip} — click to open Live monitor Summary`
-      : isRunning
-        ? activeRunSummary
-          ? `${activeRunSummary}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-          : activeRunParentIssueNumber != null
-            ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-            : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
-        : daemonRunning
-          ? 'Polling daemon active — connected to live updates'
-          : 'Idle — connected to live updates'
+    : isPausing
+      ? `Pausing factory — new work paused; ${pausedRunCount}/${pauseTotalActive} active run(s) parked, waiting for current turn/command to finish`
+      : factoryPaused
+        ? activeCount > 0
+          ? `Factory paused — ${activeCount} active run(s) parked cleanly with full context; no new work will start`
+          : `Factory paused — no new work will be started${daemonRunning ? ' (daemon paused)' : ''}`
+        : activeCount > 1
+          ? `${activeCount}/${effectiveCap} issues running: ${multiRunTooltip} — click to open Live monitor Summary`
+          : isRunning
+            ? activeRunSummary
+              ? `${activeRunSummary}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+              : activeRunParentIssueNumber != null
+                ? `Task #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''} for parent story #${activeRunParentIssueNumber}${activeRunParentTitle ? ` (${activeRunParentTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+                : `Issue #${activeRunIssueNumber ?? ''}${activeRunTitle ? ` (${activeRunTitle})` : ''}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`
+            : daemonRunning
+              ? 'Polling daemon active — connected to live updates'
+              : 'Idle — connected to live updates'
 
   const limitsSummary = overview
     ? `${
@@ -498,7 +525,13 @@ export const TopBar = memo(function TopBar({
           <button
             type="button"
             className={`repo-pill status-pill is-interactive ${
-              !connected ? 'is-offline' : isRunning ? 'is-running' : ''
+              !connected
+                ? 'is-offline'
+                : factoryPaused
+                  ? 'is-paused'
+                  : isRunning
+                    ? 'is-running'
+                    : ''
             }`}
             onClick={() => {
               if (!connected && onReconnect) {
@@ -511,7 +544,13 @@ export const TopBar = memo(function TopBar({
           >
             <span
               className={`conn-dot ${
-                !connected ? 'offline' : isRunning ? 'running' : ''
+                !connected
+                  ? 'offline'
+                  : factoryPaused
+                    ? 'paused'
+                    : isRunning
+                      ? 'running'
+                      : ''
               }`}
             />
             <span>{statusLabel}</span>
@@ -519,13 +558,25 @@ export const TopBar = memo(function TopBar({
         ) : (
           <div
             className={`repo-pill status-pill ${
-              !connected ? 'is-offline' : isRunning ? 'is-running' : ''
+              !connected
+                ? 'is-offline'
+                : factoryPaused
+                  ? 'is-paused'
+                  : isRunning
+                    ? 'is-running'
+                    : ''
             }`}
             title={statusTitle}
           >
             <span
               className={`conn-dot ${
-                !connected ? 'offline' : isRunning ? 'running' : ''
+                !connected
+                  ? 'offline'
+                  : factoryPaused
+                    ? 'paused'
+                    : isRunning
+                      ? 'running'
+                      : ''
               }`}
             />
             <span>{statusLabel}</span>
@@ -642,11 +693,13 @@ export const TopBar = memo(function TopBar({
             type="button"
             className="btn btn-primary"
             onClick={onRunNext}
-            disabled={atCapacity || busyAction}
+            disabled={factoryPaused || atCapacity || busyAction}
             title={
-              atCapacity
-                ? `At concurrency cap (${activeCount}/${effectiveCap} running)`
-                : 'Run the next ready issue (rework & active story siblings first)'
+              factoryPaused
+                ? 'Factory is paused — click Resume before starting new work'
+                : atCapacity
+                  ? `At concurrency cap (${activeCount}/${effectiveCap} running)`
+                  : 'Run the next ready issue (rework & active story siblings first)'
             }
           >
             <Play size={14} />
@@ -654,12 +707,37 @@ export const TopBar = memo(function TopBar({
           </button>
 
           <button
+            id="btn-toggle-pause"
+            type="button"
+            className={`btn ${factoryPaused ? 'btn-pause-active' : ''}`}
+            onClick={onTogglePause}
+            disabled={busyAction}
+            aria-pressed={factoryPaused}
+            title={
+              factoryPaused
+                ? 'Resume all paused work at their exact step and allow new work'
+                : 'Pause all in-progress work after current turn/step and stop adding new work'
+            }
+          >
+            {factoryPaused ? <Play size={13} /> : <Pause size={13} />}
+            <span>{factoryPaused ? 'Resume' : 'Pause'}</span>
+          </button>
+
+          <button
             id="btn-toggle-daemon"
             type="button"
             className={`btn ${daemonRunning ? 'btn-danger' : ''}`}
             onClick={onToggleDaemon}
-            disabled={busyAction}
-            title={daemonRunning ? 'Stop polling daemon' : 'Start polling daemon'}
+            disabled={busyAction || (factoryPaused && !daemonRunning)}
+            title={
+              daemonRunning
+                ? factoryPaused
+                  ? 'Stop polling daemon (currently paused with factory)'
+                  : 'Stop polling daemon'
+                : factoryPaused
+                  ? 'Factory is paused — click Resume before starting the daemon'
+                  : 'Start polling daemon'
+            }
           >
             {daemonRunning ? <Square size={13} /> : <Radio size={14} />}
             <span>{daemonRunning ? 'Stop daemon' : 'Start daemon'}</span>

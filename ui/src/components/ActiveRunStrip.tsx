@@ -1,4 +1,4 @@
-import { ArrowRight, Check, GitBranch, Loader2, RotateCcw, Sparkles, X } from 'lucide-react'
+import { ArrowRight, Check, GitBranch, Loader2, Pause, RotateCcw, Sparkles, X } from 'lucide-react'
 import { memo, useEffect, useState } from 'react'
 import {
   PIPELINE_STAGES,
@@ -20,6 +20,7 @@ interface ActiveRunParentStory {
 
 interface ActiveRunStripProps {
   activeRun: ActiveRunState
+  factoryPaused?: boolean
   parentStory?: ActiveRunParentStory | null
   onSelectIssue?: (issueNumber: number) => void
   onOpenMonitor: () => void
@@ -34,6 +35,7 @@ function secondsSince(iso?: string, nowMs = Date.now()): number {
 
 export const ActiveRunStrip = memo(function ActiveRunStrip({
   activeRun,
+  factoryPaused = false,
   parentStory,
   onSelectIssue,
   onOpenMonitor,
@@ -47,7 +49,12 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
 
   const stageStates = resolvePipelineStageStates(activeRun)
   const activeUncached = uncachedTokens(activeRun.usage)
-  const actionSecs = secondsSince(activeRun.action_started_at || activeRun.started_at, nowMs)
+  const isRunPaused = Boolean(activeRun.paused)
+  const isRunPausing = Boolean(factoryPaused && !isRunPaused)
+  const actionSecs = secondsSince(
+    isRunPaused ? activeRun.paused_at || activeRun.action_started_at : activeRun.action_started_at || activeRun.started_at,
+    nowMs,
+  )
   const stepLabel =
     activeRun.current_step && activeRun.max_steps
       ? `Step ${activeRun.current_step}/${activeRun.max_steps}`
@@ -82,12 +89,34 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
 
   return (
     <div
-      className={`active-strip ${isFallbackActive ? 'is-fallback' : ''}`}
+      className={`active-strip ${isFallbackActive ? 'is-fallback' : ''} ${
+        isRunPaused ? 'is-paused' : ''
+      }`}
       role="status"
       aria-live="polite"
     >
       <div className="active-strip-info">
-        <Loader2 size={16} className="spin" />
+        {isRunPaused ? (
+          <Pause size={16} style={{ color: 'var(--amber)' }} />
+        ) : (
+          <Loader2 size={16} className="spin" />
+        )}
+        {isRunPaused && (
+          <span
+            className="badge badge-amber"
+            title={activeRun.paused_detail || 'Paused cleanly at step boundary'}
+          >
+            Paused
+          </span>
+        )}
+        {isRunPausing && (
+          <span
+            className="badge badge-amber"
+            title="Factory pause requested — waiting for current turn/command to finish"
+          >
+            Pausing…
+          </span>
+        )}
         {parentStory && (
           <button
             type="button"

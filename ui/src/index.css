@@ -284,6 +284,12 @@ body {
   color: var(--tone-crimson-fg);
 }
 
+.status-pill.is-paused {
+  background: var(--tone-amber-bg);
+  border-color: var(--tone-amber-bd);
+  color: var(--tone-amber-fg);
+}
+
 .repo-branch {
   color: var(--text-muted);
   flex-shrink: 0;
@@ -858,6 +864,10 @@ body {
   animation: pulseDot 1.4s ease-in-out infinite;
 }
 
+.conn-dot.paused {
+  background: var(--tone-amber-fg);
+}
+
 @keyframes pulseDot {
   0%,
   100% {
@@ -1374,6 +1384,68 @@ body {
   background: var(--tone-amber-bg);
   color: var(--tone-amber-fg);
   border: 1px solid var(--tone-amber-bd);
+}
+
+/* Global Factory Pause Banner & Controls */
+.btn-pause-active {
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border-color: var(--tone-amber-bd);
+  font-weight: 600;
+}
+
+.btn-pause-active:hover:not(:disabled) {
+  filter: brightness(0.96);
+}
+
+.factory-pause-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 10px 14px;
+  border-radius: var(--radius-md);
+  margin-bottom: 14px;
+  font-size: 13px;
+  background: var(--tone-amber-bg);
+  color: var(--tone-amber-fg);
+  border: 1px solid var(--tone-amber-bd);
+}
+
+.factory-pause-banner-body {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+
+.factory-pause-banner-icon {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.factory-pause-banner-text {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 10px;
+  line-height: 1.4;
+}
+
+.factory-pause-banner-text strong {
+  font-weight: 650;
+}
+
+.factory-pause-banner-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.active-strip.is-paused {
+  border-color: var(--tone-amber-bd);
+  background: var(--tone-amber-bg);
 }
 
 /* KPI Strip */

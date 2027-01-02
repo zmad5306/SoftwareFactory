@@ -19,6 +19,7 @@ from vibefab.config import (
     resolve_sandbox_config,
     resolve_verification_hygiene,
 )
+from vibefab.coordination import check_pause_or_cancel
 from vibefab.frontier import (
     FrontierProvider,
     FrontierProviderRegistry,
@@ -192,6 +193,10 @@ def _run_deterministic_checks(
     ):
         fmt_cmd = target_config.commands.resolve_format_command()
         if fmt_cmd:
+            check_pause_or_cancel(
+                stage=role.value,
+                detail=f"Paused before auto-format ({role.value})",
+            )
             try:
                 fmt_ev = workspace.run_command(
                     handle,
@@ -211,6 +216,10 @@ def _run_deterministic_checks(
 
     total_cmds = len(deterministic_steps)
     for idx, (step_name, cmd, scope) in enumerate(deterministic_steps, start=1):
+        check_pause_or_cancel(
+            stage=role.value,
+            detail=f"Paused before {step_name} verification check ({idx}/{total_cmds})",
+        )
         _emit_progress(
             on_event,
             f"{event_prefix}_started",

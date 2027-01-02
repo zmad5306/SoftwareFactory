@@ -468,6 +468,12 @@ export interface ActiveRunState {
   activities?: LiveActivityItem[]
   stages: ActiveStageRecord[]
   skipped_stages?: Record<string, string>
+  paused?: boolean
+  paused_at?: string | null
+  paused_reason?: string
+  paused_stage?: string
+  paused_detail?: string
+  total_paused_seconds?: number
   rework_events: {
     rework_cycles: number
     dev_retry_cycles?: number
@@ -481,8 +487,29 @@ export interface ActiveRunState {
   }[]
 }
 
+export interface PausedRunInfo {
+  run_id: string
+  issue_number: number | null
+  stage: string
+  detail: string
+  paused_at: string
+}
+
+export interface FactoryPauseState {
+  paused: boolean
+  state: 'active' | 'pausing' | 'paused'
+  paused_at: string | null
+  reason: string
+  paused_run_ids: string[]
+  paused_count: number
+  active_count: number
+  in_flight_count: number
+  waiting_runs: PausedRunInfo[]
+}
+
 export interface DaemonState {
   running: boolean
+  paused?: boolean
   interval_seconds: number
   profile: string
   polls: number
@@ -574,6 +601,7 @@ export interface CompletedMonitorRun {
 
 export interface RuntimeState {
   worker_state: 'idle' | 'running'
+  pause?: FactoryPauseState
   active_run: ActiveRunState | null
   active_runs?: ActiveRunState[]
   max_parallel_issues?: number

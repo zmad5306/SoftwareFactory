@@ -51,6 +51,7 @@ const RESET_EVENTS = new Set(['snapshot', 'repo_switched'])
 const ORDERED_IMMEDIATE_EVENTS = new Set([
   'worker_state',
   'daemon_state',
+  'factory_pause_state',
   'run_finished',
   'run_error',
   'refinement_session_updated',

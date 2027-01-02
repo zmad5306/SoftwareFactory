@@ -32,9 +32,11 @@ from vibefab.audit import (
 )
 from vibefab.config import FactoryConfig, NotificationsConfig
 from vibefab.coordination import (
+    FactoryPauseController,
     RepoCoordinator,
     default_coordinator,
     get_current_run_context,
+    run_execution_control,
     run_log_context,
 )
 from vibefab.frontier import FrontierProviderRegistry
@@ -646,6 +648,8 @@ class FactoryRuntimeManager:
         self._run_metrics: dict[str, dict[str, Any]] = {}
         self._active_worker_slots: dict[str, dict[str, Any]] = {}
         self._coordinator: RepoCoordinator = default_coordinator()
+        self._pause_controller: FactoryPauseController = FactoryPauseController()
+        self._pause_controller.add_listener(self._on_pause_state_changed)
         self._in_flight_tier: str = "local"
         self._in_flight_uncached: int = 0
         self._committed_gen_seconds: float = 0.0
@@ -658,6 +662,7 @@ class FactoryRuntimeManager:
         self._daemon_wake = threading.Event()
         self._daemon_state: dict[str, Any] = {
             "running": False,
+            "paused": False,
             "interval_seconds": config.poll_interval_seconds,
             "profile": config.active_profile,
             "polls": 0,
@@ -755,6 +760,15 @@ class FactoryRuntimeManager:
             pending_timer = self._board_updated_timer
             self._board_updated_timer = None
             self._board_updated_pending_payload = None
+            cancel_events = [
+                ev
+                for slot in self._active_worker_slots.values()
+                if isinstance((ev := slot.get("cancel_event")), threading.Event)
+            ]
+        self._pause_controller.remove_listener(self._on_pause_state_changed)
+        for ev in cancel_events:
+            ev.set()
+        self._pause_controller.wake_all()
         if pending_timer is not None:
             pending_timer.cancel()
         for loop, queue in subscribers:
@@ -983,6 +997,12 @@ class FactoryRuntimeManager:
             "skipped_stages": {},
             "rework_events": [],
             "iteration_summary": "",
+            "paused": False,
+            "paused_at": None,
+            "paused_reason": "",
+            "paused_stage": "",
+            "paused_detail": "",
+            "total_paused_seconds": 0.0,
         }
         active["iteration_summary"] = build_iteration_summary(active)
         return active
@@ -2423,6 +2443,68 @@ class FactoryRuntimeManager:
                         }
                     )
 
+            elif ev_type == "run_paused" and self._active_run is not None:
+                paused_stage = str(
+                    event.get("stage") or self._active_run.get("current_stage") or ""
+                )
+                paused_detail = str(
+                    event.get("detail") or "Paused — waiting for resume..."
+                )
+                paused_reason = str(event.get("reason") or "")
+                self._active_run["paused"] = True
+                self._active_run["paused_at"] = ts
+                self._active_run["paused_reason"] = paused_reason
+                self._active_run["paused_stage"] = paused_stage
+                self._active_run["paused_detail"] = paused_detail
+                self._active_run["current_phase"] = "paused"
+                self._active_run["current_action"] = paused_detail
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                tp = self._active_run["throughput"]
+                tp["streaming_state"] = "idle"
+                tp["current_tps"] = 0.0
+                self._append_activity_unlocked(
+                    {
+                        "kind": "pause",
+                        "role": paused_stage or "factory",
+                        "label": "Paused",
+                        "detail": paused_detail,
+                        "status": "warn",
+                        "timestamp": ts,
+                    }
+                )
+
+            elif ev_type == "run_resumed" and self._active_run is not None:
+                resumed_stage = str(
+                    event.get("stage") or self._active_run.get("current_stage") or ""
+                )
+                paused_secs = max(0.0, float(event.get("paused_seconds") or 0.0))
+                prev_total = float(self._active_run.get("total_paused_seconds") or 0.0)
+                self._active_run["paused"] = False
+                self._active_run["paused_at"] = None
+                self._active_run["paused_reason"] = ""
+                self._active_run["paused_stage"] = ""
+                self._active_run["paused_detail"] = ""
+                self._active_run["total_paused_seconds"] = round(prev_total + paused_secs, 2)
+                self._active_run["current_phase"] = "running"
+                self._active_run["current_action"] = (
+                    f"Resumed ({resumed_stage.replace('_', ' ')})..."
+                    if resumed_stage
+                    else "Resumed..."
+                )
+                self._active_run["action_started_at"] = ts
+                self._active_run["last_activity_at"] = ts
+                self._append_activity_unlocked(
+                    {
+                        "kind": "pause",
+                        "role": resumed_stage or "factory",
+                        "label": "Resumed",
+                        "detail": f"Resumed after {paused_secs:.1f}s paused",
+                        "status": "ok",
+                        "timestamp": ts,
+                    }
+                )
+
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
                     last_dict = dict(event["summary"])
@@ -2519,6 +2601,8 @@ class FactoryRuntimeManager:
                 logger.debug("Failed to process run_finished notification", exc_info=True)
         if ev_type in {"run_started", "run_finished"}:
             self._broadcast_board_updated()
+            if self._pause_controller.is_paused:
+                self._broadcast_pause_state()
 
     # ------------------------------------------------------------------
     # Human-Needed Notifications
@@ -2946,6 +3030,104 @@ class FactoryRuntimeManager:
             board_issues=board_issues,
         ).model_dump()
 
+    def _collect_active_run_ids_unlocked(self) -> list[str]:
+        ids: list[str] = list(self._active_runs.keys())
+        seen = set(ids)
+        for slot in self._active_worker_slots.values():
+            rid = str(slot.get("run_id") or slot.get("slot_id") or "")
+            if rid and rid not in seen:
+                ids.append(rid)
+                seen.add(rid)
+        return ids
+
+    def get_pause_state(self) -> dict[str, Any]:
+        """Return the current factory-wide pause state across all active runs and dispatchers."""
+        with self._lock:
+            active_ids = self._collect_active_run_ids_unlocked()
+        return self._pause_controller.snapshot(active_run_ids=active_ids)
+
+    def _broadcast_pause_state(self) -> None:
+        if self._closed:
+            return
+        self.broadcast(
+            {
+                "type": "factory_pause_state",
+                "pause": self.get_pause_state(),
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def _on_pause_state_changed(self) -> None:
+        self._broadcast_pause_state()
+
+    def pause_factory(self, reason: str = "") -> dict[str, Any]:
+        """Pause all active work at the next safe turn/step and stop adding or dispatching new work."""
+        cleaned = (reason or "").strip()
+        already_paused = self._pause_controller.is_paused
+        self._pause_controller.pause(reason=cleaned)
+        daemon_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            self._daemon_state["paused"] = True
+            if self._daemon_state.get("running"):
+                self._daemon_state["next_poll_at"] = None
+                daemon_snapshot = dict(self._daemon_state)
+        state = self.get_pause_state()
+        if not already_paused:
+            active_count = int(state.get("active_count") or 0)
+            detail = (
+                f" ({active_count} active run(s) will pause after their current turn/step)"
+                if active_count > 0
+                else ""
+            )
+            reason_note = f" Reason: {cleaned}" if cleaned else ""
+            self.push_log(
+                level="warning",
+                logger_name="vibefab.ui",
+                message=(
+                    f"Factory paused — new work dispatch paused{detail}.{reason_note}"
+                ),
+            )
+        if daemon_snapshot is not None:
+            self.broadcast(
+                {
+                    "type": "daemon_state",
+                    "daemon": daemon_snapshot,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+        self._broadcast_pause_state()
+        self._broadcast_worker_state()
+        return state
+
+    def resume_factory(self) -> dict[str, Any]:
+        """Resume all paused work at their exact parked step and re-enable new work dispatch."""
+        was_paused = self._pause_controller.is_paused
+        self._pause_controller.resume()
+        daemon_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            self._daemon_state["paused"] = False
+            if self._daemon_state.get("running"):
+                daemon_snapshot = dict(self._daemon_state)
+        self._daemon_wake.set()
+        state = self.get_pause_state()
+        if was_paused:
+            self.push_log(
+                level="info",
+                logger_name="vibefab.ui",
+                message="Factory resumed — parked runs and new work dispatch resumed.",
+            )
+        if daemon_snapshot is not None:
+            self.broadcast(
+                {
+                    "type": "daemon_state",
+                    "daemon": daemon_snapshot,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+        self._broadcast_pause_state()
+        self._broadcast_worker_state()
+        return state
+
     def get_runtime_state(self) -> dict[str, Any]:
         with self._lock:
             active_runs_list = [
@@ -2963,12 +3145,15 @@ class FactoryRuntimeManager:
                 if daemon_running
                 else None
             )
+            active_ids = self._collect_active_run_ids_unlocked()
+            pause_payload = self._pause_controller.snapshot(active_run_ids=active_ids)
             return {
                 "worker_state": (
                     "running"
                     if (self._worker_running or bool(self._active_worker_slots) or bool(active_runs_list))
                     else "idle"
                 ),
+                "pause": pause_payload,
                 "active_run": active_copy,
                 "active_runs": active_runs_list,
                 "max_parallel_issues": max_parallel,
@@ -4228,12 +4413,21 @@ class FactoryRuntimeManager:
             self.handle_pipeline_event(ev)
 
         if self._custom_runner is not None:
-            return self._custom_runner(
-                issue_number, force_rework, cfg.active_profile, _event_wrapper
-            )
+            with run_execution_control(
+                run_id=run_id,
+                issue_number=issue_number,
+                pause_controller=self._pause_controller,
+                cancel_event=cancel_event,
+                on_event=_event_wrapper,
+            ):
+                return self._custom_runner(
+                    issue_number, force_rework, cfg.active_profile, _event_wrapper
+                )
 
         if self._orchestrator_factory is not None:
             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+            if hasattr(orchestrator, "pause_controller"):
+                orchestrator.pause_controller = self._pause_controller
         else:
             orchestrator = FactoryOrchestrator(
                 config=cfg,
@@ -4245,6 +4439,7 @@ class FactoryRuntimeManager:
                 coordinator=self._coordinator,
                 hw_controller=self._hw_controller,
                 in_flight_issues_provider=self.get_in_flight_issues,
+                pause_controller=self._pause_controller,
             )
 
         if issue_number is not None:
@@ -4272,10 +4467,13 @@ class FactoryRuntimeManager:
                 if daemon_running
                 else None
             )
+            active_ids = self._collect_active_run_ids_unlocked()
+            pause_state = self._pause_controller.snapshot(active_run_ids=active_ids)
         self.broadcast(
             {
                 "type": "worker_state",
                 "worker_state": "running" if is_running else "idle",
+                "pause": pause_state,
                 "active_runs_count": active_count,
                 "max_parallel_issues": max_parallel,
                 "scheduler_status": scheduler_status,
@@ -4294,6 +4492,8 @@ class FactoryRuntimeManager:
         initial_stage: str = "workspace_prep",
         initial_tier: str | None = None,
     ) -> dict[str, Any]:
+        if self._pause_controller.is_paused:
+            raise RuntimeError("Factory is paused — resume the factory before starting new work.")
         # Validate profile and issue readiness upfront before spawning worker thread.
         cfg = self._build_run_config(profile)
         if issue_number is not None and (
@@ -4314,6 +4514,10 @@ class FactoryRuntimeManager:
         max_parallel = cfg.parallel.effective_max_parallel
 
         with self._lock:
+            if self._pause_controller.is_paused:
+                raise RuntimeError(
+                    "Factory is paused — resume the factory before starting new work."
+                )
             daemon_running = bool(self._daemon_state.get("running"))
             if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
                 raise RuntimeError("Daemon is not running; refusing scheduled dispatch.")
@@ -4507,6 +4711,7 @@ class FactoryRuntimeManager:
                             break
         if not cancelled:
             raise KeyError(f"Active run '{rid}' not found")
+        self._pause_controller.wake_all()
         self.push_log(
             level="warning",
             logger_name="vibefab.ui",
@@ -4532,6 +4737,10 @@ class FactoryRuntimeManager:
         max_parallel = self.config.parallel.effective_max_parallel
 
         with self._lock:
+            if self._pause_controller.is_paused:
+                raise RuntimeError(
+                    "Factory is paused — resume the factory before starting new work."
+                )
             daemon_running = bool(self._daemon_state.get("running"))
             if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
                 raise RuntimeError("Daemon is not running; refusing scheduled UAT dispatch.")
@@ -4575,7 +4784,15 @@ class FactoryRuntimeManager:
                 def _event_wrapper(ev: dict[str, Any]) -> None:
                     self.handle_pipeline_event(ev)
 
-                with run_log_context(issue_number=issue_number):
+                with (
+                    run_log_context(issue_number=issue_number),
+                    run_execution_control(
+                        issue_number=issue_number,
+                        pause_controller=self._pause_controller,
+                        cancel_event=cancel_ev,
+                        on_event=_event_wrapper,
+                    ),
+                ):
                     if self._custom_uat_runner is not None:
                         summary = self._custom_uat_runner(
                             issue_number,
@@ -4589,6 +4806,8 @@ class FactoryRuntimeManager:
                     else:
                         if self._orchestrator_factory is not None:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                            if hasattr(orchestrator, "pause_controller"):
+                                orchestrator.pause_controller = self._pause_controller
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -4600,6 +4819,7 @@ class FactoryRuntimeManager:
                                 coordinator=self._coordinator,
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
+                                pause_controller=self._pause_controller,
                             )
                         summary = orchestrator.run_uat(
                             issue_number,
@@ -4608,6 +4828,7 @@ class FactoryRuntimeManager:
                             effort=effort,
                             skill=skill,
                             auto_merge=auto_merge,
+                            cancel_event=cancel_ev,
                         )
                 if from_daemon and isinstance(summary, RunSummary):
                     with self._lock:
@@ -4701,6 +4922,10 @@ class FactoryRuntimeManager:
         max_parallel = self.config.parallel.effective_max_parallel
 
         with self._lock:
+            if self._pause_controller.is_paused:
+                raise RuntimeError(
+                    "Factory is paused — resume the factory before starting new work."
+                )
             daemon_running = bool(self._daemon_state.get("running"))
             if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
                 raise RuntimeError("Daemon is not running; refusing scheduled rescope dispatch.")
@@ -4754,7 +4979,15 @@ class FactoryRuntimeManager:
                                 slot["run_id"] = str(ev["run_id"])
                     self.handle_pipeline_event(ev)
 
-                with run_log_context(issue_number=issue_number):
+                with (
+                    run_log_context(issue_number=issue_number),
+                    run_execution_control(
+                        issue_number=issue_number,
+                        pause_controller=self._pause_controller,
+                        cancel_event=cancel_ev,
+                        on_event=_event_wrapper,
+                    ),
+                ):
                     if self._custom_rescope_runner is not None:
                         summary = self._custom_rescope_runner(
                             issue_number,
@@ -4768,6 +5001,8 @@ class FactoryRuntimeManager:
                     else:
                         if self._orchestrator_factory is not None:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                            if hasattr(orchestrator, "pause_controller"):
+                                orchestrator.pause_controller = self._pause_controller
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -4779,6 +5014,7 @@ class FactoryRuntimeManager:
                                 coordinator=self._coordinator,
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
+                                pause_controller=self._pause_controller,
                             )
                         summary = orchestrator.run_rescope(
                             issue_number,
@@ -4787,6 +5023,7 @@ class FactoryRuntimeManager:
                             effort=effort,
                             skill=skill,
                             auto_apply=auto_apply,
+                            cancel_event=cancel_ev,
                         )
                 if from_daemon and isinstance(summary, RunSummary):
                     with self._lock:
@@ -4867,6 +5104,8 @@ class FactoryRuntimeManager:
         from_daemon: bool = False,
     ) -> dict[str, Any]:
         """Launch a Frontier block-resolver worker for a blocked or needs-human issue."""
+        if self._pause_controller.is_paused:
+            raise RuntimeError("Factory is paused — resume the factory before starting new work.")
         if not self.config.block_resolver.enabled:
             raise ValueError("Block resolver is disabled in configuration.")
 
@@ -4882,6 +5121,10 @@ class FactoryRuntimeManager:
         max_parallel = self.config.parallel.effective_max_parallel
 
         with self._lock:
+            if self._pause_controller.is_paused:
+                raise RuntimeError(
+                    "Factory is paused — resume the factory before starting new work."
+                )
             daemon_running = bool(self._daemon_state.get("running"))
             if from_daemon and (not daemon_running or self._daemon_stop.is_set()):
                 raise RuntimeError("Daemon is not running; refusing scheduled block resolver dispatch.")
@@ -4930,7 +5173,15 @@ class FactoryRuntimeManager:
                                 slot["run_id"] = str(ev["run_id"])
                     self.handle_pipeline_event(ev)
 
-                with run_log_context(issue_number=issue_number):
+                with (
+                    run_log_context(issue_number=issue_number),
+                    run_execution_control(
+                        issue_number=issue_number,
+                        pause_controller=self._pause_controller,
+                        cancel_event=cancel_ev,
+                        on_event=_event_wrapper,
+                    ),
+                ):
                     if self._custom_block_resolver_runner is not None:
                         summary = self._custom_block_resolver_runner(
                             issue_number,
@@ -4943,6 +5194,8 @@ class FactoryRuntimeManager:
                     else:
                         if self._orchestrator_factory is not None:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
+                            if hasattr(orchestrator, "pause_controller"):
+                                orchestrator.pause_controller = self._pause_controller
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -4954,6 +5207,7 @@ class FactoryRuntimeManager:
                                 coordinator=self._coordinator,
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
+                                pause_controller=self._pause_controller,
                             )
                         summary = orchestrator.run_block_resolver(
                             issue_number,
@@ -5036,17 +5290,24 @@ class FactoryRuntimeManager:
         interval_seconds: int | None = None,
         profile: str | None = None,
     ) -> dict[str, Any]:
+        if self._pause_controller.is_paused:
+            raise RuntimeError("Factory is paused — resume the factory before starting the daemon.")
         cfg = self._build_run_config(profile)
         interval = max(
             2, interval_seconds if interval_seconds is not None else cfg.poll_interval_seconds
         )
         with self._lock:
+            if self._pause_controller.is_paused:
+                raise RuntimeError(
+                    "Factory is paused — resume the factory before starting the daemon."
+                )
             if self._daemon_state["running"]:
                 return dict(self._daemon_state)
             self._daemon_stop.clear()
             self._daemon_wake.clear()
             self._daemon_state = {
                 "running": True,
+                "paused": False,
                 "interval_seconds": interval,
                 "profile": cfg.active_profile,
                 "polls": 0,
@@ -5077,9 +5338,26 @@ class FactoryRuntimeManager:
         def _daemon_loop() -> None:
             while not self._daemon_stop.is_set():
                 self._daemon_wake.clear()
+                if self._pause_controller.is_paused:
+                    with self._lock:
+                        was_paused_flag = bool(self._daemon_state.get("paused"))
+                        self._daemon_state["paused"] = True
+                        self._daemon_state["next_poll_at"] = None
+                        ds_paused = dict(self._daemon_state) if not was_paused_flag else None
+                    if ds_paused is not None:
+                        self.broadcast(
+                            {
+                                "type": "daemon_state",
+                                "daemon": ds_paused,
+                                "timestamp": datetime.now(UTC).isoformat(),
+                            }
+                        )
+                    self._daemon_wake.wait(1.0)
+                    continue
                 dispatched = 0
                 decision_bottleneck: str | None = None
                 with self._lock:
+                    self._daemon_state["paused"] = False
                     self._daemon_state["polls"] += 1
                     self._daemon_state["next_poll_at"] = None
                     poll_profile = str(
@@ -5099,8 +5377,10 @@ class FactoryRuntimeManager:
                         }
                     )
 
-                    if decision.available_slots > 0 and (
-                        decision.admit_local or decision.admit_non_gpu
+                    if (
+                        not self._pause_controller.is_paused
+                        and decision.available_slots > 0
+                        and (decision.admit_local or decision.admit_non_gpu)
                     ):
                         if self._custom_runner is not None and self._github_instance is None:
                             # Test/demo custom runner without a backing GitHub queue
@@ -5173,7 +5453,7 @@ class FactoryRuntimeManager:
                                 story_affinity=self.config.parallel.story_affinity_enabled,
                             )
                             for cand in candidates:
-                                if self._daemon_stop.is_set():
+                                if self._daemon_stop.is_set() or self._pause_controller.is_paused:
                                     break
                                 try:
                                     if cand.kind == "merge":
@@ -5220,7 +5500,9 @@ class FactoryRuntimeManager:
 
                 next_at = (datetime.now(UTC) + timedelta(seconds=wait_secs)).isoformat()
                 with self._lock:
-                    self._daemon_state["next_poll_at"] = next_at
+                    self._daemon_state["next_poll_at"] = (
+                        None if self._pause_controller.is_paused else next_at
+                    )
                     ds = dict(self._daemon_state)
                 self.broadcast(
                     {
@@ -5235,6 +5517,7 @@ class FactoryRuntimeManager:
 
             with self._lock:
                 self._daemon_state["running"] = False
+                self._daemon_state["paused"] = False
                 self._daemon_state["next_poll_at"] = None
                 ds = dict(self._daemon_state)
                 if not self._subscribers:
@@ -5262,6 +5545,7 @@ class FactoryRuntimeManager:
         self._daemon_wake.set()
         with self._lock:
             self._daemon_state["running"] = False
+            self._daemon_state["paused"] = False
             self._daemon_state["next_poll_at"] = None
             snapshot = dict(self._daemon_state)
             if not self._subscribers:
@@ -5620,8 +5904,9 @@ class FactoryRuntimeManager:
             daemon_running = bool(self._daemon_state["running"])
             worker_busy = self._worker_running
 
+        factory_paused = self._pause_controller.is_paused
         daemon_woken = False
-        if daemon_running:
+        if daemon_running and not factory_paused:
             self._daemon_wake.set()
             daemon_woken = True
 
@@ -5636,7 +5921,8 @@ class FactoryRuntimeManager:
             ("pull_request_review_comment", "created"),
         }
         if (
-            not daemon_running
+            not factory_paused
+            and not daemon_running
             and not worker_busy
             and resolve_webhook_auto_run(self.config.github, self.config.state_dir)
             and (event, action) in actionable_triggers
@@ -6612,6 +6898,8 @@ class FactoryRuntimeManager:
         self.broadcast(ev)
 
     def _maybe_auto_trigger_system_audit(self, summary: RunSummary) -> None:
+        if self._pause_controller.is_paused:
+            return
         sa_cfg = self.config.system_audit
         if not sa_cfg.enabled or summary.final_status != StatusLabel.DONE:
             return
@@ -6884,9 +7172,9 @@ class FactoryRuntimeManager:
     # ------------------------------------------------------------------
 
     def is_worker_busy(self) -> bool:
-        """Return True while a factory pipeline build/UAT worker is actively running."""
+        """Return True while a factory pipeline worker is running or factory pause is active."""
         with self._lock:
-            return bool(self._worker_running)
+            return bool(self._worker_running) or self._pause_controller.is_paused
 
     def lookup_human_summaries(self, items: list[dict[str, Any]]) -> dict[str, Any]:
         """Batch lookup cached plain-English summaries and clean fallbacks."""
