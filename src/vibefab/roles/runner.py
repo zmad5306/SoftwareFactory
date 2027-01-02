@@ -127,6 +127,18 @@ def format_verification_failures(
     )
 
 
+def _is_missing_cross_target_error(ev: CommandEvidence) -> bool:
+    """Detect Rust cross-target verification failures caused by an uninstalled rustup target."""
+    if ev.passed:
+        return False
+    combined = f"{ev.stdout or ''}\n{ev.stderr or ''}".lower()
+    return (
+        "error[e0463]" in combined
+        and "can't find crate for `std`" in combined
+        and ("target may not be installed" in combined or "rustup target add" in combined)
+    )
+
+
 def _run_deterministic_checks(
     *,
     workspace: WorkspaceRunner,
@@ -151,9 +163,11 @@ def _run_deterministic_checks(
         deterministic_steps.append(("install", target_config.commands.install.strip(), ""))
 
     has_test_step = False
+    full_test_cmd = ""
     for step_name, cmd in target_config.commands.ordered_verification_steps():
         if step_name == "test":
             has_test_step = True
+            full_test_cmd = cmd
             if safe_targeted:
                 deterministic_steps.append(("test", safe_targeted, "targeted"))
             else:
@@ -208,6 +222,24 @@ def _run_deterministic_checks(
             total=total_cmds,
         )
         ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        if (
+            scope == "targeted"
+            and not ev.passed
+            and _is_missing_cross_target_error(ev)
+            and full_test_cmd
+            and full_test_cmd != cmd
+        ):
+            logger.warning(
+                "[%s] Plan targeted_test_command `%s` failed due to uninstalled cross-compilation "
+                "target; falling back to repo test command `%s`.",
+                role.value,
+                cmd,
+                full_test_cmd,
+            )
+            ev = workspace.run_command(
+                handle, command=full_test_cmd, name=step_name, timeout_seconds=timeout
+            )
+            scope = "full"
         if scope in {"targeted", "full"}:
             ev.test_scope = scope  # type: ignore[assignment]
         apply_verification_hygiene(ev, hygiene_cfg)
@@ -537,7 +569,8 @@ def build_frontier_plan_prompt(
         "names, helper functions to reuse, invariants, and gotchas).\n"
         "3. Populate `targeted_test_command` with a fast, safe crate/module-scoped test command for Build's "
         "inner loop (e.g. `cargo test -p veil-server auth_routes` or `pytest tests/test_router.py -q`), "
-        "or `\"\"` if no scoped subset applies.\n"
+        "or `\"\"` if no scoped subset applies. Only reference tools or cross-compile `--target <triple>` "
+        "flags actually installed in the sandbox (inspect `.vibefab/Dockerfile` before emitting `--target`).\n"
         "4. **Multi-Step Seam Decomposition (`build_steps`):**\n"
         "   - Leave `build_steps` empty (`[]`) ONLY for truly small, single-concern changes (1-3 small files, ~<=300 LOC total).\n"
         "   - **MANDATORY:** Whenever an issue (including `[Fix]` issues and PR reworks) touches **4+ files**, OR spans "

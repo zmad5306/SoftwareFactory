@@ -1805,3 +1805,79 @@ def test_local_accept_injects_repo_architecture_and_enforces_alignment_checks(
     assert len(out.alignment_checks) == 1
     assert out.alignment_checks[0].file_path == "crates/veil-core/src/lib.rs"
     assert "Move shared PinId type" in out.alignment_checks[0].required_fix
+
+
+def test_deterministic_checks_falls_back_when_targeted_cross_target_missing(
+    tmp_path: Path,
+) -> None:
+    """When a Plan-supplied targeted_test_command fails with Rust E0463 (uninstalled cross-target),
+    _run_deterministic_checks must fall back cleanly to the repo's configured full test command."""
+    from vibefab.config import TargetRepoCommands, TargetRepoConfig
+    from vibefab.models import CommandEvidence
+    from vibefab.roles.runner import _is_missing_cross_target_error, _run_deterministic_checks
+    from vibefab.workspace.base import WorkspaceHandle
+
+    e0463_ev = CommandEvidence(
+        name="test",
+        command="cargo check -p veil-sandbox --target x86_64-pc-windows-msvc",
+        exit_code=101,
+        stderr=(
+            "error[E0463]: can't find crate for `std`\n"
+            "  = note: the `x86_64-pc-windows-msvc` target may not be installed\n"
+            "  = help: consider downloading the target with `rustup target add x86_64-pc-windows-msvc`"
+        ),
+    )
+    assert _is_missing_cross_target_error(e0463_ev)
+    assert not _is_missing_cross_target_error(
+        CommandEvidence(name="test", command="cargo test", exit_code=101, stderr="error[E0425]: foo")
+    )
+
+    executed: list[str] = []
+
+    class _FakeWS:
+        def run_command(
+            self,
+            _handle: WorkspaceHandle,
+            *,
+            command: str,
+            name: str = "shell",
+            timeout_seconds: int = 120,
+        ) -> CommandEvidence:
+            del timeout_seconds
+            executed.append(command)
+            if "--target x86_64-pc-windows-msvc" in command:
+                return e0463_ev
+            return CommandEvidence(name=name, command=command, exit_code=0, stdout="ok")
+
+        def find_unresolved_conflicts(self, _handle: WorkspaceHandle) -> list[str]:
+            return []
+
+    target_cfg = TargetRepoConfig(
+        stack="rust",
+        commands=TargetRepoCommands(test="cargo test --workspace"),
+    )
+    handle = WorkspaceHandle(
+        issue_number=86,
+        branch_name="vibefab/issue-86",
+        worktree_path=tmp_path,
+        base_branch="main",
+    )
+
+    evidence, failures, _warnings, passed = _run_deterministic_checks(
+        workspace=_FakeWS(),  # type: ignore[arg-type]
+        handle=handle,
+        target_config=target_cfg,
+        timeout=60,
+        role=RoleName.BUILD,
+        event_prefix="dev_command",
+        targeted_test_command="cargo check -p veil-sandbox --target x86_64-pc-windows-msvc && cargo test -p veil-sandbox",
+    )
+    assert passed is True
+    assert failures == []
+    assert executed == [
+        "cargo check -p veil-sandbox --target x86_64-pc-windows-msvc && cargo test -p veil-sandbox",
+        "cargo test --workspace",
+    ]
+    assert len(evidence) == 1
+    assert evidence[0].test_scope == "full"
+    assert evidence[0].command == "cargo test --workspace"
