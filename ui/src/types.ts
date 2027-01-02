@@ -1914,6 +1914,14 @@ export interface CostComparisonMetrics {
   wasted_cost_pct: number
   wasted_uncached_tokens: number
   wasted_tokens_pct: number
+  stalled_cost_usd?: number
+  stalled_cost_pct?: number
+  stalled_uncached_tokens?: number
+  stalled_tokens_pct?: number
+  rework_cost_usd?: number
+  rework_cost_pct?: number
+  rework_uncached_tokens?: number
+  rework_tokens_pct?: number
 }
 
 export interface TokenTierMetrics {
@@ -1981,7 +1989,7 @@ export interface EffectivenessMetrics {
 export interface StageFrictionEntry {
   stage: string
   label: string
-  tier_primary: 'local' | 'frontier' | 'mixed'
+  tier_primary: 'local' | 'frontier' | 'mixed' | 'deterministic'
   total_calls: number
   pass_calls: number
   fail_calls: number
@@ -2053,6 +2061,7 @@ export interface UserStoryRow {
   local_turns: number
   frontier_turns: number
   fallback_unblocks: number
+  block_resolutions?: number
   rescopes: number
   duration_seconds: number
   local_uncached_tokens: number

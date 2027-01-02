@@ -453,7 +453,8 @@ export const DashboardView = memo(function DashboardView({
           s.outcome === 'needs_human' ||
           s.outcome === 'blocked' ||
           s.run_attempts >= 2 ||
-          s.fallback_unblocks > 0
+          s.fallback_unblocks > 0 ||
+          (s.block_resolutions ?? 0) > 0
         )
       }
       if (storyFilter === 'split') return s.sub_task_count > 0 || s.rescopes > 0
@@ -1236,16 +1237,22 @@ export const DashboardView = memo(function DashboardView({
               eff.needs_human_stories +
               eff.blocked_stories
             const onlyInProgress = settledCount === 0 && eff.in_progress_stories > 0
+            const settledActual = cost.settled_actual_cost_usd ?? cost.actual_total_cost_usd
+            const inProgressActual = cost.in_progress_frontier_equiv_cost_usd ?? 0
+            const stalledCost = cost.stalled_cost_usd ?? cost.wasted_cost_usd
+            const stalledTokensPct = cost.stalled_tokens_pct ?? cost.wasted_tokens_pct
+            const reworkCost = cost.rework_cost_usd ?? 0
+            const reworkTokensPct = cost.rework_tokens_pct ?? 0
             return (
               <section
                 className="cockpit-dash-kpis"
                 aria-label="Core effectiveness and cost KPIs"
               >
-                {/* Card 1: Frontier Quota Saved (CLI Plan) or Net Cloud Savings (API) */}
+                {/* Card 1: Est. API Value Saved (CLI Plan) or Net Cloud Savings (API) */}
                 <div className="dash-kpi-card cockpit-dash-kpi">
                   <div className="dash-kpi-head">
                     <span className="dash-kpi-label">
-                      {isCliPlan ? 'Frontier Quota Offloaded' : 'Net Cloud Savings'}
+                      {isCliPlan ? 'Est. API Value Saved' : 'Net Cloud Savings'}
                     </span>
                     <DollarSign size={14} className="dash-kpi-icon" />
                   </div>
@@ -1254,16 +1261,31 @@ export const DashboardView = memo(function DashboardView({
                       <div className="dash-kpi-value-row">
                         <span
                           className={`dash-kpi-value mono ${
-                            tok.local_share_pct >= 70
-                              ? 'dash-text-emerald'
-                              : tok.local_share_pct >= 45
-                                ? 'dash-text-amber'
-                                : ''
+                            onlyInProgress
+                              ? ''
+                              : cost.net_savings_usd > 0
+                                ? 'dash-text-emerald'
+                                : cost.net_savings_usd < 0
+                                  ? 'dash-text-crimson'
+                                  : ''
                           }`}
                         >
-                          {tok.local_share_pct.toFixed(0)}%
+                          {onlyInProgress ? 'Pending' : fmtSignedMoney(cost.net_savings_usd)}
                         </span>
-                        <span className="dash-kpi-unit">local</span>
+                        {!onlyInProgress && cost.frontier_adjusted_cost_usd > 0 && (
+                          <span
+                            className={`badge badge-${cost.net_savings_usd >= 0 ? 'emerald' : 'crimson'} mono`}
+                          >
+                            {cost.net_savings_usd >= 0 ? (
+                              <ArrowDownRight size={11} />
+                            ) : (
+                              <ArrowUpRight size={11} />
+                            )}
+                            {cost.net_savings_pct >= 0
+                              ? `${cost.net_savings_pct.toFixed(0)}%`
+                              : `${Math.abs(cost.net_savings_pct).toFixed(0)}% over`}
+                          </span>
+                        )}
                         <span className="badge badge-slate mono">$0 billed</span>
                       </div>
                       <div className="dash-kpi-foot">
@@ -1277,18 +1299,12 @@ export const DashboardView = memo(function DashboardView({
                           </>
                         ) : (
                           <>
-                            Est. saved:{' '}
-                            <strong
-                              className={`mono ${
-                                cost.net_savings_usd >= 0
-                                  ? 'dash-text-emerald'
-                                  : 'dash-text-crimson'
-                              }`}
-                            >
-                              {fmtSignedMoney(cost.net_savings_usd)}
+                            Settled CLI{' '}
+                            <strong className="mono">{fmtMoney(settledActual)}</strong> vs{' '}
+                            <strong className="mono">
+                              {fmtMoney(cost.frontier_adjusted_cost_usd)}
                             </strong>{' '}
-                            · {tok.frontier_calls} CLI calls (
-                            {formatTokens(tok.frontier_uncached_tokens)})
+                            · {tok.frontier_calls} calls ({formatTokens(tok.frontier_uncached_tokens)})
                           </>
                         )}
                       </div>
@@ -1325,9 +1341,10 @@ export const DashboardView = memo(function DashboardView({
                         )}
                       </div>
                       <div className="dash-kpi-foot">
-                        Actual <strong className="mono">{fmtMoney(cost.actual_total_cost_usd)}</strong>{' '}
-                        vs Frontier ({efficiencyPct}%){' '}
+                        Settled <strong className="mono">{fmtMoney(settledActual)}</strong> vs
+                        Frontier ({efficiencyPct}%){' '}
                         <strong className="mono">{fmtMoney(cost.frontier_adjusted_cost_usd)}</strong>
+                        {inProgressActual > 0 ? ` · ${fmtMoney(inProgressActual)} active` : ''}
                       </div>
                     </>
                   )}
@@ -1414,23 +1431,30 @@ export const DashboardView = memo(function DashboardView({
                   </div>
                 </div>
 
-                {/* Card 4: Local Offload & Waste Tax */}
+                {/* Card 4: Local Offload & Rework */}
                 <div className="dash-kpi-card cockpit-dash-kpi">
                   <div className="dash-kpi-head">
-                    <span className="dash-kpi-label">Local Offload &amp; Waste Tax</span>
+                    <span className="dash-kpi-label">Local Offload &amp; Rework</span>
                     <Cpu size={14} className="dash-kpi-icon" />
                   </div>
                   <div className="dash-kpi-value-row">
                     <span className="dash-kpi-value mono">{tok.local_share_pct.toFixed(0)}%</span>
                     <span className="dash-kpi-unit">local</span>
-                    {cost.wasted_tokens_pct > 0 && (
+                    {stalledTokensPct > 0 ? (
                       <span
-                        className={`badge badge-${cost.wasted_tokens_pct >= 35 ? 'crimson' : cost.wasted_tokens_pct >= 18 ? 'amber' : 'slate'} mono`}
-                        title="Percentage of uncached tokens burned on stalled runs or rework cycles"
+                        className={`badge badge-${stalledTokensPct >= 35 ? 'crimson' : stalledTokensPct >= 15 ? 'amber' : 'slate'} mono`}
+                        title={`Unrecovered tokens in stalled (needs human / blocked) stories. Incremental rework/retries on active & delivered stories: ${reworkTokensPct.toFixed(0)}%`}
                       >
-                        {cost.wasted_tokens_pct.toFixed(0)}% waste
+                        {stalledTokensPct.toFixed(0)}% stalled
                       </span>
-                    )}
+                    ) : reworkTokensPct > 0 ? (
+                      <span
+                        className={`badge badge-${reworkTokensPct >= 35 ? 'amber' : 'slate'} mono`}
+                        title="Incremental rework runs, block-resolver fixes, and failed build retries on active/delivered stories (excludes preserved branch work)"
+                      >
+                        {reworkTokensPct.toFixed(0)}% rework
+                      </span>
+                    ) : null}
                   </div>
                   <div
                     className="dash-split-bar"
@@ -1446,10 +1470,20 @@ export const DashboardView = memo(function DashboardView({
                     />
                   </div>
                   <div className="dash-kpi-foot">
-                    Cache <strong className="mono">{tok.local_cache_hit_pct.toFixed(0)}%</strong> ·
-                    Waste <strong className="mono">{fmtMoney(cost.wasted_cost_usd)}</strong>
+                    Cache <strong className="mono">{tok.local_cache_hit_pct.toFixed(0)}%</strong> ·{' '}
+                    {stalledCost > 0 ? (
+                      <span
+                        title={`Unrecovered spend on stalled stories (${fmtMoney(stalledCost)}). Incremental rework overhead: ${fmtMoney(reworkCost)}`}
+                      >
+                        Stalled <strong className="mono">{fmtMoney(stalledCost)}</strong>
+                      </span>
+                    ) : (
+                      <span title="Incremental rework runs and failed build retries (excludes preserved implementation work)">
+                        Rework <strong className="mono">{fmtMoney(reworkCost)}</strong>
+                      </span>
+                    )}
                     {eff.avg_tokens_per_second > 0
-                      ? ` · ${formatTps(eff.avg_tokens_per_second)}`
+                      ? ` · ${formatTps(eff.avg_tokens_per_second)} tok/s`
                       : ''}
                   </div>
                 </div>
@@ -1459,6 +1493,18 @@ export const DashboardView = memo(function DashboardView({
 
         {/* Band 3: 3-Bay Above-the-Fold Analytics Grid */}
         {data && eff && cost ? (
+          (() => {
+            const settledCount =
+              eff.delivered_stories +
+              eff.awaiting_merge_stories +
+              eff.needs_human_stories +
+              eff.blocked_stories
+            const onlyInProgress = settledCount === 0 && eff.in_progress_stories > 0
+            const settledActual = cost.settled_actual_cost_usd ?? cost.actual_total_cost_usd
+            const inProgressActual = cost.in_progress_frontier_equiv_cost_usd ?? 0
+            const stalledCost = cost.stalled_cost_usd ?? cost.wasted_cost_usd
+            const reworkCost = cost.rework_cost_usd ?? 0
+            return (
           <section className="cockpit-dash-analytics" aria-label="Analytics instrument bays">
             {/* Bay 1: Cumulative Spend Comparison */}
             <div className="cockpit-dash-bay">
@@ -1478,7 +1524,7 @@ export const DashboardView = memo(function DashboardView({
               <div className="cockpit-dash-bay-body">
                 <SpendComparisonChart
                   timeline={data.timeline}
-                  actualTotal={cost.actual_total_cost_usd}
+                  actualTotal={onlyInProgress ? cost.actual_total_cost_usd : settledActual}
                   frontierAdjustedTotal={cost.frontier_adjusted_cost_usd}
                   frontierParityTotal={cost.frontier_token_parity_cost_usd}
                   benchmarkLabel={data.benchmark.label}
@@ -1496,16 +1542,40 @@ export const DashboardView = memo(function DashboardView({
                       )}
                     </strong>
                   </div>
-                  <div>
+                  <div
+                    title={
+                      inProgressActual > 0
+                        ? `Settled: ${fmtMoney(settledActual)} · In-progress (excluded from Net Savings until settled): ${fmtMoney(inProgressActual)}`
+                        : undefined
+                    }
+                  >
                     <span className="dash-mini-label">
-                      {isCliPlan ? 'CLI equiv.' : 'Frontier'}
+                      {isCliPlan ? 'Settled CLI eq.' : 'Settled actual'}
                     </span>
-                    <strong className="mono">{fmtMoney(cost.actual_frontier_cost_usd)}</strong>
+                    <strong className="mono">
+                      {fmtMoney(onlyInProgress ? cost.actual_frontier_cost_usd : settledActual)}
+                    </strong>
                   </div>
-                  <div>
-                    <span className="dash-mini-label">Waste</span>
-                    <strong className={`mono ${cost.wasted_cost_usd > 0 ? 'dash-text-amber' : ''}`}>
-                      {fmtMoney(cost.wasted_cost_usd)}
+                  <div
+                    title={
+                      stalledCost > 0
+                        ? `Unrecovered spend on stalled stories · Incremental rework overhead: ${fmtMoney(reworkCost)}`
+                        : 'Incremental rework runs & failed build retries (preserved work excluded)'
+                    }
+                  >
+                    <span className="dash-mini-label">
+                      {stalledCost > 0 ? 'Stalled' : 'Rework'}
+                    </span>
+                    <strong
+                      className={`mono ${
+                        stalledCost > 0
+                          ? 'dash-text-crimson'
+                          : reworkCost > 0
+                            ? 'dash-text-amber'
+                            : ''
+                      }`}
+                    >
+                      {fmtMoney(stalledCost > 0 ? stalledCost : reworkCost)}
                     </strong>
                   </div>
                   <div>
@@ -1644,7 +1714,9 @@ export const DashboardView = memo(function DashboardView({
                                   ? 'cobalt'
                                   : st.tier_primary === 'mixed'
                                     ? 'teal'
-                                    : 'emerald'
+                                    : st.tier_primary === 'deterministic'
+                                      ? 'slate'
+                                      : 'emerald'
                               }`}
                             >
                               {st.tier_primary}
@@ -1674,6 +1746,8 @@ export const DashboardView = memo(function DashboardView({
               </div>
             </div>
           </section>
+            )
+          })()
         ) : (
           <div className="cockpit-audit-center-state">
             {loading ? 'Loading dashboard metrics…' : 'No dashboard telemetry available.'}

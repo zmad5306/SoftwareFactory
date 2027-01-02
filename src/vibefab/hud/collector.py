@@ -368,15 +368,19 @@ def snapshot_from_payloads(
     if open_pr_count == 0 and open_prs_list:
         open_pr_count = len(open_prs_list)
 
-    # KPIs from dashboard payload
+    # KPIs from dashboard payload (live /api/dashboard uses `effectiveness`; legacy/local uses `delivery`).
     db = _as_dict(dashboard)
-    delivery = _as_dict(db.get("delivery"))
+    eff = _as_dict(db.get("effectiveness")) or _as_dict(db.get("delivery"))
     cost = _as_dict(db.get("cost_comparison"))
     tokens = _as_dict(db.get("tokens"))
 
-    delivered_count = _to_int(delivery.get("delivered_stories"), done_count)
-    success_rate_pct = float(_to_float(delivery.get("success_rate_pct")) or 0.0)
-    avg_tps = float(_to_float(delivery.get("avg_tokens_per_second")) or 0.0)
+    delivered_count = _to_int(eff.get("delivered_stories"), done_count)
+    success_rate_pct = float(
+        _to_float(eff.get("story_delivery_rate_pct"))
+        or _to_float(eff.get("success_rate_pct"))
+        or 0.0
+    )
+    avg_tps = float(_to_float(eff.get("avg_tokens_per_second")) or 0.0)
     if avg_tps <= 0.0 and active_runs:
         live_tps = [r.current_tps or r.avg_tps for r in active_runs if (r.current_tps or r.avg_tps) > 0]
         if live_tps:

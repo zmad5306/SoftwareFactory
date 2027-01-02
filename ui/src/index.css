@@ -11005,24 +11005,22 @@ button.cockpit-kpi-pill:hover {
 .cockpit-dash-verdict-copy {
   display: flex;
   align-items: baseline;
-  gap: 8px;
+  gap: 4px 8px;
   min-width: 0;
-  flex: 1 1 320px;
-  overflow: hidden;
+  flex: 1 1 360px;
+  flex-wrap: wrap;
 }
 
 .cockpit-dash-verdict-headline {
   font-size: 12.5px;
   font-weight: 700;
   color: var(--text-primary);
-  white-space: nowrap;
+  line-height: 1.35;
 }
 
 .cockpit-dash-verdict-detail {
   color: var(--text-secondary);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
+  line-height: 1.35;
 }
 
 .cockpit-dash-verdict-signals {
