@@ -348,6 +348,7 @@ class CommandEvidence(BaseModel):
     test_scope: Literal["", "targeted", "full"] = ""
     hygiene_warnings: list[str] = Field(default_factory=list)
     slow_tests: list[dict[str, Any]] = Field(default_factory=list)
+    sandbox_tooling_gap: dict[str, Any] | None = None
 
     @property
     def passed(self) -> bool:
@@ -601,6 +602,7 @@ class RunSummary(BaseModel):
     reason: str = ""
     sandbox_backend: str = "worktree"
     sandbox_services: list[str] = Field(default_factory=list)
+    sandbox_tooling_gaps: list[dict[str, Any]] = Field(default_factory=list)
     router_decisions: RunRouterDecisions | None = None
     started_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())
     finished_at: str = Field(default_factory=lambda: datetime.now(UTC).isoformat())

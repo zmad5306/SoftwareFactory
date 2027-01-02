@@ -265,6 +265,8 @@ class NotificationService:
             return cfg.events.run_error
         if kind == "system_audit":
             return cfg.events.system_audit_findings
+        if kind == "sandbox_fix_pr":
+            return cfg.events.needs_human or cfg.events.blocked
         return kind == "test"
 
     def has_external_channels(self) -> bool:
@@ -532,6 +534,63 @@ class NotificationService:
             message=message,
             issue_url="",
             pr_url="",
+        )
+        return self._emit_and_dispatch(record, async_external=async_external)
+
+    def notify_sandbox_fix_pr(
+        self,
+        *,
+        target_repo: str,
+        affected_issue_number: int,
+        prereq_issue_number: int,
+        pr_number: int,
+        pr_url: str,
+        dockerfile_path: str,
+        missing_item: str = "",
+        root_cause: str = "",
+        run_id: str = "",
+        async_external: bool = True,
+    ) -> dict[str, Any] | None:
+        """Record and push a structured notification when a human-gated sandbox Dockerfile fix PR is opened."""
+        if not self.should_notify("sandbox_fix_pr"):
+            return None
+        if run_id and self._audit.has_notification_for_run(run_id, kind="sandbox_fix_pr"):
+            return None
+
+        repo = (target_repo or "").strip()
+        item_part = f" ({missing_item})" if missing_item.strip() else ""
+        title = (
+            f"Human Review Required: Sandbox Dockerfile PR #{pr_number}{item_part} "
+            f"(prereq #{prereq_issue_number})"
+        )
+        if len(title) > 120:
+            title = title[:119].rstrip() + "…"
+
+        repo_prefix = f"[{repo}] " if repo else ""
+        detail = _clean_reason(
+            root_cause
+            or f"Updated `{dockerfile_path}` to unblock #{affected_issue_number}.",
+            max_len=280,
+        )
+        message = (
+            f"{repo_prefix}Opened human-gated sandbox fix PR #{pr_number} ({pr_url}) "
+            f"for prerequisite #{prereq_issue_number} to unblock #{affected_issue_number}. "
+            f"Review and merge to resume waiting stories. {detail}"
+        )
+        issue_url = (
+            f"https://github.com/{repo}/issues/{prereq_issue_number}" if repo else ""
+        )
+        record = self._audit.record_notification(
+            kind="sandbox_fix_pr",
+            severity="warning",
+            target_repo=repo,
+            issue_number=prereq_issue_number,
+            issue_title=f"Sandbox Dockerfile Fix PR #{pr_number} (unblocks #{affected_issue_number})",
+            run_id=run_id,
+            title=title,
+            message=message,
+            issue_url=issue_url,
+            pr_url=pr_url,
         )
         return self._emit_and_dispatch(record, async_external=async_external)
 

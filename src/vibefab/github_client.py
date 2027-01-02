@@ -101,6 +101,9 @@ def default_vibefab_label_specs() -> dict[str, tuple[str, str]]:
         Priority.P3.label: ("c5def5", "Low priority"),
         "story": ("0075ca", "Human-recognizable delivery story managed by VibeFab"),
         "epic": ("5319e7", "Parent epic grouping related VibeFab stories"),
+        "chore": ("bfd4f2", "Infrastructure or maintenance chore"),
+        "sandbox": ("0e8a16", "Sandbox container Dockerfile or toolchain update"),
+        "human-review-required": ("b60205", "Requires explicit human review and merge (never auto-merged)"),
     }
 
 
@@ -571,6 +574,21 @@ class RestGitHubClient:
             created_at=created.get("created_at") or "",
         )
 
+    def add_pr_labels(self, pr_number: int, labels: list[str]) -> list[str]:
+        cleaned = [lbl.strip() for lbl in labels if lbl and lbl.strip()]
+        if not cleaned:
+            return []
+        resp = self._request(
+            "POST",
+            f"/repos/{self.repo}/issues/{pr_number}/labels",
+            json={"labels": cleaned},
+        )
+        return [
+            str(lbl["name"])
+            for lbl in (resp or [])
+            if isinstance(lbl, dict) and lbl.get("name")
+        ]
+
     def merge_pr(
         self,
         pr_number: int,
@@ -1004,6 +1022,17 @@ class InMemoryGitHubControlPlane:
             )
             self._prs[pr_num] = pr
             return pr.model_copy(deep=True)
+
+    def add_pr_labels(self, pr_number: int, labels: list[str]) -> list[str]:
+        with self._lock:
+            if not hasattr(self, "_pr_labels"):
+                self._pr_labels: dict[int, list[str]] = {}
+            existing = self._pr_labels.setdefault(pr_number, [])
+            for lbl in labels:
+                cleaned = lbl.strip()
+                if cleaned and cleaned not in existing:
+                    existing.append(cleaned)
+            return list(existing)
 
     def merge_pr(
         self,
