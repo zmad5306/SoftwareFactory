@@ -158,6 +158,9 @@ class GuardrailsConfig(BaseModel):
     max_consecutive_same_local_failures: int = 2
     # Hard safety ceiling on fresh-context Build retries for a single build step (0 = unlimited).
     max_build_retries_per_step: int = Field(default=4, ge=0)
+    # Stop burning remaining local retries on a step once N consecutive retries yield the exact
+    # same verification score with zero progress (0 = disabled).
+    max_plateau_retries_per_step: int = Field(default=3, ge=0)
     # Run the repo's formatter (explicit `commands.format` or inferred from check-only `lint`)
     # automatically during Build right before `lint` so local models never burn retries on formatting.
     auto_format_before_lint: bool = True
@@ -828,6 +831,12 @@ class RouterConfig(BaseModel):
     allow_frontier_build_escape: bool = True
     max_frontier_builds_per_day: int = Field(default=3, ge=0)
     escalate_to_frontier_after_merge_rejections: int = Field(default=2, ge=0)
+
+    # Tiered Local-First Merge-Conflict Resolution Thresholds
+    conflict_local_max_files: int = Field(default=3, ge=0)
+    conflict_local_max_hunks: int = Field(default=20, ge=0)
+    conflict_local_max_retries: int = Field(default=2, ge=0)
+    conflict_frontier_assist_enabled: bool = True
 
     # Pre-Merge Local Auto-Merge & Risk Thresholds
     local_auto_merge_enabled: bool = True
@@ -1666,6 +1675,18 @@ class ParallelExecutionConfig(BaseModel):
 
 
 ParallelConfig = ParallelExecutionConfig
+class LessonsConfig(BaseModel):
+    """Configuration for deterministic closed-loop lesson harvesting and prompt injection."""
+
+    enabled: bool = True
+    # Automatically refresh harvested repo lessons after every N completed Merge Gates (0 disables).
+    refresh_every_n_merge_gates: int = Field(default=3, ge=0, le=100)
+    # Automatically refresh harvested repo lessons after every N completed System Audits (0 disables).
+    refresh_every_n_system_audits: int = Field(default=1, ge=0, le=50)
+    max_items: int = Field(default=12, ge=1, le=50)
+    max_chars: int = Field(default=1800, ge=200, le=8000)
+    max_runs_to_scan: int = Field(default=200, ge=10, le=2000)
+    max_audits_to_scan: int = Field(default=20, ge=1, le=100)
 
 
 class FactoryConfig(BaseModel):
@@ -1692,6 +1713,7 @@ class FactoryConfig(BaseModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     system_audit: SystemAuditConfig = Field(default_factory=SystemAuditConfig)
+    lessons: LessonsConfig = Field(default_factory=LessonsConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
@@ -1840,6 +1862,10 @@ class FactoryConfig(BaseModel):
     @property
     def system_audits_dir(self) -> Path:
         return self.state_dir / "system-audits"
+
+    @property
+    def lessons_dir(self) -> Path:
+        return self.state_dir / "lessons"
 
     @property
     def workspaces_dir(self) -> Path:

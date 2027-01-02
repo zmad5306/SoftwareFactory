@@ -1715,6 +1715,16 @@ class SystemAuditEngine:
             )
             self._emit_lifecycle("system_audit_completed", report, on_event)
             self._maybe_notify_findings(report)
+            try:
+                from vibefab.lessons import maybe_refresh_repo_lessons
+
+                maybe_refresh_repo_lessons(
+                    self.audit_store,
+                    self.config,
+                    target_repo=report.target_repo,
+                )
+            except Exception as les_exc:  # noqa: BLE001
+                logger.debug("Skipping post-audit lessons refresh: %s", les_exc)
             if self.config.system_audit.auto_remediate_enabled:
                 report = self.auto_remediate_report(report, on_event=on_event)
             return report

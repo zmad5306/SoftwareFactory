@@ -283,6 +283,20 @@ class _SerializedMergeResult:
     synced_with_main: bool = False
 
 
+_POST_PUSH_MERGEABILITY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0, 5.0, 4.0)
+_POST_PUSH_MERGEABILITY_MAX_WAIT_SECONDS: float = 20.0
+_TRANSIENT_405_RETRY_BACKOFF_SECONDS: tuple[float, ...] = (1.0, 2.0, 3.0, 5.0)
+_TRANSIENT_405_RETRY_MAX_WAIT_SECONDS: float = 11.0
+_MAX_TRANSIENT_MERGE_RETRIES: int = 2
+
+
+@dataclass(frozen=True)
+class _SyncBranchResult:
+    drifted: bool
+    pushed: bool = False
+    failure: _SerializedMergeResult | None = None
+
+
 def _is_merge_conflict_http_error(message: str) -> bool:
     low = (message or "").lower()
     return any(
@@ -291,6 +305,7 @@ def _is_merge_conflict_http_error(message: str) -> bool:
             "not mergeable",
             "merge conflict",
             "head branch was modified",
+            "base branch was modified",
             "out of date",
             "status 405",
             "status 409",
@@ -298,6 +313,318 @@ def _is_merge_conflict_http_error(message: str) -> bool:
             "409 conflict",
         )
     )
+
+
+def _describe_merge_exception(exc: Exception) -> tuple[bool, bool, str]:
+    """Return `(is_conflict_or_405, hints_out_of_date, error_text)` for a `merge_pr` failure."""
+    err_str = str(exc)
+    response = getattr(exc, "response", None)
+    status_code = getattr(response, "status_code", None)
+    resp_text = ""
+    if response is not None:
+        try:
+            resp_text = str(getattr(response, "text", "") or "")
+        except Exception:  # noqa: BLE001
+            resp_text = ""
+    combined = f"{err_str} {resp_text}".strip()
+    is_conflict = _is_merge_conflict_http_error(combined) or status_code in {405, 409}
+    low = combined.lower()
+    hints_out_of_date = any(
+        needle in low
+        for needle in (
+            "out of date",
+            "head branch was modified",
+            "base branch was modified",
+            "branch is behind",
+        )
+    )
+    return is_conflict, hints_out_of_date, err_str
+
+
+def _is_mergeability_pending(mergeable: bool | None, mergeable_state: str) -> bool:
+    state = (mergeable_state or "").strip().lower()
+    if mergeable is False and state != "unknown":
+        return False
+    return mergeable is None or state in {"unknown", ""}
+
+
+def _is_mergeability_conflict(mergeable: bool | None, mergeable_state: str) -> bool:
+    state = (mergeable_state or "").strip().lower()
+    return (mergeable is False and state != "unknown") or state == "dirty"
+
+
+def _fetch_pr_mergeability(
+    github: GitHubControlPlane,
+    pr_number: int,
+) -> tuple[bool, bool | None, str]:
+    """Fetch `(available, mergeable, mergeable_state)` from GitHub without raising."""
+    get_mergeability_fn = getattr(github, "get_pr_mergeability", None)
+    if not callable(get_mergeability_fn):
+        return False, None, ""
+    try:
+        raw = get_mergeability_fn(pr_number)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Failed to fetch GitHub mergeability for PR #%d (%s).",
+            pr_number,
+            exc,
+        )
+        return False, None, ""
+    if not isinstance(raw, tuple) or len(raw) != 2:
+        return False, None, ""
+    raw_mergeable, raw_state = raw
+    mergeable = bool(raw_mergeable) if isinstance(raw_mergeable, bool) else None
+    mergeable_state = str(raw_state or "").strip().lower()
+    return True, mergeable, mergeable_state
+
+
+def _wait_for_pr_mergeability(
+    github: GitHubControlPlane,
+    pr_number: int,
+    *,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+    backoff_seconds: tuple[float, ...] = _POST_PUSH_MERGEABILITY_BACKOFF_SECONDS,
+    max_wait_seconds: float = _POST_PUSH_MERGEABILITY_MAX_WAIT_SECONDS,
+    sleep_before_first_poll: bool = False,
+    initial_state: tuple[bool | None, str] | None = None,
+    reason: str = "post-push",
+) -> tuple[bool, bool | None, str]:
+    """Poll `get_pr_mergeability` with short backoff while GitHub computes mergeability."""
+    if not callable(getattr(github, "get_pr_mergeability", None)):
+        return False, None, ""
+
+    deadline = monotonic_fn() + max(0.0, max_wait_seconds)
+    available = initial_state is not None
+    mergeable: bool | None = initial_state[0] if initial_state is not None else None
+    mergeable_state: str = (
+        (initial_state[1] or "").strip().lower() if initial_state is not None else ""
+    )
+
+    if not sleep_before_first_poll:
+        available, mergeable, mergeable_state = _fetch_pr_mergeability(github, pr_number)
+        if not available:
+            return False, None, ""
+        if not _is_mergeability_pending(mergeable, mergeable_state):
+            logger.info(
+                "PR #%d mergeability ready (%s): mergeable=%s, mergeable_state=%s",
+                pr_number,
+                reason,
+                mergeable,
+                mergeable_state or "unknown",
+            )
+            return True, mergeable, mergeable_state
+        logger.info(
+            "PR #%d mergeability still computing (%s): mergeable=%s, mergeable_state=%s; "
+            "polling with backoff.",
+            pr_number,
+            reason,
+            mergeable,
+            mergeable_state or "unknown",
+        )
+
+    for delay in backoff_seconds:
+        remaining = deadline - monotonic_fn()
+        if remaining <= 0:
+            break
+        wait_s = min(delay, remaining)
+        sleep_fn(wait_s)
+        prev_mergeable, prev_state = mergeable, mergeable_state
+        available, mergeable, mergeable_state = _fetch_pr_mergeability(github, pr_number)
+        if not available:
+            return False, None, ""
+        if (mergeable, mergeable_state) != (prev_mergeable, prev_state):
+            logger.info(
+                "PR #%d mergeability transition (%s): (%s, %s) -> (%s, %s)",
+                pr_number,
+                reason,
+                prev_mergeable,
+                prev_state or "unknown",
+                mergeable,
+                mergeable_state or "unknown",
+            )
+        if not _is_mergeability_pending(mergeable, mergeable_state):
+            return True, mergeable, mergeable_state
+
+    logger.info(
+        "PR #%d mergeability still pending after %s wait: mergeable=%s, mergeable_state=%s",
+        pr_number,
+        reason,
+        mergeable,
+        mergeable_state or "unknown",
+    )
+    return available, mergeable, mergeable_state
+
+
+def _sync_verify_and_push(
+    *,
+    target_config: TargetRepoConfig,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    pr_number: int,
+    reverify: bool,
+    already_synced: bool = False,
+) -> _SyncBranchResult:
+    """Merge latest base branch into `handle`, run verification if configured, and push."""
+    sync_fn = getattr(workspace, "sync_branch_with_base", None)
+    if not callable(sync_fn):
+        return _SyncBranchResult(drifted=False)
+
+    try:
+        drifted, clean, conflict_info = sync_fn(handle)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Main-drift sync check failed for PR #%d (%s); proceeding to GitHub merge check.",
+            pr_number,
+            exc,
+        )
+        return _SyncBranchResult(drifted=False)
+
+    if drifted and not clean:
+        conflict_files = (
+            [f.path for f in conflict_info.conflicting_files]
+            if conflict_info is not None
+            and getattr(conflict_info, "conflicting_files", None)
+            else []
+        )
+        files_desc = (
+            ", ".join(f"`{p}`" for p in conflict_files[:10])
+            if conflict_files
+            else "one or more files"
+        )
+        return _SyncBranchResult(
+            drifted=True,
+            failure=_SerializedMergeResult(
+                merged=False,
+                drift_rework_reason=(
+                    f"Branch drifted behind `{handle.base_branch}` after another PR merged "
+                    f"and produced merge conflicts in {files_desc}."
+                ),
+                drift_rework_details=(
+                    f"Conflicting files: {files_desc}\n"
+                    "Routing back to `status:changes-requested` for autonomous conflict resolution."
+                ),
+                synced_with_main=already_synced,
+            ),
+        )
+
+    if drifted and clean:
+        if reverify:
+            verification_steps = target_config.commands.ordered_verification_steps()
+            for step_name, cmd in verification_steps:
+                timeout_s = target_config.timeouts.command_seconds
+                try:
+                    ev = workspace.run_command(handle, cmd, timeout_seconds=timeout_s)
+                except Exception as exc:  # noqa: BLE001
+                    return _SyncBranchResult(
+                        drifted=True,
+                        failure=_SerializedMergeResult(
+                            merged=False,
+                            drift_rework_reason=(
+                                f"Post-sync `{step_name}` check errored after merging latest "
+                                f"`{handle.base_branch}`: {exc}"
+                            ),
+                            drift_rework_details=f"Command: `{cmd}`\nError: {exc}",
+                            synced_with_main=True,
+                        ),
+                    )
+                if ev.exit_code != 0:
+                    tail = (ev.stderr or ev.stdout or "")[-1500:].strip()
+                    return _SyncBranchResult(
+                        drifted=True,
+                        failure=_SerializedMergeResult(
+                            merged=False,
+                            drift_rework_reason=(
+                                f"Post-sync `{step_name}` verification failed (exit {ev.exit_code}) "
+                                f"after merging latest `{handle.base_branch}`."
+                            ),
+                            drift_rework_details=(
+                                f"Command: `{cmd}`\n```\n{tail}\n```"
+                                if tail
+                                else f"Command: `{cmd}` exited with code {ev.exit_code}."
+                            ),
+                            synced_with_main=True,
+                        ),
+                    )
+        try:
+            workspace.push_branch(handle)
+        except Exception as exc:  # noqa: BLE001
+            return _SyncBranchResult(
+                drifted=True,
+                failure=_SerializedMergeResult(
+                    merged=False,
+                    drift_rework_reason=(
+                        f"Failed to push synced branch `{handle.branch_name}` after merging "
+                        f"latest `{handle.base_branch}`: {exc}"
+                    ),
+                    synced_with_main=True,
+                ),
+            )
+        return _SyncBranchResult(drifted=True, pushed=True)
+
+    return _SyncBranchResult(drifted=False)
+
+
+def _run_secondary_sync(
+    *,
+    target_config: TargetRepoConfig,
+    github: GitHubControlPlane,
+    workspace: WorkspaceRunner,
+    handle: WorkspaceHandle,
+    pr_number: int,
+    reverify: bool,
+    already_synced: bool,
+    sleep_fn: Callable[[float], None],
+    monotonic_fn: Callable[[], float],
+) -> tuple[bool, bool, _SerializedMergeResult | None]:
+    """Re-run `sync_branch_with_base` + verification + push + mergeability wait once inside `merge_lock`."""
+    resync = _sync_verify_and_push(
+        target_config=target_config,
+        workspace=workspace,
+        handle=handle,
+        pr_number=pr_number,
+        reverify=reverify,
+        already_synced=already_synced,
+    )
+    synced = already_synced or resync.pushed
+    if resync.failure is not None:
+        return False, synced, resync.failure
+    if not resync.pushed:
+        return False, synced, None
+    post_avail, post_m, post_state = _wait_for_pr_mergeability(
+        github,
+        pr_number,
+        sleep_fn=sleep_fn,
+        monotonic_fn=monotonic_fn,
+        reason="post-resync",
+    )
+    if post_avail and _is_mergeability_conflict(post_m, post_state):
+        logger.warning(
+            "PR #%d became conflicting after secondary `%s` sync "
+            "(mergeable=%s, mergeable_state=%s); routing to status:changes-requested.",
+            pr_number,
+            handle.base_branch,
+            post_m,
+            post_state or "unknown",
+        )
+        return (
+            False,
+            synced,
+            _SerializedMergeResult(
+                merged=False,
+                drift_rework_reason=(
+                    f"GitHub reported PR #{pr_number} as non-mergeable after secondary "
+                    f"`{handle.base_branch}` sync (mergeable={post_m}, "
+                    f"mergeable_state={post_state or 'unknown'})."
+                ),
+                drift_rework_details=(
+                    "Routing back to `status:changes-requested` so VibeFab can resolve "
+                    f"conflicts against `{handle.base_branch}` and re-verify."
+                ),
+                synced_with_main=synced,
+            ),
+        )
+    return True, synced, None
 
 
 def _merge_pr_serialized(
@@ -310,6 +637,8 @@ def _merge_pr_serialized(
     pr: PullRequestInfo,
     settings: ResolvedUATSettings,
     coordinator: RepoCoordinator | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> _SerializedMergeResult:
     """Serialize PR merges per repo, handling `main` drift with clean sync + QA re-verification."""
     parallel_cfg = getattr(config, "parallel", None)
@@ -322,86 +651,24 @@ def _merge_pr_serialized(
 
     with lock_ctx:
         synced_with_main = False
-        sync_fn = getattr(workspace, "sync_branch_with_base", None)
-        if callable(sync_fn):
-            try:
-                drifted, clean, conflict_info = sync_fn(handle)
-            except Exception as exc:  # noqa: BLE001
-                logger.warning(
-                    "Main-drift sync check failed for PR #%d (%s); proceeding to GitHub merge check.",
-                    pr.number,
-                    exc,
-                )
-                drifted, clean, conflict_info = (False, True, None)
-
-            if drifted and not clean:
-                conflict_files = (
-                    [f.path for f in conflict_info.conflicting_files]
-                    if conflict_info is not None
-                    and getattr(conflict_info, "conflicting_files", None)
-                    else []
-                )
-                files_desc = (
-                    ", ".join(f"`{p}`" for p in conflict_files[:10])
-                    if conflict_files
-                    else "one or more files"
-                )
-                return _SerializedMergeResult(
-                    merged=False,
-                    drift_rework_reason=(
-                        f"Branch drifted behind `{handle.base_branch}` after another PR merged "
-                        f"and produced merge conflicts in {files_desc}."
-                    ),
-                    drift_rework_details=(
-                        f"Conflicting files: {files_desc}\n"
-                        "Routing back to `status:changes-requested` for autonomous conflict resolution."
-                    ),
-                )
-
-            if drifted and clean:
-                synced_with_main = True
-                if reverify:
-                    verification_steps = target_config.commands.ordered_verification_steps()
-                    for step_name, cmd in verification_steps:
-                        timeout_s = target_config.timeouts.command_seconds
-                        try:
-                            ev = workspace.run_command(handle, cmd, timeout_seconds=timeout_s)
-                        except Exception as exc:  # noqa: BLE001
-                            return _SerializedMergeResult(
-                                merged=False,
-                                drift_rework_reason=(
-                                    f"Post-sync `{step_name}` check errored after merging latest "
-                                    f"`{handle.base_branch}`: {exc}"
-                                ),
-                                drift_rework_details=f"Command: `{cmd}`\nError: {exc}",
-                                synced_with_main=True,
-                            )
-                        if ev.exit_code != 0:
-                            tail = (ev.stderr or ev.stdout or "")[-1500:].strip()
-                            return _SerializedMergeResult(
-                                merged=False,
-                                drift_rework_reason=(
-                                    f"Post-sync `{step_name}` verification failed (exit {ev.exit_code}) "
-                                    f"after merging latest `{handle.base_branch}`."
-                                ),
-                                drift_rework_details=(
-                                    f"Command: `{cmd}`\n```\n{tail}\n```"
-                                    if tail
-                                    else f"Command: `{cmd}` exited with code {ev.exit_code}."
-                                ),
-                                synced_with_main=True,
-                            )
-                try:
-                    workspace.push_branch(handle)
-                except Exception as exc:  # noqa: BLE001
-                    return _SerializedMergeResult(
-                        merged=False,
-                        drift_rework_reason=(
-                            f"Failed to push synced branch `{handle.branch_name}` after merging "
-                            f"latest `{handle.base_branch}`: {exc}"
-                        ),
-                        synced_with_main=True,
-                    )
+        initial_sync = _sync_verify_and_push(
+            target_config=target_config,
+            workspace=workspace,
+            handle=handle,
+            pr_number=pr.number,
+            reverify=reverify,
+        )
+        if initial_sync.failure is not None:
+            return initial_sync.failure
+        if initial_sync.pushed:
+            synced_with_main = True
+            _wait_for_pr_mergeability(
+                github,
+                pr.number,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
+                reason="post-push",
+            )
 
         if (
             (pr.head_branch or "").startswith("vibefab/sandbox-fix-")
@@ -416,17 +683,214 @@ def _merge_pr_serialized(
                 synced_with_main=synced_with_main,
             )
 
-        try:
-            github.merge_pr(
-                pr.number,
-                merge_method=settings.merge_method,
-                commit_title=f"{pr.title} (#{pr.number})",
-                delete_branch=settings.delete_branch_on_merge,
-            )
-            return _SerializedMergeResult(merged=True, synced_with_main=synced_with_main)
-        except Exception as exc:  # noqa: BLE001
-            err_str = str(exc)
-            if _is_merge_conflict_http_error(err_str):
+        transient_retries_used = 0
+        secondary_sync_used = False
+
+        while True:
+            try:
+                github.merge_pr(
+                    pr.number,
+                    merge_method=settings.merge_method,
+                    commit_title=f"{pr.title} (#{pr.number})",
+                    delete_branch=settings.delete_branch_on_merge,
+                )
+                return _SerializedMergeResult(merged=True, synced_with_main=synced_with_main)
+            except Exception as exc:  # noqa: BLE001
+                is_conflict_err, hints_out_of_date, err_str = _describe_merge_exception(exc)
+                if not is_conflict_err:
+                    return _SerializedMergeResult(
+                        merged=False,
+                        merge_error=err_str,
+                        synced_with_main=synced_with_main,
+                    )
+
+                avail, mergeable, mergeable_state = _fetch_pr_mergeability(github, pr.number)
+                logger.warning(
+                    "GitHub rejected merge of PR #%d (%s); mergeability_available=%s, "
+                    "mergeable=%s, mergeable_state=%s (transient_retries=%d/%d, secondary_sync=%s)",
+                    pr.number,
+                    err_str,
+                    avail,
+                    mergeable,
+                    mergeable_state or "unknown",
+                    transient_retries_used,
+                    _MAX_TRANSIENT_MERGE_RETRIES,
+                    secondary_sync_used,
+                )
+
+                if avail and _is_mergeability_conflict(mergeable, mergeable_state):
+                    logger.warning(
+                        "PR #%d confirmed non-mergeable conflict (mergeable=%s, "
+                        "mergeable_state=%s); routing to status:changes-requested.",
+                        pr.number,
+                        mergeable,
+                        mergeable_state or "unknown",
+                    )
+                    return _SerializedMergeResult(
+                        merged=False,
+                        drift_rework_reason=(
+                            f"GitHub rejected merge of PR #{pr.number} due to branch drift/conflict: "
+                            f"{err_str}"
+                        ),
+                        drift_rework_details=(
+                            f"GitHub mergeability: mergeable=`{mergeable}`, "
+                            f"mergeable_state=`{mergeable_state or 'unknown'}`.\n"
+                            "Routing back to `status:changes-requested` so VibeFab can rebase/merge "
+                            f"latest `{handle.base_branch}` and re-verify."
+                        ),
+                        synced_with_main=synced_with_main,
+                    )
+
+                if not secondary_sync_used and (
+                    (avail and mergeable_state == "behind") or hints_out_of_date
+                ):
+                    secondary_sync_used = True
+                    logger.info(
+                        "PR #%d detected secondary `%s` drift (mergeable=%s, mergeable_state=%s); "
+                        "re-running sync_branch_with_base() inside merge_lock.",
+                        pr.number,
+                        handle.base_branch,
+                        mergeable,
+                        mergeable_state or "unknown",
+                    )
+                    pushed, synced_with_main, failure = _run_secondary_sync(
+                        target_config=target_config,
+                        github=github,
+                        workspace=workspace,
+                        handle=handle,
+                        pr_number=pr.number,
+                        reverify=reverify,
+                        already_synced=synced_with_main,
+                        sleep_fn=sleep_fn,
+                        monotonic_fn=monotonic_fn,
+                    )
+                    if failure is not None:
+                        return failure
+                    if pushed:
+                        continue
+
+                if avail and transient_retries_used < _MAX_TRANSIENT_MERGE_RETRIES:
+                    if _is_mergeability_pending(mergeable, mergeable_state):
+                        transient_retries_used += 1
+                        logger.info(
+                            "PR #%d mergeability is still %s/%s after 405; waiting before retry %d/%d.",
+                            pr.number,
+                            mergeable,
+                            mergeable_state or "unknown",
+                            transient_retries_used,
+                            _MAX_TRANSIENT_MERGE_RETRIES,
+                        )
+                        wait_avail, waited_m, waited_state = _wait_for_pr_mergeability(
+                            github,
+                            pr.number,
+                            sleep_fn=sleep_fn,
+                            monotonic_fn=monotonic_fn,
+                            backoff_seconds=_TRANSIENT_405_RETRY_BACKOFF_SECONDS,
+                            max_wait_seconds=_TRANSIENT_405_RETRY_MAX_WAIT_SECONDS,
+                            sleep_before_first_poll=True,
+                            initial_state=(mergeable, mergeable_state),
+                            reason=f"405-retry-{transient_retries_used}",
+                        )
+                        if wait_avail and _is_mergeability_conflict(waited_m, waited_state):
+                            logger.warning(
+                                "PR #%d settled to conflict during 405 retry wait "
+                                "(mergeable=%s, mergeable_state=%s); routing to status:changes-requested.",
+                                pr.number,
+                                waited_m,
+                                waited_state or "unknown",
+                            )
+                            return _SerializedMergeResult(
+                                merged=False,
+                                drift_rework_reason=(
+                                    f"GitHub rejected merge of PR #{pr.number} due to branch "
+                                    f"drift/conflict: {err_str}"
+                                ),
+                                drift_rework_details=(
+                                    f"GitHub mergeability settled to mergeable=`{waited_m}`, "
+                                    f"mergeable_state=`{waited_state or 'unknown'}`.\n"
+                                    "Routing back to `status:changes-requested` so VibeFab can "
+                                    f"rebase/merge latest `{handle.base_branch}` and re-verify."
+                                ),
+                                synced_with_main=synced_with_main,
+                            )
+                        if wait_avail and waited_state == "behind" and not secondary_sync_used:
+                            secondary_sync_used = True
+                            logger.info(
+                                "PR #%d mergeability settled to `behind` during 405 retry wait; "
+                                "re-running sync_branch_with_base() inside merge_lock.",
+                                pr.number,
+                            )
+                            pushed, synced_with_main, failure = _run_secondary_sync(
+                                target_config=target_config,
+                                github=github,
+                                workspace=workspace,
+                                handle=handle,
+                                pr_number=pr.number,
+                                reverify=reverify,
+                                already_synced=synced_with_main,
+                                sleep_fn=sleep_fn,
+                                monotonic_fn=monotonic_fn,
+                            )
+                            if failure is not None:
+                                return failure
+                        continue
+
+                    if mergeable is True:
+                        if not secondary_sync_used and transient_retries_used > 0:
+                            secondary_sync_used = True
+                            pushed, synced_with_main, failure = _run_secondary_sync(
+                                target_config=target_config,
+                                github=github,
+                                workspace=workspace,
+                                handle=handle,
+                                pr_number=pr.number,
+                                reverify=reverify,
+                                already_synced=synced_with_main,
+                                sleep_fn=sleep_fn,
+                                monotonic_fn=monotonic_fn,
+                            )
+                            if failure is not None:
+                                return failure
+                            if pushed:
+                                continue
+
+                        transient_retries_used += 1
+                        retry_delay = _TRANSIENT_405_RETRY_BACKOFF_SECONDS[
+                            min(
+                                transient_retries_used - 1,
+                                len(_TRANSIENT_405_RETRY_BACKOFF_SECONDS) - 1,
+                            )
+                        ]
+                        logger.info(
+                            "PR #%d merge returned 405 while GitHub reports mergeable=True "
+                            "(mergeable_state=%s); waiting %.1fs before retry %d/%d.",
+                            pr.number,
+                            mergeable_state or "unknown",
+                            retry_delay,
+                            transient_retries_used,
+                            _MAX_TRANSIENT_MERGE_RETRIES,
+                        )
+                        sleep_fn(retry_delay)
+                        continue
+
+                if not secondary_sync_used:
+                    secondary_sync_used = True
+                    pushed, synced_with_main, failure = _run_secondary_sync(
+                        target_config=target_config,
+                        github=github,
+                        workspace=workspace,
+                        handle=handle,
+                        pr_number=pr.number,
+                        reverify=reverify,
+                        already_synced=synced_with_main,
+                        sleep_fn=sleep_fn,
+                        monotonic_fn=monotonic_fn,
+                    )
+                    if failure is not None:
+                        return failure
+                    if pushed:
+                        continue
+
                 return _SerializedMergeResult(
                     merged=False,
                     drift_rework_reason=(
@@ -434,16 +898,17 @@ def _merge_pr_serialized(
                         f"{err_str}"
                     ),
                     drift_rework_details=(
-                        "Routing back to `status:changes-requested` so VibeFab can rebase/merge "
+                        (
+                            f"Last observed GitHub mergeability: mergeable=`{mergeable}`, "
+                            f"mergeable_state=`{mergeable_state or 'unknown'}`.\n"
+                            if avail
+                            else ""
+                        )
+                        + "Routing back to `status:changes-requested` so VibeFab can rebase/merge "
                         f"latest `{handle.base_branch}` and re-verify."
                     ),
                     synced_with_main=synced_with_main,
                 )
-            return _SerializedMergeResult(
-                merged=False,
-                merge_error=err_str,
-                synced_with_main=synced_with_main,
-            )
 
 
 def execute_local_auto_merge(
@@ -665,6 +1130,8 @@ def execute_local_auto_merge(
             pr=pr,
             settings=settings,
             coordinator=coordinator,
+            sleep_fn=sleep_fn,
+            monotonic_fn=monotonic_fn,
         )
         if merge_res.drift_rework_reason:
             audit.record_role_event(
@@ -831,6 +1298,8 @@ def execute_external_uat(
     on_event: Callable[[dict[str, Any]], None] | None = None,
     coordinator: RepoCoordinator | None = None,
     in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    monotonic_fn: Callable[[], float] = time.monotonic,
 ) -> ExternalUATExecutionOutcome:
     """Run external UAT against `pr` in `handle.worktree_path` and apply the merge/rework contract."""
     eff_model = cli_model
@@ -1072,6 +1541,8 @@ def execute_external_uat(
                 pr=pr,
                 settings=settings,
                 coordinator=coordinator,
+                sleep_fn=sleep_fn,
+                monotonic_fn=monotonic_fn,
             )
             if merge_res.drift_rework_reason:
                 github.add_pr_comment(

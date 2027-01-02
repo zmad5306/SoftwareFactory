@@ -497,45 +497,30 @@ def _run_codex_unblock(
             last_msg_path.unlink(missing_ok=True)
 
 
-def run_fallback_unblock(
+def run_fallback_cli(
     *,
     config: FallbackConfig,
-    issue: GitHubIssue,
-    po_output: ProductOwnerOutput | None,
-    architect_output: ArchitectOutput | None,
-    target_config: TargetRepoConfig,
+    prompt: str,
     worktree_path: Path,
-    stall_reason: str,
-    rework_feedback: str,
-    repo_instructions: str = "",
-    parent_story_context: str = "",
+    event_type: str = "fallback_unblock_started",
+    event_reason: str = "",
     on_event: Callable[[dict[str, Any]], None] | None = None,
 ) -> FallbackUnblockResult:
-    """Execute one stronger-model/CLI unblock pass inside the live worktree."""
+    """Execute a configured Frontier CLI provider inside `worktree_path` with `prompt`."""
     from vibefab.config import canonical_provider_name
 
     raw_provider = config.provider.strip().lower()
     provider = canonical_provider_name(raw_provider)
     options = config.provider_options(raw_provider)
-    prompt = build_unblock_prompt(
-        issue=issue,
-        po_output=po_output,
-        architect_output=architect_output,
-        target_config=target_config,
-        stall_reason=stall_reason,
-        rework_feedback=rework_feedback,
-        repo_instructions=repo_instructions,
-        parent_story_context=parent_story_context,
-    )
 
     if on_event is not None:
         on_event(
             {
-                "type": "fallback_unblock_started",
+                "type": event_type,
                 "provider": provider,
                 "model": config.model,
                 "effort": config.effort,
-                "reason": stall_reason[:300],
+                "reason": event_reason[:300],
             }
         )
 
@@ -589,4 +574,39 @@ def run_fallback_unblock(
     raise FallbackUnblockError(
         f"Unknown fallback unblock provider '{config.provider}'. "
         "Supported providers: antigravity, claude, codex, command, mock."
+    )
+
+
+def run_fallback_unblock(
+    *,
+    config: FallbackConfig,
+    issue: GitHubIssue,
+    po_output: ProductOwnerOutput | None,
+    architect_output: ArchitectOutput | None,
+    target_config: TargetRepoConfig,
+    worktree_path: Path,
+    stall_reason: str,
+    rework_feedback: str,
+    repo_instructions: str = "",
+    parent_story_context: str = "",
+    on_event: Callable[[dict[str, Any]], None] | None = None,
+) -> FallbackUnblockResult:
+    """Execute one stronger-model/CLI unblock pass inside the live worktree."""
+    prompt = build_unblock_prompt(
+        issue=issue,
+        po_output=po_output,
+        architect_output=architect_output,
+        target_config=target_config,
+        stall_reason=stall_reason,
+        rework_feedback=rework_feedback,
+        repo_instructions=repo_instructions,
+        parent_story_context=parent_story_context,
+    )
+    return run_fallback_cli(
+        config=config,
+        prompt=prompt,
+        worktree_path=worktree_path,
+        event_type="fallback_unblock_started",
+        event_reason=stall_reason,
+        on_event=on_event,
     )

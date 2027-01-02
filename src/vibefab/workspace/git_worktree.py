@@ -25,7 +25,36 @@ from vibefab.workspace.base import WIP_CHECKPOINT_COMMIT_PREFIX, WorkspaceHandle
 
 logger = logging.getLogger(__name__)
 
-_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|={7}$|>{7}\s)", re.MULTILINE)
+_CONFLICT_MARKER_RE = re.compile(r"^(?:<{7}\s|\|{7}\s|={7}$|>{7}\s)", re.MULTILINE)
+
+MECHANICAL_LOCKFILE_NAMES: frozenset[str] = frozenset(
+    {
+        "Cargo.lock",
+        "package-lock.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "uv.lock",
+        "poetry.lock",
+    }
+)
+
+
+def count_conflict_hunks_and_lines(text: str) -> tuple[int, int]:
+    """Count conflict marker hunks and total lines spanned by conflict blocks in full file text."""
+    hunk_count = 0
+    conflict_lines = 0
+    in_conflict = False
+    for line in text.splitlines():
+        if line.startswith("<<<<<<<"):
+            if not in_conflict:
+                hunk_count += 1
+                in_conflict = True
+            conflict_lines += 1
+        elif in_conflict:
+            conflict_lines += 1
+            if line.startswith(">>>>>>>"):
+                in_conflict = False
+    return hunk_count, conflict_lines
 
 
 @dataclass
@@ -262,7 +291,18 @@ class GitWorktreeRunner:
     ) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env.setdefault("GIT_TERMINAL_PROMPT", "0")
-        if args and args[0] in {"commit", "merge", "cherry-pick", "revert"}:
+        git_subcmd = ""
+        idx = 0
+        while idx < len(args):
+            if args[idx] == "-c" and idx + 1 < len(args):
+                idx += 2
+                continue
+            if args[idx].startswith("-"):
+                idx += 1
+                continue
+            git_subcmd = args[idx]
+            break
+        if git_subcmd in {"commit", "merge", "cherry-pick", "revert"}:
             author_name, author_email = self._resolve_git_author()
         else:
             author_name, author_email = (self.git_author_name, self.git_author_email)
@@ -312,11 +352,75 @@ class GitWorktreeRunner:
         )
         return proc.returncode == 0
 
+    def _auto_resolve_mechanical_conflicts(self, worktree_path: Path) -> list[str]:
+        """Tier-0 deterministic pre-resolution for purely mechanical lockfile conflicts.
+
+        Resolves unmerged lockfiles by checking out `--theirs` and staging them; fails closed
+        for any file where git checkout/add fails or conflict markers still remain.
+        """
+        unmerged_proc = self._run_git(
+            ["diff", "--name-only", "--diff-filter=U"],
+            cwd=worktree_path,
+            check=False,
+        )
+        unmerged_paths = [p.strip() for p in unmerged_proc.stdout.splitlines() if p.strip()]
+        auto_resolved: list[str] = []
+        for rel_path in unmerged_paths:
+            if Path(rel_path).name not in MECHANICAL_LOCKFILE_NAMES:
+                continue
+            checkout_proc = self._run_git(
+                ["checkout", "--theirs", "--", rel_path],
+                cwd=worktree_path,
+                check=False,
+            )
+            if checkout_proc.returncode != 0:
+                logger.warning(
+                    "Tier-0 lockfile auto-resolve failed checkout --theirs for %s: %s",
+                    rel_path,
+                    (checkout_proc.stderr or checkout_proc.stdout).strip()[:300],
+                )
+                continue
+            full_path = worktree_path / rel_path
+            if full_path.is_file():
+                try:
+                    content = full_path.read_text(encoding="utf-8", errors="replace")
+                    if _CONFLICT_MARKER_RE.search(content):
+                        logger.warning(
+                            "Tier-0 lockfile auto-resolve left conflict markers in %s; failing closed",
+                            rel_path,
+                        )
+                        continue
+                except OSError:
+                    continue
+            add_proc = self._run_git(
+                ["add", "--", rel_path],
+                cwd=worktree_path,
+                check=False,
+            )
+            if add_proc.returncode != 0:
+                logger.warning(
+                    "Tier-0 lockfile auto-resolve failed git add for %s: %s",
+                    rel_path,
+                    (add_proc.stderr or add_proc.stdout).strip()[:300],
+                )
+                continue
+            auto_resolved.append(rel_path)
+
+        if auto_resolved:
+            logger.info(
+                "Tier-0 deterministic pre-resolution auto-resolved %d mechanical lockfile(s): %s",
+                len(auto_resolved),
+                ", ".join(auto_resolved),
+            )
+        return auto_resolved
+
     def _capture_conflicts(
         self,
         worktree_path: Path,
         base_branch: str,
         merge_output: str,
+        *,
+        auto_resolved_files: list[str] | None = None,
     ) -> MergeConflictInfo:
         unmerged_proc = self._run_git(
             ["diff", "--name-only", "--diff-filter=U"],
@@ -328,12 +432,23 @@ class GitWorktreeRunner:
         for rel_path in paths:
             full_path = worktree_path / rel_path
             snippet = ""
+            hunk_count = 0
+            conflict_lines = 0
             if full_path.is_file():
                 try:
-                    snippet = full_path.read_text(encoding="utf-8", errors="replace")[:8000]
+                    full_text = full_path.read_text(encoding="utf-8", errors="replace")
+                    hunk_count, conflict_lines = count_conflict_hunks_and_lines(full_text)
+                    snippet = full_text[:8000]
                 except OSError:
                     snippet = "<unreadable binary or missing file>"
-            conflict_files.append(MergeConflictFile(path=rel_path, content_snippet=snippet))
+            conflict_files.append(
+                MergeConflictFile(
+                    path=rel_path,
+                    content_snippet=snippet,
+                    hunk_count=hunk_count,
+                    conflict_lines=conflict_lines,
+                )
+            )
 
         recent_proc = self._run_git(
             ["log", f"origin/{base_branch}", "--oneline", "-n", "10"],
@@ -343,6 +458,7 @@ class GitWorktreeRunner:
         return MergeConflictInfo(
             base_branch=base_branch,
             conflicting_files=conflict_files,
+            auto_resolved_files=list(auto_resolved_files or []),
             main_recent_commits=recent_proc.stdout.strip(),
             raw_output=merge_output.strip(),
         )
@@ -386,6 +502,7 @@ class GitWorktreeRunner:
                 subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
                 or subject.startswith("wip(retry):")
                 or subject.startswith("wip(pause):")
+                or subject.startswith("wip(merge-sync):")
             )
             if not has_trailer and not is_wip_checkpoint:
                 return False
@@ -586,21 +703,37 @@ class GitWorktreeRunner:
                 self._run_git(["merge", "--abort"], cwd=worktree_path, check=False)
                 self._run_git(["reset", "--hard", base_ref], cwd=worktree_path, check=True)
         elif is_rework:
-            # Merge origin/<base_branch> into the rework branch. If conflicts occur, leave
-            # conflict markers in place and capture full details for autonomous agent resolution.
+            # Merge origin/<base_branch> into the rework branch using zdiff3 so conflict blocks
+            # include common-ancestor context. Pre-resolve purely mechanical lockfiles deterministically
+            # (Tier-0); if conflicts remain, leave markers in place and capture full metrics.
             merge_proc = self._run_git(
-                ["merge", "--no-edit", base_ref],
+                ["-c", "merge.conflictStyle=zdiff3", "merge", "--no-edit", base_ref],
                 cwd=worktree_path,
                 check=False,
             )
             if merge_proc.returncode != 0:
+                auto_resolved = self._auto_resolve_mechanical_conflicts(worktree_path)
                 captured = self._capture_conflicts(
                     worktree_path,
                     base_branch=base_branch,
                     merge_output=f"{merge_proc.stdout}\n{merge_proc.stderr}",
+                    auto_resolved_files=auto_resolved,
                 )
                 if captured.has_conflicts:
                     conflict_info = captured
+                elif auto_resolved:
+                    # All conflicts were purely mechanical lockfiles and are now cleanly staged.
+                    commit_proc = self._run_git(
+                        ["commit", "--no-edit"],
+                        cwd=worktree_path,
+                        check=False,
+                    )
+                    if commit_proc.returncode != 0:
+                        raise RuntimeError(
+                            f"git commit --no-edit failed after Tier-0 lockfile auto-resolution: "
+                            f"{commit_proc.stdout}\n{commit_proc.stderr}"
+                        )
+                    conflict_info = None
                 else:
                     raise RuntimeError(
                         f"git merge {base_ref} failed unexpectedly: "
@@ -1103,18 +1236,28 @@ class GitWorktreeRunner:
             return (False, True, None)
 
         merge_proc = self._run_git(
-            ["merge", "--no-edit", base_ref],
+            ["-c", "merge.conflictStyle=zdiff3", "merge", "--no-edit", base_ref],
             cwd=handle.worktree_path,
             check=False,
         )
         if merge_proc.returncode == 0:
             return (True, True, None)
 
+        auto_resolved = self._auto_resolve_mechanical_conflicts(handle.worktree_path)
         captured = self._capture_conflicts(
             handle.worktree_path,
             base_branch=handle.base_branch,
             merge_output=f"{merge_proc.stdout}\n{merge_proc.stderr}",
+            auto_resolved_files=auto_resolved,
         )
+        if not captured.has_conflicts and auto_resolved:
+            commit_proc = self._run_git(
+                ["commit", "--no-edit"],
+                cwd=handle.worktree_path,
+                check=False,
+            )
+            if commit_proc.returncode == 0:
+                return (True, True, None)
         self._run_git(["merge", "--abort"], cwd=handle.worktree_path, check=False)
         return (True, False, captured)
 
@@ -1295,6 +1438,7 @@ def prune_orphaned_worktrees(
                     or subject.startswith("wip(step-")
                     or subject.startswith("wip(pause):")
                     or subject.startswith("wip(retry):")
+                    or subject.startswith("wip(merge-sync):")
                     or bool(step_trailer)
                 )
                 if keep_wip_branches and is_wip_or_step:

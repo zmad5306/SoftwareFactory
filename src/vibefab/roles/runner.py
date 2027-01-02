@@ -32,6 +32,13 @@ from vibefab.integrity import (
     format_integrity_violations,
     run_diff_integrity_guards,
 )
+from vibefab.lessons import (
+    DEFAULT_MAX_LESSON_CHARS,
+    DEFAULT_MAX_LESSON_ITEMS,
+    STANDING_LESSONS_HEADING,
+    load_repo_standing_lessons,
+    render_standing_lessons_section,
+)
 from vibefab.llm import (
     LLMGateway,
     ProgressCallback,
@@ -47,6 +54,7 @@ from vibefab.models import (
     DeveloperOutput,
     GitHubIssue,
     InternalUATOutput,
+    MergeConflictFile,
     MergeConflictInfo,
     ParsedIssueMetadata,
     ProductOwnerOutput,
@@ -436,13 +444,31 @@ def _format_external_feedback(
 def _format_conflict_block(conflict_info: MergeConflictInfo | None) -> str:
     if conflict_info is None or not conflict_info.has_conflicts:
         return "None."
+    counts_detail = (
+        f" ({conflict_info.total_hunks} hunk(s), {conflict_info.total_conflict_lines} line(s))"
+        if conflict_info.total_hunks > 0
+        else ""
+    )
     parts = [
         f"Git merge with `origin/{conflict_info.base_branch}` produced conflicts in "
-        f"{len(conflict_info.conflicting_files)} file(s).",
-        f"Recent commits on `origin/{conflict_info.base_branch}`:\n{conflict_info.main_recent_commits}",
+        f"{len(conflict_info.conflicting_files)} file(s){counts_detail}.",
     ]
+    if conflict_info.auto_resolved_files:
+        parts.append(
+            "Auto-resolved mechanical lockfile(s): "
+            + ", ".join(f"`{p}`" for p in conflict_info.auto_resolved_files)
+        )
+    if conflict_info.main_recent_commits:
+        parts.append(
+            f"Recent commits on `origin/{conflict_info.base_branch}`:\n{conflict_info.main_recent_commits}"
+        )
     for cf in conflict_info.conflicting_files:
-        parts.append(f"### Conflicting file: `{cf.path}`\n```\n{cf.content_snippet[:3000]}\n```")
+        file_meta = (
+            f" ({cf.hunk_count} hunk(s), {cf.conflict_lines} line(s))"
+            if cf.hunk_count > 0
+            else ""
+        )
+        parts.append(f"### Conflicting file: `{cf.path}`{file_meta}\n```\n{cf.content_snippet[:3000]}\n```")
     return "\n\n".join(parts)
 
 
@@ -450,6 +476,50 @@ def _format_repo_instructions(source_name: str, instructions: str) -> str:
     if not instructions:
         return ""
     return f"## Repository Agent Instructions (`{source_name}`)\n{instructions}\n\n"
+
+
+def _resolve_standing_lessons_block(
+    config: FactoryConfig,
+    worktree_path: Path | None,
+    *,
+    standing_lessons: str | None = None,
+) -> str:
+    """Load and render compact repo standing lessons (capped to configured max_chars/max_items)."""
+    lessons_cfg = getattr(config, "lessons", None)
+    max_items = (
+        int(lessons_cfg.max_items)
+        if lessons_cfg is not None
+        else DEFAULT_MAX_LESSON_ITEMS
+    )
+    max_chars = (
+        int(lessons_cfg.max_chars)
+        if lessons_cfg is not None
+        else DEFAULT_MAX_LESSON_CHARS
+    )
+    if standing_lessons is not None:
+        cleaned = standing_lessons.strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith(STANDING_LESSONS_HEADING):
+            return f"{cleaned}\n\n"
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[: max(1, max_chars - 1)].rstrip(" ,;:-") + "…"
+        return f"{STANDING_LESSONS_HEADING}\n{cleaned}\n\n"
+
+    if lessons_cfg is not None and not lessons_cfg.enabled:
+        return ""
+
+    try:
+        items = load_repo_standing_lessons(
+            config.state_dir,
+            config.target_repo,
+            repo_path=worktree_path,
+            max_items=max_items,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not load standing repo lessons for %s: %s", config.target_repo, exc)
+        return ""
+    return render_standing_lessons_section(items, max_items=max_items, max_chars=max_chars)
 
 
 def run_product_owner(
@@ -514,6 +584,7 @@ def run_architect(
     parent_story_context: str = "",
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.ARCHITECT
     toolbox = WorkspaceToolbox(
@@ -528,6 +599,11 @@ def run_architect(
         else metadata.acceptance_criteria
     )
     current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    standing_lessons_block = _resolve_standing_lessons_block(
+        config,
+        handle.worktree_path,
+        standing_lessons=standing_lessons,
+    )
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Mode: {'REWORK (status:changes-requested)' if is_rework else 'NEW IMPLEMENTATION'}\n"
@@ -535,12 +611,17 @@ def run_architect(
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
         f"Protected Paths: {json.dumps(target_config.protected_paths)}\n\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + standing_lessons_block
         + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body}\n\n"
         f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
-        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
+        + (
+            f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
+            if (conflict_info is not None and conflict_info.has_conflicts)
+            else ""
+        )
         + (
             f"## Current Branch Diff (truncated)\n```diff\n{current_diff}\n```\n\n"
             if current_diff
@@ -649,6 +730,7 @@ def build_frontier_plan_prompt(
     repo_instructions: str = "",
     parent_story_context: str = "",
     phase_skill: ResolvedPhaseSkill | None = None,
+    standing_lessons: str = "",
 ) -> str:
     """Build a read-only Frontier Plan prompt emitting exact `ArchitectOutput` JSON for local Build."""
     ac_list = (
@@ -672,6 +754,8 @@ def build_frontier_plan_prompt(
         sections.append(
             _format_repo_instructions(repo_instructions_source or "AGENTS.md", repo_instructions).strip()
         )
+    if standing_lessons.strip():
+        sections.append(standing_lessons.strip())
     if phase_skill is not None and phase_skill.instructions.strip():
         sections.append(
             f"## Repository Plan Skill (`{phase_skill.name}`)\n{phase_skill.instructions.strip()}"
@@ -683,10 +767,13 @@ def build_frontier_plan_prompt(
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body or '(empty)'}"
     )
-    sections.append(
-        f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
-        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}"
-    )
+    feedback_section = f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}"
+    if conflict_info is not None and conflict_info.has_conflicts:
+        feedback_section += (
+            f"\n\n## Git Merge Conflicts from Syncing `{handle.base_branch}`\n"
+            f"{_format_conflict_block(conflict_info)}"
+        )
+    sections.append(feedback_section)
     if current_diff.strip():
         sections.append(f"## Current Branch Diff (truncated)\n```diff\n{current_diff[:8000]}\n```")
 
@@ -747,9 +834,15 @@ def run_frontier_architect(
     frontier_registry: FrontierProviderRegistry | None = None,
     provider_override: FrontierProvider | None = None,
     on_event: ProgressCallback | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage, str]:
     """Execute a single read-only Frontier Plan turn returning `(ArchitectOutput, transcript, usage, model_label)`."""
     current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    standing_lessons_block = _resolve_standing_lessons_block(
+        config,
+        handle.worktree_path,
+        standing_lessons=standing_lessons,
+    )
     prompt = build_frontier_plan_prompt(
         repo_name=config.target_repo,
         target_config=target_config,
@@ -765,6 +858,7 @@ def run_frontier_architect(
         repo_instructions=repo_instructions,
         parent_story_context=parent_story_context,
         phase_skill=phase_skill,
+        standing_lessons=standing_lessons_block,
     )
 
     provider_name = (
@@ -949,6 +1043,7 @@ def run_developer(
     total_build_steps: int = 0,
     completed_build_steps: list[BuildStep] | None = None,
     upcoming_build_steps: list[BuildStep] | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     timeout = min(
@@ -981,13 +1076,34 @@ def run_developer(
         else list(architect_output.files_to_modify)
     )
 
+    effective_conflict_info: MergeConflictInfo | None = None
+    if conflict_info is not None and conflict_info.has_conflicts:
+        live_unresolved = workspace.find_unresolved_conflicts(handle)
+        if live_unresolved:
+            live_set = set(live_unresolved)
+            remaining_files = [
+                cf for cf in conflict_info.conflicting_files if cf.path in live_set
+            ]
+            if remaining_files:
+                effective_conflict_info = conflict_info.model_copy(
+                    update={"conflicting_files": remaining_files}
+                )
+            else:
+                effective_conflict_info = conflict_info.model_copy(
+                    update={
+                        "conflicting_files": [
+                            MergeConflictFile(path=p) for p in live_unresolved
+                        ]
+                    }
+                )
+
     allowed_write_paths: list[str] | None = None
     allowed_write_globs: list[str] | None = None
     denied_write_globs: list[str] | None = None
     if config.guardrails.enforce_plan_file_allowlist and step_files:
         conflict_paths = (
-            [cf.path for cf in conflict_info.conflicting_files]
-            if conflict_info is not None and conflict_info.has_conflicts
+            [cf.path for cf in effective_conflict_info.conflicting_files]
+            if effective_conflict_info is not None and effective_conflict_info.has_conflicts
             else []
         )
         allowed_write_paths, allowed_write_globs, denied_write_globs = build_plan_write_allowlist(
@@ -1124,7 +1240,9 @@ def run_developer(
         or feedback_stripped.startswith("[Regression Reverted]")
     )
     has_upstream_review_feedback = "## Previous Unresolved Feedback" in feedback_stripped
-    has_merge_conflicts = bool(conflict_info is not None and conflict_info.has_conflicts)
+    has_merge_conflicts = bool(
+        effective_conflict_info is not None and effective_conflict_info.has_conflicts
+    )
     has_existing_edits_for_repair = bool(workspace.get_changed_files(handle))
     is_surgical_fix_mode = (
         is_continuation
@@ -1159,6 +1277,16 @@ def run_developer(
             + closing_instruction
         )
     else:
+        standing_lessons_block = _resolve_standing_lessons_block(
+            config,
+            handle.worktree_path,
+            standing_lessons=standing_lessons,
+        )
+        conflict_prompt_section = (
+            f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(effective_conflict_info)}\n\n"
+            if has_merge_conflicts
+            else ""
+        )
         user_prompt = (
             f"# Issue #{issue.number}: {issue.title}\n"
             f"{step_header_line}"
@@ -1168,6 +1296,7 @@ def run_developer(
             + "\n"
             + container_sandbox_block
             + _format_repo_instructions(repo_instructions_source, repo_instructions)
+            + standing_lessons_block
             + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
             + existing_worktree_block
             + build_brief_block
@@ -1176,8 +1305,8 @@ def run_developer(
             + "## Acceptance Criteria\n"
             + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
             + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
-            f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
-            f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
+            + conflict_prompt_section
+            + f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
             f"{rework_feedback or '(first attempt)'}\n\n"
             + closing_instruction
         )
@@ -1251,22 +1380,22 @@ def run_developer(
         else ""
     )
 
-    def _head_is_pause_checkpoint() -> bool:
+    def _head_is_wip_sync_or_pause_checkpoint() -> bool:
         recent_head = workspace.get_recent_commits(handle, limit=1).strip()
         head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
-        return head_subject.startswith("wip(pause):")
+        return head_subject.startswith(("wip(pause):", "wip(merge-sync):"))
 
     def _rework_has_zero_file_changes() -> bool:
         if not is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
+        if toolbox.file_mutation_count > 0 or _head_is_wip_sync_or_pause_checkpoint():
             return False
         return workspace.get_diff(handle, against_base=True) == before_rework_diff
 
     def _active_build_step_has_zero_file_changes() -> bool:
         if active_build_step is None or is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
+        if toolbox.file_mutation_count > 0 or _head_is_wip_sync_or_pause_checkpoint():
             return False
         if dev_retry_cycle == 0:
             return workspace.get_diff(handle, against_base=True) == before_step_diff
@@ -1276,7 +1405,7 @@ def run_developer(
             return False
         recent_head = workspace.get_recent_commits(handle, limit=1).strip()
         head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
-        return not head_subject.startswith(("wip(retry):", "wip(pause):"))
+        return not head_subject.startswith(("wip(retry):", "wip(pause):", "wip(merge-sync):"))
 
     def _initial_build_has_zero_file_changes() -> bool:
         if is_rework_pass or active_build_step is not None:
@@ -1890,6 +2019,7 @@ def run_specialist_reviewer(
     previous_review: CodeReviewOutput | None = None,
     existing_pr: PullRequestInfo | None = None,
     target_config: TargetRepoConfig | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer).
 
@@ -1925,6 +2055,15 @@ def run_specialist_reviewer(
     hygiene_block = (
         format_hygiene_warnings_block(qa_command_evidence)
         if qa_command_evidence and role in {RoleName.SECURITY_REVIEW, RoleName.CODE_REVIEW}
+        else ""
+    )
+    standing_lessons_block = (
+        _resolve_standing_lessons_block(
+            config,
+            handle.worktree_path,
+            standing_lessons=standing_lessons,
+        )
+        if role == RoleName.SECURITY_REVIEW
         else ""
     )
     prior_review_block = ""
@@ -2000,6 +2139,7 @@ def run_specialist_reviewer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         + write_scope_block
+        + standing_lessons_block
         + (
             f"## Active Sandbox Services & Injected Environment\n{sandbox_env_block}\n\n"
             if sandbox_env_block

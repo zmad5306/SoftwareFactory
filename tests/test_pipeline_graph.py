@@ -548,22 +548,71 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     )
     github.set_status_label(1, StatusLabel.CHANGES_REQUESTED)
 
+    saw_conflict_in_resolver = False
     saw_conflict_in_architect = False
     saw_external_feedback_in_architect = False
 
     def pass2_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-        nonlocal saw_conflict_in_architect, saw_external_feedback_in_architect
+        nonlocal saw_conflict_in_resolver, saw_conflict_in_architect, saw_external_feedback_in_architect
         if role == RoleName.PRODUCT_OWNER:
-            raise AssertionError("Rework must re-enter at Architect, skipping Product Owner!")
+            raise AssertionError("Rework must skip Product Owner!")
         if role == RoleName.ARCHITECT:
             prompt_text = messages[-1]["content"]
-            saw_conflict_in_architect = "calculator.py" in prompt_text and "<<<<<<<" in prompt_text
+            saw_conflict_in_architect = "<<<<<<<" in prompt_text
             saw_external_feedback_in_architect = "docstring to multiply" in prompt_text
             return _ok_architect(
-                conflict_strategy="Preserve subtract() from main and multiply() from feature branch."
+                conflict_strategy=""
             )
         if role == RoleName.DEVELOPER:
-            if idx == 0:
+            prompt_text = str(messages[1].get("content", "")) if len(messages) > 1 else ""
+            if "Merge Conflict Resolution" in prompt_text:
+                if "calculator.py" in prompt_text and "<<<<<<<" in prompt_text:
+                    saw_conflict_in_resolver = True
+                if len(messages) == 2:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="p2_resolve_1",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        "def add(a: int, b: int) -> int:\n"
+                                        "    return a + b\n\n\n"
+                                        "def subtract(a: int, b: int) -> int:\n"
+                                        "    return a - b\n\n\n"
+                                        "def multiply(a: int, b: int) -> int:\n"
+                                        "    return a * b\n"
+                                    ),
+                                },
+                            ),
+                            ToolCallRequest(
+                                id="p2_resolve_2",
+                                name="write_file",
+                                arguments={
+                                    "path": "test_calculator.py",
+                                    "content": (
+                                        "from calculator import add, multiply, subtract\n\n\n"
+                                        "def test_add() -> None:\n"
+                                        "    assert add(2, 3) == 5\n\n\n"
+                                        "def test_subtract() -> None:\n"
+                                        "    assert subtract(5, 2) == 3\n\n\n"
+                                        "def test_multiply() -> None:\n"
+                                        "    assert multiply(3, 4) == 12\n"
+                                    ),
+                                },
+                            ),
+                        ]
+                    )
+                return json_response(
+                    {
+                        "summary": "Resolved merge conflicts with main.",
+                        "files_changed": ["calculator.py", "test_calculator.py"],
+                        "conflicts_resolved": True,
+                        "local_checks_passed": True,
+                    }
+                )
+            if len(messages) == 2:
                 return LLMResponse(
                     tool_calls=[
                         ToolCallRequest(
@@ -603,7 +652,7 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
                 )
             return json_response(
                 {
-                    "summary": "Resolved merge conflicts with main and added docstring + negative test.",
+                    "summary": "Added docstring + negative test after conflict resolution.",
                     "files_changed": ["calculator.py", "test_calculator.py"],
                     "conflicts_resolved": True,
                     "local_checks_passed": True,
@@ -624,7 +673,8 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     assert res2.is_rework is True
     assert res2.final_status == StatusLabel.READY_FOR_UAT
     assert res2.pr_number == 100  # Updated existing PR in place!
-    assert saw_conflict_in_architect is True
+    assert saw_conflict_in_resolver is True
+    assert saw_conflict_in_architect is False  # Cleared before Plan!
     assert saw_external_feedback_in_architect is True
 
     updated_pr = github.find_open_pr_for_issue(1)
@@ -1720,6 +1770,169 @@ def test_escalation_saves_wip_diff_artifact_and_preserves_local_branch(
     # 3. Issue status comment reports the preserved local WIP branch.
     status_comments = [c.body for c in github.get_issue(1).comments]
     assert any("WIP changes checkpointed on local branch" in body for body in status_comments)
+
+
+def test_code_review_minor_only_rejection_auto_approves_without_rework_loop(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply helper",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body="Add multiply(a, b) to calculator.py.",
+    )
+    dev_passes = 0
+    review_passes = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_passes, review_passes
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_passes += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"minor_dev_{dev_passes}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Added multiply()",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            review_passes += 1
+            return json_response(
+                {
+                    "decision": "reject",
+                    "summary": "Minor naming nit only",
+                    "findings": [
+                        {
+                            "severity": "minor",
+                            "file": "calculator.py",
+                            "line": 5,
+                            "message": "Consider adding a docstring to multiply()",
+                            "suggestion": "Add one-line docstring",
+                        }
+                    ],
+                }
+            )
+        return _ok_uat()
+
+    orch = FactoryOrchestrator(factory_config, github=github, gateway=ScriptedGateway(handler))
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert summary.rework_cycles == 0
+    assert dev_passes == 1
+    assert review_passes == 1
+    code_review_events = [
+        ev
+        for ev in orch.audit.get_role_events(summary.run_id)
+        if ev["role"] == RoleName.CODE_REVIEW.value
+    ]
+    assert len(code_review_events) == 1
+    assert code_review_events[0]["decision"] == "approve"
+    artifact = orch.audit.get_role_event_artifact(summary.run_id, int(code_review_events[0]["id"]))
+    assert artifact is not None
+    assert len(artifact["structured_output"]["findings"]) == 1
+    assert artifact["structured_output"]["findings"][0]["severity"] == "minor"
+
+
+def test_code_review_major_finding_still_triggers_rework_loop(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply helper with major fix",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body="Add multiply(a, b) to calculator.py.",
+    )
+    dev_passes = 0
+    review_passes = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_passes, review_passes
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_passes += 1
+                body = (
+                    "def add(a: int, b: int) -> int:\n"
+                    "    return a + b\n\n\n"
+                    "def multiply(a: int, b: int) -> int:\n"
+                    f"    return a * b  # pass {dev_passes}\n"
+                )
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"major_dev_{dev_passes}",
+                            name="write_file",
+                            arguments={"path": "calculator.py", "content": body},
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": f"Pass {dev_passes}",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            review_passes += 1
+            if review_passes == 1:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": "Found major defect",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "calculator.py",
+                                "line": 5,
+                                "message": "Missing edge case handling",
+                                "suggestion": "Handle edge case",
+                            }
+                        ],
+                    }
+                )
+            return _ok_review()
+        return _ok_uat()
+
+    orch = FactoryOrchestrator(factory_config, github=github, gateway=ScriptedGateway(handler))
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert summary.rework_cycles == 1
+    assert dev_passes == 2
+    assert review_passes == 2
 
 
 

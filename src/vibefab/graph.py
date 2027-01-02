@@ -18,6 +18,13 @@ from langgraph.graph import END, START, StateGraph
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
+from vibefab.conflict_resolver import (
+    find_unauthorized_protected_changes,
+    refresh_live_conflict_info,
+    run_conflict_compile_checks,
+    run_frontier_conflict_resolve,
+    run_local_conflict_resolver,
+)
 from vibefab.coordination import (
     FactoryPauseController,
     RepoCoordinator,
@@ -83,6 +90,7 @@ from vibefab.router import (
     evaluate_plan_route,
     evaluate_pre_build_route,
     evaluate_pre_merge_route,
+    is_heavy_merge_conflict,
     should_suppress_standalone_adversarial_security,
 )
 from vibefab.routing import plan_specialist_reviews
@@ -436,6 +444,7 @@ def _clear_retry_ratchet_state() -> FactoryGraphState:
         "best_retry_label": "",
         "best_retry_feedback": "",
         "best_retry_step_id": "",
+        "consecutive_plateau_retries": 0,
     }
 
 
@@ -462,6 +471,56 @@ def _commit_state_checkpoint(
     return ""
 
 
+def _clear_resolved_conflicts_if_clean(
+    ctx: PipelineContext,
+    *,
+    run_id: str,
+    stage: str,
+) -> bool:
+    """Clear `ctx.handle.conflict_info` and checkpoint `wip(merge-sync)` once all conflict markers are gone."""
+    if ctx.handle.conflict_info is None:
+        return False
+    unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
+    if unresolved:
+        return False
+
+    base_branch = ctx.handle.conflict_info.base_branch or ctx.handle.base_branch or "main"
+    committed = False
+    try:
+        committed = bool(
+            ctx.workspace.commit_all(
+                ctx.handle,
+                f"wip(merge-sync): resolve merge conflicts with {base_branch}",
+            )
+        )
+        if committed:
+            _try_push_checkpoint(ctx, label="merge-sync")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning(
+            "Could not commit merge-sync checkpoint after clearing conflicts for issue #%d: %s",
+            ctx.issue.number,
+            exc,
+        )
+
+    ctx.handle.conflict_info = None
+    logger.info(
+        "Cleared resolved merge conflict_info for issue #%d after %s (checkpoint_committed=%s)",
+        ctx.issue.number,
+        stage,
+        committed,
+    )
+    _emit_event(
+        ctx,
+        "merge_conflicts_cleared",
+        run_id=run_id,
+        issue_number=ctx.issue.number,
+        stage=stage,
+        base_branch=base_branch,
+        checkpoint_committed=committed,
+    )
+    return True
+
+
 def _snapshot_retry_baseline(
     ctx: PipelineContext,
     *,
@@ -486,6 +545,7 @@ def _snapshot_retry_baseline(
         "best_retry_label": label,
         "best_retry_feedback": feedback,
         "best_retry_step_id": step_key,
+        "consecutive_plateau_retries": 0,
     }
 
 
@@ -513,11 +573,8 @@ def _apply_retry_regression_ratchet(
     output: DeveloperOutput,
     new_feedback: str,
 ) -> tuple[str, FactoryGraphState]:
-    """Track known-good states as git commits; roll back via git reset when a retry regresses."""
+    """Track known-good states as git commits; roll back regressions and count zero-progress plateaus."""
     _recycle_sandbox_for_retry(ctx, reason=f"build retry ({step_key})")
-    restore_fn = getattr(ctx.workspace, "restore_worktree", None)
-    if not callable(restore_fn):
-        return new_feedback, {}
 
     cur_tier, cur_neg_fail, cur_pass, cur_label = score_verification_outcome(
         output.command_evidence, output.failures, passed=False
@@ -530,8 +587,17 @@ def _apply_retry_regression_ratchet(
     prev_label = str(state.get("best_retry_label") or "").strip()
     prev_feedback = str(state.get("best_retry_feedback") or "").strip()
     prev_step = str(state.get("best_retry_step_id") or "")
+    prev_plateau = int(state.get("consecutive_plateau_retries") or 0)
 
-    if prev_sha and prev_score and prev_step == step_key and cur_score < prev_score:
+    restore_fn = getattr(ctx.workspace, "restore_worktree", None)
+
+    if (
+        callable(restore_fn)
+        and prev_sha
+        and prev_score
+        and prev_step == step_key
+        and cur_score < prev_score
+    ):
         restored = bool(restore_fn(ctx.handle, prev_sha))
         if restored:
             logger.warning(
@@ -572,22 +638,50 @@ def _apply_retry_regression_ratchet(
                 "best_retry_label": prev_label,
                 "best_retry_feedback": baseline_fb,
                 "best_retry_step_id": step_key,
+                "consecutive_plateau_retries": prev_plateau,
             }
 
-    commit_sha = _commit_state_checkpoint(
-        ctx,
-        message=f"wip(retry): checkpoint state ({cur_label})",
-        label=f"retry-state ({cur_label})",
+    if prev_step == step_key and prev_score and cur_score == prev_score:
+        next_plateau = prev_plateau + 1
+        logger.warning(
+            "Local build retry plateaued for issue #%d step=%s at '%s' (%d consecutive plateau retries)",
+            ctx.issue.number,
+            step_key,
+            cur_label,
+            next_plateau,
+        )
+        _emit_event(
+            ctx,
+            "retry_plateau",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            step_id=step_key,
+            score_label=cur_label,
+            consecutive_plateau_retries=next_plateau,
+            max_plateau_retries=ctx.config.guardrails.max_plateau_retries_per_step,
+        )
+    else:
+        next_plateau = 0
+
+    commit_sha = (
+        _commit_state_checkpoint(
+            ctx,
+            message=f"wip(retry): checkpoint state ({cur_label})",
+            label=f"retry-state ({cur_label})",
+        )
+        if callable(restore_fn)
+        else ""
     )
-    if not commit_sha:
-        return new_feedback, {}
-    return new_feedback, {
-        "best_retry_tree_sha": commit_sha,
+    ratchet_updates: FactoryGraphState = {
         "best_retry_score": cur_score,
         "best_retry_label": cur_label,
         "best_retry_feedback": new_feedback,
         "best_retry_step_id": step_key,
+        "consecutive_plateau_retries": next_plateau,
     }
+    if commit_sha:
+        ratchet_updates["best_retry_tree_sha"] = commit_sha
+    return new_feedback, ratchet_updates
 
 
 def _try_push_checkpoint(ctx: PipelineContext, *, label: str) -> bool:
@@ -638,6 +732,7 @@ class FactoryGraphState(TypedDict, total=False):
     run_id: str
     issue_number: int
     is_rework: bool
+    conflicts_resolved: bool
     rework_cycles: int
     dev_retry_cycles: int
     stagnant_cycles: int
@@ -657,6 +752,7 @@ class FactoryGraphState(TypedDict, total=False):
     best_retry_label: str
     best_retry_feedback: str
     best_retry_step_id: str
+    consecutive_plateau_retries: int
     po_output: dict[str, Any] | None
     architect_output: dict[str, Any] | None
     developer_output: dict[str, Any] | None
@@ -730,6 +826,37 @@ def _extract_gap_from_exception(exc: BaseException) -> dict[str, Any] | None:
     dumped = gap.model_dump() if hasattr(gap, "model_dump") else dict(gap)
     dumped.setdefault("blocking", True)
     return dumped
+
+
+def apply_code_review_minor_only_guard(
+    output: CodeReviewOutput,
+    *,
+    issue_number: int,
+    has_unresolved_conflicts: bool = False,
+) -> bool:
+    """Auto-approve Code Review verdicts that rejected solely on `minor` findings (0 critical/major).
+
+    Preserves all reported `minor` findings for observability while preventing cosmetic nits from
+    burning a full local Build rework loop. Returns True when the verdict was normalized to approve.
+    """
+    if has_unresolved_conflicts:
+        return False
+    if output.decision != "reject" or not output.findings:
+        return False
+    if any(f.severity in {"critical", "major"} for f in output.findings):
+        return False
+    if not all(f.severity == "minor" for f in output.findings):
+        return False
+    logger.info(
+        "Code Review rejected issue #%d with %d minor-only finding(s) (0 critical/major); "
+        "treating as approved to avoid minor-nit rework churn.",
+        issue_number,
+        len(output.findings),
+    )
+    output.decision = "approve"
+    note = f"[Auto-approved: {len(output.findings)} minor-only finding(s), 0 critical/major]"
+    output.summary = f"{note} {output.summary}".strip() if output.summary else note
+    return True
 
 
 @dataclass
@@ -1367,6 +1494,463 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "escalation_reason": f"Spec phase failed: {exc}",
             }
 
+    def node_resolve_conflicts(state: FactoryGraphState) -> FactoryGraphState:
+        step = state.get("step_counter", 0)
+        rework_cycles = state.get("rework_cycles", 0)
+        if ctx.handle.conflict_info is None:
+            return {"step_counter": step}
+
+        live_conflict = refresh_live_conflict_info(
+            ctx.workspace, ctx.handle, ctx.handle.conflict_info
+        )
+        if live_conflict is None:
+            cleared = _clear_resolved_conflicts_if_clean(
+                ctx,
+                run_id=state["run_id"],
+                stage="resolve_conflicts",
+            )
+            return {
+                "step_counter": step,
+                "conflicts_resolved": bool(state.get("conflicts_resolved") or cleared),
+            }
+
+        ctx.handle.conflict_info = live_conflict
+        router_cfg = ctx.config.router
+        is_heavy = is_heavy_merge_conflict(live_conflict, router_cfg)
+        can_frontier_assist = bool(
+            router_cfg.conflict_frontier_assist_enabled and ctx.config.fallback.enabled
+        )
+        changed_before = ctx.workspace.get_changed_files(ctx.handle)
+        initial_conflict_paths = [cf.path for cf in live_conflict.conflicting_files]
+
+        tier2_reason = ""
+        if not is_heavy and router_cfg.conflict_local_max_retries > 0:
+            max_local = router_cfg.conflict_local_max_retries
+            logger.info(
+                "=== ResolveConflicts (Tier 1 Local): issue #%d (%d file(s), %d hunk(s), max_retries=%d) ===",
+                ctx.issue.number,
+                live_conflict.file_count,
+                live_conflict.total_hunks,
+                max_local,
+            )
+            _emit_event(
+                ctx,
+                "conflict_resolution_started",
+                run_id=state["run_id"],
+                issue_number=ctx.issue.number,
+                tier=1,
+                file_count=live_conflict.file_count,
+                total_hunks=live_conflict.total_hunks,
+                total_conflict_lines=live_conflict.total_conflict_lines,
+                files=list(initial_conflict_paths),
+            )
+            prior_feedback = ""
+            prev_sig: tuple[tuple[str, ...], int, str] | None = None
+            attempts_run = 0
+
+            for attempt in range(1, max_local + 1):
+                attempts_run = attempt
+                step += 1
+                _update_issue_status(
+                    ctx,
+                    run_id=state["run_id"],
+                    stage="build",
+                    status=StatusLabel.IN_PROGRESS,
+                    rework_cycles=rework_cycles,
+                    detail=(
+                        f"Resolving merge conflicts locally (Tier 1 attempt {attempt}/{max_local}: "
+                        f"{live_conflict.file_count} file(s), {live_conflict.total_hunks} hunk(s))..."
+                    ),
+                )
+                try:
+                    out, transcript, usage, unresolved = run_local_conflict_resolver(
+                        gateway=ctx.gateway,
+                        config=ctx.config,
+                        workspace=ctx.workspace,
+                        handle=ctx.handle,
+                        target_config=ctx.target_config,
+                        issue=ctx.issue,
+                        conflict_info=live_conflict,
+                        budget=ctx.budget,
+                        attempt=attempt,
+                        max_attempts=max_local,
+                        changed_before=changed_before,
+                        prior_feedback=prior_feedback,
+                        repo_instructions=ctx.repo_instructions,
+                        on_event=_role_event_forwarder(ctx, state["run_id"]),
+                    )
+                except (RunCancelledError, RunSuspendedError):
+                    raise
+                except StructuredOutputParseError as parse_exc:
+                    unresolved = ctx.workspace.find_unresolved_conflicts(ctx.handle)
+                    out = DeveloperOutput(
+                        summary=(
+                            "Local conflict resolution failed to emit valid JSON; retrying."
+                        ),
+                        files_changed=sorted(ctx.workspace.get_changed_files(ctx.handle)),
+                        conflicts_resolved=len(unresolved) == 0,
+                        local_checks_passed=False,
+                        failures=[f"Structured output parse failed: {parse_exc}"],
+                    )
+                    transcript = []
+                    usage = TokenUsage()
+                except (BudgetExceededError, EnvironmentToolchainError) as exc:
+                    return {
+                        "step_counter": step,
+                        "current_stage": "build",
+                        "escalation_reason": str(exc),
+                        "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                            state.get("sandbox_tooling_gaps"),
+                            _extract_gap_from_exception(exc),
+                        ),
+                    }
+                except Exception as exc:  # noqa: BLE001
+                    return {
+                        "step_counter": step,
+                        "current_stage": "build",
+                        "escalation_reason": f"Local merge conflict resolution failed: {exc}",
+                    }
+
+                violated = find_unauthorized_protected_changes(
+                    changed_before=changed_before,
+                    changed_after=ctx.workspace.get_changed_files(ctx.handle),
+                    conflicting_paths=initial_conflict_paths,
+                    issue=ctx.issue,
+                    target_config=ctx.target_config,
+                )
+                if violated:
+                    out.local_checks_passed = False
+                    out.failures.append(
+                        f"Unauthorized modification to protected/frozen path(s): {', '.join(violated)}"
+                    )
+
+                _record_role_step(
+                    ctx,
+                    run_id=state["run_id"],
+                    role=RoleName.BUILD,
+                    model=ctx.config.role_config(RoleName.BUILD).model,
+                    iteration=step,
+                    decision="completed" if (out.local_checks_passed and not unresolved) else "fail",
+                    usage=usage,
+                    transcript=transcript,
+                    structured_output={
+                        **out.model_dump(),
+                        "conflict_resolution": True,
+                        "conflict_tier": 1,
+                        "attempt": attempt,
+                    },
+                    rework_cycles=rework_cycles,
+                    summary=(
+                        f"[Conflict Sync Tier 1 {attempt}/{max_local}] "
+                        f"{out.summary or ('resolved conflicts' if out.local_checks_passed else 'conflicts remain')}"
+                    ),
+                )
+
+                if violated:
+                    return {
+                        "step_counter": step,
+                        "current_stage": "build",
+                        "escalation_reason": (
+                            "Local merge conflict resolution modified protected/frozen path(s) "
+                            f"without authorization: {', '.join(violated)}"
+                        ),
+                    }
+
+                if out.local_checks_passed and not unresolved:
+                    _clear_resolved_conflicts_if_clean(
+                        ctx,
+                        run_id=state["run_id"],
+                        stage="resolve_conflicts",
+                    )
+                    _emit_event(
+                        ctx,
+                        "conflict_resolution_completed",
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        tier=1,
+                        resolved=True,
+                        attempts=attempt,
+                    )
+                    logger.info(
+                        "=== ResolveConflicts (Tier 1 Local) PASSED for issue #%d on attempt %d/%d ===",
+                        ctx.issue.number,
+                        attempt,
+                        max_local,
+                    )
+                    return {
+                        "step_counter": step,
+                        "current_stage": "build",
+                        "conflicts_resolved": True,
+                    }
+
+                refreshed_conflict = refresh_live_conflict_info(
+                    ctx.workspace, ctx.handle, live_conflict
+                )
+                fail_fp = compute_failure_fingerprint(
+                    "conflict_resolution",
+                    out.failures,
+                    "; ".join(out.failures),
+                    worktree_root=ctx.handle.worktree_path,
+                )
+                cur_sig = (
+                    tuple(unresolved),
+                    refreshed_conflict.total_hunks if refreshed_conflict is not None else 0,
+                    fail_fp,
+                )
+                if prev_sig is not None and cur_sig == prev_sig:
+                    logger.warning(
+                        "Tier-1 local conflict resolution plateaued on attempt %d/%d for issue #%d; "
+                        "stopping local retries early.",
+                        attempt,
+                        max_local,
+                        ctx.issue.number,
+                    )
+                    if refreshed_conflict is not None:
+                        live_conflict = refreshed_conflict
+                    break
+                prev_sig = cur_sig
+                prior_feedback = format_verification_failures(
+                    header=f"Local Conflict Resolution Attempt {attempt}/{max_local} Failed",
+                    summary="Remaining merge conflict markers or compilation failures:",
+                    failures=out.failures,
+                    evidence=out.command_evidence,
+                )
+                if refreshed_conflict is not None:
+                    live_conflict = refreshed_conflict
+                    ctx.handle.conflict_info = refreshed_conflict
+                else:
+                    # All conflict markers are gone; only a compile error remains for next attempt.
+                    live_conflict = live_conflict.model_copy(update={"conflicting_files": []})
+
+            # Tier 1 exhausted or plateaued.
+            remaining_after_t1 = refresh_live_conflict_info(
+                ctx.workspace, ctx.handle, ctx.handle.conflict_info
+            )
+            if remaining_after_t1 is None:
+                # All markers were removed, only compilation failed. Clear stale conflict_info
+                # before escalating to Tier 2 or handing off to Plan -> Build.
+                _clear_resolved_conflicts_if_clean(
+                    ctx,
+                    run_id=state["run_id"],
+                    stage="resolve_conflicts",
+                )
+                if not can_frontier_assist:
+                    return {
+                        "step_counter": step,
+                        "current_stage": "build",
+                        "conflicts_resolved": True,
+                    }
+                tier2_reason = (
+                    f"Local Tier-1 conflict resolution cleared markers in {attempts_run} attempt(s) "
+                    "but branch compilation checks still failed."
+                )
+                # Keep live_conflict metadata for Tier 2 prompt context (0 markers, compile fix).
+            else:
+                ctx.handle.conflict_info = remaining_after_t1
+                live_conflict = remaining_after_t1
+                tier2_reason = (
+                    f"Local Tier-1 conflict resolution failed/plateaued after {attempts_run} attempt(s) "
+                    f"with {remaining_after_t1.file_count} file(s) and "
+                    f"{remaining_after_t1.total_hunks} hunk(s) still unresolved."
+                )
+        else:
+            tier2_reason = (
+                f"Heavy semantic merge conflicts ({live_conflict.file_count} file(s), "
+                f"{live_conflict.total_hunks} hunk(s)) exceed local Tier-1 thresholds "
+                f"({router_cfg.conflict_local_max_files} files / {router_cfg.conflict_local_max_hunks} hunks)."
+            )
+
+        # Tier 2: Scoped Frontier conflict resolution (only if enabled).
+        if not can_frontier_assist:
+            logger.info(
+                "=== ResolveConflicts: Frontier conflict assist disabled for issue #%d; "
+                "continuing to Plan with active conflict_info ===",
+                ctx.issue.number,
+            )
+            return {
+                "step_counter": step,
+                "conflicts_resolved": bool(
+                    state.get("conflicts_resolved") or ctx.handle.conflict_info is None
+                ),
+            }
+
+        step += 1
+        fallback_cfg = ctx.config.fallback
+        logger.info(
+            "=== Phase %d: ResolveConflicts (Tier 2 Scoped Frontier) issue #%d via %s/%s (%s) ===",
+            step,
+            ctx.issue.number,
+            fallback_cfg.provider,
+            fallback_cfg.model,
+            tier2_reason,
+        )
+        _update_issue_status(
+            ctx,
+            run_id=state["run_id"],
+            stage="fallback_unblock",
+            status=StatusLabel.IN_PROGRESS,
+            rework_cycles=rework_cycles,
+            detail=(
+                f"Resolving heavy merge conflicts via scoped Frontier assist "
+                f"(`{fallback_cfg.provider}/{fallback_cfg.model}`)..."
+            ),
+        )
+        _emit_event(
+            ctx,
+            "conflict_resolution_started",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            tier=2,
+            provider=fallback_cfg.provider,
+            model=fallback_cfg.model,
+            file_count=live_conflict.file_count,
+            total_hunks=live_conflict.total_hunks,
+            reason=tier2_reason,
+        )
+        try:
+            result = run_frontier_conflict_resolve(
+                config=fallback_cfg,
+                issue=ctx.issue,
+                handle=ctx.handle,
+                conflict_info=live_conflict,
+                target_config=ctx.target_config,
+                escalation_reason=tier2_reason,
+                repo_instructions=ctx.repo_instructions,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
+            )
+        except FallbackUnblockError as exc:
+            logger.error(
+                "Scoped Frontier conflict resolution failed for issue #%d: %s",
+                ctx.issue.number,
+                exc,
+            )
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "escalation_reason": (
+                    f"{tier2_reason}\n\n"
+                    f"Scoped Frontier conflict resolution ({fallback_cfg.provider}/{fallback_cfg.model}) "
+                    f"failed: {exc}"
+                ),
+            }
+
+        ctx.budget.record(result.usage, enforce=False)
+        timeout = min(
+            ctx.config.guardrails.command_timeout_seconds,
+            ctx.target_config.timeouts.command_seconds,
+        )
+        try:
+            evidence, failures, unresolved, compile_passed = run_conflict_compile_checks(
+                workspace=ctx.workspace,
+                handle=ctx.handle,
+                target_config=ctx.target_config,
+                resolved_paths=initial_conflict_paths,
+                timeout=timeout,
+                on_event=_role_event_forwarder(ctx, state["run_id"]),
+            )
+        except EnvironmentToolchainError as exc:
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "escalation_reason": str(exc),
+                "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
+                    state.get("sandbox_tooling_gaps"),
+                    _extract_gap_from_exception(exc),
+                ),
+            }
+
+        changed_after = ctx.workspace.get_changed_files(ctx.handle)
+        violated = find_unauthorized_protected_changes(
+            changed_before=changed_before,
+            changed_after=changed_after,
+            conflicting_paths=initial_conflict_paths,
+            issue=ctx.issue,
+            target_config=ctx.target_config,
+        )
+        if violated:
+            failures.append(
+                f"Unauthorized modification to protected/frozen path(s): {', '.join(violated)}"
+            )
+
+        tier2_ok = not unresolved and not violated and compile_passed
+        dev_out = DeveloperOutput(
+            summary=f"[Conflict Sync via {result.provider}/{result.model}] {result.summary}",
+            files_changed=changed_after,
+            conflicts_resolved=len(unresolved) == 0,
+            local_checks_passed=tier2_ok,
+            command_evidence=evidence,
+            failures=failures,
+            notes=f"Scoped conflict resolution duration: {result.duration_seconds}s",
+        )
+        _record_role_step(
+            ctx,
+            run_id=state["run_id"],
+            role=RoleName.FALLBACK_UNBLOCK,
+            model=f"{result.provider}/{result.model} ({result.effort})",
+            iteration=step,
+            decision="completed" if (not unresolved and not violated) else "fail",
+            usage=result.usage,
+            transcript=[],
+            structured_output={
+                **dev_out.model_dump(),
+                "purpose": "conflict_resolve",
+                "conflict_resolution": True,
+                "conflict_tier": 2,
+            },
+            rework_cycles=rework_cycles,
+            summary=dev_out.summary,
+        )
+
+        if violated:
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "escalation_reason": (
+                    "Scoped Frontier conflict resolution modified protected/frozen path(s) "
+                    f"without authorization: {', '.join(violated)}"
+                ),
+            }
+        if unresolved:
+            return {
+                "step_counter": step,
+                "current_stage": "fallback_unblock",
+                "escalation_reason": (
+                    "Scoped Frontier conflict resolution left unresolved merge conflict markers in: "
+                    f"{', '.join(unresolved)}"
+                ),
+            }
+
+        # Zero conflict markers and zero unauthorized protected changes -> commit wip(merge-sync),
+        # push checkpoint, clear conflict_info, and hand control back to local Plan -> Build!
+        _clear_resolved_conflicts_if_clean(
+            ctx,
+            run_id=state["run_id"],
+            stage="resolve_conflicts",
+        )
+        _emit_event(
+            ctx,
+            "conflict_resolution_completed",
+            run_id=state["run_id"],
+            issue_number=ctx.issue.number,
+            tier=2,
+            resolved=True,
+            compile_passed=compile_passed,
+            provider=result.provider,
+            model=result.model,
+        )
+        logger.info(
+            "=== ResolveConflicts (Tier 2 Scoped Frontier) DONE for issue #%d "
+            "(compile_passed=%s, %.1fs) — handing back to local Plan/Build ===",
+            ctx.issue.number,
+            compile_passed,
+            result.duration_seconds,
+        )
+        return {
+            "step_counter": step,
+            "current_stage": "fallback_unblock",
+            "conflicts_resolved": True,
+        }
+
     def node_plan(state: FactoryGraphState) -> FactoryGraphState:
         step = state.get("step_counter", 0) + 1
         logger.info("=== Phase %d: Plan (issue #%d) ===", step, ctx.issue.number)
@@ -1403,6 +1987,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 prior_failed_local_runs=prior_failed,
                 prior_local_cap_exhausted=prior_cap,
                 prior_merge_rejections=prior_merge_rejections,
+                conflict_info=ctx.handle.conflict_info,
             )
             logger.info(
                 "=== Plan Router: route=%s tier=%s risk=%s (%s) ===",
@@ -2040,6 +2625,13 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             )
                             ctx.target_config = refreshed
 
+                    if _clear_resolved_conflicts_if_clean(
+                        ctx,
+                        run_id=state["run_id"],
+                        stage="build",
+                    ):
+                        any_conflicts_resolved = True
+
                     if step_output.local_checks_passed:
                         checkpoint_msg = _format_build_step_checkpoint_message(
                             idx + 1,
@@ -2194,6 +2786,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             "developer_output": step_output.model_dump(),
                             "last_rejecting_gate": "build_verification",
                             "rework_feedback": ratcheted_feedback,
+                            "conflicts_resolved": bool(
+                                state.get("conflicts_resolved") or any_conflicts_resolved
+                            ),
                         }
                         step_updates.update(ratchet_state)
                         return step_updates
@@ -2221,6 +2816,9 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     "dev_retry_cycles": 0,
                     "rework_feedback": "",
                     "developer_output": aggregated_output.model_dump(),
+                    "conflicts_resolved": bool(
+                        state.get("conflicts_resolved") or any_conflicts_resolved
+                    ),
                     "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
                         state.get("sandbox_tooling_gaps"),
                         *_extract_gaps_from_evidence(latest_evidence),
@@ -2319,6 +2917,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         refreshed.source,
                     )
                     ctx.target_config = refreshed
+            cleared_conflicts = _clear_resolved_conflicts_if_clean(
+                ctx,
+                run_id=state["run_id"],
+                stage="build",
+            )
             dev_decision = "completed" if output.local_checks_passed else "fail"
             _record_role_step(
                 ctx,
@@ -2349,6 +2952,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "step_counter": step,
                 "current_stage": "build",
                 "developer_output": output.model_dump(),
+                "conflicts_resolved": bool(state.get("conflicts_resolved") or cleared_conflicts),
                 "sandbox_tooling_gaps": _merge_sandbox_tooling_gaps(
                     state.get("sandbox_tooling_gaps"),
                     *_extract_gaps_from_evidence(output.command_evidence),
@@ -2650,6 +3254,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     existing_pr=ctx.existing_pr,
                     target_config=ctx.target_config,
                 )
+                if reviewer_role == RoleName.CODE_REVIEW:
+                    has_conflicts = bool(ctx.workspace.find_unresolved_conflicts(ctx.handle))
+                    if apply_code_review_minor_only_guard(
+                        output,
+                        issue_number=ctx.issue.number,
+                        has_unresolved_conflicts=has_conflicts,
+                    ):
+                        warning_notes.append(
+                            f"Code Review auto-approved ({len(output.findings)} minor-only finding(s))."
+                        )
                 _record_role_step(
                     ctx,
                     run_id=state["run_id"],
@@ -3052,8 +3666,17 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             return updates
 
         max_build_retries = ctx.config.guardrails.max_build_retries_per_step
+        max_plateau_retries = ctx.config.guardrails.max_plateau_retries_per_step
+        plateau_retries = int(state.get("consecutive_plateau_retries") or 0)
+        plateau_label = str(state.get("best_retry_label") or "").strip() or "unchanged score"
         stall_escalation = ""
-        if max_stagnant > 0 and next_stagnant >= max_stagnant:
+        if is_dev_retry and max_plateau_retries > 0 and plateau_retries >= max_plateau_retries:
+            stall_escalation = (
+                f"Local build plateaued at '{plateau_label}' for {plateau_retries} consecutive retries "
+                f"(max_plateau_retries_per_step={max_plateau_retries}) at `{gate}`.\n\n"
+                f"Last feedback:\n{feedback}"
+            )
+        elif max_stagnant > 0 and next_stagnant >= max_stagnant:
             stall_escalation = (
                 f"Pipeline stalled: {next_stagnant} consecutive cycle(s) without forward "
                 f"progress at `{gate}` (rework cycles: {next_cycles}, build retries: {next_dev_retries}).\n\n"
@@ -3206,6 +3829,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 ),
             }
 
+        cleared_conflicts = _clear_resolved_conflicts_if_clean(
+            ctx,
+            run_id=state["run_id"],
+            stage="fallback_unblock",
+        )
         changed_files = ctx.workspace.get_changed_files(ctx.handle)
         dev_out = DeveloperOutput(
             summary=f"[Fallback Unblock via {result.provider}/{result.model}] {result.summary}",
@@ -3248,15 +3876,18 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             _try_push_checkpoint(ctx, label="fallback-unblock")
                 except Exception as exc:  # noqa: BLE001
                     logger.debug("Could not checkpoint fallback_unblock commit: %s", exc)
-            return {
+            passed_updates: FactoryGraphState = {
                 "step_counter": step,
                 "current_stage": "fallback_unblock",
                 "fallback_attempts": attempts,
                 "trigger_fallback_unblock": False,
                 "stagnant_cycles": 0,
                 "dev_retry_cycles": 0,
+                "conflicts_resolved": bool(state.get("conflicts_resolved") or cleared_conflicts),
                 "developer_output": dev_out.model_dump(),
             }
+            passed_updates.update(_clear_retry_ratchet_state())
+            return passed_updates
 
         failure_summary = format_verification_failures(
             header="Fallback Unblock Verification Failed",
@@ -3273,6 +3904,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "current_stage": "fallback_unblock",
             "fallback_attempts": attempts,
             "trigger_fallback_unblock": False,
+            "conflicts_resolved": bool(state.get("conflicts_resolved") or cleared_conflicts),
             "developer_output": dev_out.model_dump(),
             "escalation_reason": (
                 f"Frontier assist finished, but verification failed: {headline}\n\n"
@@ -3367,7 +3999,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             )
 
             conflicts_resolved = bool(
-                ctx.handle.conflict_info and ctx.handle.conflict_info.has_conflicts
+                state.get("conflicts_resolved")
+                or (ctx.handle.conflict_info and ctx.handle.conflict_info.has_conflicts)
             )
             run_provenance = ctx.audit.get_run_provenance(state["run_id"])
             pr_body = render_pr_description(
@@ -4088,8 +4721,11 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
         return _wrapped
 
-    # Register nodes (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
+    # Register nodes (Spec -> ResolveConflicts -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
     graph.add_node("spec", _guard_pause_and_cancel("spec", node_spec))
+    graph.add_node(
+        "resolve_conflicts", _guard_pause_and_cancel("resolve_conflicts", node_resolve_conflicts)
+    )
     graph.add_node("plan", _guard_pause_and_cancel("plan", node_plan))
     graph.add_node("build", _guard_pause_and_cancel("build", node_build))
     graph.add_node("test", _guard_pause_and_cancel("test", node_test))
@@ -4119,8 +4755,15 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 reason="Rework run: re-entering at Plan on existing PR branch; skipping Spec.",
                 rework_cycles=state.get("rework_cycles", 0),
             )
+            if ctx.handle.conflict_info is not None and ctx.handle.conflict_info.has_conflicts:
+                return "resolve_conflicts"
             return "plan"
         return "spec"
+
+    def route_after_resolve_conflicts(state: FactoryGraphState) -> str:
+        if state.get("escalation_reason"):
+            return "mark_needs_human"
+        return "plan"
 
     def route_after_spec(state: FactoryGraphState) -> str:
         if state.get("escalation_reason"):
@@ -4247,7 +4890,12 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             return "fallback_unblock"
         return END
 
-    graph.add_conditional_edges(START, route_entry, ["spec", "plan"])
+    graph.add_conditional_edges(START, route_entry, ["spec", "resolve_conflicts", "plan"])
+    graph.add_conditional_edges(
+        "resolve_conflicts",
+        route_after_resolve_conflicts,
+        ["plan", "mark_needs_human"],
+    )
     graph.add_conditional_edges(
         "spec", route_after_spec, ["plan", "rescope", "mark_blocked", "mark_needs_human"]
     )
@@ -4376,8 +5024,10 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         "run_id": run_id,
         "issue_number": ctx.issue.number,
         "is_rework": ctx.handle.is_rework,
+        "conflicts_resolved": False,
         "rework_cycles": 0,
         "dev_retry_cycles": 0,
+        "consecutive_plateau_retries": 0,
         "stagnant_cycles": 0,
         "furthest_stage_rank": 0,
         "last_diff_fingerprint": "",

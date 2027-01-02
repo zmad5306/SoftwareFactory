@@ -10,6 +10,7 @@ from vibefab.config import (
     DEFAULT_UAT_PROVIDER,
     FactoryConfig,
     FrontierTierName,
+    RouterConfig,
     TargetRepoConfig,
     resolve_frontier_tier,
 )
@@ -20,6 +21,7 @@ from vibefab.models import (
     FrontierTier,
     GitHubIssue,
     IntegrityCheckReport,
+    MergeConflictInfo,
     ParsedIssueMetadata,
     PlanRoute,
     PlanRouteDecision,
@@ -55,6 +57,7 @@ __all__ = [
     "evaluate_pre_merge_route",
     "extract_path_hints",
     "extract_subsystems",
+    "is_heavy_merge_conflict",
     "is_sql_migration_path",
     "parse_estimated_loc_hint",
     "should_suppress_standalone_adversarial_security",
@@ -362,6 +365,19 @@ def extract_path_hints(text: str) -> list[str]:
     return sorted(hits)
 
 
+def is_heavy_merge_conflict(
+    conflict_info: MergeConflictInfo | None,
+    router_cfg: RouterConfig,
+) -> bool:
+    """Return True when unresolved merge conflicts exceed local Tier-1 thresholds."""
+    if conflict_info is None or not conflict_info.has_conflicts:
+        return False
+    return (
+        conflict_info.file_count > router_cfg.conflict_local_max_files
+        or conflict_info.total_hunks > router_cfg.conflict_local_max_hunks
+    )
+
+
 def evaluate_plan_route(
     *,
     config: FactoryConfig,
@@ -374,6 +390,7 @@ def evaluate_plan_route(
     prior_local_cap_exhausted: bool = False,
     prior_merge_rejections: int = 0,
     provider_override: str | None = None,
+    conflict_info: MergeConflictInfo | None = None,
 ) -> PlanRouteDecision:
     """Deterministic 0-token Pre-Plan (Planner vs. Worker) evaluator called right after Spec."""
     router_cfg = config.router
@@ -491,14 +508,17 @@ def evaluate_plan_route(
     )
     large_files_triggered = len(path_hints) >= router_cfg.local_max_files
     large_story_triggered = bool(large_loc_triggered or large_files_triggered)
+    heavy_conflict_triggered = is_heavy_merge_conflict(conflict_info, router_cfg)
 
     # On targeted Merge-gate reworks, the Merge gate already supplied exact file:line findings and
-    # rework instructions — skip redundant Frontier Plan unless explicitly requested or configured.
+    # rework instructions — skip redundant Frontier Plan unless explicitly requested, configured,
+    # or unresolved heavy merge conflicts remain on the branch.
     if (
         is_rework
         and prior_merge_rejections >= 1
         and not router_cfg.frontier_plan_on_merge_rework
         and not explicit_frontier
+        and not heavy_conflict_triggered
     ):
         return PlanRouteDecision(
             route="local_plan",
@@ -521,10 +541,17 @@ def evaluate_plan_route(
         or rework_triggered
         or prior_failure_triggered
         or large_story_triggered
+        or heavy_conflict_triggered
     ):
         reasons: list[str] = []
         if explicit_frontier:
             reasons.append("Issue explicitly requested Frontier planning")
+        if heavy_conflict_triggered and conflict_info is not None:
+            reasons.append(
+                f"Unresolved heavy merge conflicts ({conflict_info.file_count} file(s), "
+                f"{conflict_info.total_hunks} hunk(s)) exceed local limits "
+                f"({router_cfg.conflict_local_max_files} files / {router_cfg.conflict_local_max_hunks} hunks)"
+            )
         if risk_triggered:
             reasons.extend(risk_reasons if risk_level == "high" else medium_reasons)
             if not reasons:
