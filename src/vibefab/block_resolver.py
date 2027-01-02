@@ -289,6 +289,61 @@ def count_prior_block_resolutions(
     return count
 
 
+MAX_DAEMON_PROVIDER_ERRORS_PER_ISSUE_24H = 2
+
+
+def is_rescoped_tracking_parent(
+    issue: GitHubIssue,
+    all_issues: list[GitHubIssue] | None = None,
+) -> bool:
+    """Return True when an issue is a rescoped parent with tracked child sub-issues.
+
+    Block Resolver must never try to implement or resolve a rescoped parent story directly —
+    even if it was accidentally labeled `status:needs-human` — because its work belongs to
+    its linked child sub-issues.
+    """
+    if issue.has_label(StatusLabel.TRACKING.value):
+        return True
+    for c in issue.comments:
+        body = c.body or ""
+        if "<!-- vibefab-sub-issues:" in body or "Rescope — Sub-Issues Linked" in body:
+            return True
+    if all_issues:
+        from vibefab.rescope.executor import parse_split_from
+
+        for other in all_issues:
+            if other.number == issue.number or other.state != "open":
+                continue
+            if parse_split_from(other) == issue.number:
+                return True
+    return False
+
+
+def count_prior_block_resolver_provider_errors(
+    issue: GitHubIssue,
+    existing_pr: PullRequestInfo | None = None,
+) -> int:
+    """Count prior Provider Error (including timeout) block-resolver comments on an issue/PR."""
+    count = 0
+    seen_ids: set[int] = set()
+    for c in issue.comments:
+        if c.id in seen_ids:
+            continue
+        seen_ids.add(c.id)
+        body = c.body or ""
+        if BLOCK_RESOLVER_COMMENT_MARKER in body and "— Provider Error" in body:
+            count += 1
+    if existing_pr is not None:
+        for c in existing_pr.comments:
+            if c.id in seen_ids:
+                continue
+            seen_ids.add(c.id)
+            body = c.body or ""
+            if BLOCK_RESOLVER_COMMENT_MARKER in body and "— Provider Error" in body:
+                count += 1
+    return count
+
+
 def select_eligible_block_resolver_issues(
     *,
     issues: list[GitHubIssue],
@@ -329,9 +384,12 @@ def select_eligible_block_resolver_issues(
     eligible: list[int] = []
     get_issue_fn = getattr(github, "get_issue", None)
     count_issue_fn = getattr(audit, "count_issue_block_resolutions", None)
+    count_errors_fn = getattr(audit, "count_issue_block_resolver_errors_since", None)
 
     for iss in issues:
         if not is_issue_blocked_or_needs_human(iss):
+            continue
+        if is_rescoped_tracking_parent(iss, issues):
             continue
         audit_attempts = (
             int(count_issue_fn(iss.number, target_repo=config.target_repo))
@@ -339,6 +397,13 @@ def select_eligible_block_resolver_issues(
             else 0
         )
         if audit_attempts >= br_cfg.max_attempts_per_issue:
+            continue
+        audit_errors = (
+            int(count_errors_fn(iss.number, hours=24, target_repo=config.target_repo))
+            if callable(count_errors_fn)
+            else 0
+        )
+        if audit_errors >= MAX_DAEMON_PROVIDER_ERRORS_PER_ISSUE_24H:
             continue
         hydrated = iss
         if not iss.comments and callable(get_issue_fn):
@@ -352,8 +417,16 @@ def select_eligible_block_resolver_issues(
                     iss.number,
                     exc,
                 )
+        if is_rescoped_tracking_parent(hydrated, issues):
+            continue
         comment_attempts = count_prior_block_resolutions(hydrated, pr_by_issue.get(iss.number))
-        if max(audit_attempts, comment_attempts) < br_cfg.max_attempts_per_issue:
+        comment_errors = count_prior_block_resolver_provider_errors(
+            hydrated, pr_by_issue.get(iss.number)
+        )
+        if (
+            max(audit_attempts, comment_attempts) < br_cfg.max_attempts_per_issue
+            and max(audit_errors, comment_errors) < MAX_DAEMON_PROVIDER_ERRORS_PER_ISSUE_24H
+        ):
             eligible.append(iss.number)
     return eligible
 

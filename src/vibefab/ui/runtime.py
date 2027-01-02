@@ -5967,6 +5967,7 @@ class FactoryRuntimeManager:
                         "already reached max_attempts_per_issue" in exc_msg
                         or "Daily block resolver cap reached" in exc_msg
                         or "neither status:blocked nor status:needs-human" in exc_msg
+                        or "rescoped parent tracking issue" in exc_msg
                     )
                 ):
                     logger.info(

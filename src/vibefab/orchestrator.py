@@ -19,6 +19,7 @@ from vibefab.block_resolver import (
     count_prior_block_resolutions,
     execute_block_resolution,
     is_issue_blocked_or_needs_human,
+    is_rescoped_tracking_parent,
     select_eligible_block_resolver_issues,
 )
 from vibefab.config import (
@@ -1789,6 +1790,11 @@ class FactoryOrchestrator:
                 raise ValueError(
                     f"Issue #{issue.number} is neither status:blocked nor status:needs-human "
                     "(pass force=True to resolve anyway)."
+                )
+            if is_rescoped_tracking_parent(issue, all_issues):
+                raise ValueError(
+                    f"Issue #{issue.number} is a rescoped parent tracking issue with linked "
+                    "sub-issues; resolve its blocked child sub-issue instead."
                 )
             prior = count_prior_block_resolutions(issue, existing_pr)
             if prior >= br_cfg.max_attempts_per_issue:

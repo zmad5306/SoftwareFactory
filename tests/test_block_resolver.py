@@ -1071,3 +1071,92 @@ def test_select_eligible_block_resolver_issues_hydrates_comments_and_checks_audi
     assert 30 in fetched_calls
     assert audit.count_block_resolutions_since(hours=24, target_repo="acme/veil") == 1
 
+
+def test_block_resolver_skips_rescoped_parents_and_caps_repeated_provider_timeouts(
+    tmp_path: Path,
+) -> None:
+    """Rescoped parent issues (even if mislabeled status:needs-human) and issues with 2+
+    provider/timeout errors in 24h must be excluded from daemon auto-resolution."""
+    from vibefab.audit import AuditStore
+    from vibefab.block_resolver import (
+        BLOCK_RESOLVER_COMMENT_MARKER,
+        is_rescoped_tracking_parent,
+        select_eligible_block_resolver_issues,
+    )
+    from vibefab.models import GitHubIssue, IssueComment, RoleName, TokenUsage
+
+    cfg = FactoryConfig(target_repo="acme/veil")
+    cfg.block_resolver.enabled = True
+    cfg.block_resolver.max_attempts_per_issue = 1
+    audit = AuditStore(tmp_path / "audit.db", tmp_path / "artifacts")
+
+    # #68 is mislabeled status:needs-human, but has open child #92 (split_from: #68)
+    parent_68 = GitHubIssue(number=68, title="Parent story", labels=[StatusLabel.NEEDS_HUMAN.value])
+    child_92 = GitHubIssue(
+        number=92,
+        title="Child story",
+        body="<!-- vibefab-meta\nsplit_from: #68\n-->\nChild body.",
+        labels=[StatusLabel.NEEDS_HUMAN.value],
+    )
+    # #30 has rescope sub-issue comment even without open children listed
+    parent_30 = GitHubIssue(
+        number=30,
+        title="Parent with rescope comment",
+        labels=[StatusLabel.NEEDS_HUMAN.value],
+        comments=[
+            IssueComment(
+                id=1,
+                body="<!-- vibefab-rescope -->\n### VibeFab Automated Rescope — Sub-Issues Linked\n<!-- vibefab-sub-issues: [82, 84] -->",
+            )
+        ],
+    )
+    # #77 hit 2 consecutive 900s timeouts in audit DB -> must stop looping
+    timeout_77 = GitHubIssue(number=77, title="Timing out story", labels=[StatusLabel.NEEDS_HUMAN.value])
+    for idx in (1, 2):
+        audit.start_run(
+            run_id=f"resolve-77-t{idx}",
+            issue_number=77,
+            issue_title="#77",
+            is_rework=False,
+            branch_name="b77",
+            target_repo="acme/veil",
+        )
+        audit.record_role_event(
+            run_id=f"resolve-77-t{idx}",
+            role=RoleName.BLOCK_RESOLVER,
+            model="antigravity/gemini-4-neon",
+            iteration=1,
+            decision="error",
+            usage=TokenUsage(),
+            transcript=[],
+            structured_output={"error": "timed out after 900s"},
+        )
+
+    # #88 hit 2 Provider Error comments on GitHub -> must also stop looping
+    comment_err_88 = GitHubIssue(
+        number=88,
+        title="Repeated provider error comments",
+        labels=[StatusLabel.NEEDS_HUMAN.value],
+        comments=[
+            IssueComment(id=20, body=f"{BLOCK_RESOLVER_COMMENT_MARKER}\n### VibeFab Frontier Block Resolver — Provider Error"),
+            IssueComment(id=21, body=f"{BLOCK_RESOLVER_COMMENT_MARKER}\n### VibeFab Frontier Block Resolver — Provider Error"),
+        ],
+    )
+
+    assert is_rescoped_tracking_parent(parent_68, [parent_68, child_92]) is True
+    assert is_rescoped_tracking_parent(parent_30, [parent_30]) is True
+    assert is_rescoped_tracking_parent(child_92, [parent_68, child_92]) is False
+
+    class _NoopGitHub:
+        def get_issue(self, number: int) -> GitHubIssue:
+            return {68: parent_68, 92: child_92, 30: parent_30, 77: timeout_77, 88: comment_err_88}[number]
+
+    eligible = select_eligible_block_resolver_issues(
+        issues=[parent_68, child_92, parent_30, timeout_77, comment_err_88],
+        open_prs=[],
+        github=_NoopGitHub(),  # type: ignore[arg-type]
+        audit=audit,
+        config=cfg,
+    )
+    assert eligible == [92]
+
