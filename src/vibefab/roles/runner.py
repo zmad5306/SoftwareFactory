@@ -19,7 +19,7 @@ from vibefab.config import (
     resolve_sandbox_config,
     resolve_verification_hygiene,
 )
-from vibefab.coordination import check_pause_or_cancel
+from vibefab.coordination import check_pause_or_cancel, get_current_execution_control
 from vibefab.frontier import (
     FrontierProvider,
     FrontierProviderRegistry,
@@ -199,6 +199,47 @@ def _run_deterministic_checks(
         deterministic_steps.append(("test", safe_targeted, "targeted"))
 
     evidence: list[CommandEvidence] = []
+    auto_fmt_done = False
+    resume_start_idx = 1
+
+    ctrl = get_current_execution_control()
+    if ctrl.resume_checkpoint is not None:
+        saved_cp = ctrl.resume_checkpoint.consume(
+            "deterministic_checks",
+            role=role.value,
+            build_step_id=ctrl.active_build_step_id,
+        )
+        if saved_cp is not None:
+            saved_evidence = saved_cp.get("evidence")
+            if isinstance(saved_evidence, list):
+                import contextlib
+
+                for item in saved_evidence:
+                    if isinstance(item, dict):
+                        with contextlib.suppress(Exception):
+                            evidence.append(CommandEvidence.model_validate(item))
+            auto_fmt_done = bool(saved_cp.get("auto_fmt_done", False))
+            resume_start_idx = max(1, int(saved_cp.get("next_index", 1)))
+            logger.info(
+                "[%s] resuming deterministic checks from durable pause checkpoint "
+                "(auto_fmt_done=%s, next_index=%d/%d, restored_evidence=%d)",
+                role.value,
+                auto_fmt_done,
+                resume_start_idx,
+                len(deterministic_steps),
+                len(evidence),
+            )
+
+    def _build_check_checkpoint(*, next_idx: int, fmt_done: bool) -> dict[str, Any]:
+        return {
+            "checkpoint_kind": "deterministic_checks",
+            "role": role.value,
+            "event_prefix": event_prefix,
+            "auto_fmt_done": bool(fmt_done),
+            "next_index": int(next_idx),
+            "evidence": [ev.model_dump() for ev in evidence],
+        }
+
     auto_fmt_enabled = guardrails.auto_format_before_lint if guardrails is not None else True
     is_writable_build_role = role in {
         RoleName.BUILD,
@@ -206,7 +247,8 @@ def _run_deterministic_checks(
         RoleName.FALLBACK_UNBLOCK,
     }
     if (
-        is_writable_build_role
+        not auto_fmt_done
+        and is_writable_build_role
         and auto_fmt_enabled
         and any(step_name == "lint" for step_name, _, _ in deterministic_steps)
     ):
@@ -215,6 +257,7 @@ def _run_deterministic_checks(
             check_pause_or_cancel(
                 stage=role.value,
                 detail=f"Paused before auto-format ({role.value})",
+                turn_checkpoint_fn=lambda: _build_check_checkpoint(next_idx=1, fmt_done=False),
             )
             try:
                 fmt_ev = workspace.run_command(
@@ -232,12 +275,20 @@ def _run_deterministic_checks(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("[%s] Best-effort auto-format `%s` skipped: %s", role.value, fmt_cmd, exc)
+        auto_fmt_done = True
 
     total_cmds = len(deterministic_steps)
     for idx, (step_name, cmd, scope) in enumerate(deterministic_steps, start=1):
+        if idx < resume_start_idx:
+            continue
+
+        def _make_step_cp(step_index: int = idx) -> dict[str, Any]:
+            return _build_check_checkpoint(next_idx=step_index, fmt_done=True)
+
         check_pause_or_cancel(
             stage=role.value,
             detail=f"Paused before {step_name} verification check ({idx}/{total_cmds})",
+            turn_checkpoint_fn=_make_step_cp,
         )
         _emit_progress(
             on_event,
@@ -1200,17 +1251,22 @@ def run_developer(
         else ""
     )
 
+    def _head_is_pause_checkpoint() -> bool:
+        recent_head = workspace.get_recent_commits(handle, limit=1).strip()
+        head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
+        return head_subject.startswith("wip(pause):")
+
     def _rework_has_zero_file_changes() -> bool:
         if not is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0:
+        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
             return False
         return workspace.get_diff(handle, against_base=True) == before_rework_diff
 
     def _active_build_step_has_zero_file_changes() -> bool:
         if active_build_step is None or is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0:
+        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
             return False
         if dev_retry_cycle == 0:
             return workspace.get_diff(handle, against_base=True) == before_step_diff
@@ -1220,7 +1276,7 @@ def run_developer(
             return False
         recent_head = workspace.get_recent_commits(handle, limit=1).strip()
         head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
-        return not head_subject.startswith("wip(retry):")
+        return not head_subject.startswith(("wip(retry):", "wip(pause):"))
 
     def _initial_build_has_zero_file_changes() -> bool:
         if is_rework_pass or active_build_step is not None:

@@ -21,7 +21,9 @@ from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfi
 from vibefab.coordination import (
     FactoryPauseController,
     RepoCoordinator,
+    ResumeCheckpointBox,
     RunCancelledError,
+    RunSuspendedError,
     check_pause_or_cancel,
     run_execution_control,
     run_log_context,
@@ -286,6 +288,7 @@ def _squash_local_step_checkpoints(
             return (
                 first_line.startswith("wip(step-")
                 or first_line.startswith("wip(retry):")
+                or first_line.startswith("wip(pause):")
                 or first_line.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
                 or bool(_extract_build_step_trailer(msg))
             )
@@ -768,6 +771,9 @@ class PipelineContext:
     in_flight_issues_provider: Callable[[], Collection[int]] | None = None
     cancel_event: threading.Event | None = None
     pause_controller: FactoryPauseController | None = None
+    resume_from_checkpoint: bool = False
+    resume_checkpoint: ResumeCheckpointBox | None = None
+    checkpoint_saver: Callable[[str, str, dict[str, Any] | None], None] | None = None
 
 
 _REWORK_CMD_LINE_RE = re.compile(
@@ -1328,6 +1334,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     or "Rejected by Product Owner Scope Check: issue is too broad for a single PR."
                 )
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
@@ -1499,7 +1507,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     )
                     ctx.budget.record(usage)
                     ran_frontier_plan = True
-                except BudgetExceededError:
+                except (BudgetExceededError, RunCancelledError, RunSuspendedError):
                     raise
                 except Exception as fp_exc:  # noqa: BLE001
                     logger.warning(
@@ -1740,6 +1748,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 updates["plan_scope_issues"] = [scope_msg]
                 updates["rescope_reason"] = scope_msg
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
@@ -1944,32 +1954,33 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         build_steps=_steps_snapshot(active_idx=idx),
                     )
                     try:
-                        step_output, transcript, usage = run_developer(
-                            gateway=ctx.gateway,
-                            config=ctx.config,
-                            workspace=ctx.workspace,
-                            handle=ctx.handle,
-                            target_config=ctx.target_config,
-                            issue=ctx.issue,
-                            po_output=po_out,
-                            architect_output=arch_out,
-                            conflict_info=ctx.handle.conflict_info,
-                            rework_feedback=current_feedback,
-                            rework_cycle=rework_cycles,
-                            dev_retry_cycle=current_step_retry,
-                            previous_developer_output=current_prev_dev,
-                            budget=ctx.budget,
-                            repo_instructions_source=ctx.repo_instructions_source,
-                            repo_instructions=ctx.repo_instructions,
-                            parent_story_context=ctx.parent_story_context,
-                            on_event=_role_event_forwarder(ctx, state["run_id"]),
-                            phase_skill=ctx.phase_skills.get("build"),
-                            active_build_step=build_step,
-                            build_step_index=idx,
-                            total_build_steps=total_steps,
-                            completed_build_steps=completed_objs,
-                            upcoming_build_steps=upcoming_objs,
-                        )
+                        with run_execution_control(active_build_step_id=sid):
+                            step_output, transcript, usage = run_developer(
+                                gateway=ctx.gateway,
+                                config=ctx.config,
+                                workspace=ctx.workspace,
+                                handle=ctx.handle,
+                                target_config=ctx.target_config,
+                                issue=ctx.issue,
+                                po_output=po_out,
+                                architect_output=arch_out,
+                                conflict_info=ctx.handle.conflict_info,
+                                rework_feedback=current_feedback,
+                                rework_cycle=rework_cycles,
+                                dev_retry_cycle=current_step_retry,
+                                previous_developer_output=current_prev_dev,
+                                budget=ctx.budget,
+                                repo_instructions_source=ctx.repo_instructions_source,
+                                repo_instructions=ctx.repo_instructions,
+                                parent_story_context=ctx.parent_story_context,
+                                on_event=_role_event_forwarder(ctx, state["run_id"]),
+                                phase_skill=ctx.phase_skills.get("build"),
+                                active_build_step=build_step,
+                                build_step_index=idx,
+                                total_build_steps=total_steps,
+                                completed_build_steps=completed_objs,
+                                upcoming_build_steps=upcoming_objs,
+                            )
                     except StructuredOutputParseError as parse_exc:
                         logger.warning(
                             "Build Step %d/%d [%s] failed structured JSON parsing (%s); "
@@ -2199,6 +2210,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 }
                 done_updates.update(_clear_retry_ratchet_state())
                 return done_updates
+            except (RunCancelledError, RunSuspendedError):
+                raise
             except (BudgetExceededError, EnvironmentToolchainError) as exc:
                 return {
                     "step_counter": step,
@@ -2355,6 +2368,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             else:
                 updates.update(_clear_retry_ratchet_state())
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
@@ -2482,6 +2497,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             else:
                 updates.update(_clear_retry_ratchet_state())
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except (BudgetExceededError, EnvironmentToolchainError) as exc:
             return {
                 "step_counter": step,
@@ -2756,7 +2773,7 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                             f"[adversarial_security Requested Changes]\n{adv_output.summary}\n"
                             + "\n".join(finding_lines)
                         )
-                except BudgetExceededError:
+                except (BudgetExceededError, RunCancelledError, RunSuspendedError):
                     raise
                 except Exception as adv_exc:  # noqa: BLE001
                     err_msg = (
@@ -2813,6 +2830,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 updates["last_rejecting_gate"] = "review"
                 updates["rework_feedback"] = "\n\n".join(rejection_blocks)
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
@@ -2920,6 +2939,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     feedback_parts.append(f"### Additional Context\n{output.feedback.strip()}")
                 updates["rework_feedback"] = "\n\n".join(feedback_parts)
             return updates
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except BudgetExceededError as exc:
             return {
                 "step_counter": step,
@@ -3388,6 +3409,8 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                 "pr_number": pr.number,
                 "pr_url": pr.html_url,
             }
+        except (RunCancelledError, RunSuspendedError):
+            raise
         except Exception as exc:  # noqa: BLE001
             fail_reason = f"Failed to publish PR: {exc}"
             _emit_event(
@@ -4268,16 +4291,26 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         else list(ctx.handle.sandbox_services)
     )
     ctx.config.checkpoint_db_path.parent.mkdir(parents=True, exist_ok=True)
-    ctx.audit.start_run(
-        run_id=run_id,
-        issue_number=ctx.issue.number,
-        issue_title=ctx.issue.title,
-        is_rework=ctx.handle.is_rework,
-        branch_name=ctx.handle.branch_name,
-        target_repo=ctx.config.target_repo,
-        sandbox_backend=sandbox_backend,
-        sandbox_services=sandbox_services,
-    )
+    resuming_existing_audit = False
+    if ctx.resume_from_checkpoint:
+        try:
+            existing_run = ctx.audit.get_run(run_id)
+            if existing_run is not None:
+                started_at = existing_run.started_at or started_at
+                resuming_existing_audit = True
+        except Exception:  # noqa: BLE001
+            resuming_existing_audit = False
+    if not resuming_existing_audit:
+        ctx.audit.start_run(
+            run_id=run_id,
+            issue_number=ctx.issue.number,
+            issue_title=ctx.issue.title,
+            is_rework=ctx.handle.is_rework,
+            branch_name=ctx.handle.branch_name,
+            target_repo=ctx.config.target_repo,
+            sandbox_backend=sandbox_backend,
+            sandbox_services=sandbox_services,
+        )
     ctx.github.set_status_label(ctx.issue.number, StatusLabel.IN_PROGRESS)
     split_from = parse_split_from(ctx.issue)
     parent_followup = is_parent_acceptance_followup(ctx.issue)
@@ -4303,6 +4336,7 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
         issue_number=ctx.issue.number,
         issue_title=ctx.issue.title,
         is_rework=ctx.handle.is_rework,
+        resumed=bool(ctx.resume_from_checkpoint),
         existing_pr_number=(ctx.existing_pr.number if ctx.existing_pr is not None else None),
         split_from=split_from,
         is_parent_acceptance_followup=parent_followup,
@@ -4359,6 +4393,8 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
             cancel_event=ctx.cancel_event,
             budget=ctx.budget,
             on_event=ctx.on_event,
+            checkpoint_saver=ctx.checkpoint_saver,
+            resume_checkpoint=ctx.resume_checkpoint,
         ),
     ):
         checkpoint_conn = sqlite3.connect(
@@ -4374,14 +4410,43 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
                 pass
             checkpointer = SqliteSaver(checkpoint_conn)
             compiled = builder.compile(checkpointer=checkpointer)
+            graph_config: dict[str, Any] = {
+                "configurable": {"thread_id": run_id},
+                "recursion_limit": 200,
+            }
+            graph_input: FactoryGraphState | None = initial_state
+            if ctx.resume_from_checkpoint:
+                try:
+                    existing_cp = compiled.get_state(cast(Any, graph_config))
+                    if existing_cp is not None and existing_cp.values and existing_cp.next:
+                        logger.info(
+                            "Resuming issue #%d (%s) from LangGraph SQLite checkpoint at next=%s",
+                            ctx.issue.number,
+                            run_id,
+                            existing_cp.next,
+                        )
+                        graph_input = None
+                except Exception as cp_exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not load LangGraph checkpoint for %s (%s); starting graph from initial state.",
+                        run_id,
+                        cp_exc,
+                    )
             try:
                 final_state = cast(
                     FactoryGraphState,
                     compiled.invoke(
-                        initial_state,
-                        config={"configurable": {"thread_id": run_id}, "recursion_limit": 200},
+                        graph_input,
+                        config=cast(Any, graph_config),
                     ),
                 )
+            except RunSuspendedError:
+                logger.info(
+                    "Issue #%d (%s) suspended cleanly at durable pause checkpoint for server restart.",
+                    ctx.issue.number,
+                    run_id,
+                )
+                raise
             except RunCancelledError as exc:
                 cancelled = True
                 cancel_reason = str(exc) or f"Run {run_id} cancelled by user."

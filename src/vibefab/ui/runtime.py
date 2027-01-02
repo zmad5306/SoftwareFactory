@@ -34,6 +34,8 @@ from vibefab.config import FactoryConfig, NotificationsConfig
 from vibefab.coordination import (
     FactoryPauseController,
     RepoCoordinator,
+    ResumeCheckpointBox,
+    RunSuspendedError,
     default_coordinator,
     get_current_run_context,
     run_execution_control,
@@ -73,6 +75,7 @@ from vibefab.notifications import (
     sanitize_notifications_config,
 )
 from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.pause_store import PauseStore
 from vibefab.refinement import (
     RefinementEngine,
     RefinementStore,
@@ -649,8 +652,11 @@ class FactoryRuntimeManager:
         self._run_metrics: dict[str, dict[str, Any]] = {}
         self._active_worker_slots: dict[str, dict[str, Any]] = {}
         self._coordinator: RepoCoordinator = default_coordinator()
+        self._pause_store: PauseStore = PauseStore(config.state_dir)
         self._pause_controller: FactoryPauseController = FactoryPauseController()
         self._pause_controller.add_listener(self._on_pause_state_changed)
+        self._suspended_runs: dict[str, dict[str, Any]] = {}
+        self._saved_daemon_resume: dict[str, Any] = {}
         self._in_flight_tier: str = "local"
         self._in_flight_uncached: int = 0
         self._committed_gen_seconds: float = 0.0
@@ -715,13 +721,22 @@ class FactoryRuntimeManager:
         if recent:
             self._last_run = self._hydrate_last_run_summary(recent[0])
 
+        # Hydrate persisted pause state & durably parked runs from disk BEFORE worktree GC.
+        saved_pause = self._pause_store.load()
+        if saved_pause.get("paused"):
+            self._hydrate_paused_state_from_disk(saved_pause)
+
         # Reclaim any orphaned worktrees and sandbox containers left behind by prior crashes/restarts.
         if not demo_mode:
             from vibefab.workspace.docker_runner import prune_orphaned_containers
             from vibefab.workspace.git_worktree import prune_orphaned_worktrees
 
+            keep_paths = self._pause_store.protected_worktree_paths()
             try:
-                prune_orphaned_worktrees(self.config.workspaces_dir)
+                prune_orphaned_worktrees(
+                    self.config.workspaces_dir,
+                    keep_paths=keep_paths or None,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Startup orphaned worktree cleanup failed: %s", exc)
             for backend in ("docker", "podman"):
@@ -730,6 +745,120 @@ class FactoryRuntimeManager:
                         prune_orphaned_containers(runtime_binary=backend)
                     except Exception as exc:  # noqa: BLE001
                         logger.debug("Startup orphaned %s container cleanup failed: %s", backend, exc)
+
+    def _build_hydrated_paused_run_card(
+        self,
+        run_id: str,
+        meta: dict[str, Any],
+        *,
+        default_paused_at: str | None = None,
+        default_reason: str = "",
+    ) -> dict[str, Any]:
+        """Build a complete UI ActiveRunState dictionary from a persisted paused run record."""
+        now_iso = datetime.now(UTC).isoformat()
+        paused_at = str(meta.get("paused_at") or default_paused_at or now_iso)
+        stage = str(meta.get("stage") or "workspace_prep")
+        detail = str(meta.get("detail") or "Paused before server restart — ready to resume.")
+        raw_snap = meta.get("active_run_snapshot")
+        base: dict[str, Any] = dict(raw_snap) if isinstance(raw_snap, dict) else {}
+        base["run_id"] = run_id
+        if "issue_number" not in base or base["issue_number"] is None:
+            base["issue_number"] = meta.get("issue_number")
+        base.setdefault(
+            "issue_title",
+            str(meta.get("issue_title") or f"Issue #{meta.get('issue_number') or '?'}"),
+        )
+        base.setdefault("branch_name", str(meta.get("branch_name") or ""))
+        base.setdefault("is_rework", bool(meta.get("is_rework", False)))
+        base.setdefault("profile", str(meta.get("profile") or self.config.active_profile))
+        base.setdefault("started_at", paused_at)
+        base.setdefault("current_stage", stage)
+        base["current_phase"] = "paused"
+        base["current_action"] = detail
+        base["paused"] = True
+        base["paused_at"] = paused_at
+        base["paused_reason"] = str(base.get("paused_reason") or default_reason or "")
+        base["paused_stage"] = stage
+        base["paused_detail"] = detail
+        base.setdefault("total_paused_seconds", 0.0)
+        base.setdefault("last_activity_at", paused_at)
+        base.setdefault("action_started_at", paused_at)
+        base.setdefault("rework_cycles", 0)
+        base.setdefault("max_rework_cycles", self.config.guardrails.max_rework_cycles)
+        base.setdefault("max_wall_time_seconds", self.config.guardrails.max_wall_time_seconds)
+        base.setdefault("max_tokens", self.config.guardrails.max_tokens_per_issue)
+        base.setdefault("max_cost_usd", self.config.guardrails.max_cost_usd_per_issue)
+        raw_budget_snap = meta.get("budget")
+        budget_snap: dict[str, Any] = raw_budget_snap if isinstance(raw_budget_snap, dict) else {}
+        if "usage" not in base or not isinstance(base.get("usage"), dict):
+            base["usage"] = dict(budget_snap.get("usage") or TokenUsage().model_dump())
+        if "throughput" not in base or not isinstance(base.get("throughput"), dict):
+            base["throughput"] = {
+                **ThroughputStats().model_dump(),
+                "streaming_state": "idle",
+                "current_tps": 0.0,
+                "recent_points": [],
+            }
+        else:
+            tp = dict(base["throughput"])
+            tp["streaming_state"] = "idle"
+            tp["current_tps"] = 0.0
+            tp.setdefault("recent_points", [])
+            base["throughput"] = tp
+        base.setdefault("stages", [])
+        base.setdefault("activities", [])
+        base.setdefault("dev_commands", [])
+        base.setdefault("qa_commands", [])
+        base.setdefault("rework_events", [])
+        base.setdefault("skipped_stages", {})
+        base.setdefault("provenance", {})
+        base.setdefault("router_decisions", {"plan": None, "pre_build": None, "pre_merge": None})
+        return base
+
+    def _hydrate_paused_state_from_disk(self, saved_pause: dict[str, Any]) -> None:
+        """Restore persisted pause flag, parked run cards, and daemon resume config after restart."""
+        paused_at = saved_pause.get("paused_at")
+        reason = str(saved_pause.get("reason") or "")
+        persisted_runs = saved_pause.get("paused_runs") or {}
+        self._pause_controller.restore_from_disk(
+            paused=True,
+            paused_at=paused_at,
+            reason=reason,
+            persisted_runs=persisted_runs,
+        )
+        with self._lock:
+            self._daemon_state["paused"] = True
+            if saved_pause.get("daemon_was_running"):
+                self._saved_daemon_resume = {
+                    "was_running": True,
+                    "interval_seconds": saved_pause.get("daemon_interval_seconds"),
+                    "profile": saved_pause.get("daemon_profile"),
+                }
+                if saved_pause.get("daemon_interval_seconds") is not None:
+                    self._daemon_state["interval_seconds"] = int(
+                        saved_pause["daemon_interval_seconds"]
+                    )
+                if saved_pause.get("daemon_profile"):
+                    self._daemon_state["profile"] = str(saved_pause["daemon_profile"])
+            for rid, raw_meta in persisted_runs.items():
+                if not isinstance(raw_meta, dict):
+                    continue
+                meta = dict(raw_meta)
+                self._suspended_runs[rid] = meta
+                card = self._build_hydrated_paused_run_card(
+                    rid,
+                    meta,
+                    default_paused_at=paused_at,
+                    default_reason=reason,
+                )
+                self._active_runs[rid] = card
+            self._active_run = next(iter(self._active_runs.values()), None)
+            self._worker_running = bool(self._active_runs)
+        logger.info(
+            "Restored durable factory paused state from disk (%d parked run(s), daemon_was_running=%s).",
+            len(self._suspended_runs),
+            bool(self._saved_daemon_resume.get("was_running")),
+        )
 
     @property
     def github_auth(self) -> GitHubAuthProvider | None:
@@ -755,21 +884,62 @@ class FactoryRuntimeManager:
         return self._closed
 
     def close(self) -> None:
+        is_paused = self._pause_controller.is_paused
         with self._lock:
             self._closed = True
             subscribers = list(self._subscribers)
             pending_timer = self._board_updated_timer
             self._board_updated_timer = None
             self._board_updated_pending_payload = None
+            daemon_was_running = bool(self._daemon_state.get("running")) or bool(
+                self._saved_daemon_resume.get("was_running")
+            )
+            daemon_interval = self._daemon_state.get(
+                "interval_seconds"
+            ) or self._saved_daemon_resume.get("interval_seconds")
+            daemon_profile = self._daemon_state.get("profile") or self._saved_daemon_resume.get(
+                "profile"
+            )
             cancel_events = [
                 ev
                 for slot in self._active_worker_slots.values()
                 if isinstance((ev := slot.get("cancel_event")), threading.Event)
             ]
+            worker_threads = [
+                th
+                for slot in self._active_worker_slots.values()
+                if isinstance((th := slot.get("thread")), threading.Thread) and th.is_alive()
+            ]
+            active_snaps = {
+                rid: self._snapshot_active_run_unlocked(run_obj)
+                for rid, run_obj in self._active_runs.items()
+            }
         self._pause_controller.remove_listener(self._on_pause_state_changed)
-        for ev in cancel_events:
-            ev.set()
-        self._pause_controller.wake_all()
+        if is_paused:
+            snap_state = self._pause_controller.snapshot()
+            self._pause_store.set_paused(
+                True,
+                paused_at=snap_state.get("paused_at"),
+                reason=str(snap_state.get("reason") or ""),
+                daemon_was_running=daemon_was_running,
+                daemon_interval_seconds=(
+                    int(daemon_interval) if daemon_interval is not None else None
+                ),
+                daemon_profile=(str(daemon_profile) if daemon_profile else None),
+            )
+            for rid, run_snap in active_snaps.items():
+                self._pause_store.update_active_run_snapshot(rid, run_snap)
+            self._pause_controller.suspend_for_shutdown()
+            deadline = time.monotonic() + 3.0
+            for th in worker_threads:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                th.join(timeout=remaining)
+        else:
+            for ev in cancel_events:
+                ev.set()
+            self._pause_controller.wake_all()
         if pending_timer is not None:
             pending_timer.cancel()
         for loop, queue in subscribers:
@@ -2474,6 +2644,10 @@ class FactoryRuntimeManager:
                         "timestamp": ts,
                     }
                 )
+                paused_rid = str(event.get("run_id") or self._active_run.get("run_id") or "")
+                if paused_rid:
+                    snap_copy = self._snapshot_active_run_unlocked(self._active_run)
+                    self._pause_store.update_active_run_snapshot(paused_rid, snap_copy)
 
             elif ev_type == "run_resumed" and self._active_run is not None:
                 resumed_stage = str(
@@ -3069,10 +3243,27 @@ class FactoryRuntimeManager:
         daemon_snapshot: dict[str, Any] | None = None
         with self._lock:
             self._daemon_state["paused"] = True
-            if self._daemon_state.get("running"):
+            daemon_running = bool(self._daemon_state.get("running"))
+            daemon_interval = self._daemon_state.get("interval_seconds")
+            daemon_profile = self._daemon_state.get("profile")
+            if daemon_running:
                 self._daemon_state["next_poll_at"] = None
                 daemon_snapshot = dict(self._daemon_state)
         state = self.get_pause_state()
+        self._pause_store.set_paused(
+            True,
+            paused_at=state.get("paused_at"),
+            reason=str(state.get("reason") or ""),
+            daemon_was_running=(
+                True
+                if daemon_running
+                else (False if not already_paused else None)
+            ),
+            daemon_interval_seconds=(
+                int(daemon_interval) if daemon_running and daemon_interval is not None else None
+            ),
+            daemon_profile=(str(daemon_profile) if daemon_running and daemon_profile else None),
+        )
         if not already_paused:
             active_count = int(state.get("active_count") or 0)
             detail = (
@@ -3100,22 +3291,121 @@ class FactoryRuntimeManager:
         self._broadcast_worker_state()
         return state
 
+    def _relaunch_suspended_run(self, meta: dict[str, Any]) -> None:
+        """Relaunch a single durably suspended run loaded from disk after a server restart."""
+        rid = str(meta.get("run_id") or "").strip()
+        kind = str(meta.get("kind") or "issue").strip().lower()
+        issue_num = meta.get("issue_number")
+        if not isinstance(issue_num, int):
+            if rid:
+                self._pause_store.remove_paused_run(rid)
+            return
+        turn_cp = self._pause_store.load_turn_checkpoint(rid) if rid else None
+        enriched_meta = dict(meta)
+        if turn_cp is not None:
+            enriched_meta["turn_checkpoint"] = turn_cp
+        run_kwargs = dict(meta.get("run_kwargs") or {}) if isinstance(meta.get("run_kwargs"), dict) else {}
+        try:
+            if kind == "uat":
+                self.start_run_uat(
+                    issue_num,
+                    provider=run_kwargs.get("provider"),
+                    model=run_kwargs.get("model"),
+                    effort=run_kwargs.get("effort"),
+                    skill=run_kwargs.get("skill"),
+                    auto_merge=run_kwargs.get("auto_merge"),
+                    run_id_override=rid or None,
+                    resume_metadata=enriched_meta,
+                )
+            elif kind == "rescope":
+                self.start_run_rescope(
+                    issue_num,
+                    provider=run_kwargs.get("provider"),
+                    model=run_kwargs.get("model"),
+                    effort=run_kwargs.get("effort"),
+                    skill=run_kwargs.get("skill"),
+                    auto_apply=run_kwargs.get("auto_apply"),
+                    run_id_override=rid or None,
+                    resume_metadata=enriched_meta,
+                )
+            elif kind == "block_resolver":
+                self.start_run_resolve_block(
+                    issue_num,
+                    provider=run_kwargs.get("provider"),
+                    model=run_kwargs.get("model"),
+                    effort=run_kwargs.get("effort"),
+                    force=True,
+                    run_id_override=rid or None,
+                    resume_metadata=enriched_meta,
+                )
+            else:
+                self._launch_single_run(
+                    issue_number=issue_num,
+                    force_rework=bool(meta.get("is_rework", False)),
+                    profile=(str(meta["profile"]) if meta.get("profile") else None),
+                    allow_unready=True,
+                    run_id_override=rid or None,
+                    resume_metadata=enriched_meta,
+                )
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("Failed to relaunch durably paused run %s (issue #%d): %s", rid, issue_num, exc)
+            if rid:
+                self._pause_store.remove_paused_run(rid)
+            self.push_log(
+                level="error",
+                logger_name="vibefab.ui",
+                message=f"Could not resume persisted paused run {rid} (issue #{issue_num}): {exc}",
+                run_id=rid or None,
+                issue_number=issue_num,
+            )
+
     def resume_factory(self) -> dict[str, Any]:
         """Resume all paused work at their exact parked step and re-enable new work dispatch."""
         was_paused = self._pause_controller.is_paused
-        self._pause_controller.resume()
         daemon_snapshot: dict[str, Any] | None = None
         with self._lock:
+            suspended_to_resume = [dict(m) for m in self._suspended_runs.values()]
+            self._suspended_runs.clear()
+            daemon_resume = dict(self._saved_daemon_resume)
+            self._saved_daemon_resume.clear()
+            for meta in suspended_to_resume:
+                rid = str(meta.get("run_id") or "")
+                if rid and rid in self._active_runs:
+                    self._active_runs.pop(rid, None)
+                    self._run_metrics.pop(rid, None)
+            self._active_run = next(iter(self._active_runs.values()), None)
+            self._worker_running = bool(self._active_worker_slots or self._active_runs)
             self._daemon_state["paused"] = False
             if self._daemon_state.get("running"):
                 daemon_snapshot = dict(self._daemon_state)
+        self._pause_controller.resume()
+        self._pause_store.set_paused(False, clear_runs=False)
         self._daemon_wake.set()
+
+        for meta in suspended_to_resume:
+            self._relaunch_suspended_run(meta)
+
+        if daemon_resume.get("was_running") and not self._daemon_state.get("running"):
+            try:
+                self.start_daemon(
+                    interval_seconds=daemon_resume.get("interval_seconds"),
+                    profile=daemon_resume.get("profile"),
+                )
+                daemon_snapshot = None  # start_daemon already broadcasts daemon_state
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Could not restart daemon after durable resume: %s", exc)
+
         state = self.get_pause_state()
         if was_paused:
+            relaunch_note = (
+                f" Relaunched {len(suspended_to_resume)} persisted run(s) from checkpoint."
+                if suspended_to_resume
+                else ""
+            )
             self.push_log(
                 level="info",
                 logger_name="vibefab.ui",
-                message="Factory resumed — parked runs and new work dispatch resumed.",
+                message=f"Factory resumed — parked runs and new work dispatch resumed.{relaunch_note}",
             )
         if daemon_snapshot is not None:
             self.broadcast(
@@ -4405,30 +4695,82 @@ class FactoryRuntimeManager:
         allow_unready: bool = False,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
+        slot_id: str | None = None,
     ) -> RunSummary | None:
         cfg = self._build_run_config(profile)
+        observed_run_id: list[str] = [str(run_id or (resume_metadata or {}).get("run_id") or "")]
 
         def _event_wrapper(ev: dict[str, Any]) -> None:
+            if ev.get("run_id") and not observed_run_id[0]:
+                observed_run_id[0] = str(ev["run_id"])
+                if slot_id:
+                    with self._lock:
+                        slot = self._active_worker_slots.get(slot_id)
+                        if slot is not None and not slot.get("run_id"):
+                            slot["run_id"] = observed_run_id[0]
             if ev.get("type") == "run_started" and "profile" not in ev:
                 ev = {**ev, "profile": cfg.active_profile}
             self.handle_pipeline_event(ev)
 
         if self._custom_runner is not None:
-            with run_execution_control(
-                run_id=run_id,
-                issue_number=issue_number,
-                pause_controller=self._pause_controller,
-                cancel_event=cancel_event,
-                on_event=_event_wrapper,
-            ):
-                return self._custom_runner(
-                    issue_number, force_rework, cfg.active_profile, _event_wrapper
+            raw_turn_cp = (resume_metadata or {}).get("turn_checkpoint")
+            if raw_turn_cp is None and observed_run_id[0] and resume_metadata is not None:
+                raw_turn_cp = self._pause_store.load_turn_checkpoint(observed_run_id[0])
+            custom_resume_box = (
+                ResumeCheckpointBox(raw_turn_cp) if isinstance(raw_turn_cp, dict) else None
+            )
+
+            def _save_custom_pause(
+                parked_stage: str,
+                parked_detail: str,
+                turn_cp: dict[str, Any] | None,
+            ) -> None:
+                eff_rid = observed_run_id[0] or (
+                    f"issue-{issue_number}" if issue_number is not None else f"custom-{slot_id or 'run'}"
                 )
+                self._pause_store.upsert_paused_run(
+                    eff_rid,
+                    {
+                        "kind": "issue",
+                        "target_repo": cfg.target_repo,
+                        "issue_number": issue_number,
+                        "is_rework": bool(force_rework),
+                        "profile": cfg.active_profile,
+                        "stage": parked_stage,
+                        "detail": parked_detail,
+                        "paused_at": datetime.now(UTC).isoformat(),
+                    },
+                    turn_checkpoint=turn_cp,
+                )
+
+            suspended_custom = False
+            try:
+                with run_execution_control(
+                    run_id=observed_run_id[0] or None,
+                    issue_number=issue_number,
+                    pause_controller=self._pause_controller,
+                    cancel_event=cancel_event,
+                    on_event=_event_wrapper,
+                    checkpoint_saver=_save_custom_pause,
+                    resume_checkpoint=custom_resume_box,
+                ):
+                    return self._custom_runner(
+                        issue_number, force_rework, cfg.active_profile, _event_wrapper
+                    )
+            except RunSuspendedError:
+                suspended_custom = True
+                raise
+            finally:
+                if not suspended_custom and observed_run_id[0]:
+                    self._pause_store.remove_paused_run(observed_run_id[0])
 
         if self._orchestrator_factory is not None:
             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
             if hasattr(orchestrator, "pause_controller"):
                 orchestrator.pause_controller = self._pause_controller
+            if hasattr(orchestrator, "pause_store"):
+                orchestrator.pause_store = self._pause_store
         else:
             orchestrator = FactoryOrchestrator(
                 config=cfg,
@@ -4441,15 +4783,17 @@ class FactoryRuntimeManager:
                 hw_controller=self._hw_controller,
                 in_flight_issues_provider=self.get_in_flight_issues,
                 pause_controller=self._pause_controller,
+                pause_store=self._pause_store,
             )
 
         if issue_number is not None:
             return orchestrator.run_issue(
                 issue_number,
                 force_rework=force_rework,
-                allow_unready=allow_unready,
+                allow_unready=(allow_unready or resume_metadata is not None),
                 run_id=run_id,
                 cancel_event=cancel_event,
+                resume_metadata=resume_metadata,
             )
         return orchestrator.run_next()
 
@@ -4492,6 +4836,8 @@ class FactoryRuntimeManager:
         from_daemon: bool = False,
         initial_stage: str = "workspace_prep",
         initial_tier: str | None = None,
+        run_id_override: str | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         if self._pause_controller.is_paused:
             raise RuntimeError("Factory is paused — resume the factory before starting new work.")
@@ -4501,11 +4847,14 @@ class FactoryRuntimeManager:
             self._custom_runner is None or self._github_instance is not None
         ):
             issue = self.github.get_issue(issue_number)
-            validate_direct_run_eligibility(issue, allow_unready=allow_unready)
+            validate_direct_run_eligibility(
+                issue,
+                allow_unready=(allow_unready or resume_metadata is not None),
+            )
 
         slot_id = f"slot-{uuid.uuid4().hex[:8]}"
-        pre_run_id: str | None = None
-        if issue_number is not None and self._custom_runner is None:
+        pre_run_id: str | None = run_id_override
+        if pre_run_id is None and issue_number is not None and self._custom_runner is None:
             pre_run_id = (
                 f"issue-{issue_number}-"
                 f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
@@ -4562,15 +4911,18 @@ class FactoryRuntimeManager:
         self._broadcast_worker_state()
 
         def _worker() -> None:
+            suspended = False
             try:
                 with run_log_context(run_id=pre_run_id, issue_number=issue_number):
                     summary = self._execute_sync(
                         issue_number=issue_number,
                         force_rework=force_rework,
                         profile=cfg.active_profile,
-                        allow_unready=allow_unready,
+                        allow_unready=(allow_unready or resume_metadata is not None),
                         run_id=pre_run_id,
                         cancel_event=cancel_ev,
+                        resume_metadata=resume_metadata,
+                        slot_id=slot_id,
                     )
                 if summary is None:
                     self.push_log(
@@ -4594,6 +4946,13 @@ class FactoryRuntimeManager:
                                 "Web UI daemon system audit auto-trigger failed: %s",
                                 audit_exc,
                             )
+            except RunSuspendedError:
+                suspended = True
+                logger.info(
+                    "Factory run %s (issue #%s) suspended cleanly for server restart.",
+                    pre_run_id or slot_id,
+                    issue_number,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Factory run failed: %s", exc)
                 failed_run_id = ""
@@ -4647,15 +5006,21 @@ class FactoryRuntimeManager:
                     self._active_run = next(iter(self._active_runs.values()), None)
                     self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self._broadcast_worker_state()
-                self._broadcast_board_updated()
-                self._daemon_wake.set()
+                if not suspended and stale_rid:
+                    self._pause_store.remove_paused_run(stale_rid)
+                if not suspended:
+                    self._broadcast_worker_state()
+                    self._broadcast_board_updated()
+                    self._daemon_wake.set()
 
         thread = threading.Thread(
             target=_worker,
             name=f"factory-ui-worker-{issue_number or slot_id}",
             daemon=True,
         )
+        with self._lock:
+            if slot_id in self._active_worker_slots:
+                self._active_worker_slots[slot_id]["thread"] = thread
         self._worker_thread = thread
         thread.start()
         return {
@@ -4684,40 +5049,115 @@ class FactoryRuntimeManager:
         )
 
     def cancel_run(self, run_id: str) -> dict[str, Any]:
-        """Request cooperative cancellation of a single active run by `run_id`."""
+        """Request cooperative cancellation of a single active or durably paused run by `run_id`."""
         rid = (run_id or "").strip()
         if not rid:
             raise KeyError("Missing run_id")
+
+        suspended_meta: dict[str, Any] | None = None
         cancelled = False
         issue_num: int | None = None
         with self._lock:
-            for slot in self._active_worker_slots.values():
-                if slot.get("run_id") == rid:
-                    ev = slot.get("cancel_event")
-                    if isinstance(ev, threading.Event):
-                        ev.set()
-                        cancelled = True
-                    raw_num = slot.get("issue_number")
-                    if isinstance(raw_num, int):
-                        issue_num = raw_num
-                    break
-            if rid in self._active_runs:
-                run_obj = self._active_runs[rid]
-                if issue_num is None and isinstance(run_obj.get("issue_number"), int):
-                    issue_num = int(run_obj["issue_number"])
-                run_obj["current_action"] = "Cancelling run (stopping at next safe checkpoint)..."
-                run_obj["last_activity_at"] = datetime.now(UTC).isoformat()
-                if not cancelled:
-                    # Try matching by issue_number on slot when run_id wasn't pre-assigned
-                    for slot in self._active_worker_slots.values():
-                        if issue_num is not None and slot.get("issue_number") == issue_num:
-                            ev = slot.get("cancel_event")
-                            if isinstance(ev, threading.Event):
-                                ev.set()
-                                cancelled = True
-                            break
+            if rid in self._suspended_runs:
+                suspended_meta = self._suspended_runs.pop(rid)
+                self._active_runs.pop(rid, None)
+                self._run_metrics.pop(rid, None)
+                self._active_run = next(iter(self._active_runs.values()), None)
+                self._worker_running = bool(self._active_worker_slots or self._active_runs)
+                self._invalidate_board_cache_unlocked()
+                raw_num = suspended_meta.get("issue_number")
+                if isinstance(raw_num, int):
+                    issue_num = raw_num
+                cancelled = True
+            else:
+                for slot in self._active_worker_slots.values():
+                    if slot.get("run_id") == rid:
+                        ev = slot.get("cancel_event")
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                            cancelled = True
+                        raw_num = slot.get("issue_number")
+                        if isinstance(raw_num, int):
+                            issue_num = raw_num
+                        break
+                if rid in self._active_runs:
+                    run_obj = self._active_runs[rid]
+                    if issue_num is None and isinstance(run_obj.get("issue_number"), int):
+                        issue_num = int(run_obj["issue_number"])
+                    run_obj["current_action"] = "Cancelling run (stopping at next safe checkpoint)..."
+                    run_obj["last_activity_at"] = datetime.now(UTC).isoformat()
+                    if not cancelled:
+                        # Try matching by issue_number on slot when run_id wasn't pre-assigned
+                        for slot in self._active_worker_slots.values():
+                            if issue_num is not None and slot.get("issue_number") == issue_num:
+                                ev = slot.get("cancel_event")
+                                if isinstance(ev, threading.Event):
+                                    ev.set()
+                                    cancelled = True
+                                break
+
         if not cancelled:
             raise KeyError(f"Active run '{rid}' not found")
+
+        if suspended_meta is not None:
+            self._pause_controller.remove_persisted_run(rid)
+            self._pause_store.remove_paused_run(rid)
+            if (
+                issue_num is not None
+                and str(suspended_meta.get("kind") or "issue") == "issue"
+                and not self.demo_mode
+            ):
+                restore_status = (
+                    StatusLabel.CHANGES_REQUESTED
+                    if bool(suspended_meta.get("is_rework", False))
+                    else StatusLabel.READY
+                )
+                try:
+                    self.github.set_status_label(issue_num, restore_status)
+                except Exception as exc:  # noqa: BLE001
+                    logger.warning(
+                        "Could not restore status label on cancelled paused issue #%d: %s",
+                        issue_num,
+                        exc,
+                    )
+            wt_raw = str(suspended_meta.get("worktree_path") or "").strip()
+            if wt_raw:
+                wt_path = Path(wt_raw)
+                if wt_path.exists():
+                    try:
+                        from vibefab.workspace.git_worktree import _force_rmtree
+
+                        base_clone = wt_path.parent.parent / "repo"
+                        if (base_clone / ".git").exists():
+                            subprocess.run(
+                                ["git", "worktree", "remove", "--force", str(wt_path)],
+                                cwd=str(base_clone),
+                                capture_output=True,
+                                text=True,
+                                check=False,
+                                timeout=30,
+                            )
+                        if wt_path.exists():
+                            _force_rmtree(wt_path)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Could not remove worktree %s for cancelled paused run %s: %s",
+                            wt_path,
+                            rid,
+                            exc,
+                        )
+            self.push_log(
+                level="warning",
+                logger_name="vibefab.ui",
+                message=f"Cancelled persisted paused run {rid}.",
+                run_id=rid,
+                issue_number=issue_num,
+            )
+            self._broadcast_pause_state()
+            self._broadcast_worker_state()
+            self._broadcast_board_updated()
+            return {"cancelled": True, "run_id": rid, "issue_number": issue_num}
+
         self._pause_controller.wake_all()
         self.push_log(
             level="warning",
@@ -4738,6 +5178,8 @@ class FactoryRuntimeManager:
         skill: str | None = None,
         auto_merge: bool | None = None,
         from_daemon: bool = False,
+        run_id_override: str | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         slot_id = f"uat-slot-{uuid.uuid4().hex[:8]}"
         cancel_ev = threading.Event()
@@ -4769,7 +5211,7 @@ class FactoryRuntimeManager:
             self._active_worker_slots[slot_id] = {
                 "slot_id": slot_id,
                 "issue_number": issue_number,
-                "run_id": None,
+                "run_id": run_id_override,
                 "cancel_event": cancel_ev,
                 "initial_stage": "merge",
                 "initial_tier": "frontier",
@@ -4785,15 +5227,22 @@ class FactoryRuntimeManager:
         self._broadcast_worker_state()
 
         def _uat_worker() -> None:
+            suspended = False
             try:
                 cfg = self.config.model_copy(deep=True)
 
                 def _event_wrapper(ev: dict[str, Any]) -> None:
+                    if ev.get("type") == "run_started" and ev.get("run_id"):
+                        with self._lock:
+                            slot = self._active_worker_slots.get(slot_id)
+                            if slot is not None:
+                                slot["run_id"] = str(ev["run_id"])
                     self.handle_pipeline_event(ev)
 
                 with (
-                    run_log_context(issue_number=issue_number),
+                    run_log_context(run_id=run_id_override, issue_number=issue_number),
                     run_execution_control(
+                        run_id=run_id_override,
                         issue_number=issue_number,
                         pause_controller=self._pause_controller,
                         cancel_event=cancel_ev,
@@ -4815,6 +5264,8 @@ class FactoryRuntimeManager:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
                             if hasattr(orchestrator, "pause_controller"):
                                 orchestrator.pause_controller = self._pause_controller
+                            if hasattr(orchestrator, "pause_store"):
+                                orchestrator.pause_store = self._pause_store
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -4827,6 +5278,7 @@ class FactoryRuntimeManager:
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
                                 pause_controller=self._pause_controller,
+                                pause_store=self._pause_store,
                             )
                         summary = orchestrator.run_uat(
                             issue_number,
@@ -4835,7 +5287,9 @@ class FactoryRuntimeManager:
                             effort=effort,
                             skill=skill,
                             auto_merge=auto_merge,
+                            run_id=run_id_override,
                             cancel_event=cancel_ev,
+                            resume_metadata=resume_metadata,
                         )
                 if isinstance(summary, RunSummary):
                     if summary.final_status == StatusLabel.DONE:
@@ -4853,6 +5307,9 @@ class FactoryRuntimeManager:
                                 "Web UI daemon system audit auto-trigger failed: %s",
                                 audit_exc,
                             )
+            except RunSuspendedError:
+                suspended = True
+                logger.info("External UAT run for issue #%d suspended cleanly for restart.", issue_number)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("External UAT run failed: %s", exc)
                 failed_run_id = ""
@@ -4891,22 +5348,28 @@ class FactoryRuntimeManager:
             finally:
                 with self._lock:
                     slot_info = self._active_worker_slots.pop(slot_id, {})
-                    stale_rid = str(slot_info.get("run_id") or "")
+                    stale_rid = str(slot_info.get("run_id") or run_id_override or "")
                     if stale_rid and stale_rid in self._active_runs:
                         self._active_runs.pop(stale_rid, None)
                         self._run_metrics.pop(stale_rid, None)
                     self._active_run = next(iter(self._active_runs.values()), None)
                     self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self._broadcast_worker_state()
-                self._broadcast_board_updated()
-                self._daemon_wake.set()
+                if not suspended and stale_rid:
+                    self._pause_store.remove_paused_run(stale_rid)
+                if not suspended:
+                    self._broadcast_worker_state()
+                    self._broadcast_board_updated()
+                    self._daemon_wake.set()
 
         thread = threading.Thread(
             target=_uat_worker,
             name=f"factory-ui-uat-worker-{issue_number}",
             daemon=True,
         )
+        with self._lock:
+            if slot_id in self._active_worker_slots:
+                self._active_worker_slots[slot_id]["thread"] = thread
         self._worker_thread = thread
         thread.start()
         return {
@@ -4928,6 +5391,8 @@ class FactoryRuntimeManager:
         skill: str | None = None,
         auto_apply: bool | None = None,
         from_daemon: bool = False,
+        run_id_override: str | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch an isolated Frontier rescope worker bound to a specific issue_number."""
         slot_id = f"rescope-slot-{uuid.uuid4().hex[:8]}"
@@ -4965,7 +5430,7 @@ class FactoryRuntimeManager:
             self._active_worker_slots[slot_id] = {
                 "slot_id": slot_id,
                 "issue_number": issue_number,
-                "run_id": None,
+                "run_id": run_id_override,
                 "cancel_event": cancel_ev,
                 "initial_stage": "rescope",
                 "initial_tier": "frontier",
@@ -4981,6 +5446,7 @@ class FactoryRuntimeManager:
         self._broadcast_worker_state()
 
         def _rescope_worker() -> None:
+            suspended = False
             try:
                 cfg = self.config.model_copy(deep=True)
 
@@ -4993,8 +5459,9 @@ class FactoryRuntimeManager:
                     self.handle_pipeline_event(ev)
 
                 with (
-                    run_log_context(issue_number=issue_number),
+                    run_log_context(run_id=run_id_override, issue_number=issue_number),
                     run_execution_control(
+                        run_id=run_id_override,
                         issue_number=issue_number,
                         pause_controller=self._pause_controller,
                         cancel_event=cancel_ev,
@@ -5016,6 +5483,8 @@ class FactoryRuntimeManager:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
                             if hasattr(orchestrator, "pause_controller"):
                                 orchestrator.pause_controller = self._pause_controller
+                            if hasattr(orchestrator, "pause_store"):
+                                orchestrator.pause_store = self._pause_store
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -5028,6 +5497,7 @@ class FactoryRuntimeManager:
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
                                 pause_controller=self._pause_controller,
+                                pause_store=self._pause_store,
                             )
                         summary = orchestrator.run_rescope(
                             issue_number,
@@ -5036,11 +5506,16 @@ class FactoryRuntimeManager:
                             effort=effort,
                             skill=skill,
                             auto_apply=auto_apply,
+                            run_id=run_id_override,
                             cancel_event=cancel_ev,
+                            resume_metadata=resume_metadata,
                         )
                 if from_daemon and isinstance(summary, RunSummary):
                     with self._lock:
                         self._daemon_state["completed_runs"] += 1
+            except RunSuspendedError:
+                suspended = True
+                logger.info("Rescope run for issue #%d suspended cleanly for restart.", issue_number)
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Automated rescope run failed for issue #%d: %s", issue_number, exc)
                 failed_run_id = ""
@@ -5079,22 +5554,28 @@ class FactoryRuntimeManager:
             finally:
                 with self._lock:
                     slot_info = self._active_worker_slots.pop(slot_id, {})
-                    stale_rid = str(slot_info.get("run_id") or "")
+                    stale_rid = str(slot_info.get("run_id") or run_id_override or "")
                     if stale_rid and stale_rid in self._active_runs:
                         self._active_runs.pop(stale_rid, None)
                         self._run_metrics.pop(stale_rid, None)
                     self._active_run = next(iter(self._active_runs.values()), None)
                     self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self._broadcast_worker_state()
-                self._broadcast_board_updated()
-                self._daemon_wake.set()
+                if not suspended and stale_rid:
+                    self._pause_store.remove_paused_run(stale_rid)
+                if not suspended:
+                    self._broadcast_worker_state()
+                    self._broadcast_board_updated()
+                    self._daemon_wake.set()
 
         thread = threading.Thread(
             target=_rescope_worker,
             name=f"factory-ui-rescope-worker-{issue_number}",
             daemon=True,
         )
+        with self._lock:
+            if slot_id in self._active_worker_slots:
+                self._active_worker_slots[slot_id]["thread"] = thread
         self._worker_thread = thread
         thread.start()
         return {
@@ -5115,6 +5596,8 @@ class FactoryRuntimeManager:
         effort: str | None = None,
         force: bool = True,
         from_daemon: bool = False,
+        run_id_override: str | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Launch a Frontier block-resolver worker for a blocked or needs-human issue."""
         if self._pause_controller.is_paused:
@@ -5159,7 +5642,7 @@ class FactoryRuntimeManager:
             self._active_worker_slots[slot_id] = {
                 "slot_id": slot_id,
                 "issue_number": issue_number,
-                "run_id": None,
+                "run_id": run_id_override,
                 "cancel_event": cancel_ev,
                 "initial_stage": "block_resolver",
                 "initial_tier": "frontier",
@@ -5175,6 +5658,7 @@ class FactoryRuntimeManager:
         self._broadcast_worker_state()
 
         def _resolve_worker() -> None:
+            suspended = False
             try:
                 cfg = self.config.model_copy(deep=True)
 
@@ -5187,8 +5671,9 @@ class FactoryRuntimeManager:
                     self.handle_pipeline_event(ev)
 
                 with (
-                    run_log_context(issue_number=issue_number),
+                    run_log_context(run_id=run_id_override, issue_number=issue_number),
                     run_execution_control(
+                        run_id=run_id_override,
                         issue_number=issue_number,
                         pause_controller=self._pause_controller,
                         cancel_event=cancel_ev,
@@ -5209,6 +5694,8 @@ class FactoryRuntimeManager:
                             orchestrator = self._orchestrator_factory(cfg, _event_wrapper)
                             if hasattr(orchestrator, "pause_controller"):
                                 orchestrator.pause_controller = self._pause_controller
+                            if hasattr(orchestrator, "pause_store"):
+                                orchestrator.pause_store = self._pause_store
                         else:
                             orchestrator = FactoryOrchestrator(
                                 config=cfg,
@@ -5221,6 +5708,7 @@ class FactoryRuntimeManager:
                                 hw_controller=self._hw_controller,
                                 in_flight_issues_provider=self.get_in_flight_issues,
                                 pause_controller=self._pause_controller,
+                                pause_store=self._pause_store,
                             )
                         summary = orchestrator.run_block_resolver(
                             issue_number,
@@ -5228,11 +5716,19 @@ class FactoryRuntimeManager:
                             model=model,
                             effort=effort,
                             force=force,
+                            run_id=run_id_override,
                             cancel_event=cancel_ev,
+                            resume_metadata=resume_metadata,
                         )
                 if from_daemon and isinstance(summary, RunSummary):
                     with self._lock:
                         self._daemon_state["completed_runs"] += 1
+            except RunSuspendedError:
+                suspended = True
+                logger.info(
+                    "Block resolver run for issue #%d suspended cleanly for restart.",
+                    issue_number,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Frontier block resolver run failed: %s", exc)
                 failed_run_id = ""
@@ -5271,22 +5767,28 @@ class FactoryRuntimeManager:
             finally:
                 with self._lock:
                     slot_info = self._active_worker_slots.pop(slot_id, {})
-                    stale_rid = str(slot_info.get("run_id") or "")
+                    stale_rid = str(slot_info.get("run_id") or run_id_override or "")
                     if stale_rid and stale_rid in self._active_runs:
                         self._active_runs.pop(stale_rid, None)
                         self._run_metrics.pop(stale_rid, None)
                     self._active_run = next(iter(self._active_runs.values()), None)
                     self._worker_running = bool(self._active_worker_slots or self._active_runs)
                     self._invalidate_board_cache_unlocked()
-                self._broadcast_worker_state()
-                self._broadcast_board_updated()
-                self._daemon_wake.set()
+                if not suspended and stale_rid:
+                    self._pause_store.remove_paused_run(stale_rid)
+                if not suspended:
+                    self._broadcast_worker_state()
+                    self._broadcast_board_updated()
+                    self._daemon_wake.set()
 
         thread = threading.Thread(
             target=_resolve_worker,
             name=f"factory-ui-resolve-worker-{issue_number}",
             daemon=True,
         )
+        with self._lock:
+            if slot_id in self._active_worker_slots:
+                self._active_worker_slots[slot_id]["thread"] = thread
         self._worker_thread = thread
         thread.start()
         return {

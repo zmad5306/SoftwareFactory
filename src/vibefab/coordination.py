@@ -29,6 +29,58 @@ class RunCancelledError(RuntimeError):
     """Raised when an active issue run is cooperatively cancelled."""
 
 
+class RunSuspendedError(RuntimeError):
+    """Raised when a parked paused run unwinds cleanly for server shutdown/restart.
+
+    Unlike `RunCancelledError`, a suspended run preserves its git worktree, GitHub
+    `status:in-progress` label, LangGraph SQLite checkpoint, and persisted turn
+    checkpoint on disk so it resumes seamlessly after the server restarts.
+    """
+
+
+class ResumeCheckpointBox:
+    """One-shot container for a persisted mid-turn or deterministic-check checkpoint."""
+
+    def __init__(self, payload: dict[str, Any] | None = None) -> None:
+        self._lock = threading.Lock()
+        self._payload: dict[str, Any] | None = dict(payload) if payload else None
+
+    @property
+    def has_pending(self) -> bool:
+        with self._lock:
+            return self._payload is not None
+
+    def peek(self) -> dict[str, Any] | None:
+        with self._lock:
+            return dict(self._payload) if self._payload is not None else None
+
+    def consume(
+        self,
+        checkpoint_kind: str,
+        *,
+        role: str | None = None,
+        build_step_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        """Return and clear the checkpoint if it matches the requested kind/role/step."""
+        with self._lock:
+            if self._payload is None:
+                return None
+            if str(self._payload.get("checkpoint_kind") or "") != checkpoint_kind:
+                return None
+            if role is not None and str(self._payload.get("role") or "") != role:
+                return None
+            saved_step = str(self._payload.get("build_step_id") or "")
+            if build_step_id is not None and saved_step and saved_step != build_step_id:
+                return None
+            found = dict(self._payload)
+            self._payload = None
+            return found
+
+    def clear(self) -> None:
+        with self._lock:
+            self._payload = None
+
+
 @dataclass(frozen=True)
 class ActiveRunContext:
     """Thread/task-local identity for the currently executing run."""
@@ -67,10 +119,14 @@ class FactoryPauseController:
 
     When paused:
     - Dispatchers (daemon, webhooks, manual run actions) stop starting new work immediately.
-    - Active workers finish their current atomic turn/tool/command, then park cleanly inside
-      `wait_if_paused(...)` with their full in-memory context, git worktree, sandbox container,
-      and paused wall-clock budget intact.
-    - Resuming wakes every parked worker simultaneously at its exact next turn/step.
+    - Active workers finish their current atomic turn/tool/command, durably persist their
+      exact checkpoint to disk, then park cleanly inside `wait_if_paused(...)` with their
+      full in-memory context, git worktree, sandbox container, and paused wall-clock budget.
+    - On clean server shutdown while paused (`suspend_for_shutdown()`), parked workers unwind
+      via `RunSuspendedError` while preserving worktrees, GitHub status, LangGraph SQLite
+      checkpoints, and persisted turn checkpoints on disk.
+    - Resuming wakes every live parked worker and allows callers to relaunch any durably
+      persisted runs restored from disk after a restart.
     - Cancelling a single paused run wakes it cleanly without resuming other paused runs.
     """
 
@@ -78,15 +134,21 @@ class FactoryPauseController:
         self._lock = threading.RLock()
         self._cond = threading.Condition(self._lock)
         self._paused: bool = False
+        self._shutting_down: bool = False
         self._paused_at: str | None = None
         self._paused_mono: float | None = None
         self._reason: str = ""
         self._waiting_runs: dict[str, dict[str, Any]] = {}
+        self._persisted_runs: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[], None]] = []
 
     @property
     def is_paused(self) -> bool:
         return self._paused
+
+    @property
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down
 
     def add_listener(self, callback: Callable[[], None]) -> None:
         """Register a listener invoked whenever pause state or parked runs change."""
@@ -105,6 +167,57 @@ class FactoryPauseController:
         for cb in listeners:
             with contextlib.suppress(Exception):
                 cb()
+
+    def restore_from_disk(
+        self,
+        *,
+        paused: bool,
+        paused_at: str | None = None,
+        reason: str = "",
+        persisted_runs: dict[str, dict[str, Any]] | Collection[dict[str, Any]] | None = None,
+    ) -> None:
+        """Hydrate paused state and durably suspended runs loaded from `PauseStore` on startup."""
+        with self._cond:
+            self._shutting_down = False
+            self._paused = bool(paused)
+            self._paused_at = paused_at if paused else None
+            self._paused_mono = time.monotonic() if paused else None
+            self._reason = (reason or "").strip() if paused else ""
+            self._persisted_runs = {}
+            if paused and persisted_runs:
+                items: list[tuple[str, dict[str, Any]]] = []
+                if isinstance(persisted_runs, dict):
+                    for key, val in persisted_runs.items():
+                        if isinstance(val, dict):
+                            items.append((str(val.get("run_id") or key).strip(), val))
+                else:
+                    for val in persisted_runs:
+                        if isinstance(val, dict):
+                            items.append((str(val.get("run_id") or "").strip(), val))
+                for rid, meta in items:
+                    if not rid:
+                        continue
+                    self._persisted_runs[rid] = {
+                        "run_id": rid,
+                        "issue_number": meta.get("issue_number"),
+                        "stage": str(meta.get("stage") or ""),
+                        "detail": str(meta.get("detail") or "Paused (restored after restart)"),
+                        "paused_at": str(meta.get("paused_at") or paused_at or ""),
+                        "persisted": True,
+                    }
+
+    def remove_persisted_run(self, run_id: str) -> None:
+        changed = False
+        with self._cond:
+            if run_id in self._persisted_runs:
+                self._persisted_runs.pop(run_id, None)
+                changed = True
+        if changed:
+            self._notify_listeners()
+
+    def clear_persisted_runs(self) -> None:
+        with self._cond:
+            self._persisted_runs.clear()
 
     def pause(self, reason: str = "") -> bool:
         """Engage factory-wide pause. Returns True if state transitioned to paused."""
@@ -128,16 +241,23 @@ class FactoryPauseController:
         """Release factory-wide pause and wake all parked workers. Returns True if resumed."""
         changed = False
         with self._cond:
-            if self._paused:
+            if self._paused or self._persisted_runs:
                 self._paused = False
                 self._paused_at = None
                 self._paused_mono = None
                 self._reason = ""
+                self._persisted_runs.clear()
                 self._cond.notify_all()
                 changed = True
         if changed:
             self._notify_listeners()
         return changed
+
+    def suspend_for_shutdown(self) -> None:
+        """Wake all parked workers with `RunSuspendedError` so shutdown preserves paused state on disk."""
+        with self._cond:
+            self._shutting_down = True
+            self._cond.notify_all()
 
     def wake_all(self) -> None:
         """Wake parked workers to re-check cancellation without changing paused state."""
@@ -157,7 +277,7 @@ class FactoryPauseController:
         deadline = (time.monotonic() + timeout) if timeout is not None else None
         with self._cond:
             while self._paused:
-                if stop_event is not None and stop_event.is_set():
+                if self._shutting_down or (stop_event is not None and stop_event.is_set()):
                     return False
                 if deadline is not None:
                     remaining = deadline - time.monotonic()
@@ -174,18 +294,24 @@ class FactoryPauseController:
             paused = self._paused
             paused_at = self._paused_at
             reason = self._reason
-            waiting_map = {k: dict(v) for k, v in self._waiting_runs.items()}
+            combined_waiting: dict[str, dict[str, Any]] = {
+                k: dict(v) for k, v in self._persisted_runs.items()
+            }
+            for k, v in self._waiting_runs.items():
+                combined_waiting[k] = dict(v)
 
-        waiting_list = list(waiting_map.values())
-        paused_run_ids = sorted(waiting_map.keys())
+        waiting_list = list(combined_waiting.values())
+        paused_run_ids = sorted(combined_waiting.keys())
         if active_run_ids is not None:
-            active_set = {str(rid) for rid in active_run_ids if rid}
+            active_set = {str(rid) for rid in active_run_ids if rid} | set(
+                combined_waiting.keys()
+            )
             active_count = len(active_set)
-            parked_active_count = sum(1 for rid in active_set if rid in waiting_map)
+            parked_active_count = sum(1 for rid in active_set if rid in combined_waiting)
             in_flight_count = max(0, active_count - parked_active_count)
         else:
-            active_count = len(waiting_map)
-            parked_active_count = len(waiting_map)
+            active_count = len(combined_waiting)
+            parked_active_count = len(combined_waiting)
             in_flight_count = 0
 
         if not paused:
@@ -217,11 +343,13 @@ class FactoryPauseController:
         cancel_event: threading.Event | None = None,
         budget: Any | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        on_park: Callable[[str, str, str], None] | None = None,
     ) -> bool:
         """Park the calling worker if factory pause is active; always checks cancellation first.
 
         Returns True if the worker parked and resumed, False if not paused.
         Raises `RunCancelledError` if `cancel_event` is set before or during pause.
+        Raises `RunSuspendedError` if `suspend_for_shutdown()` is triggered while parked.
         """
         if cancel_event is not None and cancel_event.is_set():
             raise RunCancelledError(
@@ -279,17 +407,26 @@ class FactoryPauseController:
                         "reason": pause_reason,
                     }
                 )
+        if on_park is not None:
+            with contextlib.suppress(Exception):
+                on_park(stage, eff_detail, paused_at_iso)
         self._notify_listeners()
 
         cancelled = False
+        suspended = False
         try:
             with self._cond:
                 while self._paused:
+                    if self._shutting_down:
+                        suspended = True
+                        break
                     if cancel_event is not None and cancel_event.is_set():
                         cancelled = True
                         break
                     self._cond.wait(timeout=0.25)
-                if cancel_event is not None and cancel_event.is_set():
+                if not suspended and self._shutting_down and self._paused:
+                    suspended = True
+                elif not suspended and cancel_event is not None and cancel_event.is_set():
                     cancelled = True
         finally:
             with self._cond:
@@ -298,7 +435,7 @@ class FactoryPauseController:
             paused_duration = max(0.0, time.monotonic() - paused_mono)
             if callable(exit_pause):
                 exit_pause()
-            if not cancelled and on_event is not None:
+            if not cancelled and not suspended and on_event is not None:
                 with contextlib.suppress(Exception):
                     on_event(
                         {
@@ -311,8 +448,15 @@ class FactoryPauseController:
                             "paused_seconds": round(paused_duration, 2),
                         }
                     )
-            self._notify_listeners()
+            if not suspended:
+                self._notify_listeners()
 
+        if suspended:
+            raise RunSuspendedError(
+                f"Run {run_id or ''} for issue #{issue_number} suspended cleanly for server restart."
+                if issue_number is not None
+                else f"Run {run_id or ''} suspended cleanly for server restart."
+            )
         if cancelled:
             raise RunCancelledError(
                 f"Run {run_id or ''} for issue #{issue_number} was cancelled while paused."
@@ -324,7 +468,7 @@ class FactoryPauseController:
 
 @dataclass(frozen=True)
 class RunExecutionControl:
-    """Thread/task-local cooperative pause and cancel handles for the active worker."""
+    """Thread/task-local cooperative pause, checkpoint, and cancel handles for the active worker."""
 
     run_id: str | None = None
     issue_number: int | None = None
@@ -332,6 +476,9 @@ class RunExecutionControl:
     cancel_event: threading.Event | None = None
     budget: Any | None = None
     on_event: Callable[[dict[str, Any]], None] | None = None
+    checkpoint_saver: Callable[[str, str, dict[str, Any] | None], None] | None = None
+    resume_checkpoint: ResumeCheckpointBox | None = None
+    active_build_step_id: str | None = None
 
 
 _CURRENT_EXECUTION_CONTROL: contextvars.ContextVar[RunExecutionControl | None] = (
@@ -353,8 +500,11 @@ def run_execution_control(
     cancel_event: threading.Event | None = None,
     budget: Any | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    checkpoint_saver: Callable[[str, str, dict[str, Any] | None], None] | None = None,
+    resume_checkpoint: ResumeCheckpointBox | None = None,
+    active_build_step_id: str | None = None,
 ) -> Iterator[None]:
-    """Bind cooperative pause/cancel handles to the current execution context.
+    """Bind cooperative pause/cancel/checkpoint handles to the current execution context.
 
     Unspecified (None) fields inherit from any enclosing `run_execution_control` context.
     """
@@ -374,6 +524,21 @@ def run_execution_control(
         ),
         budget=budget if budget is not None else (prev.budget if prev else None),
         on_event=on_event if on_event is not None else (prev.on_event if prev else None),
+        checkpoint_saver=(
+            checkpoint_saver
+            if checkpoint_saver is not None
+            else (prev.checkpoint_saver if prev else None)
+        ),
+        resume_checkpoint=(
+            resume_checkpoint
+            if resume_checkpoint is not None
+            else (prev.resume_checkpoint if prev else None)
+        ),
+        active_build_step_id=(
+            active_build_step_id
+            if active_build_step_id is not None
+            else (prev.active_build_step_id if prev else None)
+        ),
     )
     token = _CURRENT_EXECUTION_CONTROL.set(merged)
     try:
@@ -392,11 +557,13 @@ def check_pause_or_cancel(
     issue_number: int | None = None,
     budget: Any | None = None,
     on_event: Callable[[dict[str, Any]], None] | None = None,
+    turn_checkpoint_fn: Callable[[], dict[str, Any]] | None = None,
 ) -> bool:
     """Cooperative pause/cancel checkpoint safe to call at any turn, tool, or stage boundary.
 
     Returns True if the calling worker parked due to a factory pause and subsequently resumed.
     Raises `RunCancelledError` if cancellation was requested.
+    Raises `RunSuspendedError` if the server is shutting down while paused.
     """
     ctrl = get_current_execution_control()
     eff_pause = pause_controller if pause_controller is not None else ctrl.pause_controller
@@ -405,6 +572,18 @@ def check_pause_or_cancel(
     eff_issue = issue_number if issue_number is not None else ctrl.issue_number
     eff_budget = budget if budget is not None else ctrl.budget
     eff_on_event = on_event if on_event is not None else ctrl.on_event
+    saver = ctrl.checkpoint_saver
+
+    def _on_park(parked_stage: str, parked_detail: str, _paused_at: str) -> None:
+        if saver is None:
+            return
+        cp_payload: dict[str, Any] | None = None
+        if turn_checkpoint_fn is not None:
+            with contextlib.suppress(Exception):
+                cp_payload = turn_checkpoint_fn()
+                if isinstance(cp_payload, dict) and ctrl.active_build_step_id:
+                    cp_payload.setdefault("build_step_id", ctrl.active_build_step_id)
+        saver(parked_stage, parked_detail, cp_payload)
 
     if eff_pause is not None:
         return eff_pause.wait_if_paused(
@@ -415,6 +594,7 @@ def check_pause_or_cancel(
             cancel_event=eff_cancel,
             budget=eff_budget,
             on_event=eff_on_event,
+            on_park=_on_park if saver is not None else None,
         )
     if eff_cancel is not None and eff_cancel.is_set():
         raise RunCancelledError(

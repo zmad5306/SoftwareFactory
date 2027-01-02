@@ -1022,12 +1022,15 @@ class DockerWorkspaceRunner:
         branch_name: str,
         base_branch: str = "main",
         is_rework: bool = False,
+        *,
+        resume_existing: bool = False,
     ) -> WorkspaceHandle:
         handle = self._git.prepare_issue_workspace(
             issue_number=issue_number,
             branch_name=branch_name,
             base_branch=base_branch,
             is_rework=is_rework,
+            resume_existing=resume_existing,
         )
         handle.sandbox_backend = self.sandbox_config.backend
         handle.sandbox_services = list(self.sandbox_config.active_service_names)
@@ -1037,7 +1040,8 @@ class DockerWorkspaceRunner:
             try:
                 self.stop_container(handle)
             finally:
-                self._git.cleanup_workspace(handle)
+                if not resume_existing:
+                    self._git.cleanup_workspace(handle)
             raise
         return handle
 
@@ -1046,11 +1050,14 @@ class DockerWorkspaceRunner:
         issue_number: int,
         branch_name: str,
         base_branch: str = "main",
+        *,
+        resume_existing: bool = False,
     ) -> WorkspaceHandle:
         handle = self._git.prepare_review_workspace(
             issue_number=issue_number,
             branch_name=branch_name,
             base_branch=base_branch,
+            resume_existing=resume_existing,
         )
         handle.sandbox_backend = self.sandbox_config.backend
         handle.sandbox_services = list(self.sandbox_config.active_service_names)
@@ -1060,7 +1067,8 @@ class DockerWorkspaceRunner:
             try:
                 self.stop_container(handle)
             finally:
-                self._git.cleanup_workspace(handle)
+                if not resume_existing:
+                    self._git.cleanup_workspace(handle)
             raise
         return handle
 

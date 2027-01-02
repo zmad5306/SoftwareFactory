@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import logging
 import os
@@ -16,7 +17,12 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 
 from vibefab.config import GuardrailsConfig, RoleModelConfig
-from vibefab.coordination import check_pause_or_cancel
+from vibefab.coordination import (
+    ResumeCheckpointBox,
+    check_pause_or_cancel,
+    get_current_execution_control,
+    run_execution_control,
+)
 from vibefab.models import RoleName, TokenUsage
 from vibefab.safety import CostBudgetTracker
 from vibefab.tools import WorkspaceToolbox
@@ -852,11 +858,359 @@ def run_bounded_tool_loop(
         guardrails=budget.guardrails,
     )
     compact_char_threshold = compact_token_threshold * 4
-    for step in range(max_steps):
+
+    ctrl = get_current_execution_control()
+    start_step = 0
+    resume_phase = "before_turn"
+    resume_pending_tools: list[ToolCallRequest] = []
+    resume_pending_tool_index = 0
+    resume_loop_detected = False
+    resume_hard_block_duplicate = False
+    resume_response_content = ""
+    resume_nested_cp: dict[str, Any] | None = None
+
+    if ctrl.resume_checkpoint is not None:
+        saved_cp = ctrl.resume_checkpoint.consume(
+            "tool_loop",
+            role=role.value,
+            build_step_id=ctrl.active_build_step_id,
+        )
+        if saved_cp is not None:
+            saved_messages = saved_cp.get("messages")
+            if isinstance(saved_messages, list) and saved_messages:
+                messages = [dict(m) for m in saved_messages if isinstance(m, dict)]
+            start_step = max(0, min(max_steps, int(saved_cp.get("step", 0))))
+            raw_usage = saved_cp.get("role_usage")
+            if isinstance(raw_usage, dict):
+                with contextlib.suppress(Exception):
+                    role_usage = TokenUsage.model_validate(raw_usage)
+            last_content = str(saved_cp.get("last_content") or "")
+            raw_sigs = saved_cp.get("recent_signatures")
+            if isinstance(raw_sigs, list):
+                recent_signatures = [
+                    tuple((str(pair[0]), str(pair[1])) for pair in sig if isinstance(pair, (list, tuple)) and len(pair) == 2)
+                    for sig in raw_sigs
+                    if isinstance(sig, list)
+                ]
+            consecutive_empty_turns = max(0, int(saved_cp.get("consecutive_empty_turns", 0)))
+            last_prompt_tokens = max(0, int(saved_cp.get("last_prompt_tokens", 0)))
+            steps_since_file_edit = max(0, int(saved_cp.get("steps_since_file_edit", 0)))
+            last_progress_nudge_step = int(saved_cp.get("last_progress_nudge_step", -100))
+            resume_phase = str(saved_cp.get("phase") or "before_turn")
+            resume_loop_detected = bool(saved_cp.get("loop_detected", False))
+            resume_hard_block_duplicate = bool(saved_cp.get("hard_block_duplicate", False))
+            resume_response_content = str(saved_cp.get("response_content") or last_content)
+            raw_nested = saved_cp.get("nested_checkpoint")
+            resume_nested_cp = dict(raw_nested) if isinstance(raw_nested, dict) else None
+            raw_pending = saved_cp.get("pending_tool_calls")
+            if isinstance(raw_pending, list):
+                resume_pending_tools = [
+                    ToolCallRequest(
+                        id=str(item.get("id") or ""),
+                        name=str(item.get("name") or ""),
+                        arguments=item.get("arguments", {}),
+                    )
+                    for item in raw_pending
+                    if isinstance(item, dict) and item.get("name")
+                ]
+            resume_pending_tool_index = max(0, int(saved_cp.get("pending_tool_index", 0)))
+            logger.info(
+                "[%s] resuming tool loop from durable pause checkpoint (phase=%s, step=%d/%d, messages=%d)",
+                role.value,
+                resume_phase,
+                start_step + 1,
+                max_steps,
+                len(messages),
+            )
+
+    def _build_loop_checkpoint(
+        *,
+        phase: str,
+        step_idx: int,
+        pending_tools: list[ToolCallRequest] | None = None,
+        pending_tool_index: int = 0,
+        loop_detected_flag: bool = False,
+        hard_block_dup_flag: bool = False,
+        response_content: str = "",
+        nested_checkpoint: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "checkpoint_kind": "tool_loop",
+            "role": role.value,
+            "phase": phase,
+            "step": int(step_idx),
+            "messages": [dict(m) for m in messages],
+            "role_usage": role_usage.model_dump(),
+            "last_content": last_content,
+            "recent_signatures": [
+                [[a, b] for a, b in sig]
+                for sig in recent_signatures[-8:]
+            ],
+            "consecutive_empty_turns": consecutive_empty_turns,
+            "last_prompt_tokens": last_prompt_tokens,
+            "steps_since_file_edit": steps_since_file_edit,
+            "last_progress_nudge_step": last_progress_nudge_step,
+        }
+        if pending_tools is not None:
+            payload["pending_tool_calls"] = [
+                {"id": tc.id, "name": tc.name, "arguments": tc.arguments}
+                for tc in pending_tools
+            ]
+            payload["pending_tool_index"] = int(pending_tool_index)
+            payload["loop_detected"] = bool(loop_detected_flag)
+            payload["hard_block_duplicate"] = bool(hard_block_dup_flag)
+        if response_content:
+            payload["response_content"] = response_content
+        if nested_checkpoint is not None:
+            payload["nested_checkpoint"] = dict(nested_checkpoint)
+        return payload
+
+    def _execute_tool_calls(
+        *,
+        step_idx: int,
+        tool_calls: list[ToolCallRequest],
+        start_idx: int,
+        loop_detected_flag: bool,
+        hard_block_dup_flag: bool,
+    ) -> None:
+        nonlocal last_file_mutation_count, steps_since_file_edit, last_progress_nudge_step
+        assert toolbox is not None
+        for idx in range(start_idx, len(tool_calls)):
+            tc = tool_calls[idx]
+
+            def _make_tool_cp(tool_index: int = idx) -> dict[str, Any]:
+                return _build_loop_checkpoint(
+                    phase="before_tool",
+                    step_idx=step_idx,
+                    pending_tools=tool_calls,
+                    pending_tool_index=tool_index,
+                    loop_detected_flag=loop_detected_flag,
+                    hard_block_dup_flag=hard_block_dup_flag,
+                )
+
+            check_pause_or_cancel(
+                stage=role.value,
+                detail=(
+                    f"Paused before tool {tc.name} "
+                    f"({idx + 1}/{len(tool_calls)}, turn {step_idx + 1}/{max_steps})"
+                ),
+                budget=budget,
+                turn_checkpoint_fn=_make_tool_cp,
+            )
+            args_preview = _format_tool_args_preview(tc.name, tc.arguments)
+            _emit_progress(
+                on_event,
+                "tool_started",
+                role=role.value,
+                step=step_idx + 1,
+                max_steps=max_steps,
+                tool=tc.name,
+                args_preview=args_preview,
+                index=idx + 1,
+                total_in_step=len(tool_calls),
+            )
+            tool_t0 = time.monotonic()
+            hard_block_recon = (
+                can_edit_files
+                and last_file_mutation_count == 0
+                and steps_since_file_edit >= 16
+                and tc.name not in {"write_file", "edit_file", "delete_file"}
+            )
+            hard_block_focus_drift = (
+                can_edit_files
+                and last_file_mutation_count > 0
+                and steps_since_file_edit >= 12
+                and tc.name in {"read_file", "search_code", "list_files"}
+            )
+            if hard_block_dup_flag:
+                logger.warning(
+                    "[%s] blocking repeated duplicate tool call: %s", role.value, tc.name
+                )
+                tool_result = (
+                    "ERROR [LOOP DETECTOR]: Blocked duplicate tool call because you already "
+                    "ran this exact command/call multiple times. Do NOT repeat it again — "
+                    "either edit the file directly, try a fundamentally different command, "
+                    "or finalize your structured JSON output."
+                )
+            elif hard_block_recon:
+                logger.warning(
+                    "[%s] reconnaissance cap reached (%d steps with 0 edits); blocking non-edit tool %s",
+                    role.value,
+                    steps_since_file_edit,
+                    tc.name,
+                )
+                tool_result = (
+                    f"ERROR [RECONNAISSANCE CAP]: You have spent {steps_since_file_edit} "
+                    "consecutive tool steps inspecting without making a single file edit. "
+                    "Read-only inspection and shell exploration are paused until you apply "
+                    "your first concrete `edit_file` or `write_file` change using the context "
+                    "you already gathered. All tools unlock automatically after your first edit."
+                )
+            elif hard_block_focus_drift:
+                logger.warning(
+                    "[%s] focus guard reached (%d consecutive steps since last edit); blocking read-only tool %s",
+                    role.value,
+                    steps_since_file_edit,
+                    tc.name,
+                )
+                tool_result = (
+                    f"ERROR [FOCUS GUARD]: You have spent {steps_since_file_edit} "
+                    "consecutive tool steps reading/searching without making a file edit. "
+                    "Stop re-reading files — apply your next concrete `edit_file` or "
+                    "`write_file` change (or run your verification command / finalize JSON "
+                    "if edits are already complete). Read tools unlock after your next edit."
+                )
+            else:
+                tool_result = toolbox.execute(tc.name, tc.arguments)
+                if loop_detected_flag and idx == len(tool_calls) - 1:
+                    logger.warning(
+                        "[%s] loop detected on repeated tool call(s); injecting nudge",
+                        role.value,
+                    )
+                    tool_result += (
+                        "\n\n[LOOP DETECTOR WARNING] You have repeated the exact same tool call "
+                        "pattern multiple times without making progress. Stop repeating it, "
+                        "inspect whether a test script or side effect is reverting your files "
+                        "(e.g., `git checkout -- .`), and try a different approach."
+                    )
+            if idx == len(tool_calls) - 1 and can_edit_files:
+                cur_file_mutations = getattr(toolbox, "file_mutation_count", 0)
+                if cur_file_mutations > last_file_mutation_count:
+                    last_file_mutation_count = cur_file_mutations
+                    steps_since_file_edit = 0
+                else:
+                    steps_since_file_edit += 1
+                    if (
+                        steps_since_file_edit >= 12
+                        and (step_idx - last_progress_nudge_step) >= 8
+                    ):
+                        last_progress_nudge_step = step_idx
+                        logger.warning(
+                            "[%s] %d consecutive tool steps without any file edit; injecting progress guard",
+                            role.value,
+                            steps_since_file_edit,
+                        )
+                        tool_result += (
+                            f"\n\n[PROGRESS GUARD] You have spent {steps_since_file_edit} "
+                            "consecutive tool steps inspecting without editing any files. "
+                            "Stop re-reading files — apply your next concrete `edit_file` or "
+                            "`write_file` change now, one file at a time."
+                        )
+            tool_elapsed = time.monotonic() - tool_t0
+            first_line = tool_result.splitlines()[0][:120] if tool_result else ""
+            _emit_progress(
+                on_event,
+                "tool_completed",
+                role=role.value,
+                step=step_idx + 1,
+                max_steps=max_steps,
+                tool=tc.name,
+                args_preview=args_preview,
+                elapsed_seconds=round(tool_elapsed, 2),
+                ok=not tool_result.startswith("ERROR"),
+                loop_warning=loop_detected_flag,
+                blocked_loop=hard_block_dup_flag,
+                output_preview=first_line,
+            )
+            logger.info("  -> tool %s(%s) => %s", tc.name, args_preview, first_line)
+            messages.append(
+                {
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "name": tc.name,
+                    "content": tool_result,
+                }
+            )
+
+    def _run_completion_gate_with_checkpoints(
+        *,
+        step_idx: int,
+        resp_content: str,
+        nested_cp: dict[str, Any] | None = None,
+    ) -> str | None:
+        assert completion_gate is not None
+        outer_saver = get_current_execution_control().checkpoint_saver
+
+        def _nested_saver(
+            parked_stage: str,
+            parked_detail: str,
+            inner_cp: dict[str, Any] | None,
+        ) -> None:
+            if outer_saver is None:
+                return
+            outer_saver(
+                parked_stage,
+                parked_detail,
+                _build_loop_checkpoint(
+                    phase="before_completion_gate",
+                    step_idx=step_idx,
+                    response_content=resp_content,
+                    nested_checkpoint=inner_cp,
+                ),
+            )
+
+        nested_box = ResumeCheckpointBox(nested_cp) if nested_cp is not None else None
+        with run_execution_control(
+            checkpoint_saver=_nested_saver if outer_saver is not None else None,
+            resume_checkpoint=nested_box,
+        ):
+            return completion_gate()
+
+    # If resumed mid-tool or mid-completion-gate from a server restart, finish that exact boundary first.
+    if resume_phase == "before_tool" and toolbox is not None and resume_pending_tools:
+        _execute_tool_calls(
+            step_idx=start_step,
+            tool_calls=resume_pending_tools,
+            start_idx=resume_pending_tool_index,
+            loop_detected_flag=resume_loop_detected,
+            hard_block_dup_flag=resume_hard_block_duplicate,
+        )
+        start_step += 1
+    elif resume_phase == "before_completion_gate":
+        if completion_gate is not None and toolbox is not None:
+            if resume_nested_cp is None:
+                check_pause_or_cancel(
+                    stage=role.value,
+                    detail=f"Paused before local verification (turn {start_step + 1}/{max_steps})",
+                    budget=budget,
+                    turn_checkpoint_fn=lambda: _build_loop_checkpoint(
+                        phase="before_completion_gate",
+                        step_idx=start_step,
+                        response_content=resume_response_content,
+                    ),
+                )
+            gate_feedback = _run_completion_gate_with_checkpoints(
+                step_idx=start_step,
+                resp_content=resume_response_content,
+                nested_cp=resume_nested_cp,
+            )
+            if gate_feedback:
+                logger.info(
+                    "[%s] completion gate rejected finish at resumed step %d/%d; continuing in-context",
+                    role.value,
+                    start_step + 1,
+                    max_steps,
+                )
+                messages.append({"role": "assistant", "content": resume_response_content})
+                messages.append({"role": "user", "content": gate_feedback})
+                start_step += 1
+            else:
+                messages.append({"role": "assistant", "content": resume_response_content})
+                return last_content, messages, role_usage
+        else:
+            messages.append({"role": "assistant", "content": resume_response_content})
+            return last_content, messages, role_usage
+
+    for step in range(start_step, max_steps):
+
+        def _make_turn_cp(cur_step: int = step) -> dict[str, Any]:
+            return _build_loop_checkpoint(phase="before_turn", step_idx=cur_step)
+
         check_pause_or_cancel(
             stage=role.value,
             detail=f"Paused before turn {step + 1}/{max_steps} ({role.value})",
             budget=budget,
+            turn_checkpoint_fn=_make_turn_cp,
         )
         budget.check()
         # Compact bulky older tool results only when approaching the context ceiling so normal
@@ -999,139 +1353,13 @@ def run_bounded_tool_loop(
                 ],
             }
             messages.append(assistant_msg)
-            for idx, tc in enumerate(response.tool_calls):
-                check_pause_or_cancel(
-                    stage=role.value,
-                    detail=(
-                        f"Paused before tool {tc.name} "
-                        f"({idx + 1}/{len(response.tool_calls)}, turn {step + 1}/{max_steps})"
-                    ),
-                    budget=budget,
-                )
-                args_preview = _format_tool_args_preview(tc.name, tc.arguments)
-                _emit_progress(
-                    on_event,
-                    "tool_started",
-                    role=role.value,
-                    step=step + 1,
-                    max_steps=max_steps,
-                    tool=tc.name,
-                    args_preview=args_preview,
-                    index=idx + 1,
-                    total_in_step=len(response.tool_calls),
-                )
-                tool_t0 = time.monotonic()
-                hard_block_recon = (
-                    can_edit_files
-                    and last_file_mutation_count == 0
-                    and steps_since_file_edit >= 16
-                    and tc.name not in {"write_file", "edit_file", "delete_file"}
-                )
-                hard_block_focus_drift = (
-                    can_edit_files
-                    and last_file_mutation_count > 0
-                    and steps_since_file_edit >= 12
-                    and tc.name in {"read_file", "search_code", "list_files"}
-                )
-                if hard_block_duplicate:
-                    logger.warning(
-                        "[%s] blocking repeated duplicate tool call: %s", role.value, tc.name
-                    )
-                    tool_result = (
-                        "ERROR [LOOP DETECTOR]: Blocked duplicate tool call because you already "
-                        "ran this exact command/call multiple times. Do NOT repeat it again — "
-                        "either edit the file directly, try a fundamentally different command, "
-                        "or finalize your structured JSON output."
-                    )
-                elif hard_block_recon:
-                    logger.warning(
-                        "[%s] reconnaissance cap reached (%d steps with 0 edits); blocking non-edit tool %s",
-                        role.value,
-                        steps_since_file_edit,
-                        tc.name,
-                    )
-                    tool_result = (
-                        f"ERROR [RECONNAISSANCE CAP]: You have spent {steps_since_file_edit} "
-                        "consecutive tool steps inspecting without making a single file edit. "
-                        "Read-only inspection and shell exploration are paused until you apply "
-                        "your first concrete `edit_file` or `write_file` change using the context "
-                        "you already gathered. All tools unlock automatically after your first edit."
-                    )
-                elif hard_block_focus_drift:
-                    logger.warning(
-                        "[%s] focus guard reached (%d consecutive steps since last edit); blocking read-only tool %s",
-                        role.value,
-                        steps_since_file_edit,
-                        tc.name,
-                    )
-                    tool_result = (
-                        f"ERROR [FOCUS GUARD]: You have spent {steps_since_file_edit} "
-                        "consecutive tool steps reading/searching without making a file edit. "
-                        "Stop re-reading files — apply your next concrete `edit_file` or "
-                        "`write_file` change (or run your verification command / finalize JSON "
-                        "if edits are already complete). Read tools unlock after your next edit."
-                    )
-                else:
-                    tool_result = toolbox.execute(tc.name, tc.arguments)
-                    if loop_detected and idx == len(response.tool_calls) - 1:
-                        logger.warning(
-                            "[%s] loop detected on repeated tool call(s); injecting nudge",
-                            role.value,
-                        )
-                        tool_result += (
-                            "\n\n[LOOP DETECTOR WARNING] You have repeated the exact same tool call "
-                            "pattern multiple times without making progress. Stop repeating it, "
-                            "inspect whether a test script or side effect is reverting your files "
-                            "(e.g., `git checkout -- .`), and try a different approach."
-                        )
-                if idx == len(response.tool_calls) - 1 and can_edit_files:
-                    cur_file_mutations = getattr(toolbox, "file_mutation_count", 0)
-                    if cur_file_mutations > last_file_mutation_count:
-                        last_file_mutation_count = cur_file_mutations
-                        steps_since_file_edit = 0
-                    else:
-                        steps_since_file_edit += 1
-                        if (
-                            steps_since_file_edit >= 12
-                            and (step - last_progress_nudge_step) >= 8
-                        ):
-                            last_progress_nudge_step = step
-                            logger.warning(
-                                "[%s] %d consecutive tool steps without any file edit; injecting progress guard",
-                                role.value,
-                                steps_since_file_edit,
-                            )
-                            tool_result += (
-                                f"\n\n[PROGRESS GUARD] You have spent {steps_since_file_edit} "
-                                "consecutive tool steps inspecting without editing any files. "
-                                "Stop re-reading files — apply your next concrete `edit_file` or "
-                                "`write_file` change now, one file at a time."
-                            )
-                tool_elapsed = time.monotonic() - tool_t0
-                first_line = tool_result.splitlines()[0][:120] if tool_result else ""
-                _emit_progress(
-                    on_event,
-                    "tool_completed",
-                    role=role.value,
-                    step=step + 1,
-                    max_steps=max_steps,
-                    tool=tc.name,
-                    args_preview=args_preview,
-                    elapsed_seconds=round(tool_elapsed, 2),
-                    ok=not tool_result.startswith("ERROR"),
-                    loop_warning=loop_detected,
-                    blocked_loop=hard_block_duplicate,
-                    output_preview=first_line,
-                )
-                logger.info("  -> tool %s(%s) => %s", tc.name, args_preview, first_line)
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": tc.name,
-                        "content": tool_result,
-                    }
-                )
+            _execute_tool_calls(
+                step_idx=step,
+                tool_calls=response.tool_calls,
+                start_idx=0,
+                loop_detected_flag=loop_detected,
+                hard_block_dup_flag=hard_block_duplicate,
+            )
             continue
 
         # Thinking/reasoning models can exhaust `max_tokens` inside reasoning (leaving
@@ -1235,12 +1463,27 @@ def run_bounded_tool_loop(
             and not is_final_turn
             and step < max_steps - 2
         ):
+
+            def _make_gate_cp(
+                cur_step: int = step,
+                resp_text: str = response.content or "",
+            ) -> dict[str, Any]:
+                return _build_loop_checkpoint(
+                    phase="before_completion_gate",
+                    step_idx=cur_step,
+                    response_content=resp_text,
+                )
+
             check_pause_or_cancel(
                 stage=role.value,
                 detail=f"Paused before local verification (turn {step + 1}/{max_steps})",
                 budget=budget,
+                turn_checkpoint_fn=_make_gate_cp,
             )
-            gate_feedback = completion_gate()
+            gate_feedback = _run_completion_gate_with_checkpoints(
+                step_idx=step,
+                resp_content=response.content or "",
+            )
             if gate_feedback:
                 logger.info(
                     "[%s] completion gate rejected finish at step %d/%d; continuing in-context",
@@ -1282,20 +1525,128 @@ def run_structured_role_loop[TModel: BaseModel](
     completion_gate: CompletionGate | None = None,
 ) -> tuple[TModel, list[dict[str, Any]], TokenUsage]:
     """Run a bounded tool loop and parse its structured output with a bounded JSON-repair retry."""
-    raw, messages, role_usage = run_bounded_tool_loop(
-        gateway=gateway,
-        role=role,
-        model_config=model_config,
-        system_prompt=system_prompt,
-        user_prompt=user_prompt,
-        budget=budget,
-        toolbox=toolbox,
-        on_event=on_event,
-        completion_gate=completion_gate,
+    ctrl = get_current_execution_control()
+    resumed_repair_attempt: int | None = None
+    saved_repair = (
+        ctrl.resume_checkpoint.consume(
+            "json_repair",
+            role=role.value,
+            build_step_id=ctrl.active_build_step_id,
+        )
+        if ctrl.resume_checkpoint is not None
+        else None
     )
 
+    if saved_repair is not None:
+        raw = str(saved_repair.get("raw") or "")
+        saved_msgs = saved_repair.get("messages")
+        messages = (
+            [dict(m) for m in saved_msgs if isinstance(m, dict)]
+            if isinstance(saved_msgs, list)
+            else []
+        )
+        raw_usage = saved_repair.get("role_usage")
+        role_usage = TokenUsage()
+        if isinstance(raw_usage, dict):
+            with contextlib.suppress(Exception):
+                role_usage = TokenUsage.model_validate(raw_usage)
+        resumed_repair_attempt = max(0, int(saved_repair.get("attempt", 0)))
+        logger.info(
+            "[%s] resuming structured loop from JSON repair checkpoint (attempt %d/%d)",
+            role.value,
+            resumed_repair_attempt + 1,
+            max_parse_retries,
+        )
+    else:
+        raw, messages, role_usage = run_bounded_tool_loop(
+            gateway=gateway,
+            role=role,
+            model_config=model_config,
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            budget=budget,
+            toolbox=toolbox,
+            on_event=on_event,
+            completion_gate=completion_gate,
+        )
+
+    def _run_repair_turn(attempt_idx: int) -> None:
+        nonlocal raw, role_usage
+        # Lower reasoning effort on JSON-repair turns so thinking models don't exhaust
+        # max_tokens inside reasoning and return empty content a second time.
+        repair_config = (
+            model_config.model_copy(update={"reasoning_effort": "low"})
+            if (model_config.reasoning_effort or "").lower() in {"medium", "high", "xhigh", "max"}
+            else model_config
+        )
+
+        def _make_repair_cp(att: int = attempt_idx) -> dict[str, Any]:
+            return {
+                "checkpoint_kind": "json_repair",
+                "role": role.value,
+                "attempt": int(att),
+                "raw": raw,
+                "messages": [dict(m) for m in messages],
+                "role_usage": role_usage.model_dump(),
+            }
+
+        check_pause_or_cancel(
+            stage=role.value,
+            detail=(
+                f"Paused before JSON repair turn {attempt_idx + 1}/{max_parse_retries} "
+                f"({role.value})"
+            ),
+            budget=budget,
+            turn_checkpoint_fn=_make_repair_cp,
+        )
+        t0 = time.monotonic()
+        response = _invoke_gateway(
+            gateway=gateway,
+            role=role,
+            model_config=repair_config,
+            messages=messages,
+            tools=None,
+            budget=budget,
+            on_event=on_event,
+            step=model_config.max_tool_steps,
+            max_steps=model_config.max_tool_steps,
+        )
+        elapsed = time.monotonic() - t0
+        role_usage = role_usage.add(response.usage)
+        budget.record(response.usage)
+        effective_gen = response.generation_seconds if response.generation_seconds > 0 else elapsed
+        repair_tps = budget.record_throughput(
+            response.usage.completion_tokens,
+            effective_gen,
+            peak_tokens_per_second=response.peak_tokens_per_second,
+        )
+        _emit_progress(
+            on_event,
+            "step_completed",
+            role=role.value,
+            step=model_config.max_tool_steps,
+            max_steps=model_config.max_tool_steps,
+            model=model_config.model,
+            elapsed_seconds=round(elapsed, 2),
+            generation_seconds=round(effective_gen, 3),
+            tokens_per_second=repair_tps,
+            throughput=budget.throughput.model_dump(),
+            usage=response.usage.model_dump(),
+            total_usage=budget.usage.model_dump(),
+            tool_call_count=0,
+            is_final_turn=True,
+            is_json_repair=True,
+        )
+        raw = response.content
+        messages.append({"role": "assistant", "content": raw})
+
+    start_attempt = 0
+    if resumed_repair_attempt is not None:
+        _run_repair_turn(resumed_repair_attempt)
+        start_attempt = resumed_repair_attempt + 1
+
     last_error: Exception | None = None
-    for attempt in range(max_parse_retries + 1):
+    for attempt in range(start_attempt, max_parse_retries + 1):
         try:
             return parse_structured_output(raw, schema_cls), messages, role_usage
         except ValueError as exc:
@@ -1337,61 +1688,7 @@ def run_structured_role_loop[TModel: BaseModel](
                     ),
                 }
             )
-            # Lower reasoning effort on JSON-repair turns so thinking models don't exhaust
-            # max_tokens inside reasoning and return empty content a second time.
-            repair_config = (
-                model_config.model_copy(update={"reasoning_effort": "low"})
-                if (model_config.reasoning_effort or "").lower() in {"medium", "high", "xhigh", "max"}
-                else model_config
-            )
-            check_pause_or_cancel(
-                stage=role.value,
-                detail=(
-                    f"Paused before JSON repair turn {attempt + 1}/{max_parse_retries} "
-                    f"({role.value})"
-                ),
-                budget=budget,
-            )
-            t0 = time.monotonic()
-            response = _invoke_gateway(
-                gateway=gateway,
-                role=role,
-                model_config=repair_config,
-                messages=messages,
-                tools=None,
-                budget=budget,
-                on_event=on_event,
-                step=model_config.max_tool_steps,
-                max_steps=model_config.max_tool_steps,
-            )
-            elapsed = time.monotonic() - t0
-            role_usage = role_usage.add(response.usage)
-            budget.record(response.usage)
-            effective_gen = response.generation_seconds if response.generation_seconds > 0 else elapsed
-            repair_tps = budget.record_throughput(
-                response.usage.completion_tokens,
-                effective_gen,
-                peak_tokens_per_second=response.peak_tokens_per_second,
-            )
-            _emit_progress(
-                on_event,
-                "step_completed",
-                role=role.value,
-                step=model_config.max_tool_steps,
-                max_steps=model_config.max_tool_steps,
-                model=model_config.model,
-                elapsed_seconds=round(elapsed, 2),
-                generation_seconds=round(effective_gen, 3),
-                tokens_per_second=repair_tps,
-                throughput=budget.throughput.model_dump(),
-                usage=response.usage.model_dump(),
-                total_usage=budget.usage.model_dump(),
-                tool_call_count=0,
-                is_final_turn=True,
-                is_json_repair=True,
-            )
-            raw = response.content
-            messages.append({"role": "assistant", "content": raw})
+            _run_repair_turn(attempt)
 
     raise StructuredOutputParseError(f"Failed to parse {schema_cls.__name__}: {last_error}")
 

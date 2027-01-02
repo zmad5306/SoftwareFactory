@@ -31,6 +31,8 @@ from vibefab.config import (
 from vibefab.coordination import (
     FactoryPauseController,
     RepoCoordinator,
+    ResumeCheckpointBox,
+    RunSuspendedError,
     check_pause_or_cancel,
     default_coordinator,
     run_execution_control,
@@ -62,6 +64,7 @@ from vibefab.models import (
     TokenUsage,
 )
 from vibefab.notifications import NotificationService
+from vibefab.pause_store import PauseStore
 from vibefab.refinement.engine import RefinementEngine
 from vibefab.refinement.store import RefinementStore
 from vibefab.rescope.base import RescopeProvider, RescopeProviderRegistry
@@ -143,12 +146,23 @@ class FactoryOrchestrator:
         hw_controller: HardwareAdmissionController | None = None,
         in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
         pause_controller: FactoryPauseController | None = None,
+        pause_store: PauseStore | None = None,
     ) -> None:
         self.config = config
         self.coordinator: RepoCoordinator = coordinator or default_coordinator()
+        self.pause_store: PauseStore = pause_store or PauseStore(config.state_dir)
         self.pause_controller: FactoryPauseController = (
             pause_controller or FactoryPauseController()
         )
+        if pause_controller is None:
+            saved_pause = self.pause_store.load()
+            if saved_pause.get("paused"):
+                self.pause_controller.restore_from_disk(
+                    paused=True,
+                    paused_at=saved_pause.get("paused_at"),
+                    reason=str(saved_pause.get("reason") or ""),
+                    persisted_runs=saved_pause.get("paused_runs"),
+                )
         self.hw_controller: HardwareAdmissionController | None = hw_controller
         self._external_in_flight_provider = in_flight_issues_provider
         self._pool_lock = threading.RLock()
@@ -328,16 +342,36 @@ class FactoryOrchestrator:
             self.pause_controller = ctrl
         return ctrl
 
+    def _get_pause_store(self) -> PauseStore | None:
+        store = getattr(self, "pause_store", None)
+        if store is None:
+            cfg = getattr(self, "config", None)
+            state_dir = getattr(cfg, "state_dir", None) if cfg is not None else None
+            if state_dir is not None:
+                store = PauseStore(state_dir)
+                self.pause_store = store
+        return store
+
     def pause(self, reason: str = "") -> dict[str, Any]:
         """Pause all active workers at the next safe turn/step and stop dispatching new work."""
         self._get_pause_controller().pause(reason=reason)
         state = self.get_pause_state()
+        store = self._get_pause_store()
+        if store is not None:
+            store.set_paused(
+                True,
+                paused_at=state.get("paused_at"),
+                reason=str(state.get("reason") or ""),
+            )
         self._emit("factory_pause_state", pause=state)
         return state
 
     def resume(self) -> dict[str, Any]:
         """Resume all paused workers and re-enable dispatching new work."""
         self._get_pause_controller().resume()
+        store = self._get_pause_store()
+        if store is not None:
+            store.set_paused(False, clear_runs=False)
         state = self.get_pause_state()
         self._emit("factory_pause_state", pause=state)
         return state
@@ -474,6 +508,93 @@ class FactoryOrchestrator:
                 self._active_workers.pop(run_id, None)
                 self._cancel_events.pop(run_id, None)
 
+    def _prepare_issue_workspace_compat(
+        self,
+        *,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str,
+        is_rework: bool,
+        resume_existing: bool = False,
+    ) -> WorkspaceHandle:
+        if resume_existing:
+            try:
+                return self.workspace.prepare_issue_workspace(  # type: ignore[call-arg]
+                    issue_number=issue_number,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    is_rework=is_rework,
+                    resume_existing=True,
+                )
+            except TypeError:
+                pass
+        return self.workspace.prepare_issue_workspace(
+            issue_number=issue_number,
+            branch_name=branch_name,
+            base_branch=base_branch,
+            is_rework=is_rework,
+        )
+
+    def _prepare_review_workspace_compat(
+        self,
+        *,
+        issue_number: int,
+        branch_name: str,
+        base_branch: str,
+        resume_existing: bool = False,
+    ) -> WorkspaceHandle:
+        if resume_existing:
+            try:
+                return self.workspace.prepare_review_workspace(  # type: ignore[call-arg]
+                    issue_number=issue_number,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    resume_existing=True,
+                )
+            except TypeError:
+                pass
+        return self.workspace.prepare_review_workspace(
+            issue_number=issue_number,
+            branch_name=branch_name,
+            base_branch=base_branch,
+        )
+
+    def _checkpoint_worktree_for_pause(
+        self,
+        workspace: WorkspaceRunner,
+        handle: WorkspaceHandle | None,
+        *,
+        issue_number: int,
+        stage: str,
+        detail: str,
+    ) -> None:
+        """Best-effort local WIP commit (+ optional push) when parking a run on pause."""
+        if handle is None:
+            return
+        try:
+            if workspace.find_unresolved_conflicts(handle):
+                return
+            short_detail = (detail or stage or "paused").strip().splitlines()[0][:100]
+            committed = workspace.commit_all(
+                handle,
+                f"wip(pause): {short_detail} (#{issue_number})",
+            )
+            if committed and self.config.guardrails.push_checkpoints_to_remote:
+                try:
+                    workspace.push_branch(handle)
+                except Exception as push_exc:  # noqa: BLE001
+                    logger.debug(
+                        "Best-effort remote pause checkpoint push skipped for #%d: %s",
+                        issue_number,
+                        push_exc,
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Best-effort worktree pause commit skipped for issue #%d: %s",
+                issue_number,
+                exc,
+            )
+
     def _execute_work_item(
         self,
         work_item: ScheduledWorkItem,
@@ -486,19 +607,29 @@ class FactoryOrchestrator:
         bypass_plan_cache: bool = False,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         # Refresh full issue (including comments) and open PR review comments.
         issue = self.github.get_issue(work_item.issue.number)
         metadata = parse_issue_metadata(issue)
         existing_pr = self.github.find_open_pr_for_issue(issue.number)
-        is_rework = work_item.is_rework or issue.has_label(StatusLabel.CHANGES_REQUESTED.value)
-
-        branch_name = (
-            existing_pr.head_branch
-            if existing_pr is not None
-            else branch_name_for_issue(issue.number, issue.title)
+        is_resume = resume_metadata is not None
+        is_rework = (
+            bool(resume_metadata.get("is_rework"))
+            if (resume_metadata is not None and "is_rework" in resume_metadata)
+            else (work_item.is_rework or issue.has_label(StatusLabel.CHANGES_REQUESTED.value))
         )
-        run_id = run_id or (
+
+        saved_branch = str((resume_metadata or {}).get("branch_name") or "").strip()
+        branch_name = (
+            saved_branch
+            or (
+                existing_pr.head_branch
+                if existing_pr is not None
+                else branch_name_for_issue(issue.number, issue.title)
+            )
+        )
+        run_id = run_id or str((resume_metadata or {}).get("run_id") or "").strip() or (
             f"issue-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
@@ -506,11 +637,75 @@ class FactoryOrchestrator:
         eff_cancel_event = self._register_active_worker(
             run_id=run_id,
             issue_number=issue.number,
-            current_stage="workspace_prep",
+            current_stage=str((resume_metadata or {}).get("stage") or "workspace_prep"),
             active_tier=None,
             cancel_event=cancel_event,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
+        pause_store = self._get_pause_store()
+
+        budget = CostBudgetTracker(self.config.guardrails)
+        if is_resume and isinstance((resume_metadata or {}).get("budget"), dict):
+            budget.restore_state(resume_metadata["budget"])  # type: ignore[index]
+
+        turn_cp_payload: dict[str, Any] | None = None
+        if is_resume:
+            raw_turn_cp = (resume_metadata or {}).get("turn_checkpoint")
+            if isinstance(raw_turn_cp, dict):
+                turn_cp_payload = dict(raw_turn_cp)
+            elif pause_store is not None:
+                turn_cp_payload = pause_store.load_turn_checkpoint(run_id)
+        resume_box = ResumeCheckpointBox(turn_cp_payload) if turn_cp_payload is not None else None
+
+        handle_ref: list[WorkspaceHandle | None] = [None]
+        active_ws_ref: list[WorkspaceRunner] = [self.workspace]
+
+        def _save_pause_checkpoint(
+            parked_stage: str,
+            parked_detail: str,
+            turn_cp: dict[str, Any] | None,
+        ) -> None:
+            self._checkpoint_worktree_for_pause(
+                active_ws_ref[0],
+                handle_ref[0],
+                issue_number=issue.number,
+                stage=parked_stage,
+                detail=parked_detail,
+            )
+            if pause_store is None:
+                return
+            wt_path = (
+                str(handle_ref[0].worktree_path)
+                if handle_ref[0] is not None
+                else str((resume_metadata or {}).get("worktree_path") or "")
+            )
+            pause_store.upsert_paused_run(
+                run_id,
+                {
+                    "kind": "issue",
+                    "target_repo": self.config.target_repo,
+                    "issue_number": issue.number,
+                    "issue_title": issue.title,
+                    "branch_name": branch_name,
+                    "base_branch": self.config.default_branch,
+                    "is_rework": bool(is_rework),
+                    "profile": self.config.active_profile,
+                    "stage": parked_stage,
+                    "detail": parked_detail,
+                    "worktree_path": wt_path,
+                    "paused_at": datetime.now(UTC).isoformat(),
+                    "budget": budget.snapshot_state(),
+                    "run_kwargs": {
+                        "skip_external_uat": skip_external_uat,
+                        "uat_provider_name": uat_provider_name,
+                        "uat_model": uat_model,
+                        "uat_effort": uat_effort,
+                        "uat_skill": uat_skill,
+                        "bypass_plan_cache": bypass_plan_cache,
+                    },
+                },
+                turn_checkpoint=turn_cp,
+            )
 
         split_from = parse_split_from(issue)
         parent_followup = is_parent_acceptance_followup(issue)
@@ -525,6 +720,7 @@ class FactoryOrchestrator:
         except Exception:  # noqa: BLE001
             prior_run_count = 0
 
+        suspended = False
         try:
             with (
                 run_log_context(run_id=run_id, issue_number=issue.number),
@@ -533,7 +729,10 @@ class FactoryOrchestrator:
                     issue_number=issue.number,
                     pause_controller=getattr(self, "pause_controller", None),
                     cancel_event=eff_cancel_event,
+                    budget=budget,
                     on_event=worker_on_event,
+                    checkpoint_saver=_save_pause_checkpoint,
+                    resume_checkpoint=resume_box,
                 ),
             ):
                 self._emit(
@@ -543,6 +742,7 @@ class FactoryOrchestrator:
                     issue_title=issue.title,
                     branch_name=branch_name,
                     is_rework=is_rework,
+                    resumed=is_resume,
                     existing_pr_number=(existing_pr.number if existing_pr is not None else None),
                     split_from=split_from,
                     is_parent_acceptance_followup=parent_followup,
@@ -554,19 +754,25 @@ class FactoryOrchestrator:
                     max_tokens=self.config.guardrails.max_tokens_per_issue,
                     max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
                     phase="preparing_worktree",
-                    message=f"Preparing isolated git worktree ({branch_name})...",
+                    message=(
+                        f"Restoring paused git worktree ({branch_name})..."
+                        if is_resume
+                        else f"Preparing isolated git worktree ({branch_name})..."
+                    ),
                 )
                 check_pause_or_cancel(
                     stage="workspace_prep",
                     detail="Paused before preparing git worktree",
                 )
 
-                handle = self.workspace.prepare_issue_workspace(
+                handle = self._prepare_issue_workspace_compat(
                     issue_number=issue.number,
                     branch_name=branch_name,
                     base_branch=self.config.default_branch,
                     is_rework=is_rework,
+                    resume_existing=is_resume,
                 )
+                handle_ref[0] = handle
 
                 active_workspace: WorkspaceRunner = self.workspace
                 try:
@@ -579,6 +785,7 @@ class FactoryOrchestrator:
                         target_config,
                         run_id=run_id,
                     )
+                    active_ws_ref[0] = active_workspace
                     instructions_source, instructions_text = load_repo_agent_instructions(
                         handle.worktree_path
                     )
@@ -689,7 +896,6 @@ class FactoryOrchestrator:
                             + ")"
                         ),
                     )
-                    budget = CostBudgetTracker(self.config.guardrails)
                     parent_story_context = ""
                     try:
                         from vibefab.rescope.executor import build_parent_story_context
@@ -735,12 +941,28 @@ class FactoryOrchestrator:
                         in_flight_issues_provider=self.get_in_flight_issues,
                         cancel_event=eff_cancel_event,
                         pause_controller=getattr(self, "pause_controller", None),
+                        resume_from_checkpoint=is_resume,
+                        resume_checkpoint=resume_box,
+                        checkpoint_saver=_save_pause_checkpoint,
                     )
                     summary = execute_issue_pipeline(ctx, run_id=run_id)
                     self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
                     return summary
+                except RunSuspendedError:
+                    suspended = True
+                    raise
                 finally:
-                    if not self.keep_worktree:
+                    if suspended:
+                        if isinstance(active_workspace, DockerWorkspaceRunner):
+                            try:
+                                active_workspace.stop_container(handle)
+                            except Exception as exc:  # noqa: BLE001
+                                logger.warning(
+                                    "Failed to stop sandbox container during pause suspend for issue #%d: %s",
+                                    issue.number,
+                                    exc,
+                                )
+                    elif not self.keep_worktree:
                         try:
                             active_workspace.cleanup_workspace(handle)
                         except Exception as exc:  # noqa: BLE001
@@ -756,7 +978,12 @@ class FactoryOrchestrator:
                                 issue.number,
                                 exc,
                             )
+        except RunSuspendedError:
+            suspended = True
+            raise
         finally:
+            if not suspended and pause_store is not None:
+                pause_store.remove_paused_run(run_id)
             self._unregister_active_worker(run_id)
 
     def run_issue(
@@ -773,10 +1000,14 @@ class FactoryOrchestrator:
         bypass_plan_cache: bool = False,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Execute the pipeline directly for a specific GitHub issue."""
         issue = self.github.get_issue(issue_number)
-        validate_direct_run_eligibility(issue, allow_unready=allow_unready)
+        validate_direct_run_eligibility(
+            issue,
+            allow_unready=(allow_unready or resume_metadata is not None),
+        )
         metadata = parse_issue_metadata(issue)
         existing_pr = self.github.find_open_pr_for_issue(issue_number)
         is_rework = force_rework or issue.has_label(StatusLabel.CHANGES_REQUESTED.value)
@@ -796,6 +1027,7 @@ class FactoryOrchestrator:
             bypass_plan_cache=bypass_plan_cache,
             run_id=run_id,
             cancel_event=cancel_event,
+            resume_metadata=resume_metadata,
         )
 
     def run_uat(
@@ -809,9 +1041,11 @@ class FactoryOrchestrator:
         auto_merge: bool | None = None,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Run standalone external UAT acceptance review against an issue's open Pull Request."""
         started_at = datetime.now(UTC).isoformat()
+        is_resume = resume_metadata is not None
         issue = self.github.get_issue(issue_number)
         metadata = parse_issue_metadata(issue)
         pr = self.github.find_open_pr_for_issue(issue_number)
@@ -821,7 +1055,7 @@ class FactoryOrchestrator:
                 "Run the factory pipeline first to open a PR before running external UAT."
             )
 
-        run_id = run_id or (
+        run_id = run_id or str((resume_metadata or {}).get("run_id") or "").strip() or (
             f"uat-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
@@ -834,14 +1068,25 @@ class FactoryOrchestrator:
             cancel_event=cancel_event,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
-        self.audit.start_run(
-            run_id=run_id,
-            issue_number=issue.number,
-            issue_title=issue.title,
-            is_rework=False,
-            branch_name=pr.head_branch,
-            target_repo=self.config.target_repo,
-        )
+        pause_store = self._get_pause_store()
+        resuming_audit = False
+        if is_resume:
+            try:
+                existing_run = self.audit.get_run(run_id)
+                if existing_run is not None:
+                    started_at = existing_run.started_at or started_at
+                    resuming_audit = True
+            except Exception:  # noqa: BLE001
+                resuming_audit = False
+        if not resuming_audit:
+            self.audit.start_run(
+                run_id=run_id,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=False,
+                branch_name=pr.head_branch,
+                target_repo=self.config.target_repo,
+            )
         split_from = parse_split_from(issue)
         parent_followup = is_parent_acceptance_followup(issue)
         self._emit(
@@ -851,6 +1096,7 @@ class FactoryOrchestrator:
             issue_number=issue.number,
             issue_title=issue.title,
             is_rework=False,
+            resumed=is_resume,
             is_standalone_uat=True,
             existing_pr_number=pr.number,
             split_from=split_from,
@@ -877,6 +1123,41 @@ class FactoryOrchestrator:
         )
 
         handle: WorkspaceHandle | None = None
+        suspended = False
+
+        def _save_uat_pause_checkpoint(
+            parked_stage: str,
+            parked_detail: str,
+            turn_cp: dict[str, Any] | None,
+        ) -> None:
+            if pause_store is None:
+                return
+            pause_store.upsert_paused_run(
+                run_id,
+                {
+                    "kind": "uat",
+                    "target_repo": self.config.target_repo,
+                    "issue_number": issue.number,
+                    "issue_title": issue.title,
+                    "branch_name": pr.head_branch,
+                    "base_branch": pr.base_branch,
+                    "is_rework": False,
+                    "profile": self.config.active_profile,
+                    "stage": parked_stage,
+                    "detail": parked_detail,
+                    "worktree_path": str(handle.worktree_path) if handle is not None else "",
+                    "paused_at": datetime.now(UTC).isoformat(),
+                    "run_kwargs": {
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                        "skill": skill,
+                        "auto_merge": auto_merge,
+                    },
+                },
+                turn_checkpoint=turn_cp,
+            )
+
         try:
             with (
                 run_log_context(run_id=run_id, issue_number=issue.number),
@@ -886,16 +1167,18 @@ class FactoryOrchestrator:
                     pause_controller=getattr(self, "pause_controller", None),
                     cancel_event=eff_cancel_event,
                     on_event=worker_on_event,
+                    checkpoint_saver=_save_uat_pause_checkpoint,
                 ),
             ):
                 check_pause_or_cancel(
                     stage="merge",
                     detail="Paused before checking out PR branch for Merge gate",
                 )
-                handle = self.workspace.prepare_review_workspace(
+                handle = self._prepare_review_workspace_compat(
                     issue_number=issue.number,
                     branch_name=pr.head_branch,
                     base_branch=pr.base_branch,
+                    resume_existing=is_resume,
                 )
                 target_config = TargetRepoConfig.load_or_detect(
                     handle.worktree_path,
@@ -1080,14 +1363,20 @@ class FactoryOrchestrator:
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
+        except RunSuspendedError:
+            suspended = True
+            raise
         finally:
-            if handle is not None and not self.keep_worktree:
-                try:
-                    self.workspace.cleanup_workspace(handle)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to clean up Merge worktree %s: %s", handle.worktree_path, exc
-                    )
+            if not suspended:
+                if pause_store is not None:
+                    pause_store.remove_paused_run(run_id)
+                if handle is not None and not self.keep_worktree:
+                    try:
+                        self.workspace.cleanup_workspace(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to clean up Merge worktree %s: %s", handle.worktree_path, exc
+                        )
             self._unregister_active_worker(run_id)
 
     def run_next_uat(
@@ -1128,14 +1417,19 @@ class FactoryOrchestrator:
         suggested_splits: list[str] | None = None,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Run standalone extensible automated rescoping on a specific GitHub issue."""
         started_at = datetime.now(UTC).isoformat()
+        is_resume = resume_metadata is not None
         issue = self.github.get_issue(issue_number)
         metadata = parse_issue_metadata(issue)
-        branch_name = branch_name_for_issue(issue.number, issue.title)
+        branch_name = (
+            str((resume_metadata or {}).get("branch_name") or "").strip()
+            or branch_name_for_issue(issue.number, issue.title)
+        )
 
-        run_id = run_id or (
+        run_id = run_id or str((resume_metadata or {}).get("run_id") or "").strip() or (
             f"rescope-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
@@ -1148,24 +1442,73 @@ class FactoryOrchestrator:
             cancel_event=cancel_event,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
-        self.audit.start_run(
-            run_id=run_id,
-            issue_number=issue.number,
-            issue_title=issue.title,
-            is_rework=False,
-            branch_name=branch_name,
-            target_repo=self.config.target_repo,
-        )
+        pause_store = self._get_pause_store()
+        resuming_audit = False
+        if is_resume:
+            try:
+                existing_run = self.audit.get_run(run_id)
+                if existing_run is not None:
+                    started_at = existing_run.started_at or started_at
+                    resuming_audit = True
+            except Exception:  # noqa: BLE001
+                resuming_audit = False
+        if not resuming_audit:
+            self.audit.start_run(
+                run_id=run_id,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=False,
+                branch_name=branch_name,
+                target_repo=self.config.target_repo,
+            )
         self._emit(
             "run_started",
             run_id=run_id,
             issue_number=issue.number,
             issue_title=issue.title,
             branch_name=branch_name,
+            resumed=is_resume,
             stage="rescope",
         )
         handle: WorkspaceHandle | None = None
         finished_recorded = False
+        suspended = False
+
+        def _save_rescope_pause_checkpoint(
+            parked_stage: str,
+            parked_detail: str,
+            turn_cp: dict[str, Any] | None,
+        ) -> None:
+            if pause_store is None:
+                return
+            pause_store.upsert_paused_run(
+                run_id,
+                {
+                    "kind": "rescope",
+                    "target_repo": self.config.target_repo,
+                    "issue_number": issue.number,
+                    "issue_title": issue.title,
+                    "branch_name": branch_name,
+                    "base_branch": self.config.default_branch,
+                    "is_rework": False,
+                    "profile": self.config.active_profile,
+                    "stage": parked_stage,
+                    "detail": parked_detail,
+                    "worktree_path": str(handle.worktree_path) if handle is not None else "",
+                    "paused_at": datetime.now(UTC).isoformat(),
+                    "run_kwargs": {
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                        "skill": skill,
+                        "auto_apply": auto_apply,
+                        "scope_issues": list(scope_issues) if scope_issues else None,
+                        "suggested_splits": list(suggested_splits) if suggested_splits else None,
+                    },
+                },
+                turn_checkpoint=turn_cp,
+            )
+
         try:
             with (
                 run_log_context(run_id=run_id, issue_number=issue.number),
@@ -1175,17 +1518,19 @@ class FactoryOrchestrator:
                     pause_controller=getattr(self, "pause_controller", None),
                     cancel_event=eff_cancel_event,
                     on_event=worker_on_event,
+                    checkpoint_saver=_save_rescope_pause_checkpoint,
                 ),
             ):
                 check_pause_or_cancel(
                     stage="rescope",
                     detail="Paused before preparing workspace for Rescope",
                 )
-                handle = self.workspace.prepare_issue_workspace(
+                handle = self._prepare_issue_workspace_compat(
                     issue_number=issue.number,
                     branch_name=branch_name,
                     base_branch=self.config.default_branch,
                     is_rework=False,
+                    resume_existing=is_resume,
                 )
                 target_config = TargetRepoConfig.load_or_detect(
                     handle.worktree_path,
@@ -1249,6 +1594,9 @@ class FactoryOrchestrator:
             self._emit("run_finished", run_id=run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
+        except RunSuspendedError:
+            suspended = True
+            raise
         except Exception as exc:
             if not finished_recorded:
                 err_summary = RunSummary(
@@ -1272,13 +1620,16 @@ class FactoryOrchestrator:
                 self._emit("run_finished", run_id=run_id, summary=err_summary.model_dump())
             raise
         finally:
-            if handle is not None and not self.keep_worktree:
-                try:
-                    self.workspace.cleanup_workspace(handle)
-                except Exception as exc:  # noqa: BLE001
-                    logger.warning(
-                        "Failed to clean up rescope worktree %s: %s", handle.worktree_path, exc
-                    )
+            if not suspended:
+                if pause_store is not None:
+                    pause_store.remove_paused_run(run_id)
+                if handle is not None and not self.keep_worktree:
+                    try:
+                        self.workspace.cleanup_workspace(handle)
+                    except Exception as exc:  # noqa: BLE001
+                        logger.warning(
+                            "Failed to clean up rescope worktree %s: %s", handle.worktree_path, exc
+                        )
             self._unregister_active_worker(run_id)
 
     def run_next_rescope(
@@ -1353,9 +1704,11 @@ class FactoryOrchestrator:
         force: bool = True,
         run_id: str | None = None,
         cancel_event: threading.Event | None = None,
+        resume_metadata: dict[str, Any] | None = None,
     ) -> RunSummary:
         """Run Frontier-powered diagnosis and automated block resolution on a GitHub issue."""
         started_at = datetime.now(UTC).isoformat()
+        is_resume = resume_metadata is not None
         br_cfg = self.config.block_resolver
         if not br_cfg.enabled:
             raise ValueError("Block resolver is disabled in configuration (`block_resolver.enabled=false`).")
@@ -1369,7 +1722,7 @@ class FactoryOrchestrator:
         all_issues = self.github.list_issues(state="all")
         existing_pr = self.github.find_open_pr_for_issue(issue.number)
 
-        if not force:
+        if not force and not is_resume:
             if not is_issue_blocked_or_needs_human(issue):
                 raise ValueError(
                     f"Issue #{issue.number} is neither status:blocked nor status:needs-human "
@@ -1392,11 +1745,14 @@ class FactoryOrchestrator:
                     )
 
         branch_name = (
-            existing_pr.head_branch
-            if existing_pr is not None
-            else branch_name_for_issue(issue.number, issue.title)
+            str((resume_metadata or {}).get("branch_name") or "").strip()
+            or (
+                existing_pr.head_branch
+                if existing_pr is not None
+                else branch_name_for_issue(issue.number, issue.title)
+            )
         )
-        eff_run_id = run_id or (
+        eff_run_id = run_id or str((resume_metadata or {}).get("run_id") or "").strip() or (
             f"resolve-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
@@ -1409,25 +1765,78 @@ class FactoryOrchestrator:
             cancel_event=cancel_event,
         )
         worker_on_event = self._make_worker_event_callback(eff_run_id)
-        self.audit.start_run(
-            run_id=eff_run_id,
-            issue_number=issue.number,
-            issue_title=issue.title,
-            is_rework=existing_pr is not None,
-            branch_name=branch_name,
-            target_repo=self.config.target_repo,
-        )
+        pause_store = self._get_pause_store()
+        resuming_audit = False
+        if is_resume:
+            try:
+                existing_run = self.audit.get_run(eff_run_id)
+                if existing_run is not None:
+                    started_at = existing_run.started_at or started_at
+                    resuming_audit = True
+            except Exception:  # noqa: BLE001
+                resuming_audit = False
+        if not resuming_audit:
+            self.audit.start_run(
+                run_id=eff_run_id,
+                issue_number=issue.number,
+                issue_title=issue.title,
+                is_rework=existing_pr is not None,
+                branch_name=branch_name,
+                target_repo=self.config.target_repo,
+            )
         self._emit(
             "run_started",
             run_id=eff_run_id,
             issue_number=issue.number,
             issue_title=issue.title,
             branch_name=branch_name,
+            resumed=is_resume,
             stage="block_resolver",
         )
         handle: WorkspaceHandle | None = None
         active_workspace: WorkspaceRunner = self.workspace
         finished_recorded = False
+        suspended = False
+
+        def _save_resolve_pause_checkpoint(
+            parked_stage: str,
+            parked_detail: str,
+            turn_cp: dict[str, Any] | None,
+        ) -> None:
+            self._checkpoint_worktree_for_pause(
+                active_workspace,
+                handle,
+                issue_number=issue.number,
+                stage=parked_stage,
+                detail=parked_detail,
+            )
+            if pause_store is None:
+                return
+            pause_store.upsert_paused_run(
+                eff_run_id,
+                {
+                    "kind": "block_resolver",
+                    "target_repo": self.config.target_repo,
+                    "issue_number": issue.number,
+                    "issue_title": issue.title,
+                    "branch_name": branch_name,
+                    "base_branch": self.config.default_branch,
+                    "is_rework": existing_pr is not None,
+                    "profile": self.config.active_profile,
+                    "stage": parked_stage,
+                    "detail": parked_detail,
+                    "worktree_path": str(handle.worktree_path) if handle is not None else "",
+                    "paused_at": datetime.now(UTC).isoformat(),
+                    "run_kwargs": {
+                        "provider": provider,
+                        "model": model,
+                        "effort": effort,
+                        "force": True,
+                    },
+                },
+                turn_checkpoint=turn_cp,
+            )
+
         try:
             with (
                 run_log_context(run_id=eff_run_id, issue_number=issue.number),
@@ -1437,17 +1846,19 @@ class FactoryOrchestrator:
                     pause_controller=getattr(self, "pause_controller", None),
                     cancel_event=eff_cancel_event,
                     on_event=worker_on_event,
+                    checkpoint_saver=_save_resolve_pause_checkpoint,
                 ),
             ):
                 check_pause_or_cancel(
                     stage="block_resolver",
                     detail="Paused before preparing workspace for Block Resolver",
                 )
-                handle = self.workspace.prepare_issue_workspace(
+                handle = self._prepare_issue_workspace_compat(
                     issue_number=issue.number,
                     branch_name=branch_name,
                     base_branch=self.config.default_branch,
                     is_rework=True,
+                    resume_existing=is_resume,
                 )
                 target_config = TargetRepoConfig.load_or_detect(
                     handle.worktree_path,
@@ -1539,6 +1950,9 @@ class FactoryOrchestrator:
             self._emit("run_finished", run_id=eff_run_id, summary=summary.model_dump())
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
+        except RunSuspendedError:
+            suspended = True
+            raise
         except Exception as exc:
             if not finished_recorded:
                 err_summary = RunSummary(
@@ -1568,8 +1982,20 @@ class FactoryOrchestrator:
                 self._emit("run_finished", run_id=eff_run_id, summary=err_summary.model_dump())
             raise
         finally:
+            if not suspended and pause_store is not None:
+                pause_store.remove_paused_run(eff_run_id)
             if handle is not None:
-                if not self.keep_worktree:
+                if suspended:
+                    if isinstance(active_workspace, DockerWorkspaceRunner):
+                        try:
+                            active_workspace.stop_container(handle)
+                        except Exception as exc:  # noqa: BLE001
+                            logger.warning(
+                                "Failed to stop block resolver sandbox container during pause suspend for issue #%d: %s",
+                                issue.number,
+                                exc,
+                            )
+                elif not self.keep_worktree:
                     try:
                         active_workspace.cleanup_workspace(handle)
                     except Exception as exc:  # noqa: BLE001
@@ -1814,7 +2240,12 @@ class FactoryOrchestrator:
         """Continuously poll GitHub and dispatch issues in parallel up to local hardware headroom."""
         if not self.keep_worktree:
             try:
-                prune_orphaned_worktrees(self.config.workspaces_dir)
+                store = self._get_pause_store()
+                keep_paths = store.protected_worktree_paths() if store is not None else []
+                prune_orphaned_worktrees(
+                    self.config.workspaces_dir,
+                    keep_paths=keep_paths or None,
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("Daemon startup orphaned worktree cleanup failed: %s", exc)
             for backend in ("docker", "podman"):
@@ -1876,6 +2307,13 @@ class FactoryOrchestrator:
                 reaped_any = True
                 try:
                     summary = fut.result()
+                except RunSuspendedError:
+                    logger.info(
+                        "Parallel worker for issue #%d (%s) suspended cleanly for shutdown.",
+                        issue_num,
+                        rid,
+                    )
+                    continue
                 except Exception as exc:  # noqa: BLE001
                     logger.exception(
                         "Parallel worker for issue #%d (%s) failed: %s", issue_num, rid, exc
@@ -2070,11 +2508,10 @@ class FactoryOrchestrator:
                     else:
                         sleep_fn(wait_seconds)
 
-                # If exiting while paused, cancel parked workers so draining does not hang.
+                # If exiting while paused, suspend parked workers cleanly (preserving worktrees
+                # and checkpoints on disk) so draining does not hang or lose progress.
                 if pause_ctrl.is_paused and active_futures:
-                    for rid, _issue_num, _kind in list(active_futures.values()):
-                        self.cancel_run(rid)
-                    pause_ctrl.wake_all()
+                    pause_ctrl.suspend_for_shutdown()
 
                 # Drain any still-running parallel workers cleanly before exiting.
                 _reap_finished(wait_all=True)
