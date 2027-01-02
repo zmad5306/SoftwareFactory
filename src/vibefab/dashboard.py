@@ -84,6 +84,7 @@ _STAGE_LABELS: dict[str, str] = {
     "publish": "Publish",
     "merge": "Merge Gate",
     "rescoper": "Rescoper",
+    "block_resolver": "Block Resolver",
 }
 
 _STAGE_ORDER: tuple[str, ...] = (
@@ -99,11 +100,82 @@ _STAGE_ORDER: tuple[str, ...] = (
     "accept",
     "merge",
     "rescoper",
+    "block_resolver",
 )
 
 _FAIL_DECISIONS: frozenset[str] = frozenset(
-    set(LOOPBACK_DECISIONS) | {"blocked", "error", "timeout", "stalled"}
+    set(LOOPBACK_DECISIONS)
+    | {
+        "blocked",
+        "error",
+        "timeout",
+        "stalled",
+        "approve_merge_failed",
+        "parent_request_changes",
+        "parent_reject",
+        "parent_fail",
+        "provider_error",
+        "escalate_to_human",
+        "escalate_missing_evidence",
+    }
 )
+
+_NEUTRAL_MERGE_DECISIONS: frozenset[str] = frozenset({"pending_ci", "skipped"})
+
+RunKind = Literal["pipeline", "merge", "rescope", "block_resolver"]
+
+
+def _is_fail_decision(stage: str, decision: str) -> bool:
+    """Return True if `decision` represents a stage failure, rejection, or loopback."""
+    dec = (decision or "").strip().lower()
+    if not dec:
+        return False
+    if dec in _FAIL_DECISIONS:
+        return True
+    if stage == "block_resolver":
+        if dec.startswith("escalate"):
+            return True
+        if any(
+            tok in dec
+            for tok in ("failed", "error", "violation", "empty_diff", "disallowed")
+        ):
+            return True
+    return False
+
+
+def _classify_run_kind(run_id: str, event_stages: list[str]) -> RunKind:
+    """Classify an audit run row as a full pipeline attempt vs. standalone merge/rescope/resolver."""
+    rid = (run_id or "").strip().lower()
+    if rid.startswith("uat-"):
+        return "merge"
+    if rid.startswith("rescope-"):
+        return "rescope"
+    if rid.startswith("resolve-"):
+        return "block_resolver"
+    non_pub = [s for s in event_stages if s and s != "publish"]
+    if non_pub:
+        if all(s == "merge" for s in non_pub):
+            return "merge"
+        if all(s == "rescoper" for s in non_pub):
+            return "rescope"
+        if all(s == "block_resolver" for s in non_pub):
+            return "block_resolver"
+    return "pipeline"
+
+
+def _count_execution_attempts(
+    bucket_runs: list[RunSummary],
+    run_metrics: dict[str, dict[str, Any]],
+) -> int:
+    """Count execution attempts without double-counting standalone Merge or Rescope runs."""
+    if not bucket_runs:
+        return 0
+    exec_runs = sum(
+        1
+        for r in bucket_runs
+        if run_metrics[r.run_id]["run_kind"] in {"pipeline", "block_resolver"}
+    )
+    return exec_runs if exec_runs > 0 else 1
 
 
 def resolve_benchmark(benchmark_id: str | None) -> FrontierBenchmark:
@@ -207,6 +279,14 @@ class CostComparisonMetrics(BaseModel):
     wasted_cost_pct: float = 0.0
     wasted_uncached_tokens: int = 0
     wasted_tokens_pct: float = 0.0
+    stalled_cost_usd: float = 0.0
+    stalled_cost_pct: float = 0.0
+    stalled_uncached_tokens: int = 0
+    stalled_tokens_pct: float = 0.0
+    rework_cost_usd: float = 0.0
+    rework_cost_pct: float = 0.0
+    rework_uncached_tokens: int = 0
+    rework_tokens_pct: float = 0.0
 
 
 class TokenTierMetrics(BaseModel):
@@ -274,7 +354,7 @@ class EffectivenessMetrics(BaseModel):
 class StageFrictionEntry(BaseModel):
     stage: str
     label: str
-    tier_primary: Literal["local", "frontier", "mixed"]
+    tier_primary: Literal["local", "frontier", "mixed", "deterministic"]
     total_calls: int
     pass_calls: int
     fail_calls: int
@@ -347,6 +427,7 @@ class UserStoryRow(BaseModel):
     local_turns: int
     frontier_turns: int
     fallback_unblocks: int
+    block_resolutions: int = 0
     rescopes: int
     duration_seconds: float
     local_uncached_tokens: int
@@ -648,7 +729,7 @@ def _synthesize_verdict(
     high_drag = (
         eff.avg_attempts_per_story > 2.5
         or eff.fallback_unblock_story_rate_pct >= 40.0
-        or cost.wasted_cost_pct >= 35.0
+        or cost.stalled_cost_pct >= 35.0
     )
 
     if eff.delivered_stories == 0 and (eff.needs_human_stories > 0 or eff.blocked_stories > 0):
@@ -708,6 +789,20 @@ def _synthesize_verdict(
             if is_cli_plan
             else f"Saving ${cost.net_savings_usd:.2f} ({cost.net_savings_pct:.0f}%)"
         )
+        drag_parts: list[str] = []
+        if eff.fallback_unblock_story_rate_pct > 0:
+            drag_parts.append(f"{eff.fallback_unblock_story_rate_pct:.0f}% of stories needed Frontier assist")
+        if cost.stalled_tokens_pct > 0:
+            drag_parts.append(f"{cost.stalled_tokens_pct:.0f}% of tokens are in stalled stories")
+        if cost.rework_tokens_pct > 0:
+            drag_parts.append(
+                f"{cost.rework_tokens_pct:.0f}% went to incremental rework/retries (prior branch work preserved)"
+            )
+        drag_clause = (
+            ", while " + " and ".join(drag_parts) + "."
+            if drag_parts
+            else "."
+        )
         return EffectivenessVerdict(
             tone="amber",
             label="Mixed — Rework or Escalation Drag",
@@ -716,9 +811,7 @@ def _synthesize_verdict(
                 f"average {eff.avg_attempts_per_story:.1f} attempts and {eff.avg_turns_per_story:.1f} LLM turns."
             ),
             detail=(
-                f"Local models handled {tokens.local_share_pct:.0f}% of uncached tokens, while "
-                f"{eff.fallback_unblock_story_rate_pct:.0f}% of stories needed Frontier assist and "
-                f"{cost.wasted_tokens_pct:.0f}% of tokens went to rework or stalled runs."
+                f"Local models handled {tokens.local_share_pct:.0f}% of uncached tokens{drag_clause}"
             ),
             signals=signals,
         )
@@ -788,12 +881,21 @@ def compute_dashboard(
         split_from = b_issue.get("split_from")
         if isinstance(split_from, int) and split_from > 0 and split_from != num:
             parent_map_active[num] = split_from
-        # Also honor tracked `sub_issues` list on parent stories in case a child lacked split_from.
+    # Second pass: honor flattened `sub_issues` on root parent stories — including when an
+    # intermediate rescoped parent was closed/superseded and omitted from `board_issues`.
+    for b_issue in board_issues or []:
+        if not isinstance(b_issue, dict):
+            continue
+        num = b_issue.get("number")
+        if not isinstance(num, int) or num <= 0:
+            continue
         for sub in b_issue.get("sub_issues") or []:
             if isinstance(sub, dict):
                 s_num = sub.get("number")
                 if isinstance(s_num, int) and s_num > 0 and s_num != num:
-                    parent_map_active.setdefault(s_num, num)
+                    existing_parent = parent_map_active.get(s_num)
+                    if existing_parent is None or existing_parent not in board_issue_by_num:
+                        parent_map_active[s_num] = num
 
     # Global accumulators
     local_prompt = 0
@@ -841,8 +943,13 @@ def compute_dashboard(
         r_actual_cost = 0.0
         r_parity_cost = 0.0
         r_merge_rounds = 0
+        r_merge_fail_verdicts = 0
         r_fallback_unblocks = 0
+        r_block_resolutions = 0
         r_rescopes = 0
+        r_retry_cost = 0.0
+        r_retry_uncached = 0
+        r_event_stages: list[str] = []
 
         if raw_events:
             for ev in raw_events:
@@ -855,6 +962,7 @@ def compute_dashboard(
                     transcript_path=str(ev.get("transcript_path") or ""),
                 )
                 stage = normalize_lifecycle_stage(eff_role or role_raw)
+                r_event_stages.append(stage)
                 pt = max(0, int(ev.get("prompt_tokens") or 0))
                 ct = max(0, min(int(ev.get("cached_tokens") or 0), pt))
                 comp = max(0, int(ev.get("completion_tokens") or 0))
@@ -889,26 +997,37 @@ def compute_dashboard(
                 r_actual_cost += ev_actual_cost
                 r_parity_cost += parity_cost
 
+                is_fail = _is_fail_decision(stage, decision_raw)
+                is_neutral_merge = stage == "merge" and decision_raw in _NEUTRAL_MERGE_DECISIONS
+
                 if stage == "merge":
-                    r_merge_rounds += 1
+                    if not is_neutral_merge:
+                        r_merge_rounds += 1
                     if decision_raw in {"approve", "approved", "pass", "merged"}:
                         merge_approvals += 1
                         merge_total_verdicts += 1
-                    elif decision_raw in _FAIL_DECISIONS:
+                    elif is_fail:
                         merge_total_verdicts += 1
+                        r_merge_fail_verdicts += 1
                 elif stage == "fallback_unblock":
                     r_fallback_unblocks += 1
+                elif stage == "block_resolver":
+                    r_block_resolutions += 1
                 elif stage == "rescoper":
                     r_rescopes += 1
 
-                is_fail = decision_raw in _FAIL_DECISIONS
+                # Track incremental in-run retry overhead (failed build retries & Frontier unblocks).
+                if (stage == "build" and is_fail) or stage == "fallback_unblock":
+                    r_retry_cost += ev_actual_cost
+                    r_retry_uncached += uncached
 
-                if stage != "publish":
+                if stage != "publish" and not is_neutral_merge:
                     st_entry = stage_stats.setdefault(
                         stage,
                         {
                             "local_calls": 0,
                             "frontier_calls": 0,
+                            "det_calls": 0,
                             "total_calls": 0,
                             "pass_calls": 0,
                             "fail_calls": 0,
@@ -922,6 +1041,8 @@ def compute_dashboard(
                         st_entry["frontier_calls"] += 1
                     elif tier == "local":
                         st_entry["local_calls"] += 1
+                    else:
+                        st_entry["det_calls"] += 1
                     if is_fail:
                         st_entry["fail_calls"] += 1
                     else:
@@ -968,6 +1089,10 @@ def compute_dashboard(
             r_parity_cost = price_tokens_usd(pt, ct, comp, benchmark)
             recorded_local_cost += rec_cost
 
+        run_kind = _classify_run_kind(run.run_id, r_event_stages)
+        if run_kind == "block_resolver" and r_block_resolutions == 0:
+            r_block_resolutions = 1
+
         local_prompt += r_local_prompt
         local_cached += r_local_cached
         local_completion += r_local_completion
@@ -983,6 +1108,7 @@ def compute_dashboard(
 
         run_metrics[run.run_id] = {
             "run": run,
+            "run_kind": run_kind,
             "provenance": prov,
             "local_uncached": r_local_uncached,
             "frontier_uncached": r_frontier_uncached,
@@ -992,8 +1118,12 @@ def compute_dashboard(
             "actual_cost": r_actual_cost,
             "parity_cost": r_parity_cost,
             "merge_rounds": r_merge_rounds,
+            "merge_fail_verdicts": r_merge_fail_verdicts,
             "fallback_unblocks": r_fallback_unblocks,
+            "block_resolutions": r_block_resolutions,
             "rescopes": r_rescopes,
+            "retry_cost": r_retry_cost,
+            "retry_uncached": r_retry_uncached,
             "duration_seconds": _run_duration_seconds(run),
         }
 
@@ -1012,9 +1142,12 @@ def compute_dashboard(
     total_adjusted_frontier_cost = 0.0
     settled_actual_cost = 0.0
     in_progress_actual_cost = 0.0
-    wasted_cost_usd = 0.0
-    wasted_uncached_tokens = 0
+    stalled_cost_usd = 0.0
+    stalled_uncached_tokens = 0
+    rework_cost_usd = 0.0
+    rework_uncached_tokens = 0
     total_sub_tasks_rolled_up = 0
+    settled_run_ids: set[str] = set()
 
     for (repo_key, story_num), s_runs in story_buckets.items():
         # s_runs are already ordered newest-first from list_runs_since.
@@ -1037,9 +1170,11 @@ def compute_dashboard(
                 if isinstance(sub_board, dict)
                 else ""
             ) or sub_latest.issue_title
-            sub_attempts = len(sub_runs)
+            sub_attempts = _count_execution_attempts(sub_runs, run_metrics)
             sub_reworks = sum(
-                int(r.rework_cycles) + (1 if r.is_rework else 0) for r in sub_runs
+                int(r.rework_cycles)
+                + (1 if r.is_rework and run_metrics[r.run_id]["run_kind"] == "pipeline" else 0)
+                for r in sub_runs
             )
             sub_merges = sum(int(run_metrics[r.run_id]["merge_rounds"]) for r in sub_runs)
             sub_local_turns = sum(int(run_metrics[r.run_id]["local_calls"]) for r in sub_runs)
@@ -1096,15 +1231,21 @@ def compute_dashboard(
             latest_status = StatusLabel.DONE.value
 
         # Roll up story-level metrics across parent + all sub-tasks.
-        run_attempts = len(s_runs)
+        run_attempts = _count_execution_attempts(s_runs, run_metrics)
         rework_rounds = sum(
-            int(r.rework_cycles) + (1 if r.is_rework else 0) for r in s_runs
+            int(r.rework_cycles)
+            + (1 if r.is_rework and run_metrics[r.run_id]["run_kind"] == "pipeline" else 0)
+            for r in s_runs
         )
         merge_rounds = sum(int(run_metrics[r.run_id]["merge_rounds"]) for r in s_runs)
+        merge_fail_verdicts = sum(
+            int(run_metrics[r.run_id]["merge_fail_verdicts"]) for r in s_runs
+        )
         local_turns = sum(int(run_metrics[r.run_id]["local_calls"]) for r in s_runs)
         frontier_turns = sum(int(run_metrics[r.run_id]["frontier_calls"]) for r in s_runs)
         llm_turns = local_turns + frontier_turns
         fallback_unblocks = sum(int(run_metrics[r.run_id]["fallback_unblocks"]) for r in s_runs)
+        block_resolutions = sum(int(run_metrics[r.run_id]["block_resolutions"]) for r in s_runs)
         rescopes = sum(int(run_metrics[r.run_id]["rescopes"]) for r in s_runs)
         duration_seconds = sum(float(run_metrics[r.run_id]["duration_seconds"]) for r in s_runs)
         s_local_uncached = sum(int(run_metrics[r.run_id]["local_uncached"]) for r in s_runs)
@@ -1120,6 +1261,7 @@ def compute_dashboard(
             s_adjusted_frontier = s_parity_cost * clamped_efficiency
             settled_actual_cost += s_actual_cost
             s_net_savings = s_adjusted_frontier - s_actual_cost
+            settled_run_ids.update(r.run_id for r in s_runs)
         elif outcome == "in_progress":
             s_adjusted_frontier = 0.0
             in_progress_actual_cost += s_actual_cost
@@ -1128,26 +1270,28 @@ def compute_dashboard(
             s_adjusted_frontier = 0.0
             settled_actual_cost += s_actual_cost
             s_net_savings = s_adjusted_frontier - s_actual_cost
+            settled_run_ids.update(r.run_id for r in s_runs)
 
         total_adjusted_frontier_cost += s_adjusted_frontier
 
-        # Track waste: failed/blocked stories are 100% waste; on delivered/in-progress stories,
-        # non-final rework runs or failed attempts contribute to rework waste.
+        # Track unrecovered (stalled) spend vs. incremental rework/retry overhead.
+        # VibeFab preserves committed checkpoints and PR branches across runs, so prior runs
+        # on delivered or active stories are preserved productive work — NOT waste.
         if outcome in {"needs_human", "blocked"}:
-            wasted_cost_usd += s_actual_cost
-            wasted_uncached_tokens += s_local_uncached + s_frontier_uncached
+            stalled_cost_usd += s_actual_cost
+            stalled_uncached_tokens += s_local_uncached + s_frontier_uncached
         else:
             for r in s_runs:
-                if r.final_status in {
-                    StatusLabel.CHANGES_REQUESTED,
-                    StatusLabel.NEEDS_HUMAN,
-                    StatusLabel.BLOCKED,
-                }:
-                    rm = run_metrics[r.run_id]
-                    wasted_cost_usd += float(rm["actual_cost"])
-                    wasted_uncached_tokens += int(rm["local_uncached"]) + int(
+                rm = run_metrics[r.run_id]
+                r_kind = rm["run_kind"]
+                if r_kind == "block_resolver" or (r_kind == "pipeline" and r.is_rework):
+                    rework_cost_usd += float(rm["actual_cost"])
+                    rework_uncached_tokens += int(rm["local_uncached"]) + int(
                         rm["frontier_uncached"]
                     )
+                else:
+                    rework_cost_usd += float(rm["retry_cost"])
+                    rework_uncached_tokens += int(rm["retry_uncached"])
 
         # Provenance badge rolled up across all runs of the story.
         all_story_events: list[dict[str, Any]] = []
@@ -1169,7 +1313,9 @@ def compute_dashboard(
             and len(sub_task_rows) == 0
             and rework_rounds == 0
             and fallback_unblocks == 0
+            and block_resolutions == 0
             and rescopes == 0
+            and merge_fail_verdicts == 0
         )
 
         newest_run = s_runs[0]
@@ -1199,6 +1345,7 @@ def compute_dashboard(
                 local_turns=local_turns,
                 frontier_turns=frontier_turns,
                 fallback_unblocks=fallback_unblocks,
+                block_resolutions=block_resolutions,
                 rescopes=rescopes,
                 duration_seconds=round(duration_seconds, 1),
                 local_uncached_tokens=s_local_uncached,
@@ -1282,7 +1429,12 @@ def compute_dashboard(
             sum(1 for s in delivered_list if s.first_pass), delivered_count
         ),
         autonomous_local_story_rate_pct=_pct(
-            sum(1 for s in delivered_list if s.fallback_unblocks == 0), delivered_count
+            sum(
+                1
+                for s in delivered_list
+                if s.fallback_unblocks == 0 and s.block_resolutions == 0
+            ),
+            delivered_count,
         ),
         local_only_story_rate_pct=_pct(
             sum(1 for s in delivered_list if s.provenance_badge == "local_only"), delivered_count
@@ -1291,7 +1443,8 @@ def compute_dashboard(
             len(needs_human_list) + len(blocked_list), resolved_count
         ),
         fallback_unblock_story_rate_pct=_pct(
-            sum(1 for s in story_rows if s.fallback_unblocks > 0), total_stories
+            sum(1 for s in story_rows if s.fallback_unblocks > 0 or s.block_resolutions > 0),
+            total_stories,
         ),
         rescope_story_rate_pct=_pct(
             sum(1 for s in story_rows if s.sub_task_count > 0 or s.rescopes > 0), total_stories
@@ -1341,6 +1494,13 @@ def compute_dashboard(
         local_share_pct = 0.0
         frontier_share_pct = 0.0
 
+    stalled_cost_rounded = round(stalled_cost_usd, 6)
+    stalled_cost_pct = _pct(stalled_cost_usd, settled_actual_cost if settled_actual_cost > 0 else actual_total_cost)
+    stalled_tokens_pct = _pct(stalled_uncached_tokens, total_uncached_all)
+    rework_cost_rounded = round(rework_cost_usd, 6)
+    rework_cost_pct = _pct(rework_cost_usd, actual_total_cost)
+    rework_tokens_pct = _pct(rework_uncached_tokens, total_uncached_all)
+
     cost_comparison = CostComparisonMetrics(
         billing_mode=billing_mode,
         actual_total_cost_usd=round(actual_total_cost, 6),
@@ -1358,17 +1518,25 @@ def compute_dashboard(
         net_savings_usd=round(net_savings_usd, 6),
         net_savings_pct=_pct(net_savings_usd, total_adjusted_frontier_cost),
         cost_per_delivered_story_usd=(
-            round(actual_total_cost / delivered_count, 6) if delivered_count > 0 else None
+            round(settled_actual_cost / delivered_count, 6) if delivered_count > 0 else None
         ),
         frontier_cost_per_delivered_story_usd=(
             round(total_adjusted_frontier_cost / delivered_count, 6)
             if delivered_count > 0
             else None
         ),
-        wasted_cost_usd=round(wasted_cost_usd, 6),
-        wasted_cost_pct=_pct(wasted_cost_usd, actual_total_cost),
-        wasted_uncached_tokens=wasted_uncached_tokens,
-        wasted_tokens_pct=_pct(wasted_uncached_tokens, total_uncached_all),
+        wasted_cost_usd=stalled_cost_rounded,
+        wasted_cost_pct=stalled_cost_pct,
+        wasted_uncached_tokens=stalled_uncached_tokens,
+        wasted_tokens_pct=stalled_tokens_pct,
+        stalled_cost_usd=stalled_cost_rounded,
+        stalled_cost_pct=stalled_cost_pct,
+        stalled_uncached_tokens=stalled_uncached_tokens,
+        stalled_tokens_pct=stalled_tokens_pct,
+        rework_cost_usd=rework_cost_rounded,
+        rework_cost_pct=rework_cost_pct,
+        rework_uncached_tokens=rework_uncached_tokens,
+        rework_tokens_pct=rework_tokens_pct,
     )
 
     tokens_metrics = TokenTierMetrics(
@@ -1398,11 +1566,16 @@ def compute_dashboard(
         st = stage_stats[st_key]
         lc = int(st["local_calls"])
         fc = int(st["frontier_calls"])
-        tier_primary: Literal["local", "frontier", "mixed"] = (
+        dc = int(st["det_calls"])
+        tier_primary: Literal["local", "frontier", "mixed", "deterministic"] = (
             "mixed"
             if lc > 0 and fc > 0
             else "frontier"
             if fc > 0
+            else "local"
+            if lc > 0
+            else "deterministic"
+            if dc > 0
             else "local"
         )
         stage_friction.append(
@@ -1443,9 +1616,10 @@ def compute_dashboard(
     role_breakdown.sort(key=lambda r: (r.frontier_parity_cost_usd, r.uncached_tokens), reverse=True)
 
     # Daily chronological timeline for trend charts.
-    # Actual spend & token volume are recorded on each run's day; delivered Frontier baseline
-    # value is credited on the day each delivered/awaiting-merge User Story completed so the
-    # cumulative chart reconciles exactly with `cost_comparison`.
+    # When settled stories exist, accumulate settled spend on each run's day and delivered
+    # Frontier baseline value on each story's completion day so the cumulative chart reconciles
+    # exactly with `cost_comparison.settled_actual_cost_usd` and `net_savings_usd`.
+    has_settled_runs = bool(settled_run_ids)
     daily_map: dict[str, dict[str, Any]] = {}
     for run in reversed(runs):
         dt = _parse_iso_dt(run.started_at) or _parse_iso_dt(run.finished_at) or now
@@ -1473,7 +1647,8 @@ def compute_dashboard(
         elif run.final_status in {StatusLabel.NEEDS_HUMAN, StatusLabel.BLOCKED}:
             bucket["failed_runs"] += 1
 
-        bucket["actual_cost_usd"] += float(rm["actual_cost"])
+        if not has_settled_runs or run.run_id in settled_run_ids:
+            bucket["actual_cost_usd"] += float(rm["actual_cost"])
         bucket["frontier_parity_cost_usd"] += float(rm["parity_cost"])
         bucket["local_uncached_tokens"] += int(rm["local_uncached"])
         bucket["frontier_uncached_tokens"] += int(rm["frontier_uncached"])
@@ -1535,7 +1710,13 @@ def compute_dashboard(
             1 for s in r_stories if s.outcome in {"needs_human", "blocked"}
         )
         r_pool = r_delivered if r_delivered else r_stories
-        r_actual = sum(s.actual_cost_usd for s in r_stories)
+        r_settled_stories = [s for s in r_stories if s.outcome != "in_progress"]
+        r_settled_actual = sum(s.actual_cost_usd for s in r_settled_stories)
+        r_display_actual = (
+            r_settled_actual
+            if r_settled_stories
+            else sum(s.actual_cost_usd for s in r_stories)
+        )
         r_adj = sum(s.frontier_adjusted_cost_usd for s in r_stories)
         r_loc_tok = sum(s.local_uncached_tokens for s in r_stories)
         r_fr_tok = sum(s.frontier_uncached_tokens for s in r_stories)
@@ -1547,9 +1728,9 @@ def compute_dashboard(
                 delivery_rate_pct=_pct(len(r_delivered), r_resolved),
                 avg_attempts_per_story=_safe_avg([float(s.run_attempts) for s in r_pool]),
                 avg_turns_per_story=_safe_avg([float(s.llm_turns) for s in r_pool]),
-                actual_cost_usd=round(r_actual, 6),
+                actual_cost_usd=round(r_display_actual, 6),
                 frontier_adjusted_cost_usd=round(r_adj, 6),
-                net_savings_usd=round(r_adj - r_actual, 6),
+                net_savings_usd=round(r_adj - r_settled_actual, 6),
                 local_share_pct=_pct(r_loc_tok, r_loc_tok + r_fr_tok),
             )
         )
