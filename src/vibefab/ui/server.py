@@ -1451,6 +1451,29 @@ def create_app(
                         )
                         if event.get("type") == "_shutdown":
                             break
+                        if runtime.consume_subscriber_overflow(sub):
+                            saw_shutdown = False
+                            while True:
+                                try:
+                                    drained = queue.get_nowait()
+                                except asyncio.QueueEmpty:
+                                    break
+                                if drained.get("type") == "_shutdown":
+                                    saw_shutdown = True
+                                    break
+                            if saw_shutdown or runtime.is_sse_closing:
+                                break
+                            resync_stats = await asyncio.to_thread(runtime.get_system_stats)
+                            if runtime.is_sse_closing or await request.is_disconnected():
+                                break
+                            resync_payload = {
+                                "type": "snapshot",
+                                "runtime": runtime.get_runtime_state(),
+                                "system_stats": resync_stats,
+                                "resync": True,
+                            }
+                            yield f"data: {json.dumps(resync_payload)}\n\n"
+                            continue
                         yield f"data: {json.dumps(event)}\n\n"
                     except TimeoutError:
                         if runtime.is_sse_closing or await request.is_disconnected():
@@ -1458,6 +1481,7 @@ def create_app(
                         heartbeat_payload = {
                             "type": "heartbeat",
                             "timestamp": datetime.now(UTC).isoformat(),
+                            "active_run_ids": runtime.get_active_run_ids(),
                         }
                         yield f"data: {json.dumps(heartbeat_payload)}\n\n"
             finally:

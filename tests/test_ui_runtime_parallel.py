@@ -363,3 +363,118 @@ def test_parallel_daemon_rescope_reserves_issue_slot_and_prevents_duplicates() -
         with runtime._lock:
             runtime._daemon_state["running"] = False
         runtime.close()
+
+
+def test_sse_enqueue_preserves_critical_events_under_backpressure() -> None:
+    import asyncio
+
+    from vibefab.ui.runtime import _enqueue_sse_event
+
+    q: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=4)
+
+    # Fill queue with low-priority logs + one critical run_finished event
+    assert _enqueue_sse_event(q, {"type": "log", "seq": 1}) is False
+    assert _enqueue_sse_event(q, {"type": "run_finished", "run_id": "run-124"}) is False
+    assert _enqueue_sse_event(q, {"type": "log", "seq": 2}) is False
+    assert _enqueue_sse_event(q, {"type": "system_stats", "seq": 3}) is False
+
+    # Flood with many non-critical logs and telemetry updates -> critical event must survive
+    for i in range(20):
+        assert _enqueue_sse_event(q, {"type": "log", "seq": 100 + i}) is True
+
+    # Incoming critical events must also land without evicting earlier critical events
+    assert _enqueue_sse_event(q, {"type": "run_error", "run_id": "run-125"}) is True
+    assert _enqueue_sse_event(q, {"type": "_shutdown"}) is True
+
+    drained: list[dict[str, Any]] = []
+    while not q.empty():
+        drained.append(q.get_nowait())
+
+    types = [ev["type"] for ev in drained]
+    assert "run_finished" in types
+    assert "run_error" in types
+    assert "_shutdown" in types
+    assert len(drained) == 4
+
+
+def test_sse_broadcast_overflow_flag_and_active_run_ids_on_events() -> None:
+    import asyncio
+
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    runtime._stats_interval_seconds = 60.0
+
+    async def _exercise() -> None:
+        sub = runtime.subscribe()
+        _, q = sub
+        try:
+            # Start two runs and verify authoritative active_run_ids on pipeline & worker_state events
+            runtime.handle_pipeline_event(
+                {
+                    "type": "run_started",
+                    "run_id": "run-a",
+                    "issue_number": 124,
+                    "issue_title": "Anchor LocalStorageBackend",
+                    "branch_name": "vibefab/issue-124",
+                    "profile": "local",
+                }
+            )
+            runtime.handle_pipeline_event(
+                {
+                    "type": "run_started",
+                    "run_id": "run-b",
+                    "issue_number": 127,
+                    "issue_title": "Restore green gate",
+                    "branch_name": "vibefab/issue-127",
+                    "profile": "local",
+                }
+            )
+            runtime._broadcast_worker_state()
+            await asyncio.sleep(0)
+
+            emitted: list[dict[str, Any]] = []
+            while not q.empty():
+                emitted.append(q.get_nowait())
+            worker_ev = next(ev for ev in emitted if ev.get("type") == "worker_state")
+            assert worker_ev["active_run_ids"] == ["run-a", "run-b"]
+            assert runtime.consume_subscriber_overflow(sub) is False
+
+            # Finish run-a then flood >250 non-critical log events without draining
+            summary_a = RunSummary(
+                run_id="run-a",
+                target_repo=runtime.config.target_repo,
+                issue_number=124,
+                issue_title="Anchor LocalStorageBackend",
+                is_rework=False,
+                final_status=StatusLabel.CHANGES_REQUESTED.value,
+                branch_name="vibefab/issue-124",
+            )
+            runtime.handle_pipeline_event(
+                {
+                    "type": "run_finished",
+                    "run_id": "run-a",
+                    "summary": summary_a.model_dump(mode="json"),
+                }
+            )
+            for i in range(280):
+                runtime.broadcast({"type": "log", "message": f"burst-{i}"})
+            await asyncio.sleep(0)
+
+            # Subscriber must be flagged as overflowed, and run_finished must still be preserved
+            assert runtime.consume_subscriber_overflow(sub) is True
+            assert runtime.consume_subscriber_overflow(sub) is False
+
+            buffered: list[dict[str, Any]] = []
+            while not q.empty():
+                buffered.append(q.get_nowait())
+            finished_events = [ev for ev in buffered if ev.get("type") == "run_finished"]
+            assert len(finished_events) == 1
+            assert finished_events[0]["run_id"] == "run-a"
+            assert finished_events[0]["active_run_ids"] == ["run-b"]
+        finally:
+            runtime.unsubscribe(sub)
+            assert id(q) not in runtime._overflowed_subscribers
+
+    try:
+        asyncio.run(_exercise())
+    finally:
+        runtime.close()

@@ -104,6 +104,89 @@ _ISSUE_NUM_REF_RE = re.compile(r"#?(\d+)")
 _RESCOPE_CHILDREN_RE = re.compile(r"child issue\(s\):\s*(.+?)(?:\.|$)", re.IGNORECASE)
 _UAT_ROUND_RE = re.compile(r"round\s+(\d+(?:/\d+)?)", re.IGNORECASE)
 
+# SSE event types representing state transitions that must never be evicted by high-frequency
+# logs or telemetry when a slow/backgrounded client's bounded SSE queue fills up.
+_SSE_CRITICAL_EVENT_TYPES: frozenset[str] = frozenset(
+    {
+        "_shutdown",
+        "snapshot",
+        "repo_switched",
+        "worker_state",
+        "daemon_state",
+        "factory_pause_state",
+        "run_started",
+        "run_finished",
+        "run_error",
+        "refinement_session_updated",
+        "system_audit_started",
+        "system_audit_completed",
+        "system_audit_failed",
+        "system_audit_updated",
+        "board_updated",
+        "notification",
+        "notifications_updated",
+        "notification_settings_updated",
+        "profile_switched",
+        "github_auth_updated",
+        "repos_updated",
+    }
+)
+
+
+def _enqueue_sse_event(
+    queue: asyncio.Queue[dict[str, Any]],
+    event: dict[str, Any],
+) -> bool:
+    """Enqueue an SSE event onto a bounded subscriber queue without evicting critical events.
+
+    Returns ``True`` if backpressure caused any event to be dropped/evicted so the SSE stream
+    handler can emit a fresh ``snapshot`` resync once the client resumes reading.
+    """
+    if not queue.full():
+        try:
+            queue.put_nowait(event)
+            return False
+        except asyncio.QueueFull:
+            pass
+
+    ev_type = str(event.get("type") or "")
+    is_critical = ev_type in _SSE_CRITICAL_EVENT_TYPES
+
+    buffered: list[dict[str, Any]] = []
+    while True:
+        try:
+            buffered.append(queue.get_nowait())
+        except asyncio.QueueEmpty:
+            break
+
+    non_critical_idx = next(
+        (
+            idx
+            for idx, item in enumerate(buffered)
+            if str(item.get("type") or "") not in _SSE_CRITICAL_EVENT_TYPES
+        ),
+        None,
+    )
+
+    if is_critical:
+        if non_critical_idx is not None:
+            buffered.pop(non_critical_idx)
+        elif buffered:
+            evict_idx = next(
+                (idx for idx, item in enumerate(buffered) if item.get("type") != "_shutdown"),
+                0,
+            )
+            buffered.pop(evict_idx)
+        buffered.append(event)
+    elif non_critical_idx is not None:
+        buffered.pop(non_critical_idx)
+        buffered.append(event)
+
+    for item in buffered:
+        with contextlib.suppress(asyncio.QueueFull):
+            queue.put_nowait(item)
+    return True
+
 
 def _parse_iso_dt(value: str | None) -> datetime | None:
     if not value:
@@ -686,6 +769,7 @@ class FactoryRuntimeManager:
 
         self._logs: deque[dict[str, Any]] = deque(maxlen=400)
         self._subscribers: list[tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]] = []
+        self._overflowed_subscribers: set[int] = set()
         self._system_stats = SystemStatsCollector(
             demo_mode=demo_mode,
             disk_path=config.state_dir,
@@ -973,11 +1057,7 @@ class FactoryRuntimeManager:
                 continue
 
             def _notify_shutdown(q: asyncio.Queue[dict[str, Any]] = queue) -> None:
-                if q.full():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        q.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    q.put_nowait({"type": "_shutdown"})
+                _enqueue_sse_event(q, {"type": "_shutdown"})
 
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(_notify_shutdown)
@@ -1305,13 +1385,24 @@ class FactoryRuntimeManager:
                 stats = self._system_stats.collect(force=True)
                 if daemon_running:
                     self._hw_controller.record_snapshot(stats)
-                self.broadcast({"type": "system_stats", "stats": stats})
+                self.broadcast(
+                    {
+                        "type": "system_stats",
+                        "stats": stats,
+                        "active_run_ids": self.get_active_run_ids(),
+                    }
+                )
             except Exception as exc:  # noqa: BLE001
                 logger.debug("System stats collection failed: %s", exc)
 
     # ------------------------------------------------------------------
     # Pub/sub & logging
     # ------------------------------------------------------------------
+
+    def get_active_run_ids(self) -> list[str]:
+        """Return the authoritative list of currently active run IDs."""
+        with self._lock:
+            return list(self._active_runs.keys())
 
     def subscribe(self) -> tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]:
         loop = asyncio.get_running_loop()
@@ -1324,11 +1415,25 @@ class FactoryRuntimeManager:
     def unsubscribe(
         self, sub: tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
     ) -> None:
+        _, queue = sub
         with self._lock:
             if sub in self._subscribers:
                 self._subscribers.remove(sub)
+            self._overflowed_subscribers.discard(id(queue))
             if not self._subscribers and not self._daemon_state.get("running"):
                 self._stats_stop.set()
+
+    def consume_subscriber_overflow(
+        self, sub: tuple[asyncio.AbstractEventLoop, asyncio.Queue[dict[str, Any]]]
+    ) -> bool:
+        """Return True (and clear the flag) if this SSE subscriber dropped events under backpressure."""
+        _, queue = sub
+        qid = id(queue)
+        with self._lock:
+            if qid in self._overflowed_subscribers:
+                self._overflowed_subscribers.remove(qid)
+                return True
+            return False
 
     def broadcast(self, event: dict[str, Any]) -> None:
         with self._lock:
@@ -1338,11 +1443,9 @@ class FactoryRuntimeManager:
                 continue
 
             def _put(q: asyncio.Queue[dict[str, Any]] = queue, ev: dict[str, Any] = event) -> None:
-                if q.full():
-                    with contextlib.suppress(asyncio.QueueEmpty):
-                        q.get_nowait()
-                with contextlib.suppress(asyncio.QueueFull):
-                    q.put_nowait(ev)
+                if _enqueue_sse_event(q, ev):
+                    with self._lock:
+                        self._overflowed_subscribers.add(id(q))
 
             with contextlib.suppress(RuntimeError):
                 loop.call_soon_threadsafe(_put)
@@ -3059,7 +3162,8 @@ class FactoryRuntimeManager:
 
             # Maintain legacy pointer to the primary active run.
             self._active_run = next(iter(self._active_runs.values()), None)
-            active_runs_count = len(self._active_runs)
+            active_run_ids = list(self._active_runs.keys())
+            active_runs_count = len(active_run_ids)
 
         if active_snapshot is not None:
             outbound = {
@@ -3067,6 +3171,7 @@ class FactoryRuntimeManager:
                 "run_id": effective_run_id or active_snapshot.get("run_id"),
                 "active_run": active_snapshot,
                 "active_runs_count": active_runs_count,
+                "active_run_ids": active_run_ids,
             }
         elif ev_type == "run_finished" and enriched_summary is not None:
             outbound = {
@@ -3074,11 +3179,13 @@ class FactoryRuntimeManager:
                 "run_id": effective_run_id or enriched_summary.get("run_id"),
                 "summary": enriched_summary,
                 "active_runs_count": active_runs_count,
+                "active_run_ids": active_run_ids,
             }
         else:
             outbound = {
                 **event,
                 "active_runs_count": active_runs_count,
+                "active_run_ids": active_run_ids,
             }
         self.broadcast(outbound)
         if ev_type == "run_finished" and isinstance(event.get("summary"), dict):
@@ -5321,6 +5428,7 @@ class FactoryRuntimeManager:
                 if daemon_running
                 else None
             )
+            active_run_ids = list(self._active_runs.keys())
             active_ids = self._collect_active_run_ids_unlocked()
             pause_state = self._pause_controller.snapshot(active_run_ids=active_ids)
         self.broadcast(
@@ -5329,6 +5437,7 @@ class FactoryRuntimeManager:
                 "worker_state": "running" if is_running else "idle",
                 "pause": pause_state,
                 "active_runs_count": active_count,
+                "active_run_ids": active_run_ids,
                 "max_parallel_issues": max_parallel,
                 "scheduler_status": scheduler_status,
                 "timestamp": datetime.now(UTC).isoformat(),
@@ -6430,6 +6539,7 @@ class FactoryRuntimeManager:
                         {
                             "type": "scheduler_status",
                             "scheduler_status": decision.model_dump(),
+                            "active_run_ids": self.get_active_run_ids(),
                             "timestamp": datetime.now(UTC).isoformat(),
                         }
                     )

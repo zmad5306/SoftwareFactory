@@ -6,6 +6,7 @@ import {
   formatSchedulerPill,
   getRunTabTone,
   mergeSummaryActivities,
+  reconcileActiveRuns,
   resolveMonitorEffectiveTab,
   scopeLogsForMonitorTab,
 } from '../src/monitorState.ts'
@@ -363,4 +364,47 @@ test('individually paused runs stay amber even when paused > 180s and do not tri
   assert.equal(getRunTabTone(longPaused, nowMs), 'amber')
   const metrics = computeFleetMetrics([longPaused], nowMs)
   assert.equal(metrics.attentionCount, 0)
+})
+
+test('reconcileActiveRuns prunes ghost runs and reports missing server-active run IDs', () => {
+  const ghostMerge = makeRun({
+    run_id: 'issue-124-run-1',
+    issue_number: 124,
+    current_stage: 'merge',
+  })
+  const liveBuild = makeRun({
+    run_id: 'issue-127-run-1',
+    issue_number: 127,
+    current_stage: 'build',
+  })
+
+  // In-sync state produces no changes and no missing runs
+  const synced = reconcileActiveRuns([ghostMerge, liveBuild], ['issue-124-run-1', 'issue-127-run-1'])
+  assert.equal(synced.changed, false)
+  assert.deepEqual(synced.removedRuns, [])
+  assert.deepEqual(synced.missingRunIds, [])
+  assert.equal(synced.nextRuns.length, 2)
+
+  // Server finished issue-124-run-1 and started rework issue-124-run-2 while client missed events
+  const drifted = reconcileActiveRuns(
+    [ghostMerge, liveBuild],
+    ['issue-127-run-1', 'issue-124-run-2'],
+  )
+  assert.equal(drifted.changed, true)
+  assert.deepEqual(
+    drifted.removedRuns.map((r) => r.run_id),
+    ['issue-124-run-1'],
+  )
+  assert.deepEqual(
+    drifted.nextRuns.map((r) => r.run_id),
+    ['issue-127-run-1'],
+  )
+  assert.deepEqual(drifted.missingRunIds, ['issue-124-run-2'])
+
+  // Empty authoritative list prunes all client runs cleanly
+  const allCleared = reconcileActiveRuns([ghostMerge, liveBuild], [])
+  assert.equal(allCleared.changed, true)
+  assert.deepEqual(allCleared.nextRuns, [])
+  assert.equal(allCleared.removedRuns.length, 2)
+  assert.deepEqual(allCleared.missingRunIds, [])
 })

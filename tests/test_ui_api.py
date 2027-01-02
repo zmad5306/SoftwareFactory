@@ -1396,8 +1396,98 @@ def test_sse_stream_retry_snapshot_heartbeat_and_clean_shutdown() -> None:
         event_types = [str(ev.get("type")) for ev in events]
         assert event_types[0] == "snapshot"
         assert "heartbeat" in event_types
+        heartbeats = [ev for ev in events if ev.get("type") == "heartbeat"]
+        assert heartbeats and heartbeats[0].get("active_run_ids") == []
         assert "_shutdown" not in event_types
         assert runtime._subscribers == []
+    finally:
+        runtime.close()
+
+
+def test_sse_stream_overflow_drains_stale_events_and_emits_resync_snapshot() -> None:
+    import asyncio
+    import json
+
+    import httpx
+
+    from vibefab.models import RunSummary, StatusLabel
+
+    runtime = create_demo_runtime(step_delay_seconds=0.0)
+    runtime._stats_interval_seconds = 60.0
+    app = create_app(runtime, sse_heartbeat_interval_seconds=5.0)
+
+    async def _exercise() -> list[dict[str, object]]:
+        # Start run-124 before the client connects so initial snapshot includes it
+        runtime.handle_pipeline_event(
+            {
+                "type": "run_started",
+                "run_id": "run-124",
+                "issue_number": 124,
+                "issue_title": "Anchor LocalStorageBackend",
+                "branch_name": "vibefab/issue-124",
+                "profile": "local",
+            }
+        )
+
+        async def _trigger_overflow_and_close() -> None:
+            # Wait for client subscriber registration
+            for _ in range(50):
+                if runtime._subscribers:
+                    break
+                await asyncio.sleep(0.01)
+            assert runtime._subscribers
+
+            # Finish run-124 and simultaneously mark/overflow the subscriber queue with stale logs
+            summary = RunSummary(
+                run_id="run-124",
+                target_repo=runtime.config.target_repo,
+                issue_number=124,
+                issue_title="Anchor LocalStorageBackend",
+                is_rework=False,
+                final_status=StatusLabel.CHANGES_REQUESTED.value,
+                branch_name="vibefab/issue-124",
+            )
+            runtime.handle_pipeline_event(
+                {
+                    "type": "run_finished",
+                    "run_id": "run-124",
+                    "summary": summary.model_dump(mode="json"),
+                }
+            )
+            for i in range(280):
+                runtime.broadcast({"type": "log", "message": f"stale-log-{i}"})
+            await asyncio.sleep(0.15)
+            runtime.close()
+
+        transport = httpx.ASGITransport(app=app)
+        driver = asyncio.create_task(_trigger_overflow_and_close())
+        try:
+            async with httpx.AsyncClient(
+                transport=transport, base_url="http://testserver"
+            ) as client:
+                resp = await client.get("/api/stream")
+                assert resp.status_code == 200
+                raw_lines = [line for line in resp.text.splitlines() if line]
+        finally:
+            await driver
+
+        return [
+            json.loads(line[len("data: ") :])
+            for line in raw_lines
+            if line.startswith("data: ")
+        ]
+
+    try:
+        events = asyncio.run(_exercise())
+        snapshots = [ev for ev in events if ev.get("type") == "snapshot"]
+        assert len(snapshots) >= 2, f"expected initial + overflow resync snapshot, got {events}"
+        assert snapshots[0].get("resync") is not True
+        resync_snap = snapshots[-1]
+        assert resync_snap.get("resync") is True
+        resync_rt = resync_snap["runtime"]
+        assert isinstance(resync_rt, dict)
+        assert resync_rt["active_runs"] == []
+        assert resync_rt["worker_state"] == "idle"
     finally:
         runtime.close()
 

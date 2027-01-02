@@ -92,6 +92,54 @@ export function buildMonitorTabEntries(
   ]
 }
 
+export interface ReconcileActiveRunsResult {
+  nextRuns: ActiveRunState[]
+  removedRuns: ActiveRunState[]
+  missingRunIds: string[]
+  changed: boolean
+}
+
+/**
+ * Reconcile client-side active runs against the server's authoritative `active_run_ids`.
+ * Removes ghost runs that already finished on the server and surfaces any server-active run IDs
+ * missing on the client so the caller can trigger a resync.
+ */
+export function reconcileActiveRuns(
+  currentRuns: ActiveRunState[],
+  authoritativeRunIds: readonly string[],
+): ReconcileActiveRunsResult {
+  const allowed = new Set(
+    authoritativeRunIds
+      .filter((id): id is string => typeof id === 'string')
+      .map((id) => id.trim())
+      .filter((id) => id.length > 0),
+  )
+  const nextRuns: ActiveRunState[] = []
+  const removedRuns: ActiveRunState[] = []
+  const present = new Set<string>()
+  for (const run of currentRuns) {
+    const rid = run.run_id?.trim() ?? ''
+    if (rid ? !allowed.has(rid) : allowed.size === 0) {
+      removedRuns.push(run)
+    } else {
+      nextRuns.push(run)
+      if (rid) present.add(rid)
+    }
+  }
+  const missingRunIds: string[] = []
+  for (const rid of allowed) {
+    if (!present.has(rid)) {
+      missingRunIds.push(rid)
+    }
+  }
+  return {
+    nextRuns,
+    removedRuns,
+    missingRunIds,
+    changed: removedRuns.length > 0,
+  }
+}
+
 export function resolveMonitorEffectiveTab(params: {
   activeRuns: ActiveRunState[]
   allTabRuns: MonitorTabEntry[]

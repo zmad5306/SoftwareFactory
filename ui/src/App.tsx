@@ -36,6 +36,7 @@ import { SystemAuditView } from './components/SystemAuditView'
 import { TopBar } from './components/TopBar'
 import { HumanText } from './components/HumanText'
 import { buildIterationSummary, formatStatusLabel } from './format'
+import { reconcileActiveRuns } from './monitorState'
 import {
   createHistoryNavigator,
   parseRouteFromLocation,
@@ -178,6 +179,7 @@ export function App() {
   const prevRefineStageByIdRef = useRef<Record<string, string | null>>({})
   const sseSubRef = useRef<EventSubscription | null>(null)
   const resyncInFlightRef = useRef<boolean>(false)
+  const lastActiveRunResyncAtRef = useRef<number>(0)
   const boardFetchInFlightRef = useRef<boolean>(false)
   const boardPendingRefreshRef = useRef<{
     force: boolean
@@ -688,24 +690,58 @@ export function App() {
       if (
         batch.logs.length > 0 ||
         batch.hasActiveRunUpdate ||
+        batch.latestActiveRunIds !== null ||
         batch.latestSchedulerStatus !== null
       ) {
+        let shouldRefreshBoard = false
+        let shouldResyncMissingRuns = false
         setRuntime((prev) => {
           if (!prev) return prev
+          const currentList = getActiveRuns(prev)
+          const mergedRuns = batch.hasActiveRunUpdate
+            ? mergeActiveRuns(currentList, batch.activeRunsById)
+            : currentList
+          let nextRuns = mergedRuns
+          let runsReconciled = false
+          if (batch.latestActiveRunIds !== null) {
+            const reconciled = reconcileActiveRuns(mergedRuns, batch.latestActiveRunIds)
+            if (reconciled.changed) {
+              nextRuns = reconciled.nextRuns
+              runsReconciled = true
+              shouldRefreshBoard = true
+            }
+            if (reconciled.missingRunIds.length > 0) {
+              shouldResyncMissingRuns = true
+            }
+          }
+
+          if (
+            batch.logs.length === 0 &&
+            !batch.hasActiveRunUpdate &&
+            batch.latestSchedulerStatus === null &&
+            !runsReconciled
+          ) {
+            return prev
+          }
+
           const nextLogs =
             batch.logs.length > 0
               ? [...prev.recent_logs, ...batch.logs].slice(-200)
               : prev.recent_logs
           const nextScheduler = batch.latestSchedulerStatus ?? prev.scheduler_status
-          if (batch.hasActiveRunUpdate) {
-            const currentList = getActiveRuns(prev)
-            const nextRuns = mergeActiveRuns(currentList, batch.activeRunsById)
+          if (batch.hasActiveRunUpdate || runsReconciled) {
+            const nextWorkerState =
+              nextRuns.length > 0
+                ? 'running'
+                : runsReconciled
+                  ? 'idle'
+                  : prev.worker_state
             return {
               ...prev,
-              worker_state: nextRuns.length > 0 ? 'running' : prev.worker_state,
-              last_error: null,
+              worker_state: nextWorkerState,
+              last_error: batch.hasActiveRunUpdate ? null : prev.last_error,
               active_runs: nextRuns,
-              active_run: nextRuns[0] ?? batch.latestActiveRun,
+              active_run: nextRuns[0] ?? (runsReconciled ? null : batch.latestActiveRun),
               scheduler_status: nextScheduler,
               recent_logs: nextLogs,
             }
@@ -714,6 +750,18 @@ export function App() {
             ...prev,
             scheduler_status: nextScheduler,
             recent_logs: nextLogs,
+          }
+        })
+        queueMicrotask(() => {
+          if (shouldRefreshBoard) {
+            sseHandlersRef.current.scheduleDebouncedBoardRefresh()
+          }
+          if (shouldResyncMissingRuns) {
+            const now = Date.now()
+            if (now - lastActiveRunResyncAtRef.current >= 3000) {
+              lastActiveRunResyncAtRef.current = now
+              void sseHandlersRef.current.resyncWorkspaceState()
+            }
           }
         })
         if (batch.hasActiveRunUpdate) {
@@ -794,6 +842,9 @@ export function App() {
         }
         if (ev.system_stats && typeof ev.system_stats === 'object') {
           setSystemStats(ev.system_stats as SystemStatsSnapshot)
+        }
+        if (ev.resync === true) {
+          sseHandlersRef.current.scheduleDebouncedBoardRefresh()
         }
         return
       }
@@ -921,6 +972,11 @@ export function App() {
       }
 
       if (type === 'worker_state') {
+        const authoritativeIds = Array.isArray(ev.active_run_ids)
+          ? ev.active_run_ids.filter((id): id is string => typeof id === 'string')
+          : null
+        let shouldRefreshBoard = false
+        let shouldResyncMissingRuns = false
         setRuntime((prev) => {
           if (!prev) return prev
           const nextWorkerState = ev.worker_state as 'idle' | 'running'
@@ -938,12 +994,41 @@ export function App() {
             'pause' in ev && ev.pause && typeof ev.pause === 'object'
               ? (ev.pause as FactoryPauseState)
               : prev.pause
+          const currentList = getActiveRuns(prev)
+          let nextRuns = currentList
+          if (authoritativeIds !== null) {
+            const reconciled = reconcileActiveRuns(currentList, authoritativeIds)
+            if (reconciled.changed) {
+              nextRuns = reconciled.nextRuns
+              shouldRefreshBoard = true
+            }
+            if (reconciled.missingRunIds.length > 0) {
+              shouldResyncMissingRuns = true
+            }
+          } else if (nextWorkerState === 'idle' && ev.active_runs_count === 0 && currentList.length > 0) {
+            nextRuns = []
+            shouldRefreshBoard = true
+          }
           return {
             ...prev,
             worker_state: nextWorkerState,
+            active_runs: nextRuns,
+            active_run: nextRuns[0] ?? null,
             pause: nextPause,
             max_parallel_issues: nextMaxParallel,
             scheduler_status: nextScheduler,
+          }
+        })
+        queueMicrotask(() => {
+          if (shouldRefreshBoard) {
+            sseHandlersRef.current.scheduleDebouncedBoardRefresh()
+          }
+          if (shouldResyncMissingRuns) {
+            const now = Date.now()
+            if (now - lastActiveRunResyncAtRef.current >= 3000) {
+              lastActiveRunResyncAtRef.current = now
+              void sseHandlersRef.current.resyncWorkspaceState()
+            }
           }
         })
         return

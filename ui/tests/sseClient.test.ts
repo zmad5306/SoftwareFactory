@@ -443,3 +443,22 @@ test('pageshow persisted (bfcache) and manual reconnectNow trigger immediate rec
 
   h.sub.unsubscribe()
 })
+
+test('forwards heartbeats carrying active_run_ids while ignoring bare heartbeats', () => {
+  const h = createHarness()
+  h.sources[0].emitOpen()
+
+  h.sources[0].emitMessage({ type: 'heartbeat', timestamp: '2027-01-02T18:00:00Z' })
+  assert.equal(h.events.length, 0)
+
+  h.sources[0].emitMessage({
+    type: 'heartbeat',
+    timestamp: '2027-01-02T18:00:05Z',
+    active_run_ids: ['run-127'],
+  })
+  assert.equal(h.events.length, 1)
+  assert.equal(h.events[0].type, 'heartbeat')
+  assert.deepEqual(h.events[0].active_run_ids, ['run-127'])
+
+  h.sub.unsubscribe()
+})
