@@ -109,10 +109,14 @@ class HudService:
         self._view_index = 0
         self._view_switched_mono = time.monotonic()
 
+        is_portrait = self._options.rotate in (90, 270)
+        render_w = self._options.height if is_portrait else self._options.width
+        render_h = self._options.width if is_portrait else self._options.height
         self._renderer = HudRenderer(
-            width=self._options.width,
-            height=self._options.height,
+            width=render_w,
+            height=render_h,
             layout=self._pinned_view or self._jumbotron_views[0],
+            portrait=is_portrait,
         )
 
         self._lock = threading.Lock()

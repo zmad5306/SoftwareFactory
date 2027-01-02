@@ -3163,7 +3163,15 @@ def cmd_hud_preview(
     collector, cleanup = _build_hud_collector(api_url=api_url, config=config, demo=demo)
     try:
         snap = collector.collect()
-        renderer = HudRenderer(width=width, height=height, layout=resolved_view)
+        is_portrait = rotate in (90, 270)
+        render_w = height if is_portrait else width
+        render_h = width if is_portrait else height
+        renderer = HudRenderer(
+            width=render_w,
+            height=render_h,
+            layout=resolved_view,
+            portrait=is_portrait,
+        )
         img = renderer.render(snap, jumbotron=jb_indicator)
         out.parent.mkdir(parents=True, exist_ok=True)
         suffix = out.suffix.lower()
@@ -3183,16 +3191,13 @@ def cmd_hud_preview(
             work = img
             if brightness < 0.999:
                 work = ImageEnhance.Brightness(work).enhance(brightness)
-            if rotate == 90:
-                work = work.transpose(PilImage.Transpose.ROTATE_90)
-            elif rotate == 180:
+            if rotate == 180:
                 work = work.transpose(PilImage.Transpose.ROTATE_180)
-            elif rotate == 270:
-                work = work.transpose(PilImage.Transpose.ROTATE_270)
             work.save(out, format="PNG")
             console.print(
                 f"[green]Saved HUD PNG preview[/green] -> [bold]{out}[/bold] "
-                f"({work.size[0]}x{work.size[1]}, layout={layout_clean})"
+                f"({work.size[0]}x{work.size[1]}, layout={layout_clean}, "
+                f"orientation={'vertical' if is_portrait else 'horizontal'})"
             )
     finally:
         if cleanup is not None:

@@ -284,12 +284,19 @@ def create_app(
     @app.get("/api/hud/preview.png")
     def api_hud_preview(
         layout: str | None = Query(default=None),
-        width: int | None = Query(default=None, ge=320, le=3840),
-        height: int | None = Query(default=None, ge=240, le=2160),
+        width: int | None = Query(default=None, ge=240, le=3840),
+        height: int | None = Query(default=None, ge=240, le=3840),
+        rotate: int | None = Query(default=None),
     ) -> Response:
         svc = app.state.hud_service
         try:
-            if svc is not None and layout is None and width is None and height is None:
+            if (
+                svc is not None
+                and layout is None
+                and width is None
+                and height is None
+                and rotate is None
+            ):
                 png_bytes = svc.get_latest_png(render_if_empty=True)
             else:
                 import io
@@ -323,11 +330,24 @@ def create_app(
                         detail=f"Invalid HUD layout '{req_layout}'.",
                     )
 
+                rot_val = cfg_hud.rotate if rotate is None else rotate
+                if rot_val not in (0, 90, 180, 270):
+                    raise HTTPException(
+                        status_code=400,
+                        detail="Invalid rotate value (expected 0, 90, 180, or 270).",
+                    )
+                is_portrait = rot_val in (90, 270)
+                base_w = width or cfg_hud.width
+                base_h = height or cfg_hud.height
+                render_w = base_h if (is_portrait and width is None) else base_w
+                render_h = base_w if (is_portrait and height is None) else base_h
+
                 collector = RuntimeHudCollector(runtime)
                 renderer = HudRenderer(
-                    width=width or cfg_hud.width,
-                    height=height or cfg_hud.height,
+                    width=render_w,
+                    height=render_h,
                     layout=resolved_view,
+                    portrait=is_portrait or (render_h > render_w),
                 )
                 img = renderer.render(collector.collect(), jumbotron=jb_ind)
                 buf = io.BytesIO()
