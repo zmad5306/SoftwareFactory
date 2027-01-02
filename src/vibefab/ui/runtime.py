@@ -600,6 +600,7 @@ class FactoryRuntimeManager:
             github_provider=lambda: self.github,
             repo_path_resolver=self._resolve_local_repo_path,
             audit_store=self.audit,
+            on_system_audit_updated=self._broadcast_system_audit_updated,
             demo_mode=self.demo_mode,
         )
         self.system_audit_engine = SystemAuditEngine(
@@ -4577,16 +4578,22 @@ class FactoryRuntimeManager:
                         logger_name="vibefab.ui",
                         message="No eligible issues found in queue.",
                     )
-                elif from_daemon:
-                    with self._lock:
-                        self._daemon_state["completed_runs"] += 1
-                    try:
-                        self._maybe_auto_trigger_system_audit(summary)
-                    except Exception as audit_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Web UI daemon system audit auto-trigger failed: %s",
-                            audit_exc,
+                else:
+                    if summary.final_status == StatusLabel.DONE:
+                        self._resolve_system_audit_findings_for_done_issue(
+                            summary.target_repo or self.config.target_repo,
+                            summary.issue_number,
                         )
+                    if from_daemon:
+                        with self._lock:
+                            self._daemon_state["completed_runs"] += 1
+                        try:
+                            self._maybe_auto_trigger_system_audit(summary)
+                        except Exception as audit_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Web UI daemon system audit auto-trigger failed: %s",
+                                audit_exc,
+                            )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("Factory run failed: %s", exc)
                 failed_run_id = ""
@@ -4830,16 +4837,22 @@ class FactoryRuntimeManager:
                             auto_merge=auto_merge,
                             cancel_event=cancel_ev,
                         )
-                if from_daemon and isinstance(summary, RunSummary):
-                    with self._lock:
-                        self._daemon_state["completed_runs"] += 1
-                    try:
-                        self._maybe_auto_trigger_system_audit(summary)
-                    except Exception as audit_exc:  # noqa: BLE001
-                        logger.warning(
-                            "Web UI daemon system audit auto-trigger failed: %s",
-                            audit_exc,
+                if isinstance(summary, RunSummary):
+                    if summary.final_status == StatusLabel.DONE:
+                        self._resolve_system_audit_findings_for_done_issue(
+                            summary.target_repo or self.config.target_repo,
+                            summary.issue_number,
                         )
+                    if from_daemon:
+                        with self._lock:
+                            self._daemon_state["completed_runs"] += 1
+                        try:
+                            self._maybe_auto_trigger_system_audit(summary)
+                        except Exception as audit_exc:  # noqa: BLE001
+                            logger.warning(
+                                "Web UI daemon system audit auto-trigger failed: %s",
+                                audit_exc,
+                            )
             except Exception as exc:  # noqa: BLE001
                 logger.exception("External UAT run failed: %s", exc)
                 failed_run_id = ""
@@ -5948,6 +5961,7 @@ class FactoryRuntimeManager:
         if not self.demo_mode or self._demo_merge_fn is None:
             raise RuntimeError("Simulated PR merge is only available in --demo mode.")
         result = self._demo_merge_fn(issue_number)
+        self._resolve_system_audit_findings_for_done_issue(self.config.target_repo, issue_number)
         self.invalidate_board_cache()
         self.push_log(
             level="info",
@@ -6243,6 +6257,13 @@ class FactoryRuntimeManager:
         deleted = self.refinement_store.delete_session(session_id)
         if not deleted:
             raise KeyError(f"Refinement session '{session_id}' not found.")
+        try:
+            for updated_report in self.audit.unlink_refinement_session_from_system_audits(
+                session_id
+            ):
+                self._broadcast_system_audit_updated(updated_report)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug("Could not unlink deleted refinement session from system audits: %s", exc)
         return {"deleted": True, "session_id": session_id}
 
     def run_refinement_ground(
@@ -6896,6 +6917,38 @@ class FactoryRuntimeManager:
 
     def _system_audit_event_cb(self, ev: dict[str, Any]) -> None:
         self.broadcast(ev)
+
+    def _broadcast_system_audit_updated(self, report: Any) -> None:
+        self.broadcast(
+            {
+                "type": "system_audit_updated",
+                "audit_id": report.audit_id,
+                "target_repo": report.target_repo,
+                "status": report.status,
+                "overall_grade": report.overall_grade,
+                "audit": report.model_dump(),
+                "timestamp": datetime.now(UTC).isoformat(),
+            }
+        )
+
+    def _resolve_system_audit_findings_for_done_issue(
+        self,
+        target_repo: str,
+        issue_number: int,
+    ) -> None:
+        try:
+            updated_reports = self.audit.resolve_system_audit_findings_for_issue(
+                target_repo,
+                issue_number,
+            )
+            for updated in updated_reports:
+                self._broadcast_system_audit_updated(updated)
+        except Exception as exc:  # noqa: BLE001
+            logger.debug(
+                "Could not resolve linked system audit findings for #%s: %s",
+                issue_number,
+                exc,
+            )
 
     def _maybe_auto_trigger_system_audit(self, summary: RunSummary) -> None:
         if self._pause_controller.is_paused:

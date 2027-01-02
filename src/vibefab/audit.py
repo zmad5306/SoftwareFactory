@@ -1799,7 +1799,7 @@ class AuditStore:
         finding_ids: list[str],
         refinement_session_id: str,
     ) -> SystemAuditReport | None:
-        """Persist `refinement_session_id` onto selected findings in both SQLite and JSON artifact."""
+        """Persist `refinement_session_id` onto selected findings and move open findings to `in_refinement`."""
         report = self.get_system_audit(audit_id)
         if report is None:
             return None
@@ -1808,10 +1808,144 @@ class AuditStore:
         for finding in report.findings:
             if finding.id in wanted:
                 finding.refinement_session_id = refinement_session_id
+                if finding.published_issue_numbers and finding.status != "resolved":
+                    finding.status = "pending_fix"
+                elif finding.status == "open":
+                    finding.status = "in_refinement"
                 changed = True
         if changed:
             self.save_system_audit(report)
         return report
+
+    def link_system_audit_findings_to_issues(
+        self,
+        *,
+        refinement_session_id: str,
+        issue_numbers: list[int],
+        audit_id: str | None = None,
+        finding_ids: list[str] | None = None,
+        finding_issue_map: dict[str, list[int]] | None = None,
+    ) -> list[SystemAuditReport]:
+        """Link published GitHub issue numbers onto audit findings and move them to `pending_fix`."""
+        all_nums = list(dict.fromkeys(int(n) for n in issue_numbers if int(n) > 0))
+        if not all_nums:
+            return []
+
+        reports: list[SystemAuditReport] = []
+        if audit_id and audit_id.strip():
+            direct = self.get_system_audit(audit_id.strip())
+            if direct is not None:
+                reports.append(direct)
+
+        # Fallback for sessions created prior to `source_audit_id` tracking
+        if not reports and refinement_session_id.strip():
+            with self._connect() as conn:
+                rows = conn.execute(
+                    "SELECT * FROM system_audits WHERE findings_json LIKE ? ORDER BY created_at DESC",
+                    (f'%"{refinement_session_id.strip()}"%',),
+                ).fetchall()
+            reports.extend(self._row_to_system_audit(r) for r in rows)
+
+        wanted_fids = {fid.strip() for fid in (finding_ids or []) if fid and fid.strip()}
+        updated_reports: list[SystemAuditReport] = []
+        for report in reports:
+            changed = False
+            for finding in report.findings:
+                matched = (
+                    (finding.id in wanted_fids)
+                    if wanted_fids
+                    else (finding.refinement_session_id == refinement_session_id)
+                )
+                if not matched and finding.refinement_session_id == refinement_session_id:
+                    matched = True
+                if not matched:
+                    continue
+                mapped = (
+                    [int(n) for n in finding_issue_map.get(finding.id, []) if int(n) > 0]
+                    if finding_issue_map
+                    else []
+                )
+                nums_for_finding = list(dict.fromkeys(mapped)) if mapped else all_nums
+                merged_nums = list(dict.fromkeys([*finding.published_issue_numbers, *nums_for_finding]))
+                if merged_nums != finding.published_issue_numbers:
+                    finding.published_issue_numbers = merged_nums
+                    changed = True
+                if refinement_session_id and not finding.refinement_session_id:
+                    finding.refinement_session_id = refinement_session_id
+                    changed = True
+                if finding.status != "pending_fix":
+                    finding.status = "pending_fix"
+                    changed = True
+            if changed:
+                self.save_system_audit(report)
+                updated_reports.append(report)
+        return updated_reports
+
+    def unlink_refinement_session_from_system_audits(
+        self,
+        refinement_session_id: str,
+    ) -> list[SystemAuditReport]:
+        """Clear deleted refinement session links; restore unpublished findings back to `open`."""
+        sid = refinement_session_id.strip()
+        if not sid:
+            return []
+        with self._connect() as conn:
+            rows = conn.execute(
+                "SELECT * FROM system_audits WHERE findings_json LIKE ? ORDER BY created_at DESC",
+                (f'%"{sid}"%',),
+            ).fetchall()
+        updated_reports: list[SystemAuditReport] = []
+        for row in rows:
+            report = self._row_to_system_audit(row)
+            changed = False
+            for finding in report.findings:
+                if finding.refinement_session_id != sid:
+                    continue
+                finding.refinement_session_id = None
+                if not finding.published_issue_numbers and finding.status == "in_refinement":
+                    finding.status = "open"
+                changed = True
+            if changed:
+                self.save_system_audit(report)
+                updated_reports.append(report)
+        return updated_reports
+
+    def resolve_system_audit_findings_for_issue(
+        self,
+        target_repo: str,
+        issue_number: int,
+    ) -> list[SystemAuditReport]:
+        """Move `pending_fix` audit findings to `resolved` once all linked issues have completed (`status:done`)."""
+        if issue_number <= 0:
+            return []
+        with self._connect() as conn:
+            audit_rows = conn.execute(
+                "SELECT * FROM system_audits WHERE lower(target_repo) = lower(?) ORDER BY created_at DESC LIMIT 50",
+                (target_repo,),
+            ).fetchall()
+            done_rows = conn.execute(
+                "SELECT DISTINCT issue_number FROM runs WHERE lower(target_repo) = lower(?) AND final_status = ?",
+                (target_repo, StatusLabel.DONE.value),
+            ).fetchall()
+        done_issues = {int(r["issue_number"]) for r in done_rows if r["issue_number"] is not None}
+        done_issues.add(int(issue_number))
+
+        updated_reports: list[SystemAuditReport] = []
+        for row in audit_rows:
+            report = self._row_to_system_audit(row)
+            changed = False
+            for finding in report.findings:
+                if finding.status != "pending_fix" or not finding.published_issue_numbers:
+                    continue
+                if issue_number not in finding.published_issue_numbers:
+                    continue
+                if all(n in done_issues for n in finding.published_issue_numbers):
+                    finding.status = "resolved"
+                    changed = True
+            if changed:
+                self.save_system_audit(report)
+                updated_reports.append(report)
+        return updated_reports
 
     def count_merged_runs_since(
         self,

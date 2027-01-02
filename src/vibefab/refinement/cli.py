@@ -696,6 +696,11 @@ def _render_publish_result(pub: PublishResult) -> None:
         lines.append(f"Superseded Source Issue: #{pub.superseded_source_issue}")
     if pub.rewired_dependents:
         lines.append(f"Rewired Dependents: {', '.join(f'#{n}' for n in pub.rewired_dependents)}")
+    if pub.linked_audit_id:
+        fids = ", ".join(pub.linked_audit_finding_ids) if pub.linked_audit_finding_ids else "all linked"
+        lines.append(
+            f"Linked Audit: [cyan]{pub.linked_audit_id}[/cyan] ({fids}) -> [yellow]pending_fix[/yellow]"
+        )
     console.print(Panel("\n".join(lines), title="Published to GitHub", border_style="green"))
 
     if pub.story_issues:
@@ -1896,6 +1901,10 @@ def cmd_refine_delete(
     if not yes and not typer.confirm(f"Delete refinement session {session.id} ({session.title})?"):
         raise typer.Exit(code=0)
     store.delete_session(session.id)
+    AuditStore(
+        db_path=cfg.audit_db_path,
+        artifacts_dir=cfg.audit_artifacts_dir,
+    ).unlink_refinement_session_from_system_audits(session.id)
     console.print(f"[green]Deleted refinement session {session.id}.[/green]")
 
 

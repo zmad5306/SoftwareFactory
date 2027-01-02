@@ -8808,13 +8808,49 @@ button.cockpit-issue-tag:hover {
   min-width: 200px;
 }
 
+.audit-finding-status-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex-shrink: 0;
+}
+
+.audit-finding-status-badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.audit-issue-link {
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  flex-shrink: 0;
+  border: 1px solid var(--tone-cobalt-bd);
+}
+
+.audit-issue-link:hover {
+  filter: brightness(1.08);
+}
+
 .audit-refinement-link {
   cursor: pointer;
   display: inline-flex;
   align-items: center;
   gap: 4px;
   flex-shrink: 0;
-  border: 1px solid var(--tone-emerald-bd);
+  border: 1px solid var(--tone-cobalt-bd);
+}
+
+.audit-finding-card.status-pending_fix {
+  background: color-mix(in srgb, var(--bg-surface) 94%, var(--tone-amber-bg, transparent));
+}
+
+.audit-finding-card.status-resolved {
+  opacity: 0.78;
 }
 
 .audit-finding-details {
@@ -8876,6 +8912,8 @@ button.cockpit-issue-tag:hover {
   display: flex;
   align-items: center;
   justify-content: flex-end;
+  gap: 8px;
+  flex-wrap: wrap;
   padding-top: 4px;
 }
 

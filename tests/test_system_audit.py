@@ -801,9 +801,12 @@ def test_auto_remediate_deduplication_batching_cap_and_e2e_queue_loop(tmp_path: 
     assert reloaded.auto_remediation.published_issue_numbers == ar.published_issue_numbers
     by_id = {f.id: f for f in reloaded.findings}
     assert by_id["FIND-001"].refinement_session_id is None
+    assert by_id["FIND-001"].status == "open"
     assert by_id["FIND-002"].refinement_session_id is not None
     assert len(by_id["FIND-002"].published_issue_numbers) >= 1
+    assert by_id["FIND-002"].status == "pending_fix"
     assert by_id["FIND-004"].refinement_session_id is None
+    assert by_id["FIND-004"].status == "open"
 
     # Re-running audit immediately deduplicates against the newly created open issues -> 0 duplicate issues!
     report2 = sys_engine.run_audit(trigger="periodic", repo_path=repo_dir)
@@ -887,6 +890,7 @@ def test_send_findings_to_refinement_skips_already_remediated_and_omits_epic_pla
     by_id_before = {f.id: f for f in report.findings}
     orig_high_session = by_id_before["FIND-001"].refinement_session_id
     assert orig_high_session is not None
+    assert by_id_before["FIND-001"].status == "pending_fix"
 
     # Sending ALL findings (including already auto-remediated FIND-001 & FIND-002 + open FIND-003)
     # must ONLY create a session for the uncovered finding (FIND-003), never duplicating FIND-001/002!
@@ -898,9 +902,13 @@ def test_send_findings_to_refinement_skips_already_remediated_and_omits_epic_pla
     assert "FIND-003" in session_remaining.raw_input
     assert "FIND-001" not in session_remaining.raw_input
     assert "FIND-002" not in session_remaining.raw_input
+    assert session_remaining.source_audit_id == report.audit_id
+    assert session_remaining.source_audit_finding_ids == ["FIND-003"]
     by_id_after = {f.id: f for f in updated.findings}
     assert by_id_after["FIND-001"].refinement_session_id == orig_high_session
+    assert by_id_after["FIND-001"].status == "pending_fix"
     assert by_id_after["FIND-003"].refinement_session_id == session_remaining.id
+    assert by_id_after["FIND-003"].status == "in_refinement"
 
     # Sending again when all requested findings are already linked/published raises cleanly
     import pytest
@@ -911,4 +919,298 @@ def test_send_findings_to_refinement_skips_already_remediated_and_omits_epic_pla
             finding_ids="all_high_critical",
             refinement_engine=ref_engine,
         )
+
+
+def test_manual_refinement_publish_links_issues_and_moves_findings_to_pending_fix(
+    tmp_path: Path,
+) -> None:
+    """Manually refining audit findings and publishing must link created issue(s) to the findings,
+    embed audit provenance in the GitHub issue body, move findings to `pending_fix`, and transition
+    to `resolved` once all linked issues finish as `status:done`."""
+    from vibefab.refinement.models import (
+        DoRAuditReport,
+        DraftEpic,
+        DraftStory,
+        RefinementDraft,
+        StoryDoRReport,
+    )
+
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    cfg = FactoryConfig(
+        target_repo="acme/core",
+        state_dir=tmp_path / ".factory-state",
+        system_audit=SystemAuditConfig(enabled=True, provider="mock", model="mock-frontier"),
+    )
+    audit_store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    ref_store = RefinementStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane(repo="acme/core")
+
+    updated_callbacks: list[SystemAuditReport] = []
+    ref_engine = RefinementEngine(
+        config=cfg,
+        store=ref_store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo_dir,
+        audit_store=audit_store,
+        on_system_audit_updated=updated_callbacks.append,
+        demo_mode=True,
+    )
+    sys_engine = SystemAuditEngine(
+        config=cfg,
+        audit_store=audit_store,
+        repo_path_resolver=lambda _r: repo_dir,
+        registry=_make_mock_audit_registry(),
+        refinement_engine=ref_engine,
+        github_provider=lambda: gh,
+    )
+
+    report = sys_engine.run_audit(trigger="manual", repo_path=repo_dir)
+    assert all(f.status == "open" for f in report.findings)
+
+    # 1. Hand off FIND-001 and FIND-002 to Refinement Studio
+    session, after_handoff = sys_engine.send_findings_to_refinement(
+        report.audit_id,
+        finding_ids=["FIND-001", "FIND-002"],
+        refinement_engine=ref_engine,
+    )
+    assert session.source_audit_id == report.audit_id
+    assert set(session.source_audit_finding_ids) == {"FIND-001", "FIND-002"}
+    handoff_by_id = {f.id: f for f in after_handoff.findings}
+    assert handoff_by_id["FIND-001"].status == "in_refinement"
+    assert handoff_by_id["FIND-002"].status == "in_refinement"
+    assert handoff_by_id["FIND-003"].status == "open"
+
+    # 2. Populate two finding-specific stories (S1 -> FIND-001, S2 -> FIND-002) and verify dry-run
+    session.draft = RefinementDraft(
+        epic=DraftEpic(create_epic=False),
+        stories=[
+            DraftStory(
+                key="S1",
+                title="[Story] Mount RateLimiter middleware for FIND-001",
+                priority="P0",
+                problem_goal="Wire RateLimiter into create_app() to resolve FIND-001.",
+                target_modules=["src/app.py"],
+                acceptance_criteria=["Requests over limit return HTTP 429"],
+                verification_commands=["pytest -q"],
+            ),
+            DraftStory(
+                key="S2",
+                title="[Story] Bind tenant_id in Ed25519 signature for FIND-002",
+                priority="P0",
+                problem_goal="Enforce tenant_id transcript binding to resolve FIND-002.",
+                target_modules=["src/crypto.py"],
+                acceptance_criteria=["Cross-tenant token replay is rejected"],
+                verification_commands=["pytest -q"],
+            ),
+        ],
+    )
+    session.dor_report = DoRAuditReport(
+        overall_passed=True,
+        failing_gate_count=0,
+        stories=[
+            StoryDoRReport(story_key="S1", passed=True),
+            StoryDoRReport(story_key="S2", passed=True),
+        ],
+        auditor_model="deterministic",
+    )
+    ref_store.save_session(session)
+
+    _, dry_plan = ref_engine.publish_session(session.id, queue_label="status:ready", dry_run=True)
+    assert any(m.kind == "link_audit_findings" for m in dry_plan.mutations)
+    assert dry_plan.linked_audit_id == report.audit_id
+
+    # 3. Publish session -> created GitHub issues linked back to specific findings + pending_fix
+    pub_session, pub_res = ref_engine.publish_session(
+        session.id,
+        queue_label="status:ready",
+        dry_run=False,
+    )
+    assert pub_session.stage == "published"
+    assert pub_res.linked_audit_id == report.audit_id
+    assert set(pub_res.linked_audit_finding_ids) == {"FIND-001", "FIND-002"}
+    assert len(pub_res.story_issues) == 2
+    s1_num = next(ref.number for ref in pub_res.story_issues if ref.key == "S1")
+    s2_num = next(ref.number for ref in pub_res.story_issues if ref.key == "S2")
+
+    # Verify GitHub issue bodies contain bidirectional audit provenance + metadata
+    s1_body = gh.get_issue(s1_num).body
+    s2_body = gh.get_issue(s2_num).body
+    assert f"audit_id: {report.audit_id}" in s1_body
+    assert "audit_findings: [FIND-001]" in s1_body
+    assert f"Source Audit: `{report.audit_id}` · Findings: `FIND-001`" in s1_body
+    assert f"audit_id: {report.audit_id}" in s2_body
+    assert "audit_findings: [FIND-002]" in s2_body
+
+    # Verify audit findings moved to pending_fix in SQLite and JSON artifact on disk
+    reloaded = audit_store.get_system_audit(report.audit_id)
+    assert reloaded is not None
+    by_id = {f.id: f for f in reloaded.findings}
+    assert by_id["FIND-001"].status == "pending_fix"
+    assert by_id["FIND-001"].published_issue_numbers == [s1_num]
+    assert by_id["FIND-002"].status == "pending_fix"
+    assert by_id["FIND-002"].published_issue_numbers == [s2_num]
+    assert by_id["FIND-003"].status == "open"
+    assert by_id["FIND-003"].published_issue_numbers == []
+
+    artifact_path = cfg.audit_db_path.parent / "system-audits" / f"{report.audit_id}.json"
+    disk_data = json.loads(artifact_path.read_text(encoding="utf-8"))
+    disk_by_id = {f["id"]: f for f in disk_data["findings"]}
+    assert disk_by_id["FIND-001"]["status"] == "pending_fix"
+    assert disk_by_id["FIND-001"]["published_issue_numbers"] == [s1_num]
+    assert len(updated_callbacks) == 1
+    assert updated_callbacks[0].audit_id == report.audit_id
+
+    # 4. Completing issue s1_num moves FIND-001 -> resolved while FIND-002 stays pending_fix
+    resolved_reports = audit_store.resolve_system_audit_findings_for_issue("acme/core", s1_num)
+    assert len(resolved_reports) == 1
+    after_done = audit_store.get_system_audit(report.audit_id)
+    assert after_done is not None
+    done_by_id = {f.id: f for f in after_done.findings}
+    assert done_by_id["FIND-001"].status == "resolved"
+    assert done_by_id["FIND-002"].status == "pending_fix"
+
+
+def test_legacy_finding_status_inference_fallback_publish_and_session_unlink(
+    tmp_path: Path,
+) -> None:
+    """Legacy findings without an explicit `status` infer open/in_refinement/pending_fix cleanly,
+    legacy refinement sessions without `source_audit_id` still link on publish, and deleting an
+    unpublished session restores findings to `open` without disturbing `pending_fix` findings."""
+    from vibefab.refinement.models import (
+        DoRAuditReport,
+        DraftEpic,
+        DraftStory,
+        RefinementDraft,
+        StoryDoRReport,
+    )
+    from vibefab.system_audit import SystemAuditFinding
+
+    # 1. Legacy status inference on model_validate without explicit status
+    f_open = SystemAuditFinding.model_validate(
+        {
+            "id": "F-1",
+            "severity": "high",
+            "category": "architecture",
+            "component": "src/a.py",
+            "title": "Open finding",
+            "description": "Desc",
+        }
+    )
+    assert f_open.status == "open"
+
+    f_refining = SystemAuditFinding.model_validate(
+        {
+            "id": "F-2",
+            "severity": "high",
+            "category": "architecture",
+            "component": "src/b.py",
+            "title": "Refining finding",
+            "description": "Desc",
+            "refinement_session_id": "refine-legacy1",
+        }
+    )
+    assert f_refining.status == "in_refinement"
+
+    f_pending = SystemAuditFinding.model_validate(
+        {
+            "id": "F-3",
+            "severity": "high",
+            "category": "architecture",
+            "component": "src/c.py",
+            "title": "Pending fix finding",
+            "description": "Desc",
+            "refinement_session_id": "refine-legacy2",
+            "published_issue_numbers": [77],
+        }
+    )
+    assert f_pending.status == "pending_fix"
+
+    # 2. Legacy refinement session (no source_audit_id) linked via audit finding still transitions on publish
+    repo_dir = tmp_path / "repo"
+    _init_git_repo(repo_dir)
+    cfg = FactoryConfig(target_repo="acme/core", state_dir=tmp_path / ".factory-state")
+    audit_store = AuditStore(db_path=cfg.audit_db_path, artifacts_dir=cfg.audit_artifacts_dir)
+    ref_store = RefinementStore(db_path=cfg.audit_db_path)
+    gh = InMemoryGitHubControlPlane(repo="acme/core")
+    ref_engine = RefinementEngine(
+        config=cfg,
+        store=ref_store,
+        github_provider=lambda: gh,
+        repo_path_resolver=lambda _r: repo_dir,
+        audit_store=audit_store,
+        demo_mode=True,
+    )
+
+    report = build_demo_system_audit_report(target_repo="acme/core", audit_id="audit-legacy-001")
+    audit_store.save_system_audit(report)
+
+    legacy_sess = ref_engine.create_session(
+        title="Legacy session without source_audit_id",
+        raw_input="Fix FIND-001",
+        mode="bug",
+        repo_full_name="acme/core",
+    )
+    assert legacy_sess.source_audit_id is None
+    audit_store.link_system_audit_findings_to_refinement(
+        report.audit_id, ["FIND-001"], legacy_sess.id
+    )
+
+    legacy_sess.draft = RefinementDraft(
+        epic=DraftEpic(create_epic=False),
+        stories=[
+            DraftStory(
+                key="S1",
+                title="[Story] Mount limiter",
+                priority="P0",
+                problem_goal="Mount limiter on /auth/token.",
+                target_modules=["src/gateway/app.py"],
+                acceptance_criteria=["Returns HTTP 429"],
+                verification_commands=["pytest -q"],
+            )
+        ],
+    )
+    legacy_sess.dor_report = DoRAuditReport(
+        overall_passed=True,
+        failing_gate_count=0,
+        stories=[StoryDoRReport(story_key="S1", passed=True)],
+        auditor_model="deterministic",
+    )
+    ref_store.save_session(legacy_sess)
+
+    _, pub_res = ref_engine.publish_session(legacy_sess.id, queue_label="status:ready")
+    assert pub_res.linked_audit_id == report.audit_id
+    issue_num = pub_res.story_issues[0].number
+
+    reloaded = audit_store.get_system_audit(report.audit_id)
+    assert reloaded is not None
+    by_id = {f.id: f for f in reloaded.findings}
+    assert by_id["FIND-001"].status == "pending_fix"
+    assert by_id["FIND-001"].published_issue_numbers == [issue_num]
+
+    # 3. Unlinking an unpublished session restores FIND-002 -> open, while unlinking a published
+    # session preserves FIND-001's published_issue_numbers and pending_fix status.
+    unpub_sess = ref_engine.create_session(
+        title="Abandoned draft",
+        raw_input="Fix FIND-002",
+        mode="security",
+        repo_full_name="acme/core",
+        source_audit_id=report.audit_id,
+        source_audit_finding_ids=["FIND-002"],
+    )
+    audit_store.link_system_audit_findings_to_refinement(
+        report.audit_id, ["FIND-002"], unpub_sess.id
+    )
+    audit_store.unlink_refinement_session_from_system_audits(unpub_sess.id)
+    audit_store.unlink_refinement_session_from_system_audits(legacy_sess.id)
+
+    after_unlink = audit_store.get_system_audit(report.audit_id)
+    assert after_unlink is not None
+    ul_by_id = {f.id: f for f in after_unlink.findings}
+    assert ul_by_id["FIND-002"].refinement_session_id is None
+    assert ul_by_id["FIND-002"].status == "open"
+    assert ul_by_id["FIND-001"].refinement_session_id is None
+    assert ul_by_id["FIND-001"].published_issue_numbers == [issue_num]
+    assert ul_by_id["FIND-001"].status == "pending_fix"
+
 

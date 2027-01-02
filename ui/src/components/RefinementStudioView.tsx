@@ -150,6 +150,8 @@ function toSessionSummary(sess: RefinementSession): RefinementSessionSummary {
     active_stage_running: sess.active_stage_running,
     repo_full_name: sess.repo_full_name,
     source_issue_number: sess.source_issue_number,
+    source_audit_id: sess.source_audit_id ?? null,
+    source_audit_finding_ids: sess.source_audit_finding_ids ?? [],
     provider: sess.provider,
     model: sess.model,
     effort: sess.effort,
@@ -1509,11 +1511,19 @@ export const RefinementStudioView = memo(function RefinementStudioView({
       if (stillViewing) {
         setDryRunState({ sessionId: targetSessionId, plan: res.publish_result })
       }
+      const linkedAuditNote = res.publish_result.linked_audit_id
+        ? ` · linked ${
+            res.publish_result.linked_audit_finding_ids?.length
+              ? res.publish_result.linked_audit_finding_ids.join(', ')
+              : res.publish_result.linked_audit_id
+          } → Pending Fix`
+        : ''
       setSessionNotice(targetSessionId, {
         kind: 'info',
         message:
           `Published ${res.publish_result.story_issues.length} story issue(s)` +
           (res.publish_result.epic_issue ? ` under Epic #${res.publish_result.epic_issue.number}` : '') +
+          linkedAuditNote +
           '!',
       })
     } catch (err) {
@@ -3780,6 +3790,27 @@ export const RefinementStudioView = memo(function RefinementStudioView({
                           {activeSession.publish_result.epic_issue.title} (
                           {activeSession.publish_result.sub_issues_linked} native sub-issue(s)
                           linked)
+                        </div>
+                      )}
+                      {activeSession.publish_result.linked_audit_id && (
+                        <div
+                          className="mono"
+                          style={{
+                            fontSize: 12,
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 6,
+                            flexWrap: 'wrap',
+                          }}
+                        >
+                          <span>
+                            Audit{' '}
+                            <strong>{activeSession.publish_result.linked_audit_id}</strong>
+                            {activeSession.publish_result.linked_audit_finding_ids?.length
+                              ? ` (${activeSession.publish_result.linked_audit_finding_ids.join(', ')})`
+                              : ''}
+                          </span>
+                          <span className="badge badge-amber">Pending Fix</span>
                         </div>
                       )}
                       <div className="refine-list">

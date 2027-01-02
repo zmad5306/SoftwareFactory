@@ -188,13 +188,91 @@ def build_publish_plan(
                 detail="Links replacement stories, removes active status labels, and closes original issue",
             )
         )
+        order += 1
+
+    if session.source_audit_id:
+        fids_label = ", ".join(session.source_audit_finding_ids)
+        mutations.append(
+            PublishMutationItem(
+                order=order,
+                kind="link_audit_findings",
+                label=f"Link issues to audit {session.source_audit_id} (status -> pending_fix)",
+                detail=(
+                    f"Findings: {fids_label}"
+                    if fids_label
+                    else "Links published issues and marks matching findings pending_fix"
+                ),
+            )
+        )
 
     return PublishResult(
         dry_run=True,
         queue_label=queue_label,
         adr_mode=eff_adr_mode,
         mutations=mutations,
+        linked_audit_id=session.source_audit_id,
+        linked_audit_finding_ids=list(session.source_audit_finding_ids),
     )
+
+
+def resolve_story_audit_finding_ids(
+    story: Any,
+    session_finding_ids: list[str],
+) -> list[str]:
+    """Return the audit finding IDs relevant to a drafted story.
+
+    When a session covers multiple findings and a story explicitly mentions a subset of those
+    finding IDs in its title/goal/contract/ACs, return only the specifically matched IDs;
+    otherwise return all session finding IDs.
+    """
+    cleaned = list(dict.fromkeys(fid.strip() for fid in session_finding_ids if fid and fid.strip()))
+    if len(cleaned) <= 1:
+        return cleaned
+    haystack = "\n".join(
+        [
+            str(getattr(story, "title", "") or ""),
+            str(getattr(story, "problem_goal", "") or ""),
+            str(getattr(story, "contract_spec", "") or ""),
+            " ".join(str(ac) for ac in (getattr(story, "acceptance_criteria", None) or [])),
+        ]
+    )
+    matched = [
+        fid
+        for fid in cleaned
+        if re.search(rf"(?<![A-Za-z0-9_]){re.escape(fid)}(?![A-Za-z0-9_])", haystack, re.IGNORECASE)
+    ]
+    return matched if matched else cleaned
+
+
+def build_finding_issue_map(
+    stories: list[Any],
+    created_stories: list[CreatedIssueRef],
+    session_finding_ids: list[str],
+) -> dict[str, list[int]]:
+    """Map each audit finding ID to the specific created story issue number(s) that address it."""
+    cleaned = list(dict.fromkeys(fid.strip() for fid in session_finding_ids if fid and fid.strip()))
+    all_nums = [ref.number for ref in created_stories if ref.number > 0]
+    if not cleaned or not all_nums:
+        return {}
+    if len(cleaned) == 1 or len(all_nums) == 1:
+        return {fid: list(all_nums) for fid in cleaned}
+
+    num_by_key = {ref.key: ref.number for ref in created_stories if ref.number > 0}
+    specific: dict[str, list[int]] = {fid: [] for fid in cleaned}
+    for st in stories:
+        issue_num = num_by_key.get(getattr(st, "key", ""))
+        if not issue_num:
+            continue
+        story_fids = resolve_story_audit_finding_ids(st, cleaned)
+        if len(story_fids) < len(cleaned):
+            for fid in story_fids:
+                if issue_num not in specific[fid]:
+                    specific[fid].append(issue_num)
+
+    result: dict[str, list[int]] = {}
+    for fid in cleaned:
+        result[fid] = specific[fid] if specific[fid] else list(all_nums)
+    return result
 
 
 def publish_refinement_session(
@@ -272,6 +350,8 @@ def publish_refinement_session(
             session.draft.epic,
             stories=ordered,
             adr_pr_url=adr_pr_url,
+            source_audit_id=session.source_audit_id,
+            source_audit_finding_ids=session.source_audit_finding_ids,
         )
         epic_issue = github.create_issue(
             title=epic_title,
@@ -314,12 +394,20 @@ def publish_refinement_session(
         if not story_title.startswith("[Story]"):
             story_title = f"[Story] {story_title}"
 
+        story_audit_fids = (
+            resolve_story_audit_finding_ids(st, session.source_audit_finding_ids)
+            if session.source_audit_id or session.source_audit_finding_ids
+            else []
+        )
+
         body = render_story_markdown(
             st,
             epic_number=epic_ref.number if epic_ref else None,
             epic_title=session.draft.epic.title if (dry_run and session.draft.epic.create_epic) else "",
             resolved_deps=resolved_deps,
             adr_reference=adr_pr_url or session.draft.epic.adr_reference,
+            source_audit_id=session.source_audit_id,
+            source_audit_finding_ids=story_audit_fids,
         )
 
         # Effective queue label: strip any old status:* labels (e.g. status:needs-human,
@@ -393,6 +481,8 @@ def publish_refinement_session(
             session.draft.epic,
             story_refs=created_stories,
             adr_pr_url=adr_pr_url,
+            source_audit_id=session.source_audit_id,
+            source_audit_finding_ids=session.source_audit_finding_ids,
         )
         github.update_issue(epic_ref.number, body=final_epic_body)
 
@@ -474,4 +564,6 @@ def publish_refinement_session(
         updated_source_issue=updated_source_issue,
         superseded_source_issue=superseded_source_issue,
         rewired_dependents=rewired_dependents,
+        linked_audit_id=session.source_audit_id,
+        linked_audit_finding_ids=list(session.source_audit_finding_ids),
     )
