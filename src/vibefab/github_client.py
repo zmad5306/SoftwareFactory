@@ -187,7 +187,16 @@ class GitHubControlPlane(Protocol):
         delete_branch: bool = True,
     ) -> bool: ...
 
+    def get_pr_mergeability(self, pr_number: int) -> tuple[bool | None, str]: ...
+
     def ensure_factory_labels(self) -> list[str]: ...
+
+
+def _parse_pr_mergeability(raw: dict[str, Any]) -> tuple[bool | None, str]:
+    mergeable_raw = raw.get("mergeable")
+    mergeable = bool(mergeable_raw) if isinstance(mergeable_raw, bool) else None
+    mergeable_state = str(raw.get("mergeable_state") or "").strip().lower()
+    return mergeable, mergeable_state
 
 
 def _pr_matches_issue(pr: PullRequestInfo, issue_number: int) -> bool:
@@ -363,18 +372,23 @@ class RestGitHubClient:
             f"/repos/{self.repo}/pulls",
             params={"state": "open", "per_page": 100},
         )
-        return [
-            PullRequestInfo(
-                number=pr["number"],
-                title=pr.get("title") or "",
-                body=pr.get("body") or "",
-                head_branch=pr["head"]["ref"],
-                base_branch=pr["base"]["ref"],
-                html_url=pr.get("html_url") or "",
-                state="open",
+        prs: list[PullRequestInfo] = []
+        for pr in raw_prs:
+            mergeable, mergeable_state = _parse_pr_mergeability(pr)
+            prs.append(
+                PullRequestInfo(
+                    number=pr["number"],
+                    title=pr.get("title") or "",
+                    body=pr.get("body") or "",
+                    head_branch=pr["head"]["ref"],
+                    base_branch=pr["base"]["ref"],
+                    html_url=pr.get("html_url") or "",
+                    state="open",
+                    mergeable=mergeable,
+                    mergeable_state=mergeable_state,
+                )
             )
-            for pr in raw_prs
-        ]
+        return prs
 
     def list_pr_files(self, pr_number: int) -> list[str]:
         files: list[str] = []
@@ -532,6 +546,7 @@ class RestGitHubClient:
                     f"/repos/{self.repo}/pulls/{pr.number}",
                     json={"title": title, "body": body},
                 )
+                mergeable, mergeable_state = _parse_pr_mergeability(updated)
                 return PullRequestInfo(
                     number=updated["number"],
                     title=updated.get("title") or title,
@@ -540,6 +555,8 @@ class RestGitHubClient:
                     base_branch=base_branch,
                     html_url=updated.get("html_url") or pr.html_url,
                     state="open",
+                    mergeable=mergeable,
+                    mergeable_state=mergeable_state,
                 )
 
         created = self._request(
@@ -552,6 +569,7 @@ class RestGitHubClient:
                 "base": base_branch,
             },
         )
+        mergeable, mergeable_state = _parse_pr_mergeability(created)
         return PullRequestInfo(
             number=created["number"],
             title=created.get("title") or title,
@@ -560,6 +578,8 @@ class RestGitHubClient:
             base_branch=base_branch,
             html_url=created.get("html_url") or "",
             state="open",
+            mergeable=mergeable,
+            mergeable_state=mergeable_state,
         )
 
     def add_pr_comment(self, pr_number: int, body: str) -> IssueComment:
@@ -621,13 +641,16 @@ class RestGitHubClient:
                     raise
         return merged
 
+    def get_pr_mergeability(self, pr_number: int) -> tuple[bool | None, str]:
+        """Fetch current GitHub PR mergeability (`(mergeable, mergeable_state)`)."""
+        pr_raw = self._request("GET", f"/repos/{self.repo}/pulls/{pr_number}")
+        return _parse_pr_mergeability(pr_raw if isinstance(pr_raw, dict) else {})
+
     def get_pr_ci_status(self, pr_number: int) -> PRCIStatus:
         """Fetch PR mergeability state plus check-runs and commit statuses for the head commit."""
         pr_raw = self._request("GET", f"/repos/{self.repo}/pulls/{pr_number}")
         head_sha = str((pr_raw.get("head") or {}).get("sha") or "")
-        mergeable_raw = pr_raw.get("mergeable")
-        mergeable = bool(mergeable_raw) if isinstance(mergeable_raw, bool) else None
-        mergeable_state = str(pr_raw.get("mergeable_state") or "").strip().lower()
+        mergeable, mergeable_state = _parse_pr_mergeability(pr_raw)
 
         checks: list[PRCheckItem] = []
         if head_sha:
@@ -852,6 +875,7 @@ class InMemoryGitHubControlPlane:
         self._prs: dict[int, PullRequestInfo] = {}
         self._pr_files: dict[int, list[str]] = {}
         self._pr_ci_statuses: dict[int, list[PRCIStatus]] = {}
+        self._pr_mergeability: dict[int, list[tuple[bool | None, str]]] = {}
         self._milestones: dict[str, int] = {}
         self._sub_issues: dict[int, list[int]] = {}
         self._next_issue_number = 1
@@ -1055,6 +1079,45 @@ class InMemoryGitHubControlPlane:
                 if _pr_matches_issue(pr, issue_num):
                     issue.state = "closed"
             return True
+
+    def get_pr_mergeability(self, pr_number: int) -> tuple[bool | None, str]:
+        with self._lock:
+            queue = self._pr_mergeability.get(pr_number)
+            if queue:
+                mergeable, state = queue.pop(0) if len(queue) > 1 else queue[0]
+                return mergeable, state.strip().lower()
+            pr = self._prs.get(pr_number)
+            if pr is not None and (pr.mergeable is not None or pr.mergeable_state):
+                return pr.mergeable, pr.mergeable_state.strip().lower()
+            ci_queue = self._pr_ci_statuses.get(pr_number)
+            if ci_queue:
+                head_ci = ci_queue[0]
+                return head_ci.mergeable, head_ci.mergeable_state.strip().lower()
+            return True, "clean"
+
+    def set_pr_mergeability(
+        self,
+        pr_number: int,
+        state: tuple[bool | None, str] | Sequence[tuple[bool | None, str]],
+    ) -> None:
+        with self._lock:
+            if (
+                isinstance(state, tuple)
+                and len(state) == 2
+                and (state[0] is None or isinstance(state[0], bool))
+                and isinstance(state[1], str)
+            ):
+                entries: list[tuple[bool | None, str]] = [(state[0], state[1].strip().lower())]
+            else:
+                entries = []
+                for item in state:
+                    if not isinstance(item, tuple) or len(item) != 2:
+                        raise ValueError(
+                            f"Expected (mergeable, mergeable_state) tuple, got: {item!r}"
+                        )
+                    m_val, m_state = item
+                    entries.append((m_val, str(m_state or "").strip().lower()))
+            self._pr_mergeability[pr_number] = entries
 
     def get_pr_ci_status(self, pr_number: int) -> PRCIStatus:
         with self._lock:
