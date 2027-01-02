@@ -142,27 +142,29 @@ def build_board_payload(
     raw_bucket_by_num: dict[int, str] = {}
     included_issues: list[GitHubIssue] = []
 
-    for issue in sorted(non_pr_issues, key=lambda i: i.number):
+    def _is_cancelled_closed_issue(issue: GitHubIssue) -> bool:
+        """Return True for closed issues that were cancelled/not-planned/duplicate rather than shipped."""
+        if issue.state != "closed":
+            return False
         status_label = _extract_status_label(issue)
+        if status_label == StatusLabel.DONE.value:
+            return False
+        if (issue.state_reason or "").strip().lower() in {"not_planned", "duplicate"}:
+            return True
+        latest_run = latest_run_by_issue.get(issue.number)
+        if latest_run is not None:
+            if latest_run.final_status == StatusLabel.DONE or latest_run.pr_number is not None:
+                return False
+            if status_label is None:
+                return True
+        return status_label in {None, StatusLabel.BACKLOG.value} and latest_run is None
 
+    for issue in sorted(non_pr_issues, key=lambda i: i.number):
         # Include all open issues, plus closed issues that are factory-tracked or referenced as deps.
-        # Closed superseded/rescoped parents have `status:*` stripped and no shipped PR — keep
-        # them out of the Done column so splits do not inflate completed story counts.
+        # Closed superseded/rescoped parents and cancelled/not-planned duplicates have no shipped PR
+        # and no `status:done` — keep them out of the Done column so they do not inflate completed counts.
         if issue.state == "closed":
-            latest_run = latest_run_by_issue.get(issue.number)
-            is_superseded_rescope = (
-                status_label is None
-                and latest_run is not None
-                and latest_run.pr_number is None
-                and "rescoped" in (latest_run.reason or "").lower()
-            )
-            if issue.number not in referenced_closed and (
-                is_superseded_rescope
-                or (
-                    status_label in {None, StatusLabel.BACKLOG.value}
-                    and latest_run is None
-                )
-            ):
+            if issue.number not in referenced_closed and _is_cancelled_closed_issue(issue):
                 continue
             raw_bucket = "done"
         elif issue.number in snapshot.in_progress:
@@ -185,11 +187,42 @@ def build_board_payload(
         raw_bucket_by_num[issue.number] = raw_bucket
         included_issues.append(issue)
 
+    def _expand_leaf_sub_issues(parent_num: int, direct_subs: list[int]) -> list[int]:
+        """Recursively expand nested tracking sub-issues into ordered leaf work items.
+
+        Excludes closed cancelled/not-planned duplicates so they never render green 'done' dots
+        or inflate parent completion progress, and guards against malformed split cycles.
+        """
+        leaves: list[int] = []
+        seen_leaves: set[int] = set()
+        visited_parents: set[int] = {parent_num}
+
+        def _walk(sub_nums: list[int]) -> None:
+            for sub_num in sub_nums:
+                sub_issue = issues_by_num.get(sub_num)
+                if sub_issue is None or _is_cancelled_closed_issue(sub_issue):
+                    continue
+                nested_subs = tracked_subs_map.get(sub_num, [])
+                if nested_subs and sub_num not in visited_parents:
+                    visited_parents.add(sub_num)
+                    before_len = len(leaves)
+                    _walk(nested_subs)
+                    # Only collapse the intermediate node when it has at least one non-cancelled leaf.
+                    if len(leaves) > before_len:
+                        continue
+                if sub_num not in seen_leaves:
+                    seen_leaves.add(sub_num)
+                    leaves.append(sub_num)
+
+        _walk(direct_subs)
+        return leaves
+
     def _rollup_parent_state(
         parent_num: int,
         tracked_subs: list[int],
     ) -> tuple[str, list[dict[str, Any]], dict[str, int], str]:
         """Compute live rollup bucket, sub-issue summaries, progress counts, and status reason."""
+        leaf_subs = _expand_leaf_sub_issues(parent_num, tracked_subs)
         sub_summaries: list[dict[str, Any]] = []
         counts = {
             "done": 0,
@@ -207,7 +240,7 @@ def build_board_payload(
         blocked_nums: list[int] = []
         ready_nums: list[int] = []
 
-        for sub_num in tracked_subs:
+        for sub_num in leaf_subs:
             sub_issue = issues_by_num.get(sub_num)
             if sub_issue is None:
                 continue

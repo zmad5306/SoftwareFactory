@@ -743,3 +743,91 @@ def test_execute_rescope_concurrent_lock_and_idempotency_prevents_duplicate_chil
     child_issues = [i for i in all_issues if i.number != 30]
     assert len(child_issues) == 2
     assert github.get_issue(30).has_label(StatusLabel.TRACKING.value)
+
+
+def test_board_rollup_expands_nested_tracking_subissues_and_excludes_cancelled_duplicates(
+    tmp_path: Path,
+) -> None:
+    """Nested tracking sub-issues (depth 2: #8 -> #75 -> #94/#95) must expand into leaf
+    work items on the root parent card so active grandchildren show as Running, while
+    closed not-planned duplicates (#79/#80/#81) are excluded from done counts and pills."""
+    from vibefab.audit import AuditStore
+    from vibefab.ui.board import build_board_payload
+
+    github = InMemoryGitHubControlPlane("sandbox/veil")
+    audit = AuditStore(tmp_path / "audit.db", tmp_path / "artifacts")
+
+    github.create_issue(
+        number=8,
+        title="[User Story] Guided 3-Step Sign-In",
+        body="Parent user story.",
+        labels=[StatusLabel.TRACKING.value, "priority:P1"],
+    )
+    github.create_issue(
+        number=75,
+        title="[Story] Server Identity, Session & TOTP Stores",
+        body="<!-- vibefab-meta\nsplit_from: #8\nsplit_depth: 1\n-->\nSplit again.",
+        labels=[StatusLabel.TRACKING.value, "priority:P1"],
+    )
+    github.create_issue(
+        number=76,
+        title="[Story] Argon2id Auth API",
+        body="<!-- vibefab-meta\ndepends_on: [#75]\nsplit_from: #8\nsplit_depth: 1\n-->\nAuth API.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+    github.create_issue(
+        number=79,
+        title="[Story] Duplicate Auth Middleware",
+        body="<!-- vibefab-meta\nsplit_from: #8\nsplit_depth: 1\n-->\nDuplicate.",
+        labels=["priority:P1"],
+    )
+    github.close_issue(79, state_reason="not_planned")
+
+    github.create_issue(
+        number=80,
+        title="[Story] Duplicate Keystore (no state_reason)",
+        body="<!-- vibefab-meta\nsplit_from: #8\nsplit_depth: 1\n-->\nDuplicate.",
+        labels=["priority:P1"],
+    )
+    github.close_issue(80)
+
+    github.create_issue(
+        number=94,
+        title="[Story] Identity & Session Stores",
+        body="<!-- vibefab-meta\nsplit_from: #75\nsplit_depth: 2\n-->\nActive leaf.",
+        labels=[StatusLabel.IN_PROGRESS.value, "priority:P1"],
+    )
+    github.create_issue(
+        number=95,
+        title="[Story] TOTP Store",
+        body="<!-- vibefab-meta\ndepends_on: [#94]\nsplit_from: #75\nsplit_depth: 2\n-->\nWaiting leaf.",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+    )
+
+    board = build_board_payload(
+        github.list_issues(state="all"),
+        open_prs=[],
+        audit=audit,
+        target_repo="sandbox/veil",
+    )
+
+    card8 = next(i for i in board["issues"] if i["number"] == 8)
+    assert card8["bucket"] == "in_progress"
+    assert [s["number"] for s in card8["sub_issues"]] == [94, 95, 76]
+    sub94 = next(s for s in card8["sub_issues"] if s["number"] == 94)
+    assert sub94["bucket"] == "in_progress"
+    assert card8["sub_issue_progress"]["total"] == 3
+    assert card8["sub_issue_progress"]["done"] == 0
+    assert card8["sub_issue_progress"]["in_progress"] == 1
+    assert card8["reason"] == "0/3 sub-issues done · Running #94"
+
+    # Intermediate tracking parent #75 also rolls up its leaves cleanly
+    card75 = next(i for i in board["issues"] if i["number"] == 75)
+    assert card75["bucket"] == "in_progress"
+    assert [s["number"] for s in card75["sub_issues"]] == [94, 95]
+    assert card75["reason"] == "0/2 sub-issues done · Running #94"
+
+    # Cancelled duplicates #79 and #80 are excluded from board Done column too
+    board_nums = {i["number"] for i in board["issues"]}
+    assert 79 not in board_nums
+    assert 80 not in board_nums

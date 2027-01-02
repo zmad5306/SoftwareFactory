@@ -1333,7 +1333,10 @@ def create_app(
                 return FileResponse(str(candidate))
             index_file = resolved_static / "index.html"
             if index_file.is_file():
-                return FileResponse(str(index_file))
+                return FileResponse(
+                    str(index_file),
+                    headers={"Cache-Control": "no-cache"},
+                )
         return HTMLResponse(
             content=(
                 "<html><body style='font-family:system-ui;padding:2rem'>"

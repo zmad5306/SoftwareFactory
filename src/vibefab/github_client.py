@@ -325,6 +325,7 @@ class RestGitHubClient:
             title=raw.get("title") or "",
             body=raw.get("body") or "",
             state="closed" if raw.get("state") == "closed" else "open",
+            state_reason=raw.get("state_reason"),
             labels=[lbl["name"] for lbl in raw.get("labels", []) if isinstance(lbl, dict)],
             html_url=raw.get("html_url") or "",
             comments=comments or [],
@@ -884,9 +885,11 @@ class InMemoryGitHubControlPlane:
             self._issues[issue_num] = issue
             return issue.model_copy(deep=True)
 
-    def close_issue(self, issue_number: int) -> None:
+    def close_issue(self, issue_number: int, *, state_reason: str | None = None) -> None:
         with self._lock:
             self._issues[issue_number].state = "closed"
+            if state_reason is not None:
+                self._issues[issue_number].state_reason = state_reason
 
     def update_issue(
         self,
