@@ -431,7 +431,9 @@ export function NotificationsModal({
                               className={`badge ${
                                 item.kind === 'needs_human' || item.kind === 'run_error'
                                   ? 'badge-crimson'
-                                  : item.kind === 'blocked'
+                                  : item.kind === 'blocked' ||
+                                      item.kind === 'sandbox_fix_pr' ||
+                                      item.kind === 'system_audit'
                                     ? 'badge-amber'
                                     : 'badge-teal'
                               }`}
@@ -442,7 +444,11 @@ export function NotificationsModal({
                                   ? 'Run error'
                                   : item.kind === 'blocked'
                                     ? 'Blocked'
-                                    : 'Test alert'}
+                                    : item.kind === 'sandbox_fix_pr'
+                                      ? 'Sandbox PR'
+                                      : item.kind === 'system_audit'
+                                        ? 'System audit'
+                                        : 'Test alert'}
                             </span>
                             {item.target_repo && (
                               <span className="badge badge-slate mono">{item.target_repo}</span>

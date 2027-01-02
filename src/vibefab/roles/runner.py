@@ -62,9 +62,11 @@ from vibefab.safety import (
     CostBudgetTracker,
     EnvironmentToolchainError,
     SafetyViolationError,
+    SandboxToolingGapError,
     check_toolchain_preflight,
     compute_failure_fingerprint,
     detect_environment_toolchain_error,
+    detect_sandbox_tooling_gap,
     validate_shell_command,
 )
 from vibefab.skills import ResolvedPhaseSkill, compose_phase_system_prompt
@@ -150,9 +152,26 @@ def _run_deterministic_checks(
     guardrails: GuardrailsConfig | None = None,
     on_event: ProgressCallback | None = None,
     targeted_test_command: str = "",
+    sandbox_config: ResolvedSandboxConfig | None = None,
 ) -> tuple[list[CommandEvidence], list[str], list[str], bool]:
     """Run configured/auto-detected verification commands, analyze hygiene, and check unresolved conflicts."""
     hygiene_cfg = resolve_verification_hygiene(guardrails, target_config)
+    effective_sandbox = sandbox_config or getattr(workspace, "sandbox_config", None)
+    is_containerized = bool(
+        getattr(workspace, "is_containerized", False)
+        or (effective_sandbox is not None and getattr(effective_sandbox, "is_containerized", False))
+        or getattr(handle, "sandbox_backend", "") in {"docker", "podman"}
+    )
+    configured_dockerfile = (
+        (getattr(effective_sandbox, "dockerfile", "") or "").strip()
+        or (
+            (target_config.sandbox.dockerfile or "").strip()
+            if target_config.sandbox is not None
+            else ""
+        )
+    )
+    is_repo_sandbox_dockerfile = is_containerized and bool(configured_dockerfile)
+
     safe_targeted = (
         resolve_targeted_test_command(targeted_test_command, handle.worktree_path)
         if targeted_test_command
@@ -222,6 +241,7 @@ def _run_deterministic_checks(
             total=total_cmds,
         )
         ev = workspace.run_command(handle, command=cmd, name=step_name, timeout_seconds=timeout)
+        non_blocking_gap_dict: dict[str, Any] | None = None
         if (
             scope == "targeted"
             and not ev.passed
@@ -229,6 +249,24 @@ def _run_deterministic_checks(
             and full_test_cmd
             and full_test_cmd != cmd
         ):
+            targeted_gap = detect_sandbox_tooling_gap(ev, dockerfile_path=configured_dockerfile)
+            if targeted_gap is not None:
+                non_blocking_gap_dict = {
+                    **targeted_gap.model_dump(),
+                    "blocking": False,
+                    "source_command": cmd,
+                    "step_name": step_name,
+                }
+                _emit_progress(
+                    on_event,
+                    "sandbox_tooling_gap_detected",
+                    role=role.value,
+                    blocking=False,
+                    step_name=step_name,
+                    command=cmd,
+                    dockerfile=configured_dockerfile,
+                    gap=non_blocking_gap_dict,
+                )
             logger.warning(
                 "[%s] Plan targeted_test_command `%s` failed due to uninstalled cross-compilation "
                 "target; falling back to repo test command `%s`.",
@@ -240,6 +278,8 @@ def _run_deterministic_checks(
                 handle, command=full_test_cmd, name=step_name, timeout_seconds=timeout
             )
             scope = "full"
+        if non_blocking_gap_dict is not None:
+            ev.sandbox_tooling_gap = non_blocking_gap_dict
         if scope in {"targeted", "full"}:
             ev.test_scope = scope  # type: ignore[assignment]
         apply_verification_hygiene(ev, hygiene_cfg)
@@ -258,14 +298,44 @@ def _run_deterministic_checks(
             duration_seconds=ev.duration_seconds,
             hygiene_warnings=list(ev.hygiene_warnings),
             slow_tests=list(ev.slow_tests),
+            sandbox_tooling_gap=ev.sandbox_tooling_gap,
         )
+        tooling_gap = detect_sandbox_tooling_gap(ev, dockerfile_path=configured_dockerfile)
+        if tooling_gap is not None and is_repo_sandbox_dockerfile:
+            blocking_gap_dict = {
+                **tooling_gap.model_dump(),
+                "blocking": True,
+                "source_command": ev.command,
+                "step_name": step_name,
+            }
+            ev.sandbox_tooling_gap = blocking_gap_dict
+            _emit_progress(
+                on_event,
+                "sandbox_tooling_gap_detected",
+                role=role.value,
+                blocking=True,
+                step_name=step_name,
+                command=ev.command,
+                dockerfile=configured_dockerfile,
+                gap=blocking_gap_dict,
+            )
+            detail = (ev.stderr or ev.stdout).strip()[:400]
+            detail_suffix = f"\nOutput snippet: {detail}" if detail else ""
+            raise SandboxToolingGapError(
+                f"[Sandbox Tooling Gap] `{configured_dockerfile}` is missing `{tooling_gap.missing_item}` "
+                f"during `{step_name}` (`{ev.command}`, exit {ev.exit_code}): {tooling_gap.summary} "
+                f"Suggested install: `{tooling_gap.suggested_install}`.{detail_suffix}",
+                gap=tooling_gap,
+                dockerfile_path=configured_dockerfile,
+            )
         toolchain_diagnosis = detect_environment_toolchain_error(ev)
         if toolchain_diagnosis is not None:
             detail = (ev.stderr or ev.stdout).strip()[:400]
             detail_suffix = f"\nOutput snippet: {detail}" if detail else ""
             raise EnvironmentToolchainError(
-                f"Environment toolchain error during `{step_name}` (`{cmd}`, exit {ev.exit_code}): "
-                f"{toolchain_diagnosis}.{detail_suffix}"
+                f"Environment toolchain error during `{step_name}` (`{ev.command}`, exit {ev.exit_code}): "
+                f"{toolchain_diagnosis}.{detail_suffix}",
+                sandbox_tooling_gap=tooling_gap,
             )
 
     unresolved = workspace.find_unresolved_conflicts(handle)
@@ -1322,6 +1392,7 @@ def run_qa_tester(
         event_prefix="qa_command",
         guardrails=config.guardrails,
         on_event=on_event,
+        sandbox_config=sandbox_config,
     )
 
     # Short-circuit: never spend LLM reviewer or QA-agent turns on a failing build/test/conflict state!

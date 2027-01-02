@@ -1317,7 +1317,7 @@ class FactoryOrchestrator:
                 handle.worktree_path,
                 override_path=self.config.target_repo_config_override,
             )
-            active_workspace, _ = self._resolve_workspace_for_run(
+            active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
                 handle,
                 target_config,
                 run_id=eff_run_id,
@@ -1340,6 +1340,9 @@ class FactoryOrchestrator:
                 cli_effort=effort,
                 on_event=self.on_event,
                 cancel_event=cancel_event,
+                sandbox_config=sandbox_cfg,
+                notifications=self.notifications,
+                dockerfile_validator=getattr(self, "sandbox_dockerfile_validator", None),
             )
             usage = outcome.turn_result.usage if outcome.turn_result is not None else TokenUsage()
             self.github.upsert_status_comment(
@@ -1355,6 +1358,23 @@ class FactoryOrchestrator:
                     detail=outcome.reason,
                 ),
             )
+            resolver_gaps: list[dict[str, Any]] = []
+            if (
+                outcome.diagnosis is not None
+                and outcome.diagnosis.category == "sandbox_tooling_gap"
+            ):
+                resolver_gaps.append(
+                    {
+                        "kind": "sandbox_tooling_gap",
+                        "missing_item": outcome.diagnosis.sandbox_missing_item.strip(),
+                        "dockerfile_path": outcome.diagnosis.sandbox_dockerfile_path.strip(),
+                        "summary": outcome.diagnosis.root_cause.strip(),
+                        "blocking": not outcome.resolved,
+                        "pr_number": outcome.pr_number,
+                        "pr_url": outcome.pr_url or "",
+                        "prereq_issue_number": outcome.sandbox_prereq_issue_number,
+                    }
+                )
             summary = RunSummary(
                 run_id=eff_run_id,
                 target_repo=self.config.target_repo,
@@ -1368,6 +1388,9 @@ class FactoryOrchestrator:
                 rework_cycles=0,
                 usage=usage,
                 reason=outcome.reason,
+                sandbox_backend=sandbox_cfg.backend,
+                sandbox_services=list(sandbox_cfg.active_service_names),
+                sandbox_tooling_gaps=resolver_gaps,
                 started_at=started_at,
                 finished_at=datetime.now(UTC).isoformat(),
             )

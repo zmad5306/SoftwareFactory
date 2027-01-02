@@ -53,6 +53,8 @@ interface SystemAuditViewProps {
   onOpenRefinementSession: (sessionId: string) => void
   onSelectIssue?: (issueNumber: number) => void
   onInspectRun?: (runId: string) => void
+  onResolveBlock?: (issueNumber: number) => void | Promise<void>
+  blockResolverEnabled?: boolean
   onFactoryHealthUpdated?: (health: FactoryHealthReport) => void
   reconnectEpoch?: number
 }
@@ -126,6 +128,8 @@ export const SystemAuditView = memo(function SystemAuditView({
   onOpenRefinementSession,
   onSelectIssue,
   onInspectRun,
+  onResolveBlock,
+  blockResolverEnabled = true,
   onFactoryHealthUpdated,
   reconnectEpoch = 0,
 }: SystemAuditViewProps) {
@@ -1257,9 +1261,17 @@ export const SystemAuditView = memo(function SystemAuditView({
                       const catLabel =
                         alert.category === 'factory_bug'
                           ? 'Factory bug'
-                          : alert.category === 'efficiency'
-                            ? 'Efficiency'
-                            : 'Infra'
+                          : alert.category === 'sandbox_tooling'
+                            ? 'Sandbox tooling'
+                            : alert.category === 'efficiency'
+                              ? 'Efficiency'
+                              : 'Infra'
+                      const badgeTone =
+                        alert.category === 'factory_bug'
+                          ? 'crimson'
+                          : alert.category === 'sandbox_tooling'
+                            ? 'cobalt'
+                            : 'amber'
                       return (
                         <div
                           key={alert.id}
@@ -1269,20 +1281,60 @@ export const SystemAuditView = memo(function SystemAuditView({
                           style={{ marginBottom: 0 }}
                         >
                           <div className="plain-status-brief-head">
-                            <span
-                              className={`badge badge-${
-                                alert.category === 'factory_bug' ? 'crimson' : 'amber'
-                              }`}
-                            >
-                              {catLabel}
-                            </span>
+                            <span className={`badge badge-${badgeTone}`}>{catLabel}</span>
                             <strong>{alert.title}</strong>
                           </div>
                           <p className="plain-status-brief-detail">{alert.plain_english_summary}</p>
+                          {alert.missing_items && alert.missing_items.length > 0 && (
+                            <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap', marginBottom: 4 }}>
+                              {alert.missing_items.map((item) => (
+                                <span
+                                  key={`fh-miss-${alert.id}-${item}`}
+                                  className="badge badge-slate mono"
+                                  title="Missing sandbox container toolchain item"
+                                >
+                                  {item}
+                                </span>
+                              ))}
+                            </div>
+                          )}
                           <p className="plain-status-brief-next">
                             <span>Suggested fix:</span> {alert.suggested_fix}
                           </p>
                           <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 2 }}>
+                              {alert.pr_url && (
+                                <a
+                                  href={alert.pr_url}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="btn btn-sm btn-primary"
+                                  title="Review and merge the human-gated sandbox Dockerfile fix PR"
+                                >
+                                  <span>
+                                    {alert.pr_number
+                                      ? `Review Sandbox Fix PR #${alert.pr_number}`
+                                      : 'Review Sandbox Fix PR'}
+                                  </span>
+                                  <ArrowUpRight size={12} />
+                                </a>
+                              )}
+                              {!alert.pr_url &&
+                                alert.action_kind === 'resolve_block' &&
+                                onResolveBlock &&
+                                blockResolverEnabled &&
+                                alert.affected_issues.length > 0 && (
+                                  <button
+                                    type="button"
+                                    className="btn btn-sm btn-primary"
+                                    onClick={() => void onResolveBlock(alert.affected_issues[0])}
+                                    title={`Run Frontier Block Resolver on #${alert.affected_issues[0]} to propose a human-reviewable sandbox Dockerfile fix PR`}
+                                  >
+                                    <Zap size={12} />
+                                    <span>
+                                      Propose Sandbox Fix PR (#{alert.affected_issues[0]})
+                                    </span>
+                                  </button>
+                                )}
                               {alert.affected_issues.map((num) =>
                                 onSelectIssue ? (
                                   <button

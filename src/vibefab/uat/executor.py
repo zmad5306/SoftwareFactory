@@ -403,6 +403,19 @@ def _merge_pr_serialized(
                         synced_with_main=True,
                     )
 
+        if (
+            (pr.head_branch or "").startswith("vibefab/sandbox-fix-")
+            or "<!-- vibefab-sandbox-fix-pr -->" in (pr.body or "")
+        ):
+            return _SerializedMergeResult(
+                merged=False,
+                merge_error=(
+                    f"Refusing to auto-merge sandbox Dockerfile fix PR #{pr.number}: "
+                    "sandbox Dockerfile PRs require explicit human review and merge."
+                ),
+                synced_with_main=synced_with_main,
+            )
+
         try:
             github.merge_pr(
                 pr.number,
