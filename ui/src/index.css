@@ -11883,6 +11883,15 @@ button.cockpit-kpi-pill:hover {
   flex-shrink: 0;
 }
 
+.monitor-pause-btn {
+  color: var(--tone-amber-fg);
+  border-color: color-mix(in srgb, var(--tone-amber-fg) 35%, var(--border-subtle));
+}
+
+.monitor-pause-btn:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--tone-amber-fg) 10%, var(--bg-surface));
+}
+
 .monitor-cancel-btn {
   color: var(--tone-crimson-fg);
   border-color: color-mix(in srgb, var(--tone-crimson-fg) 35%, var(--border-subtle));

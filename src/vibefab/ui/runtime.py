@@ -726,7 +726,7 @@ class FactoryRuntimeManager:
 
         # Hydrate persisted pause state & durably parked runs from disk BEFORE worktree GC.
         saved_pause = self._pause_store.load()
-        if saved_pause.get("paused"):
+        if saved_pause.get("paused") or saved_pause.get("paused_runs"):
             self._hydrate_paused_state_from_disk(saved_pause)
 
         # Reclaim any orphaned worktrees and sandbox containers left behind by prior crashes/restarts.
@@ -795,6 +795,7 @@ class FactoryRuntimeManager:
         base["current_phase"] = "paused"
         base["current_action"] = detail
         base["paused"] = True
+        base["pause_requested"] = bool(meta.get("individually_paused", False))
         base["paused_at"] = paused_at
         base["paused_reason"] = str(base.get("paused_reason") or default_reason or "")
         base["paused_stage"] = stage
@@ -883,31 +884,35 @@ class FactoryRuntimeManager:
 
     def _hydrate_paused_state_from_disk(self, saved_pause: dict[str, Any]) -> None:
         """Restore persisted pause flag, parked run cards, and daemon resume config after restart."""
-        paused_at = saved_pause.get("paused_at")
-        reason = str(saved_pause.get("reason") or "")
+        global_paused = bool(saved_pause.get("paused", False))
+        paused_at = saved_pause.get("paused_at") if global_paused else None
+        reason = str(saved_pause.get("reason") or "") if global_paused else ""
         persisted_runs = saved_pause.get("paused_runs") or {}
         self._pause_controller.restore_from_disk(
-            paused=True,
+            paused=global_paused,
             paused_at=paused_at,
             reason=reason,
             persisted_runs=persisted_runs,
         )
         with self._lock:
-            self._daemon_state["paused"] = True
-            if saved_pause.get("daemon_was_running"):
-                self._saved_daemon_resume = {
-                    "was_running": True,
-                    "interval_seconds": saved_pause.get("daemon_interval_seconds"),
-                    "profile": saved_pause.get("daemon_profile"),
-                }
-                if saved_pause.get("daemon_interval_seconds") is not None:
-                    self._daemon_state["interval_seconds"] = int(
-                        saved_pause["daemon_interval_seconds"]
-                    )
-                if saved_pause.get("daemon_profile"):
-                    self._daemon_state["profile"] = str(saved_pause["daemon_profile"])
+            if global_paused:
+                self._daemon_state["paused"] = True
+                if saved_pause.get("daemon_was_running"):
+                    self._saved_daemon_resume = {
+                        "was_running": True,
+                        "interval_seconds": saved_pause.get("daemon_interval_seconds"),
+                        "profile": saved_pause.get("daemon_profile"),
+                    }
+                    if saved_pause.get("daemon_interval_seconds") is not None:
+                        self._daemon_state["interval_seconds"] = int(
+                            saved_pause["daemon_interval_seconds"]
+                        )
+                    if saved_pause.get("daemon_profile"):
+                        self._daemon_state["profile"] = str(saved_pause["daemon_profile"])
             for rid, raw_meta in persisted_runs.items():
                 if not isinstance(raw_meta, dict):
+                    continue
+                if not global_paused and not bool(raw_meta.get("individually_paused", False)):
                     continue
                 meta = dict(raw_meta)
                 self._suspended_runs[rid] = meta
@@ -920,11 +925,13 @@ class FactoryRuntimeManager:
                 self._active_runs[rid] = card
             self._active_run = next(iter(self._active_runs.values()), None)
             self._worker_running = bool(self._active_runs)
-        logger.info(
-            "Restored durable factory paused state from disk (%d parked run(s), daemon_was_running=%s).",
-            len(self._suspended_runs),
-            bool(self._saved_daemon_resume.get("was_running")),
-        )
+        if global_paused or self._suspended_runs:
+            logger.info(
+                "Restored durable paused state from disk (global_paused=%s, %d parked run(s), daemon_was_running=%s).",
+                global_paused,
+                len(self._suspended_runs),
+                bool(self._saved_daemon_resume.get("was_running")),
+            )
 
     @property
     def github_auth(self) -> GitHubAuthProvider | None:
@@ -1172,6 +1179,7 @@ class FactoryRuntimeManager:
                 return
             self._shutdown_done = True
         is_paused = self._pause_controller.is_paused
+        has_individual_pauses = self._pause_controller.has_individually_paused_runs
         with self._lock:
             self._closed = True
             self._sse_closing = True
@@ -1187,8 +1195,8 @@ class FactoryRuntimeManager:
             daemon_profile = self._daemon_state.get("profile") or self._saved_daemon_resume.get(
                 "profile"
             )
-            cancel_events = [
-                ev
+            slot_cancel_pairs = [
+                (str(slot.get("run_id") or ""), ev)
                 for slot in self._active_worker_slots.values()
                 if isinstance((ev := slot.get("cancel_event")), threading.Event)
             ]
@@ -1223,8 +1231,22 @@ class FactoryRuntimeManager:
                 if remaining <= 0:
                     break
                 th.join(timeout=remaining)
+        elif has_individual_pauses:
+            for rid, run_snap in active_snaps.items():
+                if self._pause_controller.is_run_individually_paused(rid):
+                    self._pause_store.update_active_run_snapshot(rid, run_snap)
+            for rid, ev in slot_cancel_pairs:
+                if not self._pause_controller.is_run_individually_paused(rid):
+                    ev.set()
+            self._pause_controller.suspend_for_shutdown()
+            deadline = time.monotonic() + 3.0
+            for th in worker_threads:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    break
+                th.join(timeout=remaining)
         else:
-            for ev in cancel_events:
+            for _rid, ev in slot_cancel_pairs:
                 ev.set()
             self._pause_controller.wake_all()
         if pending_timer is not None:
@@ -1444,6 +1466,7 @@ class FactoryRuntimeManager:
             "rework_events": [],
             "iteration_summary": "",
             "paused": False,
+            "pause_requested": False,
             "paused_at": None,
             "paused_reason": "",
             "paused_stage": "",
@@ -2897,7 +2920,12 @@ class FactoryRuntimeManager:
                     event.get("detail") or "Paused — waiting for resume..."
                 )
                 paused_reason = str(event.get("reason") or "")
+                individually_paused = bool(
+                    event.get("individually_paused", False)
+                    or self._active_run.get("pause_requested", False)
+                )
                 self._active_run["paused"] = True
+                self._active_run["pause_requested"] = individually_paused
                 self._active_run["paused_at"] = ts
                 self._active_run["paused_reason"] = paused_reason
                 self._active_run["paused_stage"] = paused_stage
@@ -2931,6 +2959,7 @@ class FactoryRuntimeManager:
                 paused_secs = max(0.0, float(event.get("paused_seconds") or 0.0))
                 prev_total = float(self._active_run.get("total_paused_seconds") or 0.0)
                 self._active_run["paused"] = False
+                self._active_run["pause_requested"] = False
                 self._active_run["paused_at"] = None
                 self._active_run["paused_reason"] = ""
                 self._active_run["paused_stage"] = ""
@@ -2954,6 +2983,9 @@ class FactoryRuntimeManager:
                         "timestamp": ts,
                     }
                 )
+                resumed_rid = str(event.get("run_id") or self._active_run.get("run_id") or "")
+                if resumed_rid:
+                    self._pause_store.remove_paused_run(resumed_rid)
 
             elif ev_type == "run_finished":
                 if isinstance(event.get("summary"), dict):
@@ -3635,13 +3667,200 @@ class FactoryRuntimeManager:
                 issue_number=issue_num,
             )
 
+    def _occupied_parallel_slots_unlocked(self) -> int:
+        """Count parallel slots occupied by live workers plus durably suspended paused runs.
+
+        Paused runs (whether parked live threads or disk-suspended checkpoints) always keep
+        their parallel slot so another issue cannot take their spot.
+        """
+        slot_run_ids = {
+            str(slot.get("run_id") or "")
+            for slot in self._active_worker_slots.values()
+            if slot.get("run_id")
+        }
+        suspended_only = sum(1 for rid in self._suspended_runs if rid not in slot_run_ids)
+        return len(self._active_worker_slots) + suspended_only
+
+    def pause_run(self, run_id: str, reason: str = "") -> dict[str, Any]:
+        """Request cooperative pause of a single active run while preserving its parallel slot."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Missing run_id")
+        cleaned = (reason or "").strip()
+
+        found = False
+        issue_num: int | None = None
+        is_suspended = False
+        active_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            if rid in self._suspended_runs:
+                found = True
+                is_suspended = True
+                meta = self._suspended_runs[rid]
+                meta["individually_paused"] = True
+                raw_num = meta.get("issue_number")
+                if isinstance(raw_num, int):
+                    issue_num = raw_num
+            for slot in self._active_worker_slots.values():
+                if slot.get("run_id") == rid:
+                    found = True
+                    raw_num = slot.get("issue_number")
+                    if isinstance(raw_num, int):
+                        issue_num = raw_num
+                    break
+            if rid in self._active_runs:
+                found = True
+                run_obj = self._active_runs[rid]
+                if issue_num is None and isinstance(run_obj.get("issue_number"), int):
+                    issue_num = int(run_obj["issue_number"])
+                run_obj["pause_requested"] = True
+                if cleaned and not run_obj.get("paused_reason"):
+                    run_obj["paused_reason"] = cleaned
+                active_snapshot = self._snapshot_active_run_unlocked(run_obj)
+
+        if not found:
+            raise KeyError(f"Active run '{rid}' not found")
+
+        already_paused = self._pause_controller.is_run_individually_paused(rid)
+        self._pause_controller.pause_run(rid, reason=cleaned)
+        if is_suspended:
+            self._pause_store.upsert_paused_run(
+                rid,
+                {
+                    "individually_paused": True,
+                    **({"paused_reason": cleaned} if cleaned else {}),
+                },
+            )
+            if active_snapshot is not None:
+                self._pause_store.update_active_run_snapshot(rid, active_snapshot)
+
+        if not already_paused:
+            issue_label = f" (issue #{issue_num})" if issue_num is not None else ""
+            reason_note = f" Reason: {cleaned}" if cleaned else ""
+            self.push_log(
+                level="warning",
+                logger_name="vibefab.ui",
+                message=(
+                    f"Pause requested for run {rid}{issue_label} — will pause after current "
+                    f"turn/step and retain its parallel slot.{reason_note}"
+                ),
+                run_id=rid,
+                issue_number=issue_num,
+            )
+
+        if active_snapshot is not None:
+            self.broadcast(
+                {
+                    "type": "active_run_update",
+                    "run_id": rid,
+                    "active_run": active_snapshot,
+                    "timestamp": datetime.now(UTC).isoformat(),
+                }
+            )
+        state = self.get_pause_state()
+        self._broadcast_pause_state()
+        self._broadcast_worker_state()
+        return {
+            "paused": True,
+            "run_id": rid,
+            "issue_number": issue_num,
+            "pause": state,
+        }
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        """Resume a single individually paused run at its exact parked step."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Missing run_id")
+        if self._pause_controller.is_paused:
+            raise RuntimeError(
+                "Factory is paused — resume the factory before resuming individual runs."
+            )
+
+        found = False
+        issue_num: int | None = None
+        suspended_meta: dict[str, Any] | None = None
+        active_snapshot: dict[str, Any] | None = None
+        with self._lock:
+            if rid in self._suspended_runs:
+                found = True
+                suspended_meta = dict(self._suspended_runs.pop(rid))
+                raw_num = suspended_meta.get("issue_number")
+                if isinstance(raw_num, int):
+                    issue_num = raw_num
+                self._active_runs.pop(rid, None)
+                self._run_metrics.pop(rid, None)
+                self._active_run = next(iter(self._active_runs.values()), None)
+                self._worker_running = bool(self._active_worker_slots or self._active_runs)
+            else:
+                for slot in self._active_worker_slots.values():
+                    if slot.get("run_id") == rid:
+                        found = True
+                        raw_num = slot.get("issue_number")
+                        if isinstance(raw_num, int):
+                            issue_num = raw_num
+                        break
+                if rid in self._active_runs:
+                    found = True
+                    run_obj = self._active_runs[rid]
+                    if issue_num is None and isinstance(run_obj.get("issue_number"), int):
+                        issue_num = int(run_obj["issue_number"])
+                    run_obj["pause_requested"] = False
+                    active_snapshot = self._snapshot_active_run_unlocked(run_obj)
+
+        if not found:
+            raise KeyError(f"Active run '{rid}' not found")
+
+        self._pause_controller.resume_run(rid)
+        if suspended_meta is not None:
+            suspended_meta["individually_paused"] = False
+            self._relaunch_suspended_run(suspended_meta)
+        else:
+            self._pause_store.remove_paused_run(rid)
+            if active_snapshot is not None:
+                self.broadcast(
+                    {
+                        "type": "active_run_update",
+                        "run_id": rid,
+                        "active_run": active_snapshot,
+                        "timestamp": datetime.now(UTC).isoformat(),
+                    }
+                )
+
+        issue_label = f" (issue #{issue_num})" if issue_num is not None else ""
+        self.push_log(
+            level="info",
+            logger_name="vibefab.ui",
+            message=f"Resumed run {rid}{issue_label}.",
+            run_id=rid,
+            issue_number=issue_num,
+        )
+        state = self.get_pause_state()
+        self._broadcast_pause_state()
+        self._broadcast_worker_state()
+        return {
+            "resumed": True,
+            "run_id": rid,
+            "issue_number": issue_num,
+            "pause": state,
+        }
+
     def resume_factory(self) -> dict[str, Any]:
-        """Resume all paused work at their exact parked step and re-enable new work dispatch."""
+        """Resume factory-wide pause and re-enable new work dispatch.
+
+        Individually paused runs stay cleanly parked and retain their parallel quota slots.
+        """
         was_paused = self._pause_controller.is_paused
         daemon_snapshot: dict[str, Any] | None = None
         with self._lock:
-            suspended_to_resume = [dict(m) for m in self._suspended_runs.values()]
-            self._suspended_runs.clear()
+            suspended_to_resume: list[dict[str, Any]] = []
+            remaining_suspended: dict[str, dict[str, Any]] = {}
+            for rid, meta in self._suspended_runs.items():
+                if bool(meta.get("individually_paused", False)):
+                    remaining_suspended[rid] = meta
+                else:
+                    suspended_to_resume.append(dict(meta))
+            self._suspended_runs = remaining_suspended
             daemon_resume = dict(self._saved_daemon_resume)
             self._saved_daemon_resume.clear()
             for meta in suspended_to_resume:
@@ -3656,10 +3875,11 @@ class FactoryRuntimeManager:
                 daemon_snapshot = dict(self._daemon_state)
         self._pause_controller.resume()
         self._pause_store.set_paused(False, clear_runs=False)
-        self._daemon_wake.set()
 
         for meta in suspended_to_resume:
             self._relaunch_suspended_run(meta)
+
+        self._daemon_wake.set()
 
         if daemon_resume.get("was_running") and not self._daemon_state.get("running"):
             try:
@@ -5016,6 +5236,9 @@ class FactoryRuntimeManager:
                         "stage": parked_stage,
                         "detail": parked_detail,
                         "paused_at": datetime.now(UTC).isoformat(),
+                        "individually_paused": self._pause_controller.is_run_individually_paused(
+                            eff_rid
+                        ),
                     },
                     turn_checkpoint=turn_cp,
                 )
@@ -5158,7 +5381,7 @@ class FactoryRuntimeManager:
                         raise RuntimeError(
                             f"Factory worker is already running issue #{issue_number}"
                         )
-            active_slot_count = len(self._active_worker_slots)
+            active_slot_count = self._occupied_parallel_slots_unlocked()
             if active_slot_count >= max_parallel:
                 if max_parallel == 1 and self._active_run is not None:
                     msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
@@ -5284,6 +5507,7 @@ class FactoryRuntimeManager:
                     self._invalidate_board_cache_unlocked()
                 if not suspended and stale_rid:
                     self._pause_store.remove_paused_run(stale_rid)
+                    self._pause_controller.clear_run_pause(stale_rid)
                 if not suspended:
                     self._broadcast_worker_state()
                     self._broadcast_board_updated()
@@ -5376,7 +5600,7 @@ class FactoryRuntimeManager:
             raise KeyError(f"Active run '{rid}' not found")
 
         if suspended_meta is not None:
-            self._pause_controller.remove_persisted_run(rid)
+            self._pause_controller.clear_run_pause(rid)
             self._pause_store.remove_paused_run(rid)
             if (
                 issue_num is not None
@@ -5432,8 +5656,10 @@ class FactoryRuntimeManager:
             self._broadcast_pause_state()
             self._broadcast_worker_state()
             self._broadcast_board_updated()
+            self._daemon_wake.set()
             return {"cancelled": True, "run_id": rid, "issue_number": issue_num}
 
+        self._pause_controller.clear_run_pause(rid)
         self._pause_controller.wake_all()
         self.push_log(
             level="warning",
@@ -5474,7 +5700,12 @@ class FactoryRuntimeManager:
                     raise RuntimeError(
                         f"Factory worker is already running issue #{issue_number}"
                     )
-            active_slot_count = len(self._active_worker_slots)
+            for run_obj in self._active_runs.values():
+                if run_obj.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            active_slot_count = self._occupied_parallel_slots_unlocked()
             if active_slot_count >= max_parallel:
                 if max_parallel == 1 and self._active_run is not None:
                     msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
@@ -5633,6 +5864,7 @@ class FactoryRuntimeManager:
                     self._invalidate_board_cache_unlocked()
                 if not suspended and stale_rid:
                     self._pause_store.remove_paused_run(stale_rid)
+                    self._pause_controller.clear_run_pause(stale_rid)
                 if not suspended:
                     self._broadcast_worker_state()
                     self._broadcast_board_updated()
@@ -5693,7 +5925,7 @@ class FactoryRuntimeManager:
                     raise RuntimeError(
                         f"Factory worker is already running issue #{issue_number}"
                     )
-            active_slot_count = len(self._active_worker_slots)
+            active_slot_count = self._occupied_parallel_slots_unlocked()
             if active_slot_count >= max_parallel:
                 if max_parallel == 1 and self._active_run is not None:
                     msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
@@ -5839,6 +6071,7 @@ class FactoryRuntimeManager:
                     self._invalidate_board_cache_unlocked()
                 if not suspended and stale_rid:
                     self._pause_store.remove_paused_run(stale_rid)
+                    self._pause_controller.clear_run_pause(stale_rid)
                 if not suspended:
                     self._broadcast_worker_state()
                     self._broadcast_board_updated()
@@ -5905,7 +6138,12 @@ class FactoryRuntimeManager:
                     raise RuntimeError(
                         f"Factory worker is already running issue #{issue_number}"
                     )
-            active_slot_count = len(self._active_worker_slots)
+            for run_obj in self._active_runs.values():
+                if run_obj.get("issue_number") == issue_number:
+                    raise RuntimeError(
+                        f"Factory worker is already running issue #{issue_number}"
+                    )
+            active_slot_count = self._occupied_parallel_slots_unlocked()
             if active_slot_count >= max_parallel:
                 if max_parallel == 1 and self._active_run is not None:
                     msg = f"Factory worker is already running issue #{self._active_run['issue_number']}"
@@ -6069,6 +6307,7 @@ class FactoryRuntimeManager:
                     self._invalidate_board_cache_unlocked()
                 if not suspended and stale_rid:
                     self._pause_store.remove_paused_run(stale_rid)
+                    self._pause_controller.clear_run_pause(stale_rid)
                 if not suspended:
                     self._broadcast_worker_state()
                     self._broadcast_board_updated()

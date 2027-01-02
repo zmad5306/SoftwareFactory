@@ -245,9 +245,11 @@ export const TopBar = memo(function TopBar({
     activeRuns.length > 1
       ? activeRuns
           .map((r) => {
-            const st = r.current_stage
-              ? r.current_stage.charAt(0).toUpperCase() + r.current_stage.slice(1)
-              : 'Running'
+            const st = r.paused
+              ? 'Paused'
+              : r.current_stage
+                ? r.current_stage.charAt(0).toUpperCase() + r.current_stage.slice(1)
+                : 'Running'
             return `#${r.issue_number} (${st})`
           })
           .join(' · ')
@@ -257,6 +259,10 @@ export const TopBar = memo(function TopBar({
   const isPausing = pauseState?.state === 'pausing'
   const pausedRunCount = pauseState?.paused_count ?? 0
   const pauseTotalActive = pauseState?.active_count ?? activeCount
+  const individuallyPausedCount = !factoryPaused
+    ? activeRuns.filter((r) => Boolean(r.paused)).length
+    : 0
+  const activeRunningCount = Math.max(0, activeCount - individuallyPausedCount)
 
   const statusLabel = !connected
     ? 'Offline'
@@ -266,17 +272,21 @@ export const TopBar = memo(function TopBar({
         ? activeCount > 0
           ? `Paused (${activeCount})`
           : 'Paused'
-        : activeCount > 1
-          ? `${activeCount} running`
-          : isRunning
-            ? `${
-                activeRunParentIssueNumber != null
-                  ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
-                  : `Running #${activeRunIssueNumber ?? ''}`
-              }${stageBadge ? ` · ${stageBadge}` : ''}`
-            : daemonRunning
-              ? 'Polling'
-              : 'Idle'
+        : individuallyPausedCount > 0
+          ? activeRunningCount > 0
+            ? `${activeRunningCount} running · ${individuallyPausedCount} paused`
+            : `${individuallyPausedCount} paused`
+          : activeCount > 1
+            ? `${activeCount} running`
+            : isRunning
+              ? `${
+                  activeRunParentIssueNumber != null
+                    ? `Running #${activeRunParentIssueNumber} · #${activeRunIssueNumber ?? ''}`
+                    : `Running #${activeRunIssueNumber ?? ''}`
+                }${stageBadge ? ` · ${stageBadge}` : ''}`
+              : daemonRunning
+                ? 'Polling'
+                : 'Idle'
 
   const statusTitle = !connected
     ? onReconnect
@@ -289,7 +299,9 @@ export const TopBar = memo(function TopBar({
           ? `Factory paused — ${activeCount} active run(s) parked cleanly with full context; no new work will start`
           : `Factory paused — no new work will be started${daemonRunning ? ' (daemon paused)' : ''}`
         : activeCount > 1
-          ? `${activeCount}/${effectiveCap} issues running: ${multiRunTooltip} — click to open Live monitor Summary`
+          ? `${activeCount}/${effectiveCap} slots occupied${
+              individuallyPausedCount > 0 ? ` (${individuallyPausedCount} paused)` : ''
+            }: ${multiRunTooltip} — click to open Live monitor Summary`
           : isRunning
             ? activeRunSummary
               ? `${activeRunSummary}${stageBadge ? ` · Stage: ${stageBadge}` : ''} — click to open Live monitor`

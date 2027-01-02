@@ -50,7 +50,7 @@ export const ActiveRunStrip = memo(function ActiveRunStrip({
   const stageStates = resolvePipelineStageStates(activeRun)
   const activeUncached = uncachedTokens(activeRun.usage)
   const isRunPaused = Boolean(activeRun.paused)
-  const isRunPausing = Boolean(factoryPaused && !isRunPaused)
+  const isRunPausing = Boolean((factoryPaused || activeRun.pause_requested) && !isRunPaused)
   const actionSecs = secondsSince(
     isRunPaused ? activeRun.paused_at || activeRun.action_started_at : activeRun.action_started_at || activeRun.started_at,
     nowMs,

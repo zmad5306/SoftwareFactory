@@ -349,3 +349,18 @@ test('computeFleetMetrics, getRunTabTone, and formatSchedulerPill reflect fleet 
   assert.equal(stoppedPill.label, 'Auto-scheduler off')
   assert.match(stoppedPill.tooltip, /only runs while the daemon is active/i)
 })
+
+test('individually paused runs stay amber even when paused > 180s and do not trip idle attention', () => {
+  const nowMs = Date.parse('2027-01-01T12:10:00Z')
+  const longPaused = makeRun({
+    run_id: 'run-paused-1',
+    issue_number: 114,
+    paused: true,
+    pause_requested: true,
+    paused_at: '2027-01-01T12:00:00Z',
+    last_activity_at: '2027-01-01T12:00:00Z', // 600s since last activity while paused
+  })
+  assert.equal(getRunTabTone(longPaused, nowMs), 'amber')
+  const metrics = computeFleetMetrics([longPaused], nowMs)
+  assert.equal(metrics.attentionCount, 0)
+})

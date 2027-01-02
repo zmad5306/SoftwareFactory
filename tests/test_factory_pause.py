@@ -2060,3 +2060,403 @@ def test_hydrated_paused_run_reconstructs_completed_stages_from_audit_db(
         rt.close()
 
 
+def test_pause_controller_per_run_pause_parks_only_target_run() -> None:
+    """Pausing a single run parks only that worker while sibling workers keep running."""
+    controller = FactoryPauseController()
+    parked_1 = threading.Event()
+    resumed_1 = threading.Event()
+    run2_steps: list[int] = []
+    run2_done = threading.Event()
+
+    controller.pause_run("run-1", reason="Focus resources on run-2")
+    snap_before = controller.snapshot(active_run_ids=["run-1", "run-2"])
+    assert snap_before["paused"] is False
+    assert snap_before["state"] == "active"
+    assert snap_before["run_pause_requested_ids"] == ["run-1"]
+    assert snap_before["pausing_run_ids"] == ["run-1"]
+
+    def _worker_1() -> None:
+        def _on_ev(ev: dict[str, Any]) -> None:
+            if ev["type"] == "run_paused":
+                assert ev["individually_paused"] is True
+                parked_1.set()
+
+        controller.wait_if_paused(
+            run_id="run-1",
+            issue_number=1,
+            stage="build",
+            detail="Paused run-1 at build",
+            on_event=_on_ev,
+        )
+        resumed_1.set()
+
+    def _worker_2() -> None:
+        for step in range(3):
+            parked = controller.wait_if_paused(
+                run_id="run-2",
+                issue_number=2,
+                stage="build",
+                detail=f"Step {step}",
+            )
+            assert parked is False
+            run2_steps.append(step)
+        run2_done.set()
+
+    t1 = threading.Thread(target=_worker_1, daemon=True)
+    t2 = threading.Thread(target=_worker_2, daemon=True)
+    t1.start()
+    t2.start()
+
+    assert parked_1.wait(timeout=3.0)
+    assert run2_done.wait(timeout=3.0)
+    assert run2_steps == [0, 1, 2]
+    assert not resumed_1.is_set()
+
+    snap_parked = controller.snapshot(active_run_ids=["run-1"])
+    assert snap_parked["paused"] is False
+    assert snap_parked["state"] == "active"
+    assert snap_parked["paused_run_ids"] == ["run-1"]
+    assert snap_parked["run_pause_requested_ids"] == ["run-1"]
+    assert snap_parked["pausing_run_ids"] == []
+
+    # Resuming run-1 wakes it cleanly
+    assert controller.resume_run("run-1") is True
+    assert resumed_1.wait(timeout=3.0)
+    t1.join(timeout=2.0)
+    t2.join(timeout=2.0)
+    snap_after = controller.snapshot(active_run_ids=[])
+    assert snap_after["paused_run_ids"] == []
+    assert snap_after["run_pause_requested_ids"] == []
+
+
+def test_per_run_pause_retains_parallel_quota_and_blocks_replacement_dispatch(
+    tmp_path: Path,
+) -> None:
+    """Pausing one task leaves sibling tasks running, but the paused task still holds its
+    parallel quota slot so neither manual runs nor the daemon/HW scheduler can replace it."""
+    state_dir = tmp_path / "state"
+    cfg = FactoryConfig(
+        target_repo="acme/demo",
+        state_dir=state_dir,
+        parallel=ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=2,
+            max_local_llm_workers=2,
+        ),
+    )
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    for n in (1, 2, 3):
+        github.create_issue(
+            title=f"Task {n}",
+            body="Body",
+            labels=[StatusLabel.READY.value],
+            number=n,
+        )
+
+    started_1 = threading.Event()
+    started_2 = threading.Event()
+    release_1 = threading.Event()
+    allow_checkpoint_2 = threading.Event()
+    finished: list[int] = []
+
+    def _custom_runner(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        on_event: Any,
+    ) -> RunSummary:
+        assert issue_number is not None
+        rid = get_current_execution_control().run_id or f"run-{issue_number}"
+        on_event(
+            {
+                "type": "run_started",
+                "run_id": rid,
+                "issue_number": issue_number,
+                "issue_title": f"Task {issue_number}",
+                "branch_name": f"vibefab/issue-{issue_number}",
+                "is_rework": force_rework,
+                "profile": profile,
+                "stage": "build",
+            }
+        )
+        if issue_number == 1:
+            started_1.set()
+            assert release_1.wait(timeout=5.0)
+            check_pause_or_cancel(run_id=rid, stage="build", detail="Task 1 checkpoint")
+        elif issue_number == 2:
+            started_2.set()
+            assert allow_checkpoint_2.wait(timeout=5.0)
+            check_pause_or_cancel(run_id=rid, stage="build", detail="Paused Task 2 at build")
+        finished.append(issue_number)
+        summary = RunSummary(
+            run_id=rid,
+            issue_number=issue_number,
+            issue_title=f"Task {issue_number}",
+            is_rework=force_rework,
+            final_status=StatusLabel.DONE,
+            branch_name=f"vibefab/issue-{issue_number}",
+            usage=TokenUsage(),
+        )
+        on_event({"type": "run_finished", "run_id": rid, "summary": summary.model_dump()})
+        return summary
+
+    rt = FactoryRuntimeManager(
+        config=cfg,
+        github=github,
+        custom_runner=_custom_runner,
+    )
+    app = create_app(rt)
+    client = TestClient(app)
+    try:
+        r1 = client.post("/api/actions/run-issue", json={"issue_number": 1})
+        r2 = client.post("/api/actions/run-issue", json={"issue_number": 2})
+        assert r1.status_code == 200
+        assert r2.status_code == 200
+        assert started_1.wait(timeout=3.0)
+        assert started_2.wait(timeout=3.0)
+        active_by_issue = {
+            r["issue_number"]: r["run_id"] for r in rt.get_runtime_state()["active_runs"]
+        }
+        rid_1 = active_by_issue[1]
+        rid_2 = active_by_issue[2]
+
+        # Pause ONLY task #2 via HTTP API
+        pause_resp = client.post(f"/api/runs/{rid_2}/pause", json={"reason": "Focus on #1"})
+        assert pause_resp.status_code == 200
+        body = pause_resp.json()
+        assert body["paused"] is True
+        assert body["run_id"] == rid_2
+        assert body["pause"]["paused"] is False
+        assert rid_2 in body["pause"]["run_pause_requested_ids"]
+        assert rid_1 not in body["pause"]["run_pause_requested_ids"]
+
+        # Let #2 reach its checkpoint and park cleanly
+        allow_checkpoint_2.set()
+        assert _wait_until(
+            lambda: rid_2 in rt.get_pause_state()["paused_run_ids"],
+            timeout=4.0,
+        )
+        assert rid_1 not in rt.get_pause_state()["paused_run_ids"]
+
+        # Paused #2 MUST still count toward parallel quota (2/2) -> #3 cannot take its spot!
+        r3 = client.post("/api/actions/run-issue", json={"issue_number": 3})
+        assert r3.status_code == 409
+        assert "at capacity (2/2 active runs)" in r3.json()["detail"]
+
+        # Hardware scheduler must also see 2/2 active slots (0 available)
+        with rt._lock:
+            snaps = rt._active_worker_snapshots_unlocked()
+        decision = rt._hw_controller.evaluate(snaps, sample_if_empty=False)
+        assert decision.active_runs == 2
+        assert decision.available_slots == 0
+        assert decision.bottleneck == "max_parallel"
+
+        # Meanwhile task #1 is NOT paused and finishes cleanly while #2 remains parked!
+        release_1.set()
+        assert _wait_until(lambda: 1 in finished, timeout=4.0)
+        assert 2 not in finished
+        assert rid_2 in rt.get_pause_state()["paused_run_ids"]
+
+        # With #1 finished and #2 still paused, occupied slots = 1/2 (not 0/2!)
+        with rt._lock:
+            snaps_after = rt._active_worker_snapshots_unlocked()
+            assert rt._occupied_parallel_slots_unlocked() == 1
+        decision_after = rt._hw_controller.evaluate(snaps_after, sample_if_empty=False)
+        assert decision_after.active_runs == 1
+        assert decision_after.available_slots == 1
+
+        # Global factory pause blocks individual run resume (409), then global resume keeps #2 parked!
+        gp = client.post("/api/actions/pause", json={"reason": "Global pause"})
+        assert gp.status_code == 200
+        blocked_resume = client.post(f"/api/runs/{rid_2}/resume")
+        assert blocked_resume.status_code == 409
+        gr = client.post("/api/actions/resume")
+        assert gr.status_code == 200
+        assert rid_2 in rt.get_pause_state()["paused_run_ids"]
+        assert 2 not in finished
+
+        # Resuming #2 specifically wakes it and lets it complete
+        resume_resp = client.post(f"/api/runs/{rid_2}/resume")
+        assert resume_resp.status_code == 200
+        assert resume_resp.json()["resumed"] is True
+        assert _wait_until(lambda: 2 in finished, timeout=4.0)
+
+        # Unknown run_id returns 404
+        assert client.post("/api/runs/does-not-exist/pause").status_code == 404
+        assert client.post("/api/runs/does-not-exist/resume").status_code == 404
+    finally:
+        rt.close()
+
+
+def test_per_run_pause_survives_graceful_restart_and_retains_parallel_quota(
+    tmp_path: Path,
+) -> None:
+    """An individually paused run stays paused after a graceful restart (while non-paused runs
+    auto-resume) and continues to count toward `max_parallel_issues` so no new issue can steal
+    its slot before it is explicitly resumed."""
+    state_dir = tmp_path / "state"
+    cfg = FactoryConfig(
+        target_repo="acme/demo",
+        state_dir=state_dir,
+        parallel=ParallelExecutionConfig(
+            enabled=True,
+            max_parallel_issues=2,
+            max_local_llm_workers=2,
+        ),
+    )
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    for n in (10, 20, 30):
+        github.create_issue(
+            title=f"Issue {n}",
+            body="Body",
+            labels=[StatusLabel.READY.value],
+            number=n,
+        )
+
+    started_10 = threading.Event()
+    started_20 = threading.Event()
+    allow_cp_20 = threading.Event()
+
+    def _runner_phase1(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        on_event: Any,
+    ) -> RunSummary:
+        assert issue_number is not None
+        rid = get_current_execution_control().run_id or f"run-{issue_number}"
+        on_event(
+            {
+                "type": "run_started",
+                "run_id": rid,
+                "issue_number": issue_number,
+                "issue_title": f"Issue {issue_number}",
+                "branch_name": f"vibefab/issue-{issue_number}",
+                "is_rework": force_rework,
+                "profile": profile,
+                "stage": "build",
+            }
+        )
+        if issue_number == 10:
+            started_10.set()
+            # Poll cooperative pause checkpoints until graceful shutdown drains us
+            deadline = time.monotonic() + 8.0
+            while time.monotonic() < deadline:
+                check_pause_or_cancel(run_id=rid, stage="build", detail="Issue 10 build loop")
+                time.sleep(0.02)
+        elif issue_number == 20:
+            started_20.set()
+            assert allow_cp_20.wait(timeout=5.0)
+            check_pause_or_cancel(run_id=rid, stage="build", detail="Issue 20 individually paused")
+        return RunSummary(
+            run_id=rid,
+            issue_number=issue_number,
+            issue_title=f"Issue {issue_number}",
+            is_rework=force_rework,
+            final_status=StatusLabel.DONE,
+            branch_name=f"vibefab/issue-{issue_number}",
+            usage=TokenUsage(),
+        )
+
+    rt1 = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_runner_phase1)
+    try:
+        rt1.start_run_issue(10)
+        rt1.start_run_issue(20)
+        assert started_10.wait(timeout=3.0)
+        assert started_20.wait(timeout=3.0)
+        active_by_issue_1 = {
+            r["issue_number"]: r["run_id"] for r in rt1.get_runtime_state()["active_runs"]
+        }
+        rid_10 = active_by_issue_1[10]
+        rid_20 = active_by_issue_1[20]
+
+        # Individually pause #20 while #10 keeps running
+        rt1.pause_run(rid_20, reason="Defer #20")
+        allow_cp_20.set()
+        assert _wait_until(
+            lambda: rid_20 in rt1.get_pause_state()["paused_run_ids"],
+            timeout=4.0,
+        )
+
+        # Graceful shutdown drains #10 too and persists both runs
+        drain = rt1.graceful_shutdown(reason="SIGTERM upgrade", timeout_seconds=5.0)
+        assert drain["all_parked"] is True
+        assert drain["auto_resume_on_start"] is True
+    finally:
+        rt1.close()
+
+    # Verify disk state marks #20 as individually_paused and #10 as not individually_paused
+    disk = PauseStore(state_dir).load()
+    assert disk["paused"] is True
+    assert disk["auto_resume_on_start"] is True
+    assert disk["paused_runs"][rid_20]["individually_paused"] is True
+    assert disk["paused_runs"][rid_10].get("individually_paused", False) is False
+
+    # Restart runtime #2: #10 auto-resumes, #20 stays paused AND still counts toward quota (2/2)!
+    phase2_started_10 = threading.Event()
+    phase2_release_10 = threading.Event()
+    phase2_completed: list[int] = []
+
+    def _runner_phase2(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        on_event: Any,
+    ) -> RunSummary:
+        assert issue_number is not None
+        rid = get_current_execution_control().run_id or f"run-{issue_number}"
+        on_event(
+            {
+                "type": "run_started",
+                "run_id": rid,
+                "issue_number": issue_number,
+                "issue_title": f"Issue {issue_number}",
+                "branch_name": f"vibefab/issue-{issue_number}",
+                "is_rework": force_rework,
+                "profile": profile,
+                "stage": "build",
+            }
+        )
+        if issue_number == 10:
+            phase2_started_10.set()
+            assert phase2_release_10.wait(timeout=5.0)
+        phase2_completed.append(issue_number)
+        summary = RunSummary(
+            run_id=rid,
+            issue_number=issue_number,
+            issue_title=f"Issue {issue_number}",
+            is_rework=force_rework,
+            final_status=StatusLabel.DONE,
+            branch_name=f"vibefab/issue-{issue_number}",
+            usage=TokenUsage(),
+        )
+        on_event({"type": "run_finished", "run_id": rid, "summary": summary.model_dump()})
+        return summary
+
+    rt2 = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_runner_phase2)
+    try:
+        # #10 auto-resumed; #20 stayed individually paused!
+        assert phase2_started_10.wait(timeout=4.0)
+        rt_state = rt2.get_runtime_state()
+        assert rt_state["pause"]["paused"] is False
+        assert rid_20 in rt_state["pause"]["paused_run_ids"]
+        assert rid_20 in rt_state["pause"]["run_pause_requested_ids"]
+        assert 20 not in phase2_completed
+
+        # Both slots (1 live + 1 suspended paused = 2/2) are occupied -> #30 MUST be rejected!
+        with pytest.raises(RuntimeError, match="at capacity \\(2/2 active runs\\)"):
+            rt2.start_run_issue(30)
+
+        # Resume #20 explicitly -> relaunches from checkpoint and completes!
+        res = rt2.resume_run(rid_20)
+        assert res["resumed"] is True
+        assert _wait_until(lambda: 20 in phase2_completed, timeout=4.0)
+
+        # Release #10 so everything finishes cleanly
+        phase2_release_10.set()
+        assert _wait_until(lambda: 10 in phase2_completed, timeout=4.0)
+    finally:
+        rt2.close()
+
+
+

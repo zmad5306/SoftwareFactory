@@ -91,6 +91,8 @@ interface LiveMonitorViewProps {
   onSelectTab?: (tab: 'summary' | string) => void
   onDismissCompletedRun?: (runId: string) => void
   onCancelRun?: (runId: string) => void
+  onPauseRun?: (runId: string) => void
+  onResumeRun?: (runId: string) => void
   onTogglePause?: () => void
 }
 
@@ -147,9 +149,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   onSelectTab,
   onDismissCompletedRun,
   onCancelRun,
+  onPauseRun,
+  onResumeRun,
   onTogglePause,
 }: LiveMonitorViewProps) {
   const factoryPaused = Boolean(runtime.pause?.paused)
+  const runPauseRequestedIds = useMemo(
+    () => new Set(runtime.pause?.run_pause_requested_ids ?? []),
+    [runtime.pause?.run_pause_requested_ids],
+  )
   const [autoScroll, setAutoScroll] = useState(true)
   const [streamDrawerTab, setStreamDrawerTab] = useState<MonitorDockTab | null>(null)
   const [isResizingDock, setIsResizingDock] = useState(false)
@@ -169,6 +177,10 @@ export const LiveMonitorView = memo(function LiveMonitorView({
   }
 
   const activeRuns = useMemo(() => getActiveRuns(runtime), [runtime])
+  const pausedActiveCount = useMemo(
+    () => activeRuns.filter((r) => Boolean(r.paused)).length,
+    [activeRuns],
+  )
   const maxParallel = Math.max(1, runtime.max_parallel_issues ?? 1)
   const allTabRuns = useMemo(
     () => buildMonitorTabEntries(activeRuns, completedRuns),
@@ -357,9 +369,22 @@ export const LiveMonitorView = memo(function LiveMonitorView({
     ? secondsSince(activeRun.last_activity_at || activeRun.started_at, clockNowMs)
     : 0
 
-  const heartbeatTone = idleSecs >= 180 ? 'crimson' : idleSecs >= 75 ? 'amber' : 'emerald'
-  const heartbeatLabel =
-    idleSecs >= 180
+  const pausedSecs = activeRun?.paused
+    ? secondsSince(
+        activeRun.paused_at || activeRun.last_activity_at || activeRun.started_at,
+        clockNowMs,
+      )
+    : 0
+  const heartbeatTone = activeRun?.paused
+    ? 'amber'
+    : idleSecs >= 180
+      ? 'crimson'
+      : idleSecs >= 75
+        ? 'amber'
+        : 'emerald'
+  const heartbeatLabel = activeRun?.paused
+    ? `Paused · ${formatSecs(pausedSecs)}`
+    : idleSecs >= 180
       ? `No response for ${formatSecs(idleSecs)}`
       : idleSecs >= 75
         ? `Long step · ${formatSecs(idleSecs)}`
@@ -549,7 +574,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                   <span className={activeRuns.length > 0 ? 'kpi-accent-cobalt' : ''}>
                     {activeRuns.length}
                   </span>
-                  <span className="monitor-kpi-sub"> / {maxParallel} running</span>
+                  <span className="monitor-kpi-sub">
+                    {pausedActiveCount > 0
+                      ? ` / ${maxParallel} slots · ${pausedActiveCount} paused`
+                      : ` / ${maxParallel} running`}
+                  </span>
                 </div>
               </div>
 
@@ -676,6 +705,16 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       )
                       const runElapsed = secondsSince(run.started_at, nowMs)
                       const runIdle = secondsSince(run.last_activity_at || run.started_at, nowMs)
+                      const runPausedSecs = run.paused
+                        ? secondsSince(run.paused_at || run.last_activity_at || run.started_at, nowMs)
+                        : 0
+                      const runPauseRequested = Boolean(
+                        run.pause_requested || runPauseRequestedIds.has(run.run_id),
+                      )
+                      const isRunPaused = Boolean(run.paused)
+                      const isRunPausing = Boolean(
+                        !completed && (factoryPaused || runPauseRequested) && !isRunPaused,
+                      )
                       const runHbTone =
                         runIdle >= 180 ? 'crimson' : runIdle >= 75 ? 'amber' : 'emerald'
                       const runTokens = uncachedTokens(run.usage)
@@ -713,7 +752,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                 ) : (
                                   <CheckCircle2 size={14} color="var(--tone-emerald-fg)" />
                                 )
-                              ) : run.paused ? (
+                              ) : isRunPaused ? (
                                 <Pause size={14} color="var(--tone-amber-fg)" />
                               ) : (
                                 <Loader2
@@ -732,15 +771,18 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               <span className="monitor-fleet-title" title={run.issue_title}>
                                 {run.issue_title}
                               </span>
-                              {!completed && run.paused && (
+                              {!completed && isRunPaused && (
                                 <span
                                   className="badge badge-amber"
-                                  title={run.paused_detail || 'Paused cleanly at step boundary'}
+                                  title={
+                                    run.paused_detail ||
+                                    'Paused cleanly at step boundary (retaining parallel slot)'
+                                  }
                                 >
                                   Paused
                                 </span>
                               )}
-                              {!completed && factoryPaused && !run.paused && (
+                              {isRunPausing && (
                                 <span
                                   className="badge badge-amber"
                                   title="Waiting for current turn/command to finish before pausing"
@@ -762,6 +804,45 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                               className="monitor-fleet-card-actions"
                               onClick={(e) => e.stopPropagation()}
                             >
+                              {!completed && (onPauseRun || onResumeRun) && (
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${
+                                    isRunPaused || runPauseRequested
+                                      ? 'btn-pause-active'
+                                      : 'monitor-pause-btn'
+                                  }`}
+                                  disabled={factoryPaused}
+                                  title={
+                                    factoryPaused
+                                      ? 'Factory is globally paused — resume the factory in the top bar first'
+                                      : isRunPaused
+                                        ? `Resume #${run.issue_number} from its paused step`
+                                        : runPauseRequested
+                                          ? `Cancel pending pause for #${run.issue_number}`
+                                          : `Pause #${run.issue_number} after its current turn/step (keeps its parallel slot reserved)`
+                                  }
+                                  onClick={() => {
+                                    if (isRunPaused || runPauseRequested) {
+                                      onResumeRun?.(run.run_id)
+                                    } else {
+                                      onPauseRun?.(run.run_id)
+                                    }
+                                  }}
+                                >
+                                  {!factoryPaused && (isRunPaused || runPauseRequested) ? (
+                                    <>
+                                      <Play size={10} />
+                                      Resume
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pause size={10} />
+                                      {factoryPaused ? 'Paused' : 'Pause'}
+                                    </>
+                                  )}
+                                </button>
+                              )}
                               {!completed && onCancelRun && (
                                 <button
                                   type="button"
@@ -866,15 +947,24 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                             </div>
 
                             <div className="monitor-fleet-metrics mono">
-                              {!completed && (
-                                <span
-                                  className={`monitor-fleet-hb tone-${runHbTone}`}
-                                  title={`Last activity ${formatSecs(runIdle)} ago`}
-                                >
-                                  <Activity size={11} />
-                                  {formatSecs(runIdle)}
-                                </span>
-                              )}
+                              {!completed &&
+                                (isRunPaused ? (
+                                  <span
+                                    className="monitor-fleet-hb tone-amber"
+                                    title={`Paused for ${formatSecs(runPausedSecs)} (retaining parallel slot)`}
+                                  >
+                                    <Pause size={11} />
+                                    {formatSecs(runPausedSecs)}
+                                  </span>
+                                ) : (
+                                  <span
+                                    className={`monitor-fleet-hb tone-${runHbTone}`}
+                                    title={`Last activity ${formatSecs(runIdle)} ago`}
+                                  >
+                                    <Activity size={11} />
+                                    {formatSecs(runIdle)}
+                                  </span>
+                                ))}
                               {runTps > 0 && (
                                 <span className="monitor-fleet-tps">
                                   {formatTps(runTps)} t/s
@@ -1128,53 +1218,108 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                         ) : null}
                       </div>
 
-                      {isViewingRunning && activeRun && (onTogglePause || onCancelRun) && (
-                        <div className="cockpit-header-actions">
-                          {activeRun.paused && (
-                            <span
-                              className="badge badge-amber"
-                              title={activeRun.paused_detail || 'Paused cleanly at step boundary'}
-                            >
-                              <Pause size={10} />
-                              Paused
-                            </span>
-                          )}
-                          {factoryPaused && !activeRun.paused && (
-                            <span
-                              className="badge badge-amber"
-                              title="Waiting for current turn/command to finish before pausing"
-                            >
-                              Pausing…
-                            </span>
-                          )}
-                          {onTogglePause && (
-                            <button
-                              type="button"
-                              className={`btn btn-sm ${factoryPaused ? 'btn-pause-active' : ''}`}
-                              onClick={onTogglePause}
-                              title={
-                                factoryPaused
-                                  ? 'Resume all paused runs and re-enable new work'
-                                  : 'Pause all in-progress work after current turn/step'
-                              }
-                            >
-                              {factoryPaused ? <Play size={11} /> : <Pause size={11} />}
-                              {factoryPaused ? 'Resume' : 'Pause'}
-                            </button>
-                          )}
-                          {onCancelRun && (
-                            <button
-                              type="button"
-                              className="btn btn-sm monitor-cancel-btn"
-                              onClick={() => onCancelRun(activeRun.run_id)}
-                              title={`Stop active run for #${activeRun.issue_number}`}
-                            >
-                              <Square size={11} />
-                              Stop run
-                            </button>
-                          )}
-                        </div>
-                      )}
+                      {isViewingRunning &&
+                        activeRun &&
+                        (onPauseRun || onResumeRun || onTogglePause || onCancelRun) && (() => {
+                          const activeRunPauseRequested = Boolean(
+                            activeRun.pause_requested ||
+                              runPauseRequestedIds.has(activeRun.run_id),
+                          )
+                          const activeRunPaused = Boolean(activeRun.paused)
+                          const activeRunPausing = Boolean(
+                            (factoryPaused || activeRunPauseRequested) && !activeRunPaused,
+                          )
+                          const hasPerRunPause = Boolean(onPauseRun || onResumeRun)
+                          return (
+                            <div className="cockpit-header-actions">
+                              {activeRunPaused && (
+                                <span
+                                  className="badge badge-amber"
+                                  title={
+                                    activeRun.paused_detail ||
+                                    'Paused cleanly at step boundary (retaining parallel slot)'
+                                  }
+                                >
+                                  <Pause size={10} />
+                                  Paused
+                                </span>
+                              )}
+                              {activeRunPausing && (
+                                <span
+                                  className="badge badge-amber"
+                                  title="Waiting for current turn/command to finish before pausing"
+                                >
+                                  Pausing…
+                                </span>
+                              )}
+                              {hasPerRunPause ? (
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${
+                                    activeRunPaused || activeRunPauseRequested
+                                      ? 'btn-pause-active'
+                                      : 'monitor-pause-btn'
+                                  }`}
+                                  disabled={factoryPaused}
+                                  onClick={() => {
+                                    if (activeRunPaused || activeRunPauseRequested) {
+                                      onResumeRun?.(activeRun.run_id)
+                                    } else {
+                                      onPauseRun?.(activeRun.run_id)
+                                    }
+                                  }}
+                                  title={
+                                    factoryPaused
+                                      ? 'Factory is globally paused — resume the factory in the top bar first'
+                                      : activeRunPaused
+                                        ? `Resume #${activeRun.issue_number} from its paused step`
+                                        : activeRunPauseRequested
+                                          ? `Cancel pending pause for #${activeRun.issue_number}`
+                                          : `Pause #${activeRun.issue_number} after its current turn/step (keeps its parallel slot reserved)`
+                                  }
+                                >
+                                  {!factoryPaused &&
+                                  (activeRunPaused || activeRunPauseRequested) ? (
+                                    <>
+                                      <Play size={11} />
+                                      Resume
+                                    </>
+                                  ) : (
+                                    <>
+                                      <Pause size={11} />
+                                      {factoryPaused ? 'Paused' : 'Pause'}
+                                    </>
+                                  )}
+                                </button>
+                              ) : onTogglePause ? (
+                                <button
+                                  type="button"
+                                  className={`btn btn-sm ${factoryPaused ? 'btn-pause-active' : ''}`}
+                                  onClick={onTogglePause}
+                                  title={
+                                    factoryPaused
+                                      ? 'Resume all paused runs and re-enable new work'
+                                      : 'Pause all in-progress work after current turn/step'
+                                  }
+                                >
+                                  {factoryPaused ? <Play size={11} /> : <Pause size={11} />}
+                                  {factoryPaused ? 'Resume' : 'Pause'}
+                                </button>
+                              ) : null}
+                              {onCancelRun && (
+                                <button
+                                  type="button"
+                                  className="btn btn-sm monitor-cancel-btn"
+                                  onClick={() => onCancelRun(activeRun.run_id)}
+                                  title={`Stop active run for #${activeRun.issue_number}`}
+                                >
+                                  <Square size={11} />
+                                  Stop run
+                                </button>
+                              )}
+                            </div>
+                          )
+                        })()}
 
                       {!activeRun && runtime.last_run && (
                         <div className="cockpit-header-actions">
