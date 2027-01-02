@@ -2628,8 +2628,29 @@ def cmd_dataset_stats(
     ] = True,
     max_chars: Annotated[
         int,
-        typer.Option("--max-chars", help="Maximum character length per example"),
-    ] = 64_000,
+        typer.Option("--max-chars", help="Maximum character length per SFT example"),
+    ] = 128_000,
+    max_dpo_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-dpo-chars",
+            help="Maximum character length per DPO pair (prompt + chosen + rejected)",
+        ),
+    ] = 200_000,
+    max_tool_result_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-tool-result-chars",
+            help="Maximum character length per tool-result turn when compacting",
+        ),
+    ] = 3_000,
+    compact_tool_outputs: Annotated[
+        bool,
+        typer.Option(
+            "--compact-tool-outputs/--no-compact-tool-outputs",
+            help="Deterministically compact oversized tool-result outputs for training (default: enabled)",
+        ),
+    ] = True,
     json_output: Annotated[
         bool,
         typer.Option("--json", help="Print machine-readable JSON statistics"),
@@ -2648,6 +2669,9 @@ def cmd_dataset_stats(
         all_repos=all_repos,
         only_merged=only_merged,
         max_chars_per_example=max_chars,
+        max_chars_per_dpo_example=max_dpo_chars,
+        compact_tool_outputs=compact_tool_outputs,
+        max_tool_result_chars=max_tool_result_chars,
     )
     stats = compute_dataset_stats(audit, opts)
 
@@ -2662,7 +2686,13 @@ def cmd_dataset_stats(
     table.add_row("Runs Scanned", f"{stats.runs_scanned} ({stats.merged_runs} merged / status:done)")
     table.add_row("Unique Issues", str(stats.unique_issues))
     table.add_row("Filter", "merged only (status:done)" if stats.only_merged else "include unmerged")
-    table.add_row("SFT Trajectories", f"[bold green]{stats.sft_total}[/bold green]")
+    sft_compacted_note = (
+        f" ({stats.compacted_sft_examples} compacted)" if stats.compacted_sft_examples else ""
+    )
+    table.add_row(
+        "SFT Trajectories",
+        f"[bold green]{stats.sft_total}[/bold green]{sft_compacted_note}",
+    )
     if stats.sft_by_tier:
         tier_str = ", ".join(f"{k}={v}" for k, v in stats.sft_by_tier.items())
         table.add_row("  SFT by Tier", tier_str)
@@ -2674,9 +2704,19 @@ def cmd_dataset_stats(
         f"{stats.sft_avg_tokens:,.0f} uncached tok · {stats.sft_avg_turns:.1f} turns · "
         f"{stats.sft_avg_chars:,.0f} chars",
     )
-    table.add_row("DPO Preference Pairs", f"[bold magenta]{stats.dpo_total}[/bold magenta]")
+    dpo_compacted_note = (
+        f" ({stats.compacted_dpo_examples} compacted)" if stats.compacted_dpo_examples else ""
+    )
+    table.add_row(
+        "DPO Preference Pairs",
+        f"[bold magenta]{stats.dpo_total}[/bold magenta]{dpo_compacted_note}",
+    )
     for kind in ("build_rework", "merge_rework", "review_calibration"):
         table.add_row(f"  DPO · {kind}", str(stats.dpo_by_pair_kind.get(kind, 0)))
+    table.add_row(
+        "Compacted Examples",
+        f"SFT={stats.compacted_sft_examples}, DPO={stats.compacted_dpo_examples}",
+    )
     if stats.skipped_reasons:
         skip_str = ", ".join(f"{k}={v}" for k, v in stats.skipped_reasons.items())
         table.add_row("Skipped Events", skip_str)
@@ -2723,8 +2763,29 @@ def cmd_dataset_export(
     ] = 0.1,
     max_chars: Annotated[
         int,
-        typer.Option("--max-chars", help="Maximum character length per exported example"),
-    ] = 64_000,
+        typer.Option("--max-chars", help="Maximum character length per exported SFT example"),
+    ] = 128_000,
+    max_dpo_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-dpo-chars",
+            help="Maximum character length per exported DPO pair (prompt + chosen + rejected)",
+        ),
+    ] = 200_000,
+    max_tool_result_chars: Annotated[
+        int,
+        typer.Option(
+            "--max-tool-result-chars",
+            help="Maximum character length per tool-result turn when compacting",
+        ),
+    ] = 3_000,
+    compact_tool_outputs: Annotated[
+        bool,
+        typer.Option(
+            "--compact-tool-outputs/--no-compact-tool-outputs",
+            help="Deterministically compact oversized tool-result outputs for training (default: enabled)",
+        ),
+    ] = True,
     no_redact: Annotated[
         bool,
         typer.Option("--no-redact", help="Disable deterministic secret redaction (NOT recommended)"),
@@ -2764,6 +2825,9 @@ def cmd_dataset_export(
         only_merged=only_merged,
         eval_split=eval_split,
         max_chars_per_example=max_chars,
+        max_chars_per_dpo_example=max_dpo_chars,
+        compact_tool_outputs=compact_tool_outputs,
+        max_tool_result_chars=max_tool_result_chars,
         redact_secrets=not no_redact,
         seed=seed,
         strip_compacted=strip_compacted,
@@ -2795,6 +2859,10 @@ def cmd_dataset_export(
             f"{splits['dpo_train']} train / {splits['dpo_eval']} eval "
             f"(total {result.stats.dpo_total}; {dpo_kinds})",
         )
+    table.add_row(
+        "Compacted Examples",
+        f"SFT={result.stats.compacted_sft_examples}, DPO={result.stats.compacted_dpo_examples}",
+    )
     table.add_row(
         "Secret Redactions",
         f"{result.redactions_applied}"

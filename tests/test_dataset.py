@@ -16,6 +16,7 @@ from vibefab.dataset import (
     DATASET_SCHEMA_VERSION,
     REDACTED_SECRET,
     DatasetExportOptions,
+    _compact_messages_for_training,
     compute_dataset_stats,
     export_dataset,
     redact_secrets_in_text,
@@ -42,11 +43,13 @@ def _record_run(
     issue_title: str = "Implement storage feature",
     is_rework: bool = False,
     started_offset_seconds: int = 0,
+    pr_number: int | None = None,
 ) -> None:
     started_dt = datetime(2026, 12, 1, 12, 0, 0, tzinfo=UTC) + timedelta(
         seconds=started_offset_seconds
     )
     finished_dt = started_dt + timedelta(seconds=60)
+    resolved_pr = (100 + issue_number) if pr_number is None else pr_number
     audit.start_run(
         run_id=run_id,
         issue_number=issue_number,
@@ -64,8 +67,8 @@ def _record_run(
             is_rework=is_rework,
             final_status=final_status,
             branch_name=f"vibefab/issue-{issue_number}",
-            pr_number=100 + issue_number,
-            pr_url=f"https://github.com/{target_repo}/pull/{100 + issue_number}",
+            pr_number=resolved_pr,
+            pr_url=f"https://github.com/{target_repo}/pull/{resolved_pr}",
             rework_cycles=1 if is_rework else 0,
             usage=TokenUsage(prompt_tokens=1500, cached_tokens=500, completion_tokens=400),
             started_at=started_dt.isoformat(),
@@ -790,3 +793,836 @@ def test_cli_dataset_stats_and_export_end_to_end(tmp_path: Path) -> None:
         ["dataset", "export", "--config", str(cfg_path), "--out", str(out_dir), "--format", "csv"],
     )
     assert res_bad.exit_code == 2
+
+
+# ---------------------------------------------------------------------------
+# 6. Deterministic Tool-Output Compaction & Strict-Drop Opt-Out
+# ---------------------------------------------------------------------------
+
+
+def _large_multiturn_transcript(
+    *,
+    system_text: str = "You are VibeFab Build phase.",
+    user_text: str = "Implement storage indexing and verify all tests pass.",
+    tool_turns: int = 6,
+    tool_blob_chars: int = 25_000,
+    final_assistant_json: str | None = None,
+    code_snippet: str = "pub fn index_entry(k: &str) -> usize { k.len() }",
+) -> list[dict[str, Any]]:
+    messages: list[dict[str, Any]] = [
+        {"role": "system", "content": system_text},
+        {"role": "user", "content": user_text},
+    ]
+    for i in range(1, tool_turns + 1):
+        call_id = f"call_{i}"
+        messages.append(
+            {
+                "role": "assistant",
+                "content": f"Step {i}: inspecting file and running verification ({code_snippet}).",
+                "tool_calls": [
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": "read_file" if i < tool_turns else "run_command",
+                            "arguments": json.dumps(
+                                {
+                                    "path": f"src/mod_{i}.rs",
+                                    "snippet": code_snippet,
+                                }
+                            ),
+                        },
+                    }
+                ],
+            }
+        )
+        head_tag = f"HEAD_MARKER_{i}::"
+        tail_tag = f"::TAIL_MARKER_{i}"
+        pad_len = max(0, tool_blob_chars - len(head_tag) - len(tail_tag))
+        messages.append(
+            {
+                "role": "tool",
+                "tool_call_id": call_id,
+                "name": "read_file" if i < tool_turns else "run_command",
+                "content": f"{head_tag}{'L' * pad_len}{tail_tag}",
+            }
+        )
+    messages.append(
+        {
+            "role": "assistant",
+            "content": final_assistant_json
+            or json.dumps(
+                {
+                    "summary": f"Completed work: {code_snippet}",
+                    "files_changed": ["src/mod_1.rs"],
+                    "local_checks_passed": True,
+                }
+            ),
+        }
+    )
+    return messages
+
+
+def test_tool_output_compaction_preserves_supervision_and_rescues_large_trajectories(
+    tmp_path: Path,
+) -> None:
+    # 1. Direct unit test of `_compact_messages_for_training` Pass 1 + Pass 2
+    raw_msgs = _large_multiturn_transcript(tool_turns=6, tool_blob_chars=25_000)
+    orig_snapshot = json.loads(json.dumps(raw_msgs))
+
+    # Pass 1 shrinks each 25 KB tool turn to <= 3000 chars while leaving total well under 128 KB.
+    compacted_p1, was_compacted_p1 = _compact_messages_for_training(
+        raw_msgs,
+        max_chars=128_000,
+        max_tool_result_chars=3_000,
+    )
+    assert was_compacted_p1 is True
+    # Input list/dicts must never be mutated in place.
+    assert raw_msgs == orig_snapshot
+    # Every system, user, and assistant message (including tool_calls) must remain 100% identical.
+    for orig, comp in zip(raw_msgs, compacted_p1, strict=True):
+        if orig["role"] != "tool":
+            assert comp == orig
+        else:
+            assert len(comp["content"]) <= 3_000
+            assert "HEAD_MARKER_" in comp["content"]
+            assert "TAIL_MARKER_" in comp["content"]
+            assert "chars for training] ..." in comp["content"]
+
+    # Pass 2: tight max_chars forces older tool messages (indices 0..2) down to <= 500 chars
+    # while keeping the last 3 tool messages at full max_tool_result_chars (3000).
+    compacted_p2, was_compacted_p2 = _compact_messages_for_training(
+        raw_msgs,
+        max_chars=12_000,
+        max_tool_result_chars=3_000,
+    )
+    assert was_compacted_p2 is True
+    tool_msgs_p2 = [m for m in compacted_p2 if m["role"] == "tool"]
+    assert len(tool_msgs_p2) == 6
+    for older in tool_msgs_p2[:-3]:
+        assert len(older["content"]) <= 500
+        assert "HEAD_MARKER_" in older["content"]
+        assert "TAIL_MARKER_" in older["content"]
+    for recent in tool_msgs_p2[-3:]:
+        assert 500 < len(recent["content"]) <= 3_000
+
+    # 2. End-to-end SFT export rescues 150 KB build + 145 KB code_review + 160 KB security_review
+    audit = _make_audit(tmp_path)
+    _record_run(audit, run_id="run-big-1", issue_number=31, final_status=StatusLabel.DONE)
+
+    build_transcript = _large_multiturn_transcript(
+        system_text="You are VibeFab Build.",
+        user_text="Build feature #31.",
+        tool_turns=6,
+        tool_blob_chars=25_000,  # ~150 KB raw
+    )
+    code_review_transcript = _large_multiturn_transcript(
+        system_text="You are VibeFab Code Review.",
+        user_text="Review diff for #31.",
+        tool_turns=5,
+        tool_blob_chars=29_000,  # ~145 KB raw
+        final_assistant_json=json.dumps({"decision": "approve", "summary": "Clean.", "findings": []}),
+    )
+    sec_review_transcript = _large_multiturn_transcript(
+        system_text="You are VibeFab Security Review.",
+        user_text="Audit crypto diff for #31.",
+        tool_turns=6,
+        tool_blob_chars=27_000,  # ~162 KB raw
+        final_assistant_json=json.dumps({"decision": "approve", "summary": "Safe.", "findings": []}),
+    )
+    audit.record_role_event(
+        run_id="run-big-1",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=20_000, completion_tokens=1_200),
+        transcript=build_transcript,
+        structured_output={"local_checks_passed": True},
+    )
+    audit.record_role_event(
+        run_id="run-big-1",
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen4",
+        iteration=2,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=18_000, completion_tokens=800),
+        transcript=code_review_transcript,
+        structured_output={"decision": "approve", "findings": []},
+    )
+    audit.record_role_event(
+        run_id="run-big-1",
+        role=RoleName.SECURITY_REVIEW,
+        model="openai/qwen4",
+        iteration=3,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=22_000, completion_tokens=900),
+        transcript=sec_review_transcript,
+        structured_output={"decision": "approve", "findings": []},
+    )
+
+    out_dir = tmp_path / "big-sft-out"
+    res = export_dataset(
+        audit,
+        out_dir,
+        DatasetExportOptions(target_repo="owner/veil", format="sft", eval_split=0.0),
+    )
+    assert res.stats.sft_total == 3
+    assert res.stats.compacted_sft_examples == 3
+    assert res.stats.skipped_reasons.get("exceeds_max_chars", 0) == 0
+    assert res.manifest["sft"]["compacted"] == 3
+
+    rows = _read_jsonl(out_dir / "sft_train.jsonl")
+    assert len(rows) == 3
+    assert all(r["metadata"]["compacted"] is True for r in rows)
+    build_row = next(r for r in rows if r["metadata"]["role"] == "build")
+    assert build_row["messages"][0]["content"] == "You are VibeFab Build."
+    assert build_row["messages"][1]["content"] == "Build feature #31."
+    assert build_row["messages"][-1]["content"] == build_transcript[-1]["content"]
+    assert build_row["messages"][2]["tool_calls"] == build_transcript[2]["tool_calls"]
+
+
+def test_no_compact_tool_outputs_preserves_strict_drop_behavior_and_cli_flags(
+    tmp_path: Path,
+) -> None:
+    state_dir = tmp_path / ".vibefab-state"
+    cfg_path = tmp_path / "vibefab.yml"
+    cfg_path.write_text(
+        yaml.safe_dump({"target_repo": "owner/veil", "state_dir": str(state_dir)}),
+        encoding="utf-8",
+    )
+    audit = AuditStore(db_path=state_dir / "audit.sqlite", artifacts_dir=state_dir / "runs")
+    _record_run(audit, run_id="run-strict-1", issue_number=32, final_status=StatusLabel.DONE)
+    audit.record_role_event(
+        run_id="run-strict-1",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=20_000, completion_tokens=1_000),
+        transcript=_large_multiturn_transcript(tool_turns=6, tool_blob_chars=25_000),  # ~150 KB
+        structured_output={"local_checks_passed": True},
+    )
+
+    # Strict opt-out via Python API drops the 150 KB trajectory as exceeds_max_chars
+    strict_stats = compute_dataset_stats(
+        audit,
+        DatasetExportOptions(
+            target_repo="owner/veil",
+            format="sft",
+            compact_tool_outputs=False,
+            max_chars_per_example=128_000,
+        ),
+    )
+    assert strict_stats.sft_total == 0
+    assert strict_stats.compacted_sft_examples == 0
+    assert strict_stats.skipped_reasons["exceeds_max_chars"] == 1
+
+    # CLI with default compaction rescues it and shows compacted counts in Rich table & JSON
+    runner = CliRunner()
+    res_table = runner.invoke(app, ["dataset", "stats", "--config", str(cfg_path)])
+    assert res_table.exit_code == 0, res_table.output
+    assert "Compacted Examples" in res_table.output
+    assert "SFT=1, DPO=0" in res_table.output
+
+    res_json_no_compact = runner.invoke(
+        app,
+        [
+            "dataset",
+            "stats",
+            "--config",
+            str(cfg_path),
+            "--no-compact-tool-outputs",
+            "--max-chars",
+            "128000",
+            "--max-dpo-chars",
+            "200000",
+            "--max-tool-result-chars",
+            "3000",
+            "--json",
+        ],
+    )
+    assert res_json_no_compact.exit_code == 0, res_json_no_compact.output
+    parsed = json.loads(res_json_no_compact.output)
+    assert parsed["sft_total"] == 0
+    assert parsed["compacted_sft_examples"] == 0
+    assert parsed["skipped_reasons"]["exceeds_max_chars"] == 1
+
+    # CLI export with new flags writes manifest with updated option values
+    out_dir = tmp_path / "cli-compact-export"
+    res_exp = runner.invoke(
+        app,
+        [
+            "dataset",
+            "export",
+            "--config",
+            str(cfg_path),
+            "--out",
+            str(out_dir),
+            "--max-chars",
+            "128000",
+            "--max-dpo-chars",
+            "200000",
+            "--max-tool-result-chars",
+            "2000",
+            "--compact-tool-outputs",
+            "--eval-split",
+            "0.0",
+        ],
+    )
+    assert res_exp.exit_code == 0, res_exp.output
+    manifest = json.loads((out_dir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["options"]["max_chars_per_example"] == 128_000
+    assert manifest["options"]["max_chars_per_dpo_example"] == 200_000
+    assert manifest["options"]["max_tool_result_chars"] == 2_000
+    assert manifest["options"]["compact_tool_outputs"] is True
+    assert manifest["sft"]["compacted"] == 1
+
+
+# ---------------------------------------------------------------------------
+# 7. DPO Fixes: Budget, Fallback Unblock, Standalone UAT Merge & Calibration
+# ---------------------------------------------------------------------------
+
+
+def test_dpo_build_rework_large_multiturn_and_fallback_unblock(tmp_path: Path) -> None:
+    audit = _make_audit(tmp_path)
+
+    # Run 1: >64 KB multi-turn failing build -> >64 KB passing build
+    _record_run(audit, run_id="run-br-big", issue_number=41, final_status=StatusLabel.DONE)
+    audit.record_role_event(
+        run_id="run-br-big",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=15_000, completion_tokens=1_200),
+        transcript=_large_multiturn_transcript(
+            user_text="Implement parser for issue #41",
+            tool_turns=5,
+            tool_blob_chars=18_000,  # ~90 KB raw
+            code_snippet="fn parse() -> Option<u32> { None }",
+        ),
+        structured_output={"build_step_id": "step-1", "local_checks_passed": False},
+    )
+    audit.record_role_event(
+        run_id="run-br-big",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=2,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=16_000, completion_tokens=1_300),
+        transcript=_large_multiturn_transcript(
+            user_text="Implement parser for issue #41 (retry)",
+            tool_turns=5,
+            tool_blob_chars=18_000,  # ~90 KB raw
+            code_snippet="fn parse() -> Option<u32> { Some(42) }",
+        ),
+        structured_output={"build_step_id": "step-1", "local_checks_passed": True},
+    )
+
+    # Run 2: failing local build rescued by Frontier `fallback_unblock` with valid transcript
+    _record_run(
+        audit,
+        run_id="run-br-fb",
+        issue_number=42,
+        final_status=StatusLabel.DONE,
+        started_offset_seconds=200,
+    )
+    audit.record_role_event(
+        run_id="run-br-fb",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=2_000, completion_tokens=500),
+        transcript=_sample_tool_transcript(
+            user_prompt="Fix deadlock in scheduler.rs",
+            file_content="lock.lock().unwrap(); // deadlocks",
+            final_summary="Failed cargo test due to deadlock.",
+        ),
+        structured_output={"local_checks_passed": False},
+    )
+    audit.record_role_event(
+        run_id="run-br-fb",
+        role=RoleName.FALLBACK_UNBLOCK,
+        model="antigravity/gemini-4-neon",
+        iteration=2,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=4_000, completion_tokens=900),
+        transcript=_sample_tool_transcript(
+            user_prompt="Unblock deadlock in scheduler.rs",
+            file_content="drop(guard); // deadlock fixed",
+            final_summary="Resolved lock ordering deadlock.",
+        ),
+        structured_output={"local_checks_passed": True},
+    )
+
+    out_dir = tmp_path / "dpo-br-out"
+    res = export_dataset(
+        audit,
+        out_dir,
+        DatasetExportOptions(target_repo="owner/veil", format="dpo", eval_split=0.0),
+    )
+    assert res.stats.dpo_total == 2
+    assert res.stats.dpo_by_pair_kind == {"build_rework": 2}
+    assert res.stats.compacted_dpo_examples == 1
+    assert res.manifest["dpo"]["compacted"] == 1
+
+    rows = _read_jsonl(out_dir / "dpo_train.jsonl")
+    by_issue = {r["metadata"]["issue_number"]: r for r in rows}
+
+    big_pair = by_issue[41]
+    assert big_pair["metadata"]["compacted"] is True
+    assert big_pair["metadata"]["chosen_tier"] == "local"
+    assert big_pair["metadata"]["chosen_role"] == "build"
+    assert "Some(42)" in json.dumps(big_pair["chosen"])
+    assert "None" in json.dumps(big_pair["rejected"])
+
+    fb_pair = by_issue[42]
+    assert fb_pair["metadata"]["chosen_tier"] == "frontier"
+    assert fb_pair["metadata"]["chosen_role"] == "fallback_unblock"
+    assert "drop(guard)" in json.dumps(fb_pair["chosen"])
+    assert "deadlocks" in json.dumps(fb_pair["rejected"])
+
+
+def test_dpo_merge_rework_standalone_uat_and_fallback_unblock_winner(tmp_path: Path) -> None:
+    audit = _make_audit(tmp_path)
+
+    # Issue #51: build run -> standalone uat-* rejection (no build inside!) -> rework run rescued by
+    # fallback_unblock -> standalone uat-* DONE approval (no build inside!).
+    _record_run(
+        audit,
+        run_id="run-51-build1",
+        issue_number=51,
+        pr_number=510,
+        final_status=StatusLabel.READY_FOR_MERGE,
+        started_offset_seconds=10,
+    )
+    audit.record_role_event(
+        run_id="run-51-build1",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=10_000, completion_tokens=800),
+        transcript=_large_multiturn_transcript(
+            user_text="Implement issue #51 endpoint",
+            tool_turns=4,
+            tool_blob_chars=20_000,
+            code_snippet="return status_200_without_auth()",
+        ),
+        structured_output={"local_checks_passed": True},
+    )
+
+    # Standalone uat-* rejection run: contains ONLY merge(request_changes)
+    _record_run(
+        audit,
+        run_id="uat-51-20261201T120500Z-abc123",
+        issue_number=51,
+        pr_number=510,
+        final_status=StatusLabel.CHANGES_REQUESTED,
+        started_offset_seconds=100,
+    )
+    audit.record_role_event(
+        run_id="uat-51-20261201T120500Z-abc123",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=2_000, completion_tokens=400),
+        transcript=[
+            {"role": "user", "content": "Review PR #510"},
+            {"role": "assistant", "content": '{"decision": "request_changes"}'},
+        ],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Missing auth middleware on endpoint.",
+                "findings": [
+                    {
+                        "severity": "critical",
+                        "file": "src/api.rs",
+                        "message": "Endpoint lacks authentication check.",
+                    }
+                ],
+            }
+        },
+    )
+
+    # Rework build run: local build fails, Frontier fallback_unblock fixes it!
+    _record_run(
+        audit,
+        run_id="run-51-rework2",
+        issue_number=51,
+        pr_number=510,
+        final_status=StatusLabel.READY_FOR_MERGE,
+        is_rework=True,
+        started_offset_seconds=200,
+    )
+    audit.record_role_event(
+        run_id="run-51-rework2",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="fail",
+        usage=TokenUsage(prompt_tokens=3_000, completion_tokens=400),
+        transcript=_sample_tool_transcript(
+            user_prompt="Add auth middleware to endpoint",
+            file_content="broken_auth_attempt()",
+            final_summary="Compile error in auth guard.",
+        ),
+        structured_output={"local_checks_passed": False},
+    )
+    audit.record_role_event(
+        run_id="run-51-rework2",
+        role=RoleName.FALLBACK_UNBLOCK,
+        model="antigravity/gemini-4-neon",
+        iteration=2,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=5_000, completion_tokens=900),
+        transcript=_sample_tool_transcript(
+            user_prompt="Unblock auth middleware on PR #510",
+            file_content="require_bearer_auth()?; return status_200()",
+            final_summary="Added require_bearer_auth() middleware and tests.",
+        ),
+        structured_output={"local_checks_passed": True},
+    )
+
+    # Standalone uat-* approval run (`status:done`, no build inside itself)
+    _record_run(
+        audit,
+        run_id="uat-51-20261201T121000Z-def456",
+        issue_number=51,
+        pr_number=510,
+        final_status=StatusLabel.DONE,
+        started_offset_seconds=300,
+    )
+    audit.record_role_event(
+        run_id="uat-51-20261201T121000Z-def456",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=1_500, completion_tokens=200),
+        transcript=[
+            {"role": "user", "content": "Re-review PR #510"},
+            {"role": "assistant", "content": '{"decision": "approve"}'},
+        ],
+        structured_output={"verdict": {"decision": "approve", "summary": "LGTM", "findings": []}},
+    )
+
+    out_dir = tmp_path / "dpo-mr-out"
+    res = export_dataset(
+        audit,
+        out_dir,
+        DatasetExportOptions(
+            target_repo="owner/veil",
+            format="dpo",
+            only_merged=True,
+            eval_split=0.0,
+        ),
+    )
+    assert res.stats.dpo_by_pair_kind.get("merge_rework") == 1
+    assert res.stats.skipped_reasons.get("dpo_missing_build_events", 0) == 0
+
+    rows = _read_jsonl(out_dir / "dpo_train.jsonl")
+    mr = next(r for r in rows if r["metadata"]["pair_kind"] == "merge_rework")
+    assert mr["metadata"]["rejected_run_id"] == "uat-51-20261201T120500Z-abc123"
+    assert mr["metadata"]["rejected_build_run_id"] == "run-51-build1"
+    assert mr["metadata"]["chosen_run_id"] == "uat-51-20261201T121000Z-def456"
+    assert mr["metadata"]["chosen_build_run_id"] == "run-51-rework2"
+    assert mr["metadata"]["chosen_tier"] == "frontier"
+    assert mr["metadata"]["chosen_role"] == "fallback_unblock"
+    assert mr["metadata"]["compacted"] is True
+    assert "require_bearer_auth" in json.dumps(mr["chosen"])
+    assert "status_200_without_auth" in json.dumps(mr["rejected"])
+    assert "Missing auth middleware" in mr["metadata"]["merge_rejection_summary"]
+
+
+def test_dpo_review_calibration_standalone_uat_compaction_and_round_isolation(
+    tmp_path: Path,
+) -> None:
+    audit = _make_audit(tmp_path)
+
+    # Round 1 build run with oversized (~140 KB) falsely-approving local code_review & security_review
+    _record_run(
+        audit,
+        run_id="run-61-build1",
+        issue_number=61,
+        pr_number=610,
+        final_status=StatusLabel.READY_FOR_MERGE,
+        started_offset_seconds=10,
+    )
+    audit.record_role_event(
+        run_id="run-61-build1",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=1_000, completion_tokens=300),
+        transcript=_sample_tool_transcript(user_prompt="Build #61 round 1"),
+        structured_output={"local_checks_passed": True},
+    )
+    audit.record_role_event(
+        run_id="run-61-build1",
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen4",
+        iteration=2,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=18_000, completion_tokens=600),
+        transcript=_large_multiturn_transcript(
+            system_text="You are VibeFab Code Review.",
+            user_text="Review PR #610 round 1.",
+            tool_turns=5,
+            tool_blob_chars=28_000,  # ~140 KB raw
+            final_assistant_json=json.dumps(
+                {"decision": "approve", "summary": "Round 1 code looks good.", "findings": []}
+            ),
+        ),
+        structured_output={"decision": "approve", "findings": []},
+    )
+    audit.record_role_event(
+        run_id="run-61-build1",
+        role=RoleName.SECURITY_REVIEW,
+        model="openai/qwen4",
+        iteration=3,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=20_000, completion_tokens=600),
+        transcript=_large_multiturn_transcript(
+            system_text="You are VibeFab Security Review.",
+            user_text="Security audit PR #610 round 1.",
+            tool_turns=5,
+            tool_blob_chars=29_000,  # ~145 KB raw
+            final_assistant_json=json.dumps(
+                {"decision": "approve", "summary": "Round 1 security looks good.", "findings": []}
+            ),
+        ),
+        structured_output={"decision": "approve", "findings": []},
+    )
+
+    # Round 1 standalone uat-* rejection with high-severity finding -> should link to BOTH reviews
+    _record_run(
+        audit,
+        run_id="uat-61-round1",
+        issue_number=61,
+        pr_number=610,
+        final_status=StatusLabel.CHANGES_REQUESTED,
+        started_offset_seconds=100,
+    )
+    audit.record_role_event(
+        run_id="uat-61-round1",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=3_000, completion_tokens=400),
+        transcript=[
+            {"role": "user", "content": "Merge Gate review PR #610 round 1"},
+            {"role": "assistant", "content": '{"decision": "request_changes"}'},
+        ],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Round 1 SQL injection bug missed by local reviewers.",
+                "findings": [
+                    {
+                        "severity": "high",
+                        "file": "src/db.py",
+                        "message": "Unsanitized SQL interpolation in query.",
+                    }
+                ],
+            }
+        },
+    )
+
+    # Round 2 build run: ONLY code_review approves (no security_review ran in round 2!)
+    _record_run(
+        audit,
+        run_id="run-61-build2",
+        issue_number=61,
+        pr_number=610,
+        final_status=StatusLabel.READY_FOR_MERGE,
+        is_rework=True,
+        started_offset_seconds=200,
+    )
+    audit.record_role_event(
+        run_id="run-61-build2",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=1_000, completion_tokens=300),
+        transcript=_sample_tool_transcript(user_prompt="Build #61 round 2"),
+        structured_output={"local_checks_passed": True},
+    )
+    audit.record_role_event(
+        run_id="run-61-build2",
+        role=RoleName.CODE_REVIEW,
+        model="openai/qwen4",
+        iteration=2,
+        decision="approve",
+        usage=TokenUsage(prompt_tokens=1_000, completion_tokens=200),
+        transcript=[
+            {"role": "system", "content": "You are VibeFab Code Review."},
+            {"role": "user", "content": "Review PR #610 round 2."},
+            {
+                "role": "assistant",
+                "content": json.dumps(
+                    {"decision": "approve", "summary": "Round 2 looks fine.", "findings": []}
+                ),
+            },
+        ],
+        structured_output={"decision": "approve", "findings": []},
+    )
+
+    # Round 2 standalone uat-* rejection -> must pair ONLY with round 2's code_review,
+    # NEVER leaking round 1's stale security_review across the uat-61-round1 Merge Gate boundary!
+    _record_run(
+        audit,
+        run_id="uat-61-round2",
+        issue_number=61,
+        pr_number=610,
+        final_status=StatusLabel.CHANGES_REQUESTED,
+        started_offset_seconds=300,
+    )
+    audit.record_role_event(
+        run_id="uat-61-round2",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=3_000, completion_tokens=400),
+        transcript=[
+            {"role": "user", "content": "Merge Gate review PR #610 round 2"},
+            {"role": "assistant", "content": '{"decision": "request_changes"}'},
+        ],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Round 2 pagination off-by-one bug.",
+                "findings": [
+                    {
+                        "severity": "major",
+                        "file": "src/api.py",
+                        "message": "Off-by-one limit calculation drops last page.",
+                    }
+                ],
+            }
+        },
+    )
+
+    # Round 3 standalone uat-* rejection with NO intervening build run -> must stop at uat-61-round2
+    # and NOT emit any stale calibration pairs from round 2!
+    _record_run(
+        audit,
+        run_id="uat-61-round3-stale",
+        issue_number=61,
+        pr_number=610,
+        final_status=StatusLabel.CHANGES_REQUESTED,
+        started_offset_seconds=400,
+    )
+    audit.record_role_event(
+        run_id="uat-61-round3-stale",
+        role=RoleName.MERGE,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="request_changes",
+        usage=TokenUsage(prompt_tokens=1_000, completion_tokens=200),
+        transcript=[
+            {"role": "user", "content": "Re-check PR #610"},
+            {"role": "assistant", "content": '{"decision": "request_changes"}'},
+        ],
+        structured_output={
+            "verdict": {
+                "decision": "request_changes",
+                "summary": "Still failing.",
+                "findings": [{"severity": "critical", "file": "src/api.py", "message": "Still broken."}],
+            }
+        },
+    )
+
+    out_dir = tmp_path / "dpo-cal-out"
+    res = export_dataset(
+        audit,
+        out_dir,
+        DatasetExportOptions(target_repo="owner/veil", format="dpo", eval_split=0.0),
+    )
+    assert res.stats.dpo_by_pair_kind.get("review_calibration") == 3
+    assert res.stats.compacted_dpo_examples == 2
+    cal_rows = [
+        r for r in _read_jsonl(out_dir / "dpo_train.jsonl") if r["metadata"]["pair_kind"] == "review_calibration"
+    ]
+    # Expect exactly 3 pairs:
+    # - uat-61-round1 <-> run-61-build1 (code_review, compacted)
+    # - uat-61-round1 <-> run-61-build1 (security_review, compacted)
+    # - uat-61-round2 <-> run-61-build2 (code_review, uncompacted)
+    # Zero pairs for uat-61-round2 <-> run-61-build1 security_review, and zero for uat-61-round3-stale!
+    assert len(cal_rows) == 3
+    signatures = {
+        (r["metadata"]["frontier_run_id"], r["metadata"]["local_run_id"], r["metadata"]["role"])
+        for r in cal_rows
+    }
+    assert signatures == {
+        ("uat-61-round1", "run-61-build1", "code_review"),
+        ("uat-61-round1", "run-61-build1", "security_review"),
+        ("uat-61-round2", "run-61-build2", "code_review"),
+    }
+    round1_rows = [r for r in cal_rows if r["metadata"]["frontier_run_id"] == "uat-61-round1"]
+    assert all(r["metadata"]["compacted"] is True for r in round1_rows)
+    for r in round1_rows:
+        assert r["prompt"][0]["role"] == "system"
+        assert "HEAD_MARKER_" in json.dumps(r["rejected"])
+        assert "TAIL_MARKER_" in json.dumps(r["rejected"])
+        chosen_payload = json.loads(r["chosen"][0]["content"])
+        assert chosen_payload["decision"] == "reject"
+        assert chosen_payload["findings"][0]["severity"] == "high"
+
+
+def test_secret_redaction_runs_on_compacted_outputs(tmp_path: Path) -> None:
+    audit = _make_audit(tmp_path)
+    _record_run(audit, run_id="run-sec-compact", issue_number=71, final_status=StatusLabel.DONE)
+
+    gh_pat = "ghp_999988887777666655554444333322221111abcd"
+    bearer_tok = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.CompactedSecretTailToken"
+    oversized_tool_with_secrets = (
+        f"START_LOG token={gh_pat}\n"
+        + ("Z" * 30_000)
+        + f"\nEND_LOG Authorization: Bearer {bearer_tok}"
+    )
+
+    audit.record_role_event(
+        run_id="run-sec-compact",
+        role=RoleName.BUILD,
+        model="openai/qwen4",
+        iteration=1,
+        decision="completed",
+        usage=TokenUsage(prompt_tokens=10_000, completion_tokens=500),
+        transcript=_sample_tool_transcript(
+            user_prompt="Verify logs for issue #71",
+            tool_output=oversized_tool_with_secrets,
+        ),
+        structured_output={"local_checks_passed": True},
+    )
+
+    out_dir = tmp_path / "sec-compact-out"
+    res = export_dataset(
+        audit,
+        out_dir,
+        DatasetExportOptions(
+            target_repo="owner/veil",
+            format="sft",
+            eval_split=0.0,
+            compact_tool_outputs=True,
+            max_tool_result_chars=3_000,
+            redact_secrets=True,
+        ),
+    )
+    assert res.stats.sft_total == 1
+    assert res.stats.compacted_sft_examples == 1
+    assert res.redactions_applied >= 2
+    raw_jsonl = (out_dir / "sft_train.jsonl").read_text(encoding="utf-8")
+    assert gh_pat not in raw_jsonl
+    assert bearer_tok not in raw_jsonl
+    assert REDACTED_SECRET in raw_jsonl
+    assert "chars for training] ..." in raw_jsonl
+
