@@ -427,9 +427,28 @@ class AntigravityFrontierProvider(FrontierProvider):
                     fin_reason in {"interrupted", "canceled", "cancelled", "timeout", "error"}
                     or fin_status in {"error", "failed", "interrupted", "canceled", "cancelled"}
                 ):
+                    detail_parts: list[str] = []
+                    for err_key in ("error", "error_message", "message", "detail"):
+                        raw_err = final_envelope.get(err_key)
+                        if isinstance(raw_err, dict):
+                            msg = str(
+                                raw_err.get("message")
+                                or raw_err.get("detail")
+                                or raw_err.get("error")
+                                or ""
+                            ).strip()
+                            if msg:
+                                detail_parts.append(msg)
+                        elif isinstance(raw_err, str) and raw_err.strip():
+                            detail_parts.append(raw_err.strip())
+                    stderr_snippet = stderr.strip()
+                    if stderr_snippet:
+                        detail_parts.append(f"stderr: {stderr_snippet[-400:]}")
+                    detail_suffix = f" Details: {' | '.join(detail_parts)[:600]}" if detail_parts else ""
                     raise FrontierProviderError(
                         f"Antigravity turn did not complete "
                         f"(status={fin_status or 'unknown'}, finished_reason={fin_reason or 'unknown'})."
+                        f"{detail_suffix}"
                     )
 
             payload_obj: dict[str, Any] | None = None

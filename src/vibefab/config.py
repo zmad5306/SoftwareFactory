@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 import logging
 import re
@@ -1674,6 +1675,43 @@ class FactoryConfig(BaseModel):
                     data["router"] = {"frontier_tiers": top_tiers}
                 elif isinstance(router_raw, dict) and "frontier_tiers" not in router_raw:
                     data["router"] = {**router_raw, "frontier_tiers": top_tiers}
+
+        # Inherit configured Frontier CLI provider overrides (e.g. headless `env` / `SSH_CONNECTION`,
+        # `dangerously_skip_permissions`, custom `binary`) into sections that omit `providers` so
+        # newly added Frontier features like `block_resolver` work out-of-the-box on existing servers.
+        frontier_sections = (
+            "fallback",
+            "external_uat",
+            "rescope",
+            "system_audit",
+            "refinement",
+            "adversarial_security",
+            "skills",
+            "block_resolver",
+        )
+        shared_providers: dict[str, dict[str, Any]] = {}
+        for sec_name in frontier_sections:
+            sec_raw = data.get(sec_name)
+            if not isinstance(sec_raw, dict):
+                continue
+            prov_raw = sec_raw.get("providers")
+            if not isinstance(prov_raw, dict):
+                continue
+            for pname, popts in prov_raw.items():
+                if not isinstance(popts, dict):
+                    continue
+                key = str(pname).strip().lower()
+                if key and key not in shared_providers:
+                    shared_providers[key] = copy.deepcopy(popts)
+
+        if shared_providers:
+            for sec_name in ("block_resolver", "adversarial_security", "skills", "system_audit"):
+                sec_raw = data.get(sec_name)
+                if sec_raw is None:
+                    data[sec_name] = {"providers": copy.deepcopy(shared_providers)}
+                elif isinstance(sec_raw, dict) and "providers" not in sec_raw:
+                    data[sec_name] = {**sec_raw, "providers": copy.deepcopy(shared_providers)}
+
         return data
 
     @property

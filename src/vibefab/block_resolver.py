@@ -263,21 +263,28 @@ def count_prior_block_resolutions(
     issue: GitHubIssue,
     existing_pr: PullRequestInfo | None = None,
 ) -> int:
-    """Count prior Frontier block-resolver attempts recorded on this issue or its PR."""
+    """Count prior Frontier block-resolver attempts recorded on this issue or its PR.
+
+    Provider-error comments (where the CLI itself failed before producing a diagnosis)
+    do not consume the issue's resolution attempt cap so fixing provider config allows
+    automatic recovery.
+    """
     count = 0
     seen_ids: set[int] = set()
     for c in issue.comments:
         if c.id in seen_ids:
             continue
         seen_ids.add(c.id)
-        if BLOCK_RESOLVER_COMMENT_MARKER in (c.body or ""):
+        body = c.body or ""
+        if BLOCK_RESOLVER_COMMENT_MARKER in body and "— Provider Error" not in body:
             count += 1
     if existing_pr is not None:
         for c in existing_pr.comments:
             if c.id in seen_ids:
                 continue
             seen_ids.add(c.id)
-            if BLOCK_RESOLVER_COMMENT_MARKER in (c.body or ""):
+            body = c.body or ""
+            if BLOCK_RESOLVER_COMMENT_MARKER in body and "— Provider Error" not in body:
                 count += 1
     return count
 
