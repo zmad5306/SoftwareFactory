@@ -2145,7 +2145,7 @@ class AuditStore:
         hours: int = 24,
         target_repo: str | None = None,
     ) -> int:
-        """Count Frontier block-resolver (`block_resolver`) events in the trailing `hours` window."""
+        """Count non-error Frontier block-resolver (`block_resolver`) events in the trailing `hours` window."""
         cutoff = (datetime.now(UTC) - timedelta(hours=max(1, hours))).isoformat()
         with self._connect() as conn:
             if target_repo:
@@ -2156,6 +2156,7 @@ class AuditStore:
                     JOIN runs r ON r.run_id = re.run_id
                     WHERE lower(r.target_repo) = lower(?)
                       AND lower(re.role) = ?
+                      AND lower(COALESCE(re.decision, '')) != 'error'
                       AND re.created_at >= ?
                     """,
                     (target_repo, RoleName.BLOCK_RESOLVER.value, cutoff),
@@ -2166,9 +2167,45 @@ class AuditStore:
                     SELECT COUNT(*) AS cnt
                     FROM role_events
                     WHERE lower(role) = ?
+                      AND lower(COALESCE(decision, '')) != 'error'
                       AND created_at >= ?
                     """,
                     (RoleName.BLOCK_RESOLVER.value, cutoff),
+                ).fetchone()
+        return int(row["cnt"]) if row is not None else 0
+
+    def count_issue_block_resolutions(
+        self,
+        issue_number: int,
+        *,
+        target_repo: str | None = None,
+    ) -> int:
+        """Count completed non-error block-resolver attempts for a specific issue in SQLite."""
+        with self._connect() as conn:
+            if target_repo:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE lower(r.target_repo) = lower(?)
+                      AND r.issue_number = ?
+                      AND lower(re.role) = ?
+                      AND lower(COALESCE(re.decision, '')) != 'error'
+                    """,
+                    (target_repo, issue_number, RoleName.BLOCK_RESOLVER.value),
+                ).fetchone()
+            else:
+                row = conn.execute(
+                    """
+                    SELECT COUNT(*) AS cnt
+                    FROM role_events re
+                    JOIN runs r ON r.run_id = re.run_id
+                    WHERE r.issue_number = ?
+                      AND lower(re.role) = ?
+                      AND lower(COALESCE(re.decision, '')) != 'error'
+                    """,
+                    (issue_number, RoleName.BLOCK_RESOLVER.value),
                 ).fetchone()
         return int(row["cnt"]) if row is not None else 0
 

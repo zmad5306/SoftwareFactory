@@ -5730,6 +5730,22 @@ class FactoryRuntimeManager:
                     issue_number,
                 )
             except Exception as exc:  # noqa: BLE001
+                exc_msg = str(exc)
+                if (
+                    from_daemon
+                    and isinstance(exc, ValueError)
+                    and (
+                        "already reached max_attempts_per_issue" in exc_msg
+                        or "Daily block resolver cap reached" in exc_msg
+                        or "neither status:blocked nor status:needs-human" in exc_msg
+                    )
+                ):
+                    logger.info(
+                        "Skipping scheduled block resolver dispatch for issue #%d: %s",
+                        issue_number,
+                        exc_msg,
+                    )
+                    return
                 logger.exception("Frontier block resolver run failed: %s", exc)
                 failed_run_id = ""
                 prev_active: dict[str, Any] = {}
@@ -5923,36 +5939,17 @@ class FactoryRuntimeManager:
                             )
                             eligible_resolve: list[int] | None = None
                             if include_block_resolver:
-                                br_cfg = self.config.block_resolver
-                                within_daily_cap = True
-                                if br_cfg.max_daily_resolutions > 0:
-                                    used_today = self.audit.count_block_resolutions_since(
-                                        hours=24,
-                                        target_repo=self.config.target_repo,
-                                    )
-                                    within_daily_cap = used_today < br_cfg.max_daily_resolutions
-                                if within_daily_cap:
-                                    from vibefab.block_resolver import (
-                                        count_prior_block_resolutions,
-                                        is_issue_blocked_or_needs_human,
-                                    )
-                                    from vibefab.github_client import _pr_matches_issue
+                                from vibefab.block_resolver import (
+                                    select_eligible_block_resolver_issues,
+                                )
 
-                                    eligible_resolve = []
-                                    for iss in issues:
-                                        if not is_issue_blocked_or_needs_human(iss):
-                                            continue
-                                        matching_pr = next(
-                                            (p for p in open_prs if _pr_matches_issue(p, iss.number)),
-                                            None,
-                                        )
-                                        if (
-                                            count_prior_block_resolutions(iss, matching_pr)
-                                            < br_cfg.max_attempts_per_issue
-                                        ):
-                                            eligible_resolve.append(iss.number)
-                                else:
-                                    eligible_resolve = []
+                                eligible_resolve = select_eligible_block_resolver_issues(
+                                    issues=issues,
+                                    open_prs=open_prs,
+                                    github=self.github,
+                                    audit=self.audit,
+                                    config=self.config,
+                                )
                             candidates = select_next_work_items(
                                 issues,
                                 open_prs=open_prs,

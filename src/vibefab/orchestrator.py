@@ -19,6 +19,7 @@ from vibefab.block_resolver import (
     count_prior_block_resolutions,
     execute_block_resolution,
     is_issue_blocked_or_needs_human,
+    select_eligible_block_resolver_issues,
 )
 from vibefab.config import (
     FactoryConfig,
@@ -1662,37 +1663,13 @@ class FactoryOrchestrator:
         open_prs: list[PullRequestInfo] | None = None,
     ) -> list[int]:
         """Return blocked/needs-human issue numbers eligible for bounded daemon auto-resolution."""
-        br_cfg = self.config.block_resolver
-        if not br_cfg.enabled:
-            return []
-        if br_cfg.max_daily_resolutions > 0:
-            used_today = self.audit.count_block_resolutions_since(
-                hours=24,
-                target_repo=self.config.target_repo,
-            )
-            if used_today >= br_cfg.max_daily_resolutions:
-                return []
-
-        prs = open_prs or []
-        from vibefab.github_client import _pr_matches_issue
-
-        pr_by_issue: dict[int, PullRequestInfo] = {}
-        for iss in issues:
-            if not is_issue_blocked_or_needs_human(iss):
-                continue
-            for pr in prs:
-                if _pr_matches_issue(pr, iss.number):
-                    pr_by_issue[iss.number] = pr
-                    break
-
-        eligible: list[int] = []
-        for iss in issues:
-            if not is_issue_blocked_or_needs_human(iss):
-                continue
-            prior = count_prior_block_resolutions(iss, pr_by_issue.get(iss.number))
-            if prior < br_cfg.max_attempts_per_issue:
-                eligible.append(iss.number)
-        return eligible
+        return select_eligible_block_resolver_issues(
+            issues=issues,
+            open_prs=open_prs,
+            github=self.github,
+            audit=self.audit,
+            config=self.config,
+        )
 
     def run_block_resolver(
         self,
