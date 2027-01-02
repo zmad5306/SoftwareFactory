@@ -847,3 +847,131 @@ def test_run_block_resolver_cleans_up_docker_workspace_and_records_finish_on_cra
     assert "docker daemon unavailable" in runs[0].reason
     assert any(ev.get("type") == "run_finished" for ev in events)
 
+
+def test_factory_config_inherits_frontier_provider_options_into_block_resolver() -> None:
+    """When `block_resolver` is omitted or lacks `providers`, FactoryConfig must inherit
+    configured Antigravity/CLI provider options (e.g. headless SSH_CONNECTION &
+    dangerously_skip_permissions) from fallback/merge rather than silently falling back."""
+    cfg = FactoryConfig.model_validate(
+        {
+            "target_repo": "acme/calc",
+            "fallback": {
+                "enabled": True,
+                "provider": "antigravity",
+                "providers": {
+                    "antigravity": {
+                        "binary": "agy",
+                        "mode": "auto",
+                        "sandbox": False,
+                        "dangerously_skip_permissions": True,
+                        "env": {"SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 22"},
+                    }
+                },
+            },
+        }
+    )
+    br_opts = cfg.block_resolver.provider_options("antigravity")
+    assert br_opts["dangerously_skip_permissions"] is True
+    assert br_opts["env"] == {"SSH_CONNECTION": "127.0.0.1 0 127.0.0.1 22"}
+
+    # Explicit block_resolver.providers override is preserved untouched
+    cfg_explicit = FactoryConfig.model_validate(
+        {
+            "target_repo": "acme/calc",
+            "fallback": {
+                "providers": {
+                    "antigravity": {"dangerously_skip_permissions": True},
+                }
+            },
+            "block_resolver": {
+                "providers": {
+                    "antigravity": {"dangerously_skip_permissions": False},
+                }
+            },
+        }
+    )
+    assert cfg_explicit.block_resolver.provider_options("antigravity")["dangerously_skip_permissions"] is False
+
+
+def test_count_prior_block_resolutions_ignores_provider_errors() -> None:
+    """A transient/config Provider Error comment must not consume the issue's resolution attempt cap."""
+    from vibefab.block_resolver import BLOCK_RESOLVER_COMMENT_MARKER, count_prior_block_resolutions
+    from vibefab.models import GitHubIssue, IssueComment
+
+    iss = GitHubIssue(
+        number=84,
+        title="Sandbox issue",
+        comments=[
+            IssueComment(
+                id=1,
+                body=f"{BLOCK_RESOLVER_COMMENT_MARKER}\n### VibeFab Frontier Block Resolver — Provider Error\n- Error: boom",
+            )
+        ],
+    )
+    assert count_prior_block_resolutions(iss) == 0
+
+    iss.comments.append(
+        IssueComment(
+            id=2,
+            body=f"{BLOCK_RESOLVER_COMMENT_MARKER}\n### VibeFab Frontier Block Resolver — Needs Human Input\n- Action: escalate",
+        )
+    )
+    assert count_prior_block_resolutions(iss) == 1
+
+
+def test_antigravity_error_envelope_surfaces_detail_and_stderr(
+    tmp_path: Path,
+    monkeypatch: Any,
+) -> None:
+    """When agy exits with status=error/finished_reason=error and no output, include the
+    envelope error message and stderr snippet in FrontierProviderError."""
+    import io
+    import json
+
+    import pytest
+
+    from vibefab.frontier.antigravity import AntigravityFrontierProvider
+    from vibefab.frontier.base import FrontierProviderError
+
+    provider = AntigravityFrontierProvider(options={"binary": "agy", "stream_json": True})
+    monkeypatch.setattr(provider, "is_available", lambda: (True, "ok"))
+
+    err_line = json.dumps(
+        {
+            "event": "result",
+            "result": {
+                "status": "error",
+                "finished_reason": "error",
+                "error": {"message": "Headless auth requires SSH_CONNECTION"},
+            },
+        }
+    )
+
+    class _FakeProc:
+        def __init__(self, *_a: Any, **_kw: Any) -> None:
+            self.stdout = io.StringIO(err_line + "\n")
+            self.stderr = io.StringIO("warning: permission_mode fallback\n")
+            self.returncode = 1
+
+        def poll(self) -> int:
+            return self.returncode
+
+        def wait(self, timeout: float | None = None) -> int:
+            del timeout
+            return self.returncode
+
+    monkeypatch.setattr("subprocess.Popen", _FakeProc)
+
+    req = FrontierTurnRequest(
+        prompt="Diagnose #84",
+        worktree_path=tmp_path,
+        model="gemini-4-neon",
+        effort="high",
+        stage="block_resolver",
+    )
+    with pytest.raises(FrontierProviderError) as exc_info:
+        provider.run_turn(req)
+    msg = str(exc_info.value)
+    assert "Headless auth requires SSH_CONNECTION" in msg
+    assert "permission_mode fallback" in msg
+
