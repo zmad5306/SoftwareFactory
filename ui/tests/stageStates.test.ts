@@ -215,16 +215,22 @@ test('does not prematurely mark Review and Accept skipped while Test is still ru
   assert.equal(states.accept.status, 'pending')
 })
 
-test('does not mark earlier stages skipped on a standalone UAT merge run', () => {
+test('marks earlier stages as prior run (not pending or skipped) on a standalone UAT merge run', () => {
   const run = makeActiveRun({
     run_id: 'uat-47',
+    is_standalone_uat: true,
     current_stage: 'merge',
     stages: [],
   })
 
   const states = resolvePipelineStageStates(run)
-  assert.equal(states.review.status, 'pending')
-  assert.equal(states.accept.status, 'pending')
+  assert.equal(states.spec.status, 'prior')
+  assert.equal(states.plan.status, 'prior')
+  assert.equal(states.build.status, 'prior')
+  assert.equal(states.test.status, 'prior')
+  assert.equal(states.review.status, 'prior')
+  assert.equal(states.accept.status, 'prior')
+  assert.equal(states.publish.status, 'done')
   assert.equal(states.merge.status, 'active')
 })
 

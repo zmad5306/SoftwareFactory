@@ -1132,6 +1132,13 @@ body {
   opacity: 0.65;
 }
 
+.mini-stage.prior {
+  background: color-mix(in srgb, var(--tone-emerald-bg) 55%, transparent);
+  color: var(--text-muted);
+  border-color: color-mix(in srgb, var(--tone-emerald-bd) 60%, var(--border-subtle));
+  opacity: 0.8;
+}
+
 /* Buttons & Inputs */
 .btn {
   display: inline-flex;
@@ -3617,6 +3624,20 @@ button.cockpit-issue-tag:hover {
 
 .stage-node.skipped .stage-node-name,
 .stage-node.skipped .stage-node-status {
+  color: var(--text-muted);
+}
+
+.stage-node.prior {
+  background: color-mix(in srgb, var(--tone-emerald-bg) 42%, var(--bg-surface));
+  border-color: color-mix(in srgb, var(--tone-emerald-bd) 55%, var(--border-subtle));
+  opacity: 0.82;
+}
+
+.stage-node.prior .stage-node-name {
+  color: var(--text-secondary, var(--text-muted));
+}
+
+.stage-node.prior .stage-node-status {
   color: var(--text-muted);
 }
 
@@ -11893,6 +11914,10 @@ button.cockpit-kpi-pill:hover {
 
 .monitor-mini-step.is-done .monitor-mini-step-bar {
   background: var(--tone-emerald-fg);
+}
+
+.monitor-mini-step.is-prior .monitor-mini-step-bar {
+  background: color-mix(in srgb, var(--tone-emerald-fg) 45%, var(--border-strong));
 }
 
 .monitor-mini-step.is-active .monitor-mini-step-bar {

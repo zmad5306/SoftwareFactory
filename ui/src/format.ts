@@ -111,7 +111,14 @@ export function normalizeStageKey(stage: string): string {
   return stage
 }
 
-export type StageVisualStatus = 'active' | 'done' | 'failed' | 'stale' | 'skipped' | 'pending'
+export type StageVisualStatus =
+  | 'active'
+  | 'done'
+  | 'failed'
+  | 'stale'
+  | 'skipped'
+  | 'prior'
+  | 'pending'
 
 export interface ResolvedStageState {
   status: StageVisualStatus
@@ -161,6 +168,9 @@ export function resolvePipelineStageStates(
   const currentStageKey = normalizeStageKey(activeRun.current_stage)
   const currentIdx = PIPELINE_STAGES.findIndex((s) => s.key === currentStageKey)
   const skippedMap = activeRun.skipped_stages ?? {}
+  const isStandaloneUat = Boolean(
+    activeRun.is_standalone_uat || (activeRun.run_id || '').startsWith('uat-'),
+  )
 
   // Group stage completions by normalized phase key and track decisions from the
   // most recent rework cycle that reached each phase. If multiple reviewers run
@@ -291,6 +301,17 @@ export function resolvePipelineStageStates(
 
     if (stage.key === 'publish' && !lastDecision && currentIdx > idx) {
       result[stage.key] = { status: 'done', lastDecision: 'published' }
+      continue
+    }
+
+    if (currentIdx > idx) {
+      result[stage.key] = {
+        status: 'prior',
+        lastDecision: 'prior_run',
+        skippedReason: isStandaloneUat
+          ? 'Completed in an earlier run — this standalone Merge gate run reviews the existing PR directly.'
+          : 'Completed before this stage began.',
+      }
       continue
     }
 
@@ -552,6 +573,7 @@ export function formatStageDecision(decision: string | null | undefined): string
     blocked: 'blocked',
     error: 'error',
     published: 'PR open',
+    prior_run: 'prior run',
     ready: 'ready',
     done: 'done',
     merged: 'merged',

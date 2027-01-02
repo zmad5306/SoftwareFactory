@@ -809,7 +809,7 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                                 <div
                                   key={st.key}
                                   className={`monitor-mini-step is-${stState}`}
-                                  title={`${st.label}: ${stState}`}
+                                  title={`${st.label}: ${stState === 'prior' ? 'prior run' : stState}`}
                                 >
                                   <span className="monitor-mini-step-bar" />
                                   <span className="monitor-mini-step-label">{st.label}</span>
@@ -1345,9 +1345,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       ? 'rejected'
                       : status === 'done'
                         ? 'done'
-                        : status === 'skipped'
-                          ? 'skipped'
-                          : ''
+                        : status === 'prior'
+                          ? 'prior'
+                          : status === 'skipped'
+                            ? 'skipped'
+                            : ''
                 const nodeProgressPct = isStageActive
                   ? maxSteps > 0
                     ? Math.max(6, stepPct)
@@ -1389,13 +1391,15 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                             : formatSecs(stageSecs)
                           : status === 'skipped'
                             ? 'skipped'
-                            : status === 'stale'
-                              ? 're-run'
-                              : lastDecision
-                                ? formatStageDecision(lastDecision)
-                                : status === 'done'
-                                  ? 'done'
-                                  : 'pending'}
+                            : status === 'prior'
+                              ? 'prior run'
+                              : status === 'stale'
+                                ? 're-run'
+                                : lastDecision
+                                  ? formatStageDecision(lastDecision)
+                                  : status === 'done'
+                                    ? 'done'
+                                    : 'pending'}
                     </span>
                     {nodeProgressPct > 0 && (
                       <span className="stage-node-progress" aria-hidden="true">
@@ -1422,9 +1426,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                       title={
                         isStageActive
                           ? `${stage.label} — click to pop down live stage details`
-                          : status === 'skipped'
-                            ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''} — click to inspect prior stage records`
-                            : `${stage.label} — click to inspect ${stageRecords.length > 0 ? `${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}` : 'stage details'}`
+                          : status === 'prior'
+                            ? `${stage.label} — prior run${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''}`
+                            : status === 'skipped'
+                              ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''} — click to inspect prior stage records`
+                              : `${stage.label} — click to inspect ${stageRecords.length > 0 ? `${stageRecords.length} stage ${stageRecords.length === 1 ? 'record' : 'records'}` : 'stage details'}`
                       }
                     >
                       {content}
@@ -1439,9 +1445,11 @@ export const LiveMonitorView = memo(function LiveMonitorView({
                     title={
                       isBuildFallback
                         ? 'Frontier assist — stepping in to finish the build'
-                        : status === 'skipped'
-                          ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''}`
-                          : stage.label
+                        : status === 'prior'
+                          ? `${stage.label} — prior run${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''}`
+                          : status === 'skipped'
+                            ? `${stage.label} — skipped${resolved?.skippedReason ? ` (${resolved.skippedReason})` : ''}`
+                            : stage.label
                     }
                   >
                     {content}
