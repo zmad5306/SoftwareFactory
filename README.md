@@ -336,6 +336,37 @@ vibefab ui --host 0.0.0.0 --port 8420
 vibefab ui --demo --host 0.0.0.0
 ```
 
+## Headless USB LCD HUD — Thermalright Trofeo Vision 9.16" (Ubuntu Server)
+
+Mount a **Thermalright Trofeo Vision 9.16" USB LCD** (`0416:5408` / `0416:5409`, native `1920×462` LY bulk protocol) on your Ubuntu Server chassis to run a live **SoftwareFactory Jumbotron HUD** with **zero desktop environment** (no X11, Wayland, Qt, or browser required).
+
+By default, **`jumbotron` mode** cycles smoothly every 12 seconds through dedicated ultrawide views (with a live header slide pager and progress bar), or you can pin any single view (`cockpit`, `pipeline`, `queue`, `thermals`, `compact`):
+
+```bash
+# 1. Install system USB library & crisp server fonts (Ubuntu Server)
+sudo apt-get update && sudo apt-get install -y libusb-1.0-0 fonts-dejavu-core
+
+# 2. Install VibeFab with optional HUD dependencies (Pillow + PyUSB)
+pip install -e ".[hud]"
+
+# 3. Install udev rules (non-root USB access) and optional systemd boot service
+sudo vibefab hud setup-linux --install --systemd
+# Unplug and replug the Trofeo Vision USB cable, then verify handshake:
+vibefab hud probe
+
+# 4a. Run embedded inside `vibefab ui` (also exposes /api/hud/preview.png and POST /api/hud/view):
+vibefab ui --host 0.0.0.0 --no-open --hud
+
+# 4b. Or run standalone (or via systemd) polling a running `vibefab ui` instance:
+vibefab hud run --api-url http://127.0.0.1:8420
+# Customize jumbotron rotation or pin a single view:
+#   --views cockpit,pipeline,queue,thermals,compact --cycle-seconds 10
+#   --layout thermals --rotate 180 --brightness 0.85
+
+# Render a preview image of any slide without plugging in the screen:
+vibefab hud preview --demo --layout jumbotron --out hud-preview.png
+```
+
 ## Sandbox End-to-End Verification (No API Key Required)
 
 Run the disposable local git repository harness to watch the full 6-role LangGraph loop—including priority scheduling, dependency blocking, out-of-order detection, self-review rework, and autonomous merge conflict resolution—execute locally:

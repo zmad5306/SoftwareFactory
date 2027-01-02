@@ -1025,6 +1025,37 @@ class SummarizerConfig(BaseModel):
     timeout_seconds: int = Field(default=45, ge=5, le=300)
 
 
+HudViewName = Literal["cockpit", "pipeline", "queue", "thermals", "compact"]
+
+
+def _default_jumbotron_views() -> list[HudViewName]:
+    return ["cockpit", "pipeline", "queue", "thermals"]
+
+
+class HudConfig(BaseModel):
+    """Settings for the headless Thermalright Trofeo Vision 9.16" USB LCD HUD."""
+
+    enabled: bool = False
+    device_vid: int = 0x0416
+    device_pid: int | None = None  # Auto-detects 0x5408 (LY) and 0x5409 (LY1) when None
+    serial: str | None = None
+    width: int = Field(default=1920, ge=320, le=3840)
+    height: int = Field(default=462, ge=240, le=2160)
+    rotate: Literal[0, 90, 180, 270] = 0
+    fps: float = Field(default=1.5, ge=0.2, le=10.0)
+    keepalive_seconds: float = Field(default=1.0, ge=0.25, le=2.0)
+    jpeg_quality: int = Field(default=85, ge=30, le=95)
+    brightness: float = Field(default=1.0, ge=0.05, le=1.0)
+    layout: Literal["jumbotron", "cockpit", "pipeline", "queue", "thermals", "compact"] = (
+        "jumbotron"
+    )
+    jumbotron_views: list[HudViewName] = Field(default_factory=_default_jumbotron_views)
+    jumbotron_interval_seconds: float = Field(default=12.0, ge=2.0, le=300.0)
+    api_url: str | None = None
+    preview_out: Path | None = None
+    dry_run: bool = False
+
+
 class GitHubConfig(BaseModel):
     """GitHub authentication & integration settings (GitHub App preferred, token fallback)."""
 
@@ -1659,6 +1690,7 @@ class FactoryConfig(BaseModel):
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
     summarizer: SummarizerConfig = Field(default_factory=SummarizerConfig)
+    hud: HudConfig = Field(default_factory=HudConfig)
     target_repo_config_override: Path | None = None
     repo_clone_url: str | None = None
 
