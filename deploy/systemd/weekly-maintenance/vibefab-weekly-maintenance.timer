@@ -1,0 +1,10 @@
+[Unit]
+Description=Run VibeFab Weekly Maintenance every Sunday at 08:00 UTC (03:00 EST)
+
+[Timer]
+OnCalendar=Sun *-*-* 08:00:00 UTC
+Persistent=true
+RandomizedDelaySec=0
+
+[Install]
+WantedBy=timers.target

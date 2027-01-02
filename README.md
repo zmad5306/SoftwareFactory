@@ -232,6 +232,8 @@ providers:
 
 Verify the server's `systemd` unit includes `~/.local/bin` (where `agy` lives) in `Environment=PATH=...` and run `vibefab merge --config vibefab.yml --list-providers` and `vibefab rescope --config vibefab.yml --list-providers` to confirm `antigravity` reports `available`.
 
+For ready-to-install server `systemd` units (`vibefab-ui.service`, `ollama.service.d/override.conf`, and the weekly drain/upgrade/reboot maintenance timer), see [`deploy/systemd/README.md`](./deploy/systemd/README.md).
+
 ### Automated Merge Gate Details
 
 Enable `merge.enabled: true` in `vibefab.yml` (or `merge.enabled: true` in a target repo's `.vibefab.yml`; legacy `external_uat:` / `uat:` keys remain supported):
@@ -378,5 +380,6 @@ python scripts/run_sandbox_e2e.py
 ## Documentation & Prompts
 
 - New repository onboarding, skills, `AGENTS.md`, `.vibefab.yml`, and backlog setup: [`GETTING_STARTED.md`](./GETTING_STARTED.md)
+- Headless Linux server `systemd` services & weekly maintenance: [`deploy/systemd/README.md`](./deploy/systemd/README.md)
 - Full v1 engineering specification: [`ARCHITECTURE.md`](./ARCHITECTURE.md)
 - Upstream Prompt Kit (issue planner & out-of-band UAT reviewer): [`prompts/upstream/README.md`](./prompts/upstream/README.md)
