@@ -548,22 +548,71 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     )
     github.set_status_label(1, StatusLabel.CHANGES_REQUESTED)
 
+    saw_conflict_in_resolver = False
     saw_conflict_in_architect = False
     saw_external_feedback_in_architect = False
 
     def pass2_handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
-        nonlocal saw_conflict_in_architect, saw_external_feedback_in_architect
+        nonlocal saw_conflict_in_resolver, saw_conflict_in_architect, saw_external_feedback_in_architect
         if role == RoleName.PRODUCT_OWNER:
-            raise AssertionError("Rework must re-enter at Architect, skipping Product Owner!")
+            raise AssertionError("Rework must skip Product Owner!")
         if role == RoleName.ARCHITECT:
             prompt_text = messages[-1]["content"]
-            saw_conflict_in_architect = "calculator.py" in prompt_text and "<<<<<<<" in prompt_text
+            saw_conflict_in_architect = "<<<<<<<" in prompt_text
             saw_external_feedback_in_architect = "docstring to multiply" in prompt_text
             return _ok_architect(
-                conflict_strategy="Preserve subtract() from main and multiply() from feature branch."
+                conflict_strategy=""
             )
         if role == RoleName.DEVELOPER:
-            if idx == 0:
+            prompt_text = str(messages[1].get("content", "")) if len(messages) > 1 else ""
+            if "Merge Conflict Resolution" in prompt_text:
+                if "calculator.py" in prompt_text and "<<<<<<<" in prompt_text:
+                    saw_conflict_in_resolver = True
+                if len(messages) == 2:
+                    return LLMResponse(
+                        tool_calls=[
+                            ToolCallRequest(
+                                id="p2_resolve_1",
+                                name="write_file",
+                                arguments={
+                                    "path": "calculator.py",
+                                    "content": (
+                                        "def add(a: int, b: int) -> int:\n"
+                                        "    return a + b\n\n\n"
+                                        "def subtract(a: int, b: int) -> int:\n"
+                                        "    return a - b\n\n\n"
+                                        "def multiply(a: int, b: int) -> int:\n"
+                                        "    return a * b\n"
+                                    ),
+                                },
+                            ),
+                            ToolCallRequest(
+                                id="p2_resolve_2",
+                                name="write_file",
+                                arguments={
+                                    "path": "test_calculator.py",
+                                    "content": (
+                                        "from calculator import add, multiply, subtract\n\n\n"
+                                        "def test_add() -> None:\n"
+                                        "    assert add(2, 3) == 5\n\n\n"
+                                        "def test_subtract() -> None:\n"
+                                        "    assert subtract(5, 2) == 3\n\n\n"
+                                        "def test_multiply() -> None:\n"
+                                        "    assert multiply(3, 4) == 12\n"
+                                    ),
+                                },
+                            ),
+                        ]
+                    )
+                return json_response(
+                    {
+                        "summary": "Resolved merge conflicts with main.",
+                        "files_changed": ["calculator.py", "test_calculator.py"],
+                        "conflicts_resolved": True,
+                        "local_checks_passed": True,
+                    }
+                )
+            if len(messages) == 2:
                 return LLMResponse(
                     tool_calls=[
                         ToolCallRequest(
@@ -603,7 +652,7 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
                 )
             return json_response(
                 {
-                    "summary": "Resolved merge conflicts with main and added docstring + negative test.",
+                    "summary": "Added docstring + negative test after conflict resolution.",
                     "files_changed": ["calculator.py", "test_calculator.py"],
                     "conflicts_resolved": True,
                     "local_checks_passed": True,
@@ -624,7 +673,8 @@ def test_changes_requested_reenters_architect_and_resolves_merge_conflicts_auton
     assert res2.is_rework is True
     assert res2.final_status == StatusLabel.READY_FOR_UAT
     assert res2.pr_number == 100  # Updated existing PR in place!
-    assert saw_conflict_in_architect is True
+    assert saw_conflict_in_resolver is True
+    assert saw_conflict_in_architect is False  # Cleared before Plan!
     assert saw_external_feedback_in_architect is True
 
     updated_pr = github.find_open_pr_for_issue(1)
