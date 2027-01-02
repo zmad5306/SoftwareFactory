@@ -179,6 +179,8 @@ class PullRequestInfo(BaseModel):
     base_branch: str = "main"
     html_url: str = ""
     state: Literal["open", "closed", "merged"] = "open"
+    mergeable: bool | None = None
+    mergeable_state: str = ""
     comments: list[IssueComment] = Field(default_factory=list)
 
 
