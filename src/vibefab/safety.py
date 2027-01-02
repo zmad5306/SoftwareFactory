@@ -15,7 +15,7 @@ import time
 import tomllib
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel
 
@@ -2115,6 +2115,42 @@ class CostBudgetTracker:
                 else 0.0
             )
             return self._total_paused_seconds + active_pause
+
+    def snapshot_state(self) -> dict[str, Any]:
+        """Serialize cumulative token, cost, throughput, and active elapsed-time accounting."""
+        return {
+            "usage": self.usage.model_dump(),
+            "elapsed_seconds": round(self.elapsed_seconds, 3),
+            "total_paused_seconds": round(self.total_paused_seconds, 3),
+            "generation_seconds": round(self._generation_seconds, 3),
+            "timed_completion_tokens": int(self._timed_completion_tokens),
+            "max_tokens_per_second": round(self._max_tokens_per_second, 2),
+            "tps_samples": int(self._tps_samples),
+            "build_step_count": int(self._build_step_count),
+        }
+
+    def restore_state(self, data: dict[str, Any] | None) -> None:
+        """Restore persisted budget accounting after a server restart without charging offline pause time."""
+        if not isinstance(data, dict):
+            return
+        raw_usage = data.get("usage")
+        if isinstance(raw_usage, dict):
+            import contextlib
+
+            with contextlib.suppress(Exception):
+                self.usage = TokenUsage.model_validate(raw_usage)
+        saved_elapsed = max(0.0, float(data.get("elapsed_seconds") or 0.0))
+        saved_paused = max(0.0, float(data.get("total_paused_seconds") or 0.0))
+        with self._pause_lock:
+            self._pause_depth = 0
+            self._pause_started_at = None
+            self._total_paused_seconds = saved_paused
+            self._started_at = self._clock() - (saved_elapsed + saved_paused)
+        self._generation_seconds = max(0.0, float(data.get("generation_seconds") or 0.0))
+        self._timed_completion_tokens = max(0, int(data.get("timed_completion_tokens") or 0))
+        self._max_tokens_per_second = max(0.0, float(data.get("max_tokens_per_second") or 0.0))
+        self._tps_samples = max(0, int(data.get("tps_samples") or 0))
+        self._build_step_count = max(1, int(data.get("build_step_count") or 1))
 
     @property
     def build_step_count(self) -> int:

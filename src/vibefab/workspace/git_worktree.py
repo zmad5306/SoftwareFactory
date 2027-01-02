@@ -385,6 +385,7 @@ class GitWorktreeRunner:
             is_wip_checkpoint = include_wip_checkpoints and (
                 subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
                 or subject.startswith("wip(retry):")
+                or subject.startswith("wip(pause):")
             )
             if not has_trailer and not is_wip_checkpoint:
                 return False
@@ -404,6 +405,8 @@ class GitWorktreeRunner:
         branch_name: str,
         base_branch: str = "main",
         is_rework: bool = False,
+        *,
+        resume_existing: bool = False,
     ) -> WorkspaceHandle:
         worktree_path = self.worktrees_dir / f"issue-{issue_number}"
         remote_branch = f"refs/remotes/origin/{branch_name}"
@@ -413,6 +416,28 @@ class GitWorktreeRunner:
 
         with self._git_lock:
             self._ensure_base_clone()
+
+            if resume_existing and worktree_path.exists() and (worktree_path / ".git").exists():
+                head_proc = self._run_git(
+                    ["rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=worktree_path,
+                    check=False,
+                )
+                current_branch = (head_proc.stdout or "").strip()
+                if head_proc.returncode == 0 and current_branch == branch_name:
+                    logger.info(
+                        "Reusing preserved paused worktree %s on branch %s",
+                        worktree_path,
+                        branch_name,
+                    )
+                    return WorkspaceHandle(
+                        issue_number=issue_number,
+                        worktree_path=worktree_path,
+                        branch_name=branch_name,
+                        base_branch=base_branch,
+                        is_rework=is_rework,
+                        conflict_info=None,
+                    )
 
             # Clean up any stale worktree directory for this issue so we start from clean git state.
             if worktree_path.exists():
@@ -424,6 +449,45 @@ class GitWorktreeRunner:
                 if worktree_path.exists():
                     _force_rmtree(worktree_path)
             self._run_git(["worktree", "prune"], cwd=self.base_clone_path, check=False)
+
+            if resume_existing and (
+                self._branch_exists(local_branch) or self._branch_exists(remote_branch)
+            ):
+                if self._branch_exists(local_branch):
+                    logger.info(
+                        "Restoring paused workspace from local branch %s into %s",
+                        branch_name,
+                        worktree_path,
+                    )
+                    self._run_git(
+                        ["worktree", "add", str(worktree_path), branch_name],
+                        cwd=self.base_clone_path,
+                    )
+                else:
+                    logger.info(
+                        "Restoring paused workspace from remote branch origin/%s into %s",
+                        branch_name,
+                        worktree_path,
+                    )
+                    self._run_git(
+                        [
+                            "worktree",
+                            "add",
+                            "-B",
+                            branch_name,
+                            str(worktree_path),
+                            f"origin/{branch_name}",
+                        ],
+                        cwd=self.base_clone_path,
+                    )
+                return WorkspaceHandle(
+                    issue_number=issue_number,
+                    worktree_path=worktree_path,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    is_rework=is_rework,
+                    conflict_info=None,
+                )
 
             if is_rework and (
                 self._branch_exists(remote_branch) or self._branch_exists(local_branch)
@@ -557,6 +621,8 @@ class GitWorktreeRunner:
         issue_number: int,
         branch_name: str,
         base_branch: str = "main",
+        *,
+        resume_existing: bool = False,
     ) -> WorkspaceHandle:
         """Check out an existing PR branch in a clean worktree for external UAT without merging main."""
         worktree_path = self.worktrees_dir / f"uat-issue-{issue_number}"
@@ -565,6 +631,21 @@ class GitWorktreeRunner:
 
         with self._git_lock:
             self._ensure_base_clone()
+
+            if resume_existing and worktree_path.exists() and (worktree_path / ".git").exists():
+                logger.info(
+                    "Reusing preserved paused review worktree %s for branch %s",
+                    worktree_path,
+                    branch_name,
+                )
+                return WorkspaceHandle(
+                    issue_number=issue_number,
+                    worktree_path=worktree_path,
+                    branch_name=branch_name,
+                    base_branch=base_branch,
+                    is_rework=False,
+                    conflict_info=None,
+                )
 
             if worktree_path.exists():
                 self._run_git(
@@ -1212,6 +1293,8 @@ def prune_orphaned_worktrees(
                 is_wip_or_step = (
                     subject.startswith(WIP_CHECKPOINT_COMMIT_PREFIX)
                     or subject.startswith("wip(step-")
+                    or subject.startswith("wip(pause):")
+                    or subject.startswith("wip(retry):")
                     or bool(step_trailer)
                 )
                 if keep_wip_branches and is_wip_or_step:

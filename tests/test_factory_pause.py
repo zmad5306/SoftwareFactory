@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import subprocess
 import threading
 import time
 from pathlib import Path
@@ -23,7 +24,9 @@ from vibefab.config import (
 )
 from vibefab.coordination import (
     FactoryPauseController,
+    ResumeCheckpointBox,
     RunCancelledError,
+    RunSuspendedError,
     check_pause_or_cancel,
     run_execution_control,
 )
@@ -37,12 +40,14 @@ from vibefab.models import (
     TokenUsage,
 )
 from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.pause_store import PauseStore
 from vibefab.roles.runner import _run_deterministic_checks
 from vibefab.safety import CostBudgetTracker
 from vibefab.ui.demo import create_demo_runtime
 from vibefab.ui.runtime import FactoryRuntimeManager
 from vibefab.ui.server import create_app
 from vibefab.workspace.base import WorkspaceHandle
+from vibefab.workspace.git_worktree import GitWorktreeRunner, prune_orphaned_worktrees
 
 
 def _wait_until(predicate: Any, *, timeout: float = 5.0, interval: float = 0.02) -> bool:
@@ -601,3 +606,854 @@ def test_orchestrator_daemon_pauses_dispatch_and_resumes(tmp_path: Path) -> None
     t.join(timeout=5.0)
     assert not t.is_alive()
     assert executed == [1]
+
+
+# ---------------------------------------------------------------------------
+# Restart-survival tests (durable pause across full server restarts)
+# ---------------------------------------------------------------------------
+
+
+def test_idle_pause_survives_server_restart(tmp_path: Path) -> None:
+    """Idle paused state persists to disk and remains paused (blocking new work) after restart."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Story #1",
+        body="## Acceptance Criteria\n- works",
+        labels=[StatusLabel.READY.value],
+        number=1,
+    )
+
+    def _make_runtime() -> FactoryRuntimeManager:
+        cfg = FactoryConfig(target_repo="acme/demo", state_dir=state_dir)
+        return FactoryRuntimeManager(config=cfg, github=github)
+
+    rt1 = _make_runtime()
+    try:
+        c1 = TestClient(create_app(rt1))
+        r_pause = c1.post("/api/actions/pause", json={"reason": "Overnight maintenance"})
+        assert r_pause.status_code == 200
+        assert r_pause.json()["state"] == "paused"
+        assert (state_dir / "pause_state.json").exists()
+    finally:
+        rt1.close()
+
+    # Simulate full server restart with a brand-new FactoryRuntimeManager on the same state_dir.
+    rt2 = _make_runtime()
+    try:
+        c2 = TestClient(create_app(rt2))
+        pause_after_restart = c2.get("/api/actions/pause").json()
+        assert pause_after_restart["paused"] is True
+        assert pause_after_restart["state"] == "paused"
+        assert pause_after_restart["reason"] == "Overnight maintenance"
+        assert rt2.get_runtime_state()["pause"]["state"] == "paused"
+
+        # New work dispatch remains blocked after restart until explicitly resumed!
+        assert c2.post("/api/actions/run-next", json={}).status_code == 409
+        assert c2.post("/api/actions/run-issue", json={"issue_number": 1}).status_code == 409
+        assert c2.post("/api/actions/daemon/start", json={}).status_code == 409
+
+        # Resume unlocks the factory and persists unpaused state.
+        r_res = c2.post("/api/actions/resume")
+        assert r_res.status_code == 200
+        assert r_res.json()["paused"] is False
+        assert r_res.json()["state"] == "active"
+    finally:
+        rt2.close()
+
+    # Restart a third time -> stays active (not paused).
+    rt3 = _make_runtime()
+    try:
+        assert rt3.get_pause_state()["paused"] is False
+        assert rt3.get_pause_state()["state"] == "active"
+    finally:
+        rt3.close()
+
+
+def test_parallel_active_runs_and_daemon_survive_server_restart_and_resume(tmp_path: Path) -> None:
+    """Parked parallel runs and a running daemon survive server restart and resume automatically."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    for num in (1, 2, 3):
+        github.create_issue(
+            title=f"Story #{num}",
+            body="## Acceptance Criteria\n- works",
+            labels=[StatusLabel.READY.value, "priority:p1"],
+            number=num,
+        )
+
+    step1_entered: dict[int, threading.Event] = {1: threading.Event(), 2: threading.Event()}
+    allow_turn1_finish = threading.Event()
+    completed_after_resume: list[int] = []
+    started_invocations: list[tuple[int, str]] = []
+
+    def _make_runner(phase_tag: str) -> Any:
+        def _runner(
+            issue_number: int | None,
+            force_rework: bool,
+            profile: str,
+            emit: Any,
+        ) -> RunSummary | None:
+            assert issue_number is not None
+            started_invocations.append((issue_number, phase_tag))
+            rid = f"run-issue-{issue_number}"
+            emit(
+                {
+                    "type": "run_started",
+                    "run_id": rid,
+                    "issue_number": issue_number,
+                    "issue_title": f"Story #{issue_number}",
+                    "branch_name": f"vibefab/issue-{issue_number}",
+                    "profile": profile,
+                }
+            )
+            emit(
+                {
+                    "type": "stage_started",
+                    "run_id": rid,
+                    "issue_number": issue_number,
+                    "stage": "build",
+                }
+            )
+            if phase_tag == "before_restart" and issue_number in step1_entered:
+                step1_entered[issue_number].set()
+                allow_turn1_finish.wait(timeout=5.0)
+            check_pause_or_cancel(
+                stage="build",
+                detail=f"Paused before turn 2/5 (issue #{issue_number})",
+                run_id=rid,
+                issue_number=issue_number,
+                on_event=emit,
+                turn_checkpoint_fn=lambda: {
+                    "checkpoint_kind": "custom_test",
+                    "issue_number": issue_number,
+                    "turn": 2,
+                },
+            )
+            completed_after_resume.append(issue_number)
+            github.set_status_label(issue_number, StatusLabel.DONE)
+            summary = RunSummary(
+                run_id=rid,
+                target_repo="acme/demo",
+                issue_number=issue_number,
+                issue_title=f"Story #{issue_number}",
+                is_rework=force_rework,
+                final_status=StatusLabel.DONE,
+                branch_name=f"vibefab/issue-{issue_number}",
+            )
+            emit({"type": "run_finished", "run_id": rid, "summary": summary.model_dump(mode="json")})
+            return summary
+
+        return _runner
+
+    def _make_cfg() -> FactoryConfig:
+        return FactoryConfig(
+            target_repo="acme/demo",
+            state_dir=state_dir,
+            poll_interval_seconds=2,
+            parallel=ParallelExecutionConfig(
+                enabled=True,
+                max_parallel_issues=2,
+                max_local_llm_workers=2,
+                spawn_cooldown_seconds=0.0,
+            ),
+        )
+
+    # Server Process #1: start daemon, let issues #1 and #2 enter mid-turn, pause, and shut down.
+    rt1 = FactoryRuntimeManager(
+        config=_make_cfg(),
+        github=github,
+        custom_runner=_make_runner("before_restart"),
+    )
+    c1 = TestClient(create_app(rt1))
+    try:
+        assert c1.post("/api/actions/daemon/start", json={}).status_code == 200
+        assert step1_entered[1].wait(timeout=4.0)
+        assert step1_entered[2].wait(timeout=4.0)
+
+        assert c1.post("/api/actions/pause", json={"reason": "Server reboot"}).status_code == 200
+        allow_turn1_finish.set()
+        assert _wait_until(
+            lambda: c1.get("/api/actions/pause").json()["state"] == "paused"
+            and c1.get("/api/actions/pause").json()["paused_count"] == 2,
+            timeout=4.0,
+        )
+        assert completed_after_resume == []
+    finally:
+        # Clean shutdown while paused MUST suspend runs, NOT cancel or lose them!
+        rt1.close()
+
+    # Disk state retains paused flag, daemon_was_running, and both runs + checkpoints.
+    persisted = PauseStore(state_dir).load()
+    assert persisted["paused"] is True
+    assert persisted["daemon_was_running"] is True
+    assert set(persisted["paused_runs"].keys()) == {"run-issue-1", "run-issue-2"}
+    assert PauseStore(state_dir).load_turn_checkpoint("run-issue-1") == {
+        "checkpoint_kind": "custom_test",
+        "issue_number": 1,
+        "turn": 2,
+    }
+
+    # Server Process #2: brand-new FactoryRuntimeManager hydrates paused state immediately!
+    rt2 = FactoryRuntimeManager(
+        config=_make_cfg(),
+        github=github,
+        custom_runner=_make_runner("after_restart"),
+    )
+    c2 = TestClient(create_app(rt2))
+    try:
+        state2 = rt2.get_runtime_state()
+        assert state2["pause"]["paused"] is True
+        assert state2["pause"]["state"] == "paused"
+        assert state2["pause"]["paused_count"] == 2
+        assert state2["daemon"]["paused"] is True
+        restored_ids = {r["run_id"] for r in state2["active_runs"]}
+        assert restored_ids == {"run-issue-1", "run-issue-2"}
+        assert all(r["paused"] is True for r in state2["active_runs"])
+        assert c2.post("/api/actions/run-issue", json={"issue_number": 3}).status_code == 409
+
+        # Resume -> relaunches issues #1 and #2 AND automatically restarts daemon to pick up #3!
+        r_res = c2.post("/api/actions/resume")
+        assert r_res.status_code == 200
+        assert r_res.json()["paused"] is False
+
+        assert _wait_until(lambda: sorted(completed_after_resume) == [1, 2, 3], timeout=8.0)
+        assert _wait_until(lambda: len(PauseStore(state_dir).list_paused_runs()) == 0, timeout=4.0)
+        assert rt2.get_runtime_state()["daemon"]["running"] is True
+    finally:
+        rt2.close()
+
+
+def test_tool_loop_mid_turn_checkpoint_survives_server_restart(tmp_path: Path) -> None:
+    """Mid-tool pause persists messages/usage to disk; after restart, tool runs and turn 2 sees full context."""
+    store = PauseStore(tmp_path / "state")
+    ctrl1 = FactoryPauseController()
+    paused_ev = threading.Event()
+    tool_calls_phase1: list[str] = []
+    tool_calls_phase2: list[str] = []
+    turn2_messages: list[dict[str, Any]] = []
+
+    class _FakeToolbox:
+        allowed_tools = ("read_file",)
+        file_mutation_count = 0
+
+        def __init__(self, sink: list[str]) -> None:
+            self._sink = sink
+
+        def schemas(self) -> list[dict[str, Any]]:
+            return [{"type": "function", "function": {"name": "read_file", "parameters": {}}}]
+
+        def execute(self, tool_name: str, arguments: dict[str, Any] | str) -> str:
+            self._sink.append(f"{tool_name}:{arguments}")
+            return "file content: persisted secret"
+
+    class _Phase1Gateway:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            self.calls += 1
+            ctrl1.pause(reason="restart mid-tool")
+            return LLMResponse(
+                content="Need to inspect file first",
+                tool_calls=[
+                    ToolCallRequest(id="tc-1", name="read_file", arguments={"path": "main.py"})
+                ],
+                usage=TokenUsage(prompt_tokens=120, completion_tokens=30),
+            )
+
+    class _Phase2Gateway:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            self.calls += 1
+            turn2_messages.extend(messages)
+            return LLMResponse(
+                content='{"summary": "resumed after restart"}',
+                tool_calls=[],
+                usage=TokenUsage(prompt_tokens=200, completion_tokens=40),
+            )
+
+    budget1 = CostBudgetTracker(GuardrailsConfig(max_wall_time_seconds=300))
+    suspended_caught = [False]
+
+    def _saver(stage: str, detail: str, turn_cp: dict[str, Any] | None) -> None:
+        store.upsert_paused_run(
+            "run-loop-1",
+            {"kind": "issue", "issue_number": 9, "stage": stage, "detail": detail},
+            turn_checkpoint=turn_cp,
+        )
+
+    def _on_ev(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "run_paused":
+            paused_ev.set()
+
+    gw1 = _Phase1Gateway()
+
+    def _worker1() -> None:
+        try:
+            with run_execution_control(
+                run_id="run-loop-1",
+                issue_number=9,
+                pause_controller=ctrl1,
+                budget=budget1,
+                on_event=_on_ev,
+                checkpoint_saver=_saver,
+            ):
+                run_bounded_tool_loop(
+                    gateway=gw1,
+                    role=RoleName.BUILD,
+                    model_config=RoleModelConfig(model="local/test", max_tool_steps=6),
+                    system_prompt="You are a builder.",
+                    user_prompt="Implement feature X.",
+                    budget=budget1,
+                    toolbox=_FakeToolbox(tool_calls_phase1),  # type: ignore[arg-type]
+                    on_event=_on_ev,
+                )
+        except RunSuspendedError:
+            suspended_caught[0] = True
+
+    t1 = threading.Thread(target=_worker1, daemon=True)
+    t1.start()
+    assert paused_ev.wait(timeout=3.0)
+    assert tool_calls_phase1 == []
+
+    # Simulate server shutdown while paused
+    ctrl1.suspend_for_shutdown()
+    t1.join(timeout=3.0)
+    assert not t1.is_alive()
+    assert suspended_caught[0] is True
+    assert gw1.calls == 1
+    assert tool_calls_phase1 == []
+
+    # Simulate fresh process after restart: load checkpoint from disk and resume!
+    saved_cp = store.load_turn_checkpoint("run-loop-1")
+    assert saved_cp is not None
+    assert saved_cp["checkpoint_kind"] == "tool_loop"
+    assert saved_cp["phase"] == "before_tool"
+
+    ctrl2 = FactoryPauseController()
+    budget2 = CostBudgetTracker(GuardrailsConfig(max_wall_time_seconds=300))
+    budget2.restore_state(budget1.snapshot_state())
+    gw2 = _Phase2Gateway()
+
+    with run_execution_control(
+        run_id="run-loop-1",
+        issue_number=9,
+        pause_controller=ctrl2,
+        budget=budget2,
+        resume_checkpoint=ResumeCheckpointBox(saved_cp),
+    ):
+        content, messages, usage = run_bounded_tool_loop(
+            gateway=gw2,
+            role=RoleName.BUILD,
+            model_config=RoleModelConfig(model="local/test", max_tool_steps=6),
+            system_prompt="You are a builder.",
+            user_prompt="Implement feature X.",
+            budget=budget2,
+            toolbox=_FakeToolbox(tool_calls_phase2),  # type: ignore[arg-type]
+        )
+
+    assert gw2.calls == 1
+    assert len(tool_calls_phase2) == 1
+    assert "read_file" in tool_calls_phase2[0]
+    assert [m["role"] for m in turn2_messages] == ["system", "user", "assistant", "tool"]
+    assert turn2_messages[-1]["content"] == "file content: persisted secret"
+    assert content == '{"summary": "resumed after restart"}'
+    assert usage.prompt_tokens == 320
+    assert usage.completion_tokens == 70
+    assert budget2.usage.prompt_tokens == 320
+
+
+def test_deterministic_checks_survive_server_restart_without_rerunning_passed_commands(
+    tmp_path: Path,
+) -> None:
+    """After suspending between lint and test, restart resumes directly at test with lint evidence preserved."""
+    store = PauseStore(tmp_path / "state")
+    ctrl1 = FactoryPauseController()
+    paused_ev = threading.Event()
+    phase1_cmds: list[str] = []
+    phase2_cmds: list[str] = []
+
+    class _FakeWorkspace:
+        def __init__(self, sink: list[str], *, pause_after_lint: bool) -> None:
+            self._sink = sink
+            self._pause_after_lint = pause_after_lint
+
+        def run_command(
+            self,
+            handle: WorkspaceHandle,
+            command: str,
+            name: str,
+            timeout_seconds: int = 300,
+        ) -> CommandEvidence:
+            self._sink.append(name)
+            if self._pause_after_lint and name == "lint":
+                ctrl1.pause(reason="restart before test")
+            return CommandEvidence(
+                name=name,
+                command=command,
+                exit_code=0,
+                stdout=f"{name} ok",
+                stderr="",
+                duration_seconds=0.05,
+            )
+
+        def find_unresolved_conflicts(self, handle: WorkspaceHandle) -> list[str]:
+            return []
+
+    target_cfg = TargetRepoConfig(
+        stack="python",
+        commands=TargetRepoCommands(lint="ruff check .", test="pytest -q"),
+    )
+    handle = WorkspaceHandle(
+        issue_number=17,
+        branch_name="vibefab/issue-17",
+        base_branch="main",
+        worktree_path=tmp_path,
+        is_rework=False,
+    )
+
+    def _saver(stage: str, detail: str, turn_cp: dict[str, Any] | None) -> None:
+        store.upsert_paused_run(
+            "run-qa-17",
+            {"kind": "issue", "issue_number": 17, "stage": stage, "detail": detail},
+            turn_checkpoint=turn_cp,
+        )
+
+    def _on_ev(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "run_paused":
+            paused_ev.set()
+
+    suspended_caught = [False]
+
+    def _worker1() -> None:
+        try:
+            with run_execution_control(
+                run_id="run-qa-17",
+                issue_number=17,
+                pause_controller=ctrl1,
+                on_event=_on_ev,
+                checkpoint_saver=_saver,
+            ):
+                _run_deterministic_checks(
+                    workspace=_FakeWorkspace(phase1_cmds, pause_after_lint=True),  # type: ignore[arg-type]
+                    handle=handle,
+                    target_config=target_cfg,
+                    timeout=30,
+                    role=RoleName.QA_TESTER,
+                    event_prefix="qa_command",
+                    on_event=_on_ev,
+                )
+        except RunSuspendedError:
+            suspended_caught[0] = True
+
+    t1 = threading.Thread(target=_worker1, daemon=True)
+    t1.start()
+    assert paused_ev.wait(timeout=3.0)
+    assert phase1_cmds == ["lint"]
+
+    ctrl1.suspend_for_shutdown()
+    t1.join(timeout=3.0)
+    assert suspended_caught[0] is True
+    assert phase1_cmds == ["lint"]
+
+    # Restart and resume: lint MUST NOT re-run; only test runs!
+    saved_cp = store.load_turn_checkpoint("run-qa-17")
+    assert saved_cp is not None
+    assert saved_cp["checkpoint_kind"] == "deterministic_checks"
+    assert saved_cp["next_index"] == 2
+
+    with run_execution_control(
+        run_id="run-qa-17",
+        issue_number=17,
+        pause_controller=FactoryPauseController(),
+        resume_checkpoint=ResumeCheckpointBox(saved_cp),
+    ):
+        ev_list, failures, _, passed = _run_deterministic_checks(
+            workspace=_FakeWorkspace(phase2_cmds, pause_after_lint=False),  # type: ignore[arg-type]
+            handle=handle,
+            target_config=target_cfg,
+            timeout=30,
+            role=RoleName.QA_TESTER,
+            event_prefix="qa_command",
+        )
+
+    assert phase2_cmds == ["test"]
+    assert passed is True
+    assert failures == []
+    assert [e.name for e in ev_list] == ["lint", "test"]
+
+
+def _init_local_bare_git_repo(tmp_path: Path) -> Path:
+    """Create a minimal local bare git remote with a Python project for end-to-end worktree tests."""
+    bare = tmp_path / "origin.git"
+    seed = tmp_path / "seed"
+    subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+    subprocess.run(["git", "clone", str(bare), str(seed)], check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Test Bot"], cwd=seed, check=True)
+    subprocess.run(["git", "config", "user.email", "bot@example.com"], cwd=seed, check=True)
+    (seed / "app.py").write_text("def greet() -> str:\n    return 'hello'\n", encoding="utf-8")
+    (seed / ".vibefab.yml").write_text(
+        "stack: python\ncommands:\n  test: \"python3 -c 'import app; assert app.greet() == \\\"hi\\\"'\"\n",
+        encoding="utf-8",
+    )
+    subprocess.run(["git", "add", "."], cwd=seed, check=True)
+    subprocess.run(["git", "commit", "-m", "initial commit"], cwd=seed, check=True, capture_output=True)
+    subprocess.run(["git", "push", "-u", "origin", "main"], cwd=seed, check=True, capture_output=True)
+    return bare
+
+
+def test_full_langgraph_pipeline_suspends_and_resumes_across_restart_skipping_completed_stages(
+    tmp_path: Path,
+) -> None:
+    """End-to-end restart test: real GitWorktreeRunner + SqliteSaver + PauseStore + run_bounded_tool_loop."""
+    bare_repo = _init_local_bare_git_repo(tmp_path)
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Change greeting to hi",
+        body="## Acceptance Criteria\n- greet() returns 'hi'",
+        labels=[StatusLabel.READY.value],
+        number=5,
+    )
+
+    def _make_cfg() -> FactoryConfig:
+        cfg = FactoryConfig(
+            target_repo="acme/demo",
+            repo_clone_url=str(bare_repo),
+            state_dir=state_dir,
+            guardrails=GuardrailsConfig(
+                max_wall_time_seconds=300,
+                auto_format_before_lint=False,
+                push_checkpoints_to_remote=False,
+            ),
+        )
+        cfg.router.enabled = False
+        cfg.external_uat.enabled = False
+        cfg.skills.gate_mode = "warn"
+        return cfg
+
+    pause_ctrl_1 = FactoryPauseController()
+    paused_ev = threading.Event()
+    role_calls_phase1: list[str] = []
+    role_calls_phase2: list[str] = []
+
+    class _Phase1Gateway:
+        def __init__(self) -> None:
+            self.build_turns = 0
+
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            role_calls_phase1.append(role.value)
+            if role in {RoleName.PRODUCT_OWNER, RoleName.SPEC}:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "decision": "proceed",
+                            "summary": "Clear spec",
+                            "acceptance_criteria": ["greet() returns hi"],
+                            "missing_prerequisites": [],
+                        }
+                    ),
+                    usage=TokenUsage(prompt_tokens=50, completion_tokens=20),
+                )
+            if role in {RoleName.ARCHITECT, RoleName.PLAN}:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "decision": "proceed",
+                            "plan_summary": "Update greet() in app.py",
+                            "files_to_modify": ["app.py"],
+                            "test_plan": ["Run configured test"],
+                            "build_brief": ["Change hello to hi in app.py"],
+                            "targeted_test_command": "",
+                            "build_steps": [],
+                            "risk_surfaces": [],
+                        }
+                    ),
+                    usage=TokenUsage(prompt_tokens=60, completion_tokens=25),
+                )
+            if role in {RoleName.DEVELOPER, RoleName.BUILD}:
+                self.build_turns += 1
+                # Turn 1 writes app.py and triggers pause right after writing!
+                pause_ctrl_1.pause(reason="restart mid-build")
+                return LLMResponse(
+                    content="Updating app.py",
+                    tool_calls=[
+                        ToolCallRequest(
+                            id="tc-write-1",
+                            name="write_file",
+                            arguments={
+                                "path": "app.py",
+                                "content": "def greet() -> str:\n    return 'hi'\n",
+                            },
+                        )
+                    ],
+                    usage=TokenUsage(prompt_tokens=100, completion_tokens=40),
+                )
+            raise AssertionError(f"Unexpected role in phase 1: {role}")
+
+    def _on_ev_1(ev: dict[str, Any]) -> None:
+        if ev.get("type") == "run_paused":
+            paused_ev.set()
+
+    ws1 = GitWorktreeRunner(
+        clone_url=str(bare_repo),
+        workspaces_dir=state_dir / "workspaces",
+        repo_slug="acme/demo",
+    )
+    orch1 = FactoryOrchestrator(
+        config=_make_cfg(),
+        github=github,
+        workspace=ws1,
+        gateway=_Phase1Gateway(),
+        on_event=_on_ev_1,
+        pause_controller=pause_ctrl_1,
+    )
+
+    run_id = "issue-5-restart-test"
+    suspended_ok = [False]
+
+    def _run_phase1() -> None:
+        try:
+            orch1.run_issue(5, run_id=run_id)
+        except RunSuspendedError:
+            suspended_ok[0] = True
+
+    t1 = threading.Thread(target=_run_phase1, daemon=True)
+    t1.start()
+    assert paused_ev.wait(timeout=8.0)
+
+    # Shutdown while paused -> unwind cleanly via RunSuspendedError!
+    pause_ctrl_1.suspend_for_shutdown()
+    t1.join(timeout=8.0)
+    assert not t1.is_alive()
+    assert suspended_ok[0] is True
+    assert "plan" in role_calls_phase1
+    assert "build" in role_calls_phase1
+
+    # Verify durable invariants on disk and GitHub!
+    issue_after_suspend = github.get_issue(5)
+    assert issue_after_suspend.has_label(StatusLabel.IN_PROGRESS.value)
+    store = PauseStore(state_dir)
+    saved_runs = store.load()["paused_runs"]
+    assert run_id in saved_runs
+    saved_meta = saved_runs[run_id]
+    wt_path = Path(saved_meta["worktree_path"])
+    assert wt_path.is_dir()
+
+    # Startup worktree pruning with protected_worktree_paths MUST preserve the paused worktree!
+    prune_orphaned_worktrees(
+        state_dir / "workspaces",
+        keep_paths=store.protected_worktree_paths(),
+    )
+    assert wt_path.is_dir()
+
+    # Phase 2 (fresh process after restart): spec & plan MUST NOT re-run; build resumes mid-tool!
+    class _Phase2Gateway:
+        def complete(
+            self,
+            role: RoleName,
+            model_config: RoleModelConfig,
+            messages: list[dict[str, Any]],
+            tools: list[dict[str, Any]] | None = None,
+        ) -> LLMResponse:
+            role_calls_phase2.append(role.value)
+            if role in {RoleName.PRODUCT_OWNER, RoleName.SPEC, RoleName.ARCHITECT, RoleName.PLAN}:
+                raise AssertionError(f"Completed stage {role.value} MUST NOT re-run after restart!")
+            if role in {RoleName.DEVELOPER, RoleName.BUILD}:
+                # Resumed after write_file tool executed -> confirm assistant + tool messages preserved!
+                assert any(m.get("role") == "tool" and m.get("name") == "write_file" for m in messages)
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "summary": "Updated greet() to return hi",
+                            "files_changed": ["app.py"],
+                            "conflicts_resolved": True,
+                            "local_checks_passed": True,
+                            "notes": "Resumed cleanly",
+                        }
+                    ),
+                    usage=TokenUsage(prompt_tokens=110, completion_tokens=35),
+                )
+            if role in {RoleName.QA_TESTER, RoleName.TEST}:
+                return LLMResponse(
+                    content=json.dumps({"decision": "pass", "summary": "Tests pass", "failures": []}),
+                    usage=TokenUsage(prompt_tokens=40, completion_tokens=15),
+                )
+            if role in {RoleName.CODE_REVIEWER, RoleName.CODE_REVIEW}:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "reviewer": "code_review",
+                            "decision": "approve",
+                            "summary": "Looks good",
+                            "findings": [],
+                        }
+                    ),
+                    usage=TokenUsage(prompt_tokens=40, completion_tokens=15),
+                )
+            if role in {RoleName.INTERNAL_UAT, RoleName.ACCEPT}:
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "decision": "accept",
+                            "summary": "All criteria met",
+                            "criteria_results": [
+                                {"criterion": "greet() returns hi", "passed": True, "evidence": "app.py"}
+                            ],
+                            "alignment_checks": [],
+                            "feedback": "",
+                        }
+                    ),
+                    usage=TokenUsage(prompt_tokens=40, completion_tokens=15),
+                )
+            raise AssertionError(f"Unexpected role in phase 2: {role}")
+
+    ws2 = GitWorktreeRunner(
+        clone_url=str(bare_repo),
+        workspaces_dir=state_dir / "workspaces",
+        repo_slug="acme/demo",
+    )
+    orch2 = FactoryOrchestrator(
+        config=_make_cfg(),
+        github=github,
+        workspace=ws2,
+        gateway=_Phase2Gateway(),
+        pause_controller=FactoryPauseController(),
+    )
+    summary = orch2.run_issue(5, run_id=run_id, resume_metadata=saved_meta)
+
+    assert summary.run_id == run_id
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert "spec" not in role_calls_phase2
+    assert "plan" not in role_calls_phase2
+    assert "build" in role_calls_phase2
+    assert store.list_paused_runs() == []
+    # Budget preserved pre-restart tokens (50+60+100 = 210 prompt) + post-restart tokens!
+    assert summary.usage.prompt_tokens >= 320
+
+
+def test_cancel_single_durably_paused_run_after_restart_leaves_other_paused_runs_intact(
+    tmp_path: Path,
+) -> None:
+    """Cancelling one persisted paused run after restart cleans up only that run and leaves others paused."""
+    state_dir = tmp_path / "state"
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    for num in (10, 11):
+        github.create_issue(
+            title=f"Issue #{num}",
+            body="## Acceptance Criteria\n- ok",
+            labels=[StatusLabel.IN_PROGRESS.value],
+            number=num,
+        )
+
+    wt10 = state_dir / "workspaces" / "acme_demo" / "worktrees" / "issue-10"
+    wt11 = state_dir / "workspaces" / "acme_demo" / "worktrees" / "issue-11"
+    wt10.mkdir(parents=True)
+    wt11.mkdir(parents=True)
+    (wt10 / "marker.txt").write_text("wt10", encoding="utf-8")
+    (wt11 / "marker.txt").write_text("wt11", encoding="utf-8")
+
+    store = PauseStore(state_dir)
+    store.set_paused(True, reason="Restart pause test")
+    store.upsert_paused_run(
+        "issue-10-saved",
+        {
+            "kind": "issue",
+            "issue_number": 10,
+            "issue_title": "Issue #10",
+            "branch_name": "vibefab/issue-10",
+            "is_rework": False,
+            "stage": "build",
+            "detail": "Paused on build",
+            "worktree_path": str(wt10),
+        },
+        turn_checkpoint={"checkpoint_kind": "tool_loop", "role": "build", "step": 2},
+    )
+    store.upsert_paused_run(
+        "issue-11-saved",
+        {
+            "kind": "issue",
+            "issue_number": 11,
+            "issue_title": "Issue #11",
+            "branch_name": "vibefab/issue-11",
+            "is_rework": False,
+            "stage": "build",
+            "detail": "Paused on build",
+            "worktree_path": str(wt11),
+        },
+        turn_checkpoint={"checkpoint_kind": "tool_loop", "role": "build", "step": 3},
+    )
+
+    resumed_issues: list[int] = []
+
+    def _custom_runner(
+        issue_number: int | None,
+        force_rework: bool,
+        profile: str,
+        emit: Any,
+    ) -> RunSummary | None:
+        assert issue_number is not None
+        resumed_issues.append(issue_number)
+        return RunSummary(
+            run_id=f"issue-{issue_number}-saved",
+            target_repo="acme/demo",
+            issue_number=issue_number,
+            issue_title=f"Issue #{issue_number}",
+            is_rework=force_rework,
+            final_status=StatusLabel.DONE,
+            branch_name=f"vibefab/issue-{issue_number}",
+        )
+
+    cfg = FactoryConfig(target_repo="acme/demo", state_dir=state_dir)
+    rt = FactoryRuntimeManager(config=cfg, github=github, custom_runner=_custom_runner)
+    client = TestClient(create_app(rt))
+    try:
+        # Both worktrees survived startup prune and both runs hydrated!
+        assert wt10.is_dir()
+        assert wt11.is_dir()
+        assert {r["run_id"] for r in rt.get_runtime_state()["active_runs"]} == {
+            "issue-10-saved",
+            "issue-11-saved",
+        }
+
+        # Cancel ONLY issue-10-saved!
+        r_cancel = client.post("/api/runs/issue-10-saved/cancel")
+        assert r_cancel.status_code == 200
+        assert r_cancel.json()["cancelled"] is True
+
+        # Issue #10 cleaned up & reverted to status:ready; issue #11 untouched and factory still paused!
+        assert not wt10.exists()
+        assert wt11.is_dir()
+        assert github.get_issue(10).has_label(StatusLabel.READY.value)
+        assert github.get_issue(11).has_label(StatusLabel.IN_PROGRESS.value)
+        assert rt.get_pause_state()["state"] == "paused"
+        assert rt.get_pause_state()["paused_run_ids"] == ["issue-11-saved"]
+        assert [r["run_id"] for r in rt.get_runtime_state()["active_runs"]] == ["issue-11-saved"]
+
+        # Resume -> ONLY issue #11 relaunches!
+        assert client.post("/api/actions/resume").status_code == 200
+        assert _wait_until(lambda: resumed_issues == [11], timeout=5.0)
+    finally:
+        rt.close()
+
