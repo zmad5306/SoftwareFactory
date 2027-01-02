@@ -138,6 +138,7 @@ class FactoryPauseController:
         self._paused_at: str | None = None
         self._paused_mono: float | None = None
         self._reason: str = ""
+        self._paused_runs: dict[str, dict[str, Any]] = {}
         self._waiting_runs: dict[str, dict[str, Any]] = {}
         self._persisted_runs: dict[str, dict[str, Any]] = {}
         self._listeners: list[Callable[[], None]] = []
@@ -147,8 +148,32 @@ class FactoryPauseController:
         return self._paused
 
     @property
+    def has_individually_paused_runs(self) -> bool:
+        with self._lock:
+            return bool(self._paused_runs)
+
+    @property
     def is_shutting_down(self) -> bool:
         return self._shutting_down
+
+    def _is_paused_for_unlocked(self, run_id: str | None) -> bool:
+        if self._paused:
+            return True
+        rid = (run_id or "").strip()
+        return bool(rid and rid in self._paused_runs)
+
+    def is_run_paused(self, run_id: str | None) -> bool:
+        """Return True if `run_id` should pause (either factory-wide or individually)."""
+        with self._lock:
+            return self._is_paused_for_unlocked(run_id)
+
+    def is_run_individually_paused(self, run_id: str | None) -> bool:
+        """Return True if `run_id` has an explicit per-run pause active."""
+        rid = (run_id or "").strip()
+        if not rid:
+            return False
+        with self._lock:
+            return rid in self._paused_runs
 
     def add_listener(self, callback: Callable[[], None]) -> None:
         """Register a listener invoked whenever pause state or parked runs change."""
@@ -183,8 +208,9 @@ class FactoryPauseController:
             self._paused_at = paused_at if paused else None
             self._paused_mono = time.monotonic() if paused else None
             self._reason = (reason or "").strip() if paused else ""
+            self._paused_runs = {}
             self._persisted_runs = {}
-            if paused and persisted_runs:
+            if persisted_runs:
                 items: list[tuple[str, dict[str, Any]]] = []
                 if isinstance(persisted_runs, dict):
                     for key, val in persisted_runs.items():
@@ -197,13 +223,25 @@ class FactoryPauseController:
                 for rid, meta in items:
                     if not rid:
                         continue
+                    individually_paused = bool(meta.get("individually_paused", False))
+                    if not paused and not individually_paused:
+                        continue
+                    entry_paused_at = str(meta.get("paused_at") or paused_at or "")
+                    entry_reason = str(meta.get("paused_reason") or meta.get("reason") or "")
+                    if individually_paused:
+                        self._paused_runs[rid] = {
+                            "run_id": rid,
+                            "paused_at": entry_paused_at or datetime.now(UTC).isoformat(),
+                            "reason": entry_reason,
+                        }
                     self._persisted_runs[rid] = {
                         "run_id": rid,
                         "issue_number": meta.get("issue_number"),
                         "stage": str(meta.get("stage") or ""),
                         "detail": str(meta.get("detail") or "Paused (restored after restart)"),
-                        "paused_at": str(meta.get("paused_at") or paused_at or ""),
+                        "paused_at": entry_paused_at,
                         "persisted": True,
+                        "individually_paused": individually_paused,
                     }
 
     def remove_persisted_run(self, run_id: str) -> None:
@@ -218,6 +256,72 @@ class FactoryPauseController:
     def clear_persisted_runs(self) -> None:
         with self._cond:
             self._persisted_runs.clear()
+
+    def pause_run(self, run_id: str, reason: str = "") -> bool:
+        """Engage cooperative pause for a single run. Returns True if state changed."""
+        rid = (run_id or "").strip()
+        if not rid:
+            return False
+        changed = False
+        cleaned = (reason or "").strip()
+        with self._cond:
+            existing = self._paused_runs.get(rid)
+            if existing is None:
+                self._paused_runs[rid] = {
+                    "run_id": rid,
+                    "paused_at": datetime.now(UTC).isoformat(),
+                    "reason": cleaned,
+                }
+                changed = True
+            elif cleaned and not existing.get("reason"):
+                existing["reason"] = cleaned
+                changed = True
+            if rid in self._waiting_runs:
+                self._waiting_runs[rid]["individually_paused"] = True
+            if rid in self._persisted_runs:
+                self._persisted_runs[rid]["individually_paused"] = True
+        if changed:
+            self._notify_listeners()
+        return changed
+
+    def resume_run(self, run_id: str) -> bool:
+        """Release individual pause for `run_id` and wake it if factory-wide pause is not active."""
+        rid = (run_id or "").strip()
+        if not rid:
+            return False
+        changed = False
+        with self._cond:
+            if rid in self._paused_runs:
+                self._paused_runs.pop(rid, None)
+                changed = True
+            if not self._paused and rid in self._persisted_runs:
+                self._persisted_runs.pop(rid, None)
+                changed = True
+            if rid in self._waiting_runs:
+                self._waiting_runs[rid]["individually_paused"] = False
+            if changed:
+                self._cond.notify_all()
+        if changed:
+            self._notify_listeners()
+        return changed
+
+    def clear_run_pause(self, run_id: str) -> None:
+        """Remove any per-run pause or persisted record once a run finishes or is cancelled."""
+        rid = (run_id or "").strip()
+        if not rid:
+            return
+        changed = False
+        with self._cond:
+            if rid in self._paused_runs:
+                self._paused_runs.pop(rid, None)
+                changed = True
+            if rid in self._persisted_runs:
+                self._persisted_runs.pop(rid, None)
+                changed = True
+            if changed:
+                self._cond.notify_all()
+        if changed:
+            self._notify_listeners()
 
     def pause(self, reason: str = "") -> bool:
         """Engage factory-wide pause. Returns True if state transitioned to paused."""
@@ -237,18 +341,31 @@ class FactoryPauseController:
             self._notify_listeners()
         return changed
 
-    def resume(self) -> bool:
-        """Release factory-wide pause and wake all parked workers. Returns True if resumed."""
+    def resume(self, *, clear_individual: bool = False) -> bool:
+        """Release factory-wide pause and wake non-individually-paused parked workers.
+
+        Returns True if state transitioned. Individually paused runs stay cleanly parked
+        unless `clear_individual=True`.
+        """
         changed = False
         with self._cond:
-            if self._paused or self._persisted_runs:
+            if clear_individual and self._paused_runs:
+                self._paused_runs.clear()
+                changed = True
+            non_individual_persisted = [
+                rid for rid in self._persisted_runs if rid not in self._paused_runs
+            ]
+            if self._paused or non_individual_persisted:
                 self._paused = False
                 self._paused_at = None
                 self._paused_mono = None
                 self._reason = ""
-                self._persisted_runs.clear()
+                for rid in non_individual_persisted:
+                    self._persisted_runs.pop(rid, None)
                 self._cond.notify_all()
                 changed = True
+            elif changed:
+                self._cond.notify_all()
         if changed:
             self._notify_listeners()
         return changed
@@ -324,11 +441,12 @@ class FactoryPauseController:
                 self._cond.wait(timeout=min(remaining, 0.15))
 
     def snapshot(self, active_run_ids: Collection[str] | None = None) -> dict[str, Any]:
-        """Return a JSON-serializable snapshot of global pause state and parked runs."""
+        """Return a JSON-serializable snapshot of global and per-run pause state."""
         with self._lock:
             paused = self._paused
             paused_at = self._paused_at
             reason = self._reason
+            paused_runs_copy = {k: dict(v) for k, v in self._paused_runs.items()}
             combined_waiting: dict[str, dict[str, Any]] = {
                 k: dict(v) for k, v in self._persisted_runs.items()
             }
@@ -337,6 +455,7 @@ class FactoryPauseController:
 
         waiting_list = list(combined_waiting.values())
         paused_run_ids = sorted(combined_waiting.keys())
+        run_pause_requested_ids = sorted(paused_runs_copy.keys())
         if active_run_ids is not None:
             active_set = {str(rid) for rid in active_run_ids if rid} | set(
                 combined_waiting.keys()
@@ -344,10 +463,18 @@ class FactoryPauseController:
             active_count = len(active_set)
             parked_active_count = sum(1 for rid in active_set if rid in combined_waiting)
             in_flight_count = max(0, active_count - parked_active_count)
+            pausing_run_ids = sorted(
+                rid
+                for rid in active_set
+                if (paused or rid in paused_runs_copy) and rid not in combined_waiting
+            )
         else:
             active_count = len(combined_waiting)
             parked_active_count = len(combined_waiting)
             in_flight_count = 0
+            pausing_run_ids = sorted(
+                rid for rid in paused_runs_copy if rid not in combined_waiting
+            )
 
         if not paused:
             state = "active"
@@ -362,6 +489,8 @@ class FactoryPauseController:
             "paused_at": paused_at,
             "reason": reason,
             "paused_run_ids": paused_run_ids,
+            "run_pause_requested_ids": run_pause_requested_ids,
+            "pausing_run_ids": pausing_run_ids,
             "paused_count": parked_active_count,
             "active_count": active_count,
             "in_flight_count": in_flight_count,
@@ -380,7 +509,7 @@ class FactoryPauseController:
         on_event: Callable[[dict[str, Any]], None] | None = None,
         on_park: Callable[[str, str, str], None] | None = None,
     ) -> bool:
-        """Park the calling worker if factory pause is active; always checks cancellation first.
+        """Park the calling worker if factory pause or per-run pause is active; always checks cancellation first.
 
         Returns True if the worker parked and resumed, False if not paused.
         Raises `RunCancelledError` if `cancel_event` is set before or during pause.
@@ -392,10 +521,11 @@ class FactoryPauseController:
                 if issue_number is not None
                 else f"Run {run_id or ''} was cancelled."
             )
-        if not self._paused:
-            return False
-
         wait_key = (run_id or "").strip() or f"thread-{threading.get_ident()}"
+        with self._cond:
+            if not self._is_paused_for_unlocked(wait_key):
+                return False
+
         paused_at_iso = datetime.now(UTC).isoformat()
         paused_mono = time.monotonic()
         eff_detail = (detail or "").strip() or (
@@ -405,6 +535,7 @@ class FactoryPauseController:
         )
         entered = False
         pause_reason = ""
+        individually_paused = False
         with self._cond:
             if cancel_event is not None and cancel_event.is_set():
                 raise RunCancelledError(
@@ -412,9 +543,13 @@ class FactoryPauseController:
                     if issue_number is not None
                     else f"Run {run_id or ''} was cancelled."
                 )
-            if not self._paused:
+            if not self._is_paused_for_unlocked(wait_key):
                 return False
-            pause_reason = self._reason
+            per_run_meta = self._paused_runs.get(wait_key)
+            individually_paused = per_run_meta is not None
+            pause_reason = (
+                str(per_run_meta.get("reason") or "") if per_run_meta is not None else ""
+            ) or self._reason
             self._waiting_runs[wait_key] = {
                 "run_id": run_id or wait_key,
                 "issue_number": issue_number,
@@ -422,6 +557,7 @@ class FactoryPauseController:
                 "detail": eff_detail,
                 "paused_at": paused_at_iso,
                 "checkpoint_ready": False,
+                "individually_paused": individually_paused,
             }
             entered = True
 
@@ -441,6 +577,7 @@ class FactoryPauseController:
                         "stage": stage,
                         "detail": eff_detail,
                         "reason": pause_reason,
+                        "individually_paused": individually_paused,
                     }
                 )
         if on_park is not None:
@@ -456,7 +593,7 @@ class FactoryPauseController:
         suspended = False
         try:
             with self._cond:
-                while self._paused:
+                while self._is_paused_for_unlocked(wait_key):
                     if self._shutting_down:
                         suspended = True
                         break
@@ -464,7 +601,7 @@ class FactoryPauseController:
                         cancelled = True
                         break
                     self._cond.wait(timeout=0.25)
-                if not suspended and self._shutting_down and self._paused:
+                if not suspended and self._shutting_down and self._is_paused_for_unlocked(wait_key):
                     suspended = True
                 elif not suspended and cancel_event is not None and cancel_event.is_set():
                     cancelled = True
@@ -472,6 +609,8 @@ class FactoryPauseController:
             with self._cond:
                 if entered:
                     self._waiting_runs.pop(wait_key, None)
+                if cancelled:
+                    self._paused_runs.pop(wait_key, None)
             paused_duration = max(0.0, time.monotonic() - paused_mono)
             if callable(exit_pause):
                 exit_pause()

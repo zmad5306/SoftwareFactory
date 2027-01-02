@@ -663,6 +663,25 @@ def create_app(
     def api_resume_factory() -> dict[str, Any]:
         return runtime.resume_factory()
 
+    @app.post("/api/runs/{run_id}/pause")
+    def api_pause_run(run_id: str, body: PauseFactoryRequest | None = None) -> dict[str, Any]:
+        req = body or PauseFactoryRequest()
+        try:
+            return runtime.pause_run(run_id, reason=req.reason)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
+    @app.post("/api/runs/{run_id}/resume")
+    def api_resume_run(run_id: str) -> dict[str, Any]:
+        try:
+            return runtime.resume_run(run_id)
+        except KeyError as exc:
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+
     @app.post("/api/runs/{run_id}/cancel")
     def api_cancel_run(run_id: str) -> dict[str, Any]:
         try:

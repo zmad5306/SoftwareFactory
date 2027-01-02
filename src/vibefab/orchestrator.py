@@ -158,9 +158,9 @@ class FactoryOrchestrator:
         )
         if pause_controller is None:
             saved_pause = self.pause_store.load()
-            if saved_pause.get("paused"):
+            if saved_pause.get("paused") or saved_pause.get("paused_runs"):
                 self.pause_controller.restore_from_disk(
-                    paused=True,
+                    paused=bool(saved_pause.get("paused", False)),
                     paused_at=saved_pause.get("paused_at"),
                     reason=str(saved_pause.get("reason") or ""),
                     persisted_runs=saved_pause.get("paused_runs"),
@@ -297,13 +297,19 @@ class FactoryOrchestrator:
         return ParallelExecutionConfig()
 
     def get_in_flight_issues(self) -> set[int]:
-        """Return issue numbers currently executing in this orchestrator (plus any external pool)."""
+        """Return issue numbers currently executing or durably paused in this orchestrator."""
         with self._pool_lock:
             result = {
                 int(slot["issue_number"])
                 for slot in self._active_workers.values()
                 if slot.get("issue_number") is not None
             }
+        pause_ctrl = getattr(self, "pause_controller", None)
+        if pause_ctrl is not None:
+            for item in pause_ctrl.snapshot().get("waiting_runs") or []:
+                num = item.get("issue_number")
+                if isinstance(num, int):
+                    result.add(num)
         ext_provider = getattr(self, "_external_in_flight_provider", None)
         if ext_provider is not None:
             with contextlib.suppress(Exception):
@@ -311,9 +317,9 @@ class FactoryOrchestrator:
         return result
 
     def get_active_worker_snapshots(self) -> list[ActiveWorkerSnapshot]:
-        """Return lightweight snapshots of active workers for hardware admission."""
+        """Return lightweight snapshots of active (including paused) workers for hardware admission."""
         with self._pool_lock:
-            return [
+            snaps = [
                 ActiveWorkerSnapshot(
                     run_id=rid,
                     issue_number=int(slot["issue_number"]),
@@ -324,6 +330,23 @@ class FactoryOrchestrator:
                 )
                 for rid, slot in self._active_workers.items()
             ]
+            seen_rids = set(self._active_workers.keys())
+        pause_ctrl = getattr(self, "pause_controller", None)
+        if pause_ctrl is not None:
+            for item in pause_ctrl.snapshot().get("waiting_runs") or []:
+                rid = str(item.get("run_id") or "")
+                num = item.get("issue_number")
+                if rid and rid not in seen_rids and isinstance(num, int):
+                    seen_rids.add(rid)
+                    snaps.append(
+                        ActiveWorkerSnapshot(
+                            run_id=rid,
+                            issue_number=num,
+                            current_stage=str(item.get("stage") or "workspace_prep"),
+                            active_tier=None,
+                        )
+                    )
+        return snaps
 
     def cancel_run(self, run_id: str) -> bool:
         """Request cooperative cancellation of an active run by `run_id`."""
@@ -334,6 +357,7 @@ class FactoryOrchestrator:
             ev.set()
         pause_ctrl = getattr(self, "pause_controller", None)
         if pause_ctrl is not None:
+            pause_ctrl.clear_run_pause(run_id)
             pause_ctrl.wake_all()
         return True
 
@@ -375,11 +399,43 @@ class FactoryOrchestrator:
         return state
 
     def resume(self) -> dict[str, Any]:
-        """Resume all paused workers and re-enable dispatching new work."""
+        """Resume factory-wide pause and wake non-individually-paused workers."""
         self._get_pause_controller().resume()
         store = self._get_pause_store()
         if store is not None:
             store.set_paused(False, clear_runs=False)
+        state = self.get_pause_state()
+        self._emit("factory_pause_state", pause=state)
+        return state
+
+    def pause_run(self, run_id: str, reason: str = "") -> dict[str, Any]:
+        """Cooperatively pause a single active run at the next safe turn/step while keeping its parallel slot."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Missing run_id")
+        with self._pool_lock:
+            if rid not in self._active_workers:
+                raise KeyError(f"Active run '{rid}' not found")
+        self._get_pause_controller().pause_run(rid, reason=reason)
+        state = self.get_pause_state()
+        self._emit("factory_pause_state", pause=state)
+        return state
+
+    def resume_run(self, run_id: str) -> dict[str, Any]:
+        """Resume a single individually paused active run."""
+        rid = (run_id or "").strip()
+        if not rid:
+            raise KeyError("Missing run_id")
+        pause_ctrl = self._get_pause_controller()
+        if pause_ctrl.is_paused:
+            raise RuntimeError("Factory is paused — resume the factory before resuming individual runs.")
+        with self._pool_lock:
+            if rid not in self._active_workers:
+                raise KeyError(f"Active run '{rid}' not found")
+        pause_ctrl.resume_run(rid)
+        store = self._get_pause_store()
+        if store is not None:
+            store.remove_paused_run(rid)
         state = self.get_pause_state()
         self._emit("factory_pause_state", pause=state)
         return state
@@ -781,6 +837,9 @@ class FactoryOrchestrator:
                     "detail": parked_detail,
                     "worktree_path": wt_path,
                     "paused_at": datetime.now(UTC).isoformat(),
+                    "individually_paused": self._get_pause_controller().is_run_individually_paused(
+                        run_id
+                    ),
                     "budget": budget.snapshot_state(),
                     "run_kwargs": {
                         "skip_external_uat": skip_external_uat,
@@ -1069,8 +1128,10 @@ class FactoryOrchestrator:
             suspended = True
             raise
         finally:
-            if not suspended and pause_store is not None:
-                pause_store.remove_paused_run(run_id)
+            if not suspended:
+                if pause_store is not None:
+                    pause_store.remove_paused_run(run_id)
+                self._get_pause_controller().clear_run_pause(run_id)
             self._unregister_active_worker(run_id)
 
     def run_issue(
@@ -1234,6 +1295,9 @@ class FactoryOrchestrator:
                     "detail": parked_detail,
                     "worktree_path": str(handle.worktree_path) if handle is not None else "",
                     "paused_at": datetime.now(UTC).isoformat(),
+                    "individually_paused": self._get_pause_controller().is_run_individually_paused(
+                        run_id
+                    ),
                     "run_kwargs": {
                         "provider": provider,
                         "model": model,
@@ -1457,6 +1521,7 @@ class FactoryOrchestrator:
             if not suspended:
                 if pause_store is not None:
                     pause_store.remove_paused_run(run_id)
+                self._get_pause_controller().clear_run_pause(run_id)
                 if handle is not None and not self.keep_worktree:
                     try:
                         self.workspace.cleanup_workspace(handle)
@@ -1583,6 +1648,9 @@ class FactoryOrchestrator:
                     "detail": parked_detail,
                     "worktree_path": str(handle.worktree_path) if handle is not None else "",
                     "paused_at": datetime.now(UTC).isoformat(),
+                    "individually_paused": self._get_pause_controller().is_run_individually_paused(
+                        run_id
+                    ),
                     "run_kwargs": {
                         "provider": provider,
                         "model": model,
@@ -1710,6 +1778,7 @@ class FactoryOrchestrator:
             if not suspended:
                 if pause_store is not None:
                     pause_store.remove_paused_run(run_id)
+                self._get_pause_controller().clear_run_pause(run_id)
                 if handle is not None and not self.keep_worktree:
                     try:
                         self.workspace.cleanup_workspace(handle)
@@ -1895,6 +1964,9 @@ class FactoryOrchestrator:
                     "detail": parked_detail,
                     "worktree_path": str(handle.worktree_path) if handle is not None else "",
                     "paused_at": datetime.now(UTC).isoformat(),
+                    "individually_paused": self._get_pause_controller().is_run_individually_paused(
+                        eff_run_id
+                    ),
                     "run_kwargs": {
                         "provider": provider,
                         "model": model,
@@ -2050,8 +2122,10 @@ class FactoryOrchestrator:
                 self._emit("run_finished", run_id=eff_run_id, summary=err_summary.model_dump())
             raise
         finally:
-            if not suspended and pause_store is not None:
-                pause_store.remove_paused_run(eff_run_id)
+            if not suspended:
+                if pause_store is not None:
+                    pause_store.remove_paused_run(eff_run_id)
+                self._get_pause_controller().clear_run_pause(eff_run_id)
             if handle is not None:
                 if suspended:
                     if isinstance(active_workspace, DockerWorkspaceRunner):
@@ -2535,11 +2609,20 @@ class FactoryOrchestrator:
                 # or preserve manual-pause state until explicitly resumed (SIGUSR2).
                 if pause_store is not None:
                     saved_pause = pause_store.load()
+                    saved_runs = saved_pause.get("paused_runs") or {}
                     if saved_pause.get("paused") and saved_pause.get("auto_resume_on_start"):
+                        pause_ctrl.restore_from_disk(
+                            paused=True,
+                            paused_at=saved_pause.get("paused_at"),
+                            reason=str(saved_pause.get("reason") or ""),
+                            persisted_runs=saved_runs,
+                        )
                         to_resume = [
                             dict(v)
-                            for v in (saved_pause.get("paused_runs") or {}).values()
-                            if isinstance(v, dict) and isinstance(v.get("issue_number"), int)
+                            for v in saved_runs.values()
+                            if isinstance(v, dict)
+                            and isinstance(v.get("issue_number"), int)
+                            and not bool(v.get("individually_paused", False))
                         ]
                         logger.info(
                             "Daemon auto-resuming %d run(s) checkpointed during previous graceful shutdown.",
@@ -2549,7 +2632,6 @@ class FactoryOrchestrator:
                         pause_store.set_paused(False, clear_runs=False)
                         _submit_persisted(to_resume)
                     elif saved_pause.get("paused"):
-                        saved_runs = saved_pause.get("paused_runs") or {}
                         pause_ctrl.restore_from_disk(
                             paused=True,
                             paused_at=saved_pause.get("paused_at"),
@@ -2559,12 +2641,19 @@ class FactoryOrchestrator:
                         pending_manual_resume = [
                             dict(v)
                             for v in saved_runs.values()
-                            if isinstance(v, dict) and isinstance(v.get("issue_number"), int)
+                            if isinstance(v, dict)
+                            and isinstance(v.get("issue_number"), int)
+                            and not bool(v.get("individually_paused", False))
                         ]
                         logger.info(
                             "Daemon starting in preserved manual-pause state (%d checkpointed run(s)); "
                             "waiting for resume signal.",
                             len(pending_manual_resume),
+                        )
+                    elif saved_runs:
+                        pause_ctrl.restore_from_disk(
+                            paused=False,
+                            persisted_runs=saved_runs,
                         )
 
                 while (max_polls is None or polls < max_polls) and (

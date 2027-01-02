@@ -62,6 +62,9 @@ export function getRunTabTone(
     if (st === 'status:blocked' || st === 'status:needs-human') return 'crimson'
     return 'amber'
   }
+  if (run.paused) {
+    return 'amber'
+  }
   const idle = secondsSinceIso(run.last_activity_at || run.started_at, nowMs)
   if (idle >= 180) return 'crimson'
   if (
@@ -162,7 +165,7 @@ export function computeFleetMetrics(activeRuns: ActiveRunState[], nowMs: number)
     }
     combinedTokens += uncachedTokenCount(r.usage)
     combinedCost += r.usage?.estimated_cost_usd ?? 0
-    const idle = secondsSinceIso(r.last_activity_at || r.started_at, nowMs)
+    const idle = r.paused ? 0 : secondsSinceIso(r.last_activity_at || r.started_at, nowMs)
     if (
       r.rework_cycles > 0 ||
       r.current_stage === 'fallback_unblock' ||

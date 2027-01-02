@@ -1646,6 +1646,30 @@ export function App() {
     [view, route.runId, navigateRoute],
   )
 
+  const handlePauseRun = useCallback(async (runId: string) => {
+    try {
+      const res = await api.pauseRun(runId)
+      setRuntime((prev) => (prev ? { ...prev, pause: res.pause } : prev))
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to pause run',
+      })
+    }
+  }, [])
+
+  const handleResumeRun = useCallback(async (runId: string) => {
+    try {
+      const res = await api.resumeRun(runId)
+      setRuntime((prev) => (prev ? { ...prev, pause: res.pause } : prev))
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to resume run',
+      })
+    }
+  }, [])
+
   const handleCancelRun = useCallback(async (runId: string) => {
     try {
       await api.cancelRun(runId)
@@ -2051,6 +2075,8 @@ export function App() {
                 onSelectTab={handleSelectMonitorTab}
                 onDismissCompletedRun={handleDismissCompletedRun}
                 onCancelRun={handleCancelRun}
+                onPauseRun={handlePauseRun}
+                onResumeRun={handleResumeRun}
                 onTogglePause={handleTogglePause}
               />
             )}

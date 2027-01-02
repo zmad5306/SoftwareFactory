@@ -469,6 +469,7 @@ export interface ActiveRunState {
   stages: ActiveStageRecord[]
   skipped_stages?: Record<string, string>
   paused?: boolean
+  pause_requested?: boolean
   paused_at?: string | null
   paused_reason?: string
   paused_stage?: string
@@ -493,6 +494,7 @@ export interface PausedRunInfo {
   stage: string
   detail: string
   paused_at: string
+  individually_paused?: boolean
 }
 
 export interface FactoryPauseState {
@@ -501,6 +503,8 @@ export interface FactoryPauseState {
   paused_at: string | null
   reason: string
   paused_run_ids: string[]
+  run_pause_requested_ids?: string[]
+  pausing_run_ids?: string[]
   paused_count: number
   active_count: number
   in_flight_count: number

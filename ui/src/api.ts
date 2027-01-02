@@ -184,6 +184,25 @@ export const api = {
         }),
       },
     ),
+  pauseRun: (runId: string, reason?: string) =>
+    requestJson<{
+      paused: boolean
+      run_id: string
+      issue_number?: number | null
+      pause: FactoryPauseState
+    }>(`/api/runs/${encodeURIComponent(runId)}/pause`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? '' }),
+    }),
+  resumeRun: (runId: string) =>
+    requestJson<{
+      resumed: boolean
+      run_id: string
+      issue_number?: number | null
+      pause: FactoryPauseState
+    }>(`/api/runs/${encodeURIComponent(runId)}/resume`, {
+      method: 'POST',
+    }),
   cancelRun: (runId: string) =>
     requestJson<{ cancelled: boolean; run_id: string; issue_number?: number | null }>(
       `/api/runs/${encodeURIComponent(runId)}/cancel`,
