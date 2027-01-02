@@ -1684,7 +1684,7 @@ export const DashboardView = memo(function DashboardView({
             </div>
 
             {/* Bay 3: Stage Friction */}
-            <div className="cockpit-dash-bay">
+            <div className="cockpit-dash-bay cockpit-dash-bay-friction">
               <div className="cockpit-dash-bay-head">
                 <div className="dash-panel-title-wrap">
                   <AlertTriangle size={14} />
@@ -1692,55 +1692,57 @@ export const DashboardView = memo(function DashboardView({
                 </div>
                 <span className="mono dash-panel-meta">Loop &amp; fail rate</span>
               </div>
-              <div className="cockpit-dash-bay-body">
+              <div className="cockpit-dash-bay-body cockpit-dash-friction-body">
                 {data.stage_friction.length === 0 ? (
                   <div className="dash-chart-empty">No stage events recorded yet.</div>
                 ) : (
-                  <div className="dash-friction-list">
-                    {data.stage_friction.map((st) => {
-                      const tone =
-                        st.fail_rate_pct >= 35
-                          ? 'crimson'
-                          : st.fail_rate_pct >= 15
-                            ? 'amber'
-                            : 'emerald'
-                      return (
-                        <div key={st.stage} className="dash-friction-row">
-                          <div className="dash-friction-meta">
-                            <span className="dash-friction-name">{st.label}</span>
-                            <span
-                              className={`badge badge-${
-                                st.tier_primary === 'frontier'
-                                  ? 'cobalt'
-                                  : st.tier_primary === 'mixed'
-                                    ? 'teal'
-                                    : st.tier_primary === 'deterministic'
-                                      ? 'slate'
-                                      : 'emerald'
-                              }`}
-                            >
-                              {st.tier_primary}
-                            </span>
-                            <span className="mono dash-friction-calls">
-                              {st.fail_calls}/{st.total_calls}
-                            </span>
-                          </div>
-                          <div className="dash-friction-bar-row">
-                            <div className="dash-bar-track compact">
-                              <div
-                                className={`dash-bar-fill tone-${tone}`}
-                                style={{
-                                  width: `${Math.max(st.fail_calls > 0 ? 4 : 0, Math.min(100, st.fail_rate_pct))}%`,
-                                }}
-                              />
+                  <div className="dash-friction-scroll">
+                    <div className="dash-friction-list">
+                      {data.stage_friction.map((st) => {
+                        const tone =
+                          st.fail_rate_pct >= 35
+                            ? 'crimson'
+                            : st.fail_rate_pct >= 15
+                              ? 'amber'
+                              : 'emerald'
+                        return (
+                          <div key={st.stage} className="dash-friction-row">
+                            <div className="dash-friction-meta">
+                              <span className="dash-friction-name">{st.label}</span>
+                              <span
+                                className={`badge badge-${
+                                  st.tier_primary === 'frontier'
+                                    ? 'cobalt'
+                                    : st.tier_primary === 'mixed'
+                                      ? 'teal'
+                                      : st.tier_primary === 'deterministic'
+                                        ? 'slate'
+                                        : 'emerald'
+                                }`}
+                              >
+                                {st.tier_primary}
+                              </span>
+                              <span className="mono dash-friction-calls">
+                                {st.fail_calls}/{st.total_calls}
+                              </span>
                             </div>
-                            <span className={`mono dash-friction-pct dash-text-${tone}`}>
-                              {st.fail_rate_pct.toFixed(0)}%
-                            </span>
+                            <div className="dash-friction-bar-row">
+                              <div className="dash-bar-track compact">
+                                <div
+                                  className={`dash-bar-fill tone-${tone}`}
+                                  style={{
+                                    width: `${Math.max(st.fail_calls > 0 ? 4 : 0, Math.min(100, st.fail_rate_pct))}%`,
+                                  }}
+                                />
+                              </div>
+                              <span className={`mono dash-friction-pct dash-text-${tone}`}>
+                                {st.fail_rate_pct.toFixed(0)}%
+                              </span>
+                            </div>
                           </div>
-                        </div>
-                      )
-                    })}
+                        )
+                      })}
+                    </div>
                   </div>
                 )}
               </div>

@@ -11116,6 +11116,29 @@ button.cockpit-kpi-pill:hover {
   gap: 8px;
 }
 
+.cockpit-dash-bay-friction {
+  min-height: 0;
+  border-bottom-right-radius: var(--radius-lg, 12px);
+}
+
+.cockpit-dash-friction-body {
+  position: relative;
+  min-height: 200px;
+  padding: 0;
+  justify-content: flex-start;
+  overflow: hidden;
+  border-bottom-right-radius: var(--radius-lg, 12px);
+}
+
+.dash-friction-scroll {
+  position: absolute;
+  inset: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  padding: 10px 12px;
+  scrollbar-width: thin;
+}
+
 .cockpit-dash-bay-body .dash-cost-breakdown-strip,
 .cockpit-dash-bay-body .dash-effort-stats-row {
   margin-top: auto;
@@ -11166,6 +11189,25 @@ button.cockpit-kpi-pill:hover {
   .cockpit-dash-bay {
     border-bottom: 1px solid var(--border-subtle);
   }
+
+  .cockpit-dash-bay-friction {
+    grid-column: 1 / -1;
+    border-right: none;
+    border-bottom: none;
+    border-bottom-left-radius: var(--radius-lg, 12px);
+  }
+
+  .cockpit-dash-friction-body {
+    min-height: 0;
+    overflow: visible;
+    border-bottom-left-radius: var(--radius-lg, 12px);
+  }
+
+  .dash-friction-scroll {
+    position: static;
+    inset: auto;
+    max-height: 280px;
+  }
 }
 
 @media (max-width: 1023px), (max-height: 679px) {
@@ -11201,6 +11243,22 @@ button.cockpit-kpi-pill:hover {
   .cockpit-dash-bay {
     border-right: none;
     border-bottom: 1px solid var(--border-subtle);
+  }
+
+  .cockpit-dash-bay:last-child {
+    border-bottom: none;
+  }
+
+  .cockpit-dash-friction-body {
+    min-height: 0;
+    overflow: visible;
+  }
+
+  .dash-friction-scroll {
+    position: static;
+    inset: auto;
+    max-height: none;
+    overflow-y: visible;
   }
 
   .cockpit-audit-summary-band {
