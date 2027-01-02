@@ -47,6 +47,7 @@ from vibefab.models import (
     DeveloperOutput,
     GitHubIssue,
     InternalUATOutput,
+    MergeConflictFile,
     MergeConflictInfo,
     ParsedIssueMetadata,
     ProductOwnerOutput,
@@ -436,13 +437,31 @@ def _format_external_feedback(
 def _format_conflict_block(conflict_info: MergeConflictInfo | None) -> str:
     if conflict_info is None or not conflict_info.has_conflicts:
         return "None."
+    counts_detail = (
+        f" ({conflict_info.total_hunks} hunk(s), {conflict_info.total_conflict_lines} line(s))"
+        if conflict_info.total_hunks > 0
+        else ""
+    )
     parts = [
         f"Git merge with `origin/{conflict_info.base_branch}` produced conflicts in "
-        f"{len(conflict_info.conflicting_files)} file(s).",
-        f"Recent commits on `origin/{conflict_info.base_branch}`:\n{conflict_info.main_recent_commits}",
+        f"{len(conflict_info.conflicting_files)} file(s){counts_detail}.",
     ]
+    if conflict_info.auto_resolved_files:
+        parts.append(
+            "Auto-resolved mechanical lockfile(s): "
+            + ", ".join(f"`{p}`" for p in conflict_info.auto_resolved_files)
+        )
+    if conflict_info.main_recent_commits:
+        parts.append(
+            f"Recent commits on `origin/{conflict_info.base_branch}`:\n{conflict_info.main_recent_commits}"
+        )
     for cf in conflict_info.conflicting_files:
-        parts.append(f"### Conflicting file: `{cf.path}`\n```\n{cf.content_snippet[:3000]}\n```")
+        file_meta = (
+            f" ({cf.hunk_count} hunk(s), {cf.conflict_lines} line(s))"
+            if cf.hunk_count > 0
+            else ""
+        )
+        parts.append(f"### Conflicting file: `{cf.path}`{file_meta}\n```\n{cf.content_snippet[:3000]}\n```")
     return "\n\n".join(parts)
 
 
@@ -540,7 +559,11 @@ def run_architect(
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body}\n\n"
         f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
-        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
+        + (
+            f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}\n\n"
+            if (conflict_info is not None and conflict_info.has_conflicts)
+            else ""
+        )
         + (
             f"## Current Branch Diff (truncated)\n```diff\n{current_diff}\n```\n\n"
             if current_diff
@@ -683,10 +706,13 @@ def build_frontier_plan_prompt(
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
         + f"\n\n## Issue Body\n{issue.body or '(empty)'}"
     )
-    sections.append(
-        f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}\n\n"
-        f"## Git Merge Conflicts from Syncing `{handle.base_branch}`\n{_format_conflict_block(conflict_info)}"
-    )
+    feedback_section = f"## Out-of-Band Review Feedback\n{_format_external_feedback(issue, existing_pr)}"
+    if conflict_info is not None and conflict_info.has_conflicts:
+        feedback_section += (
+            f"\n\n## Git Merge Conflicts from Syncing `{handle.base_branch}`\n"
+            f"{_format_conflict_block(conflict_info)}"
+        )
+    sections.append(feedback_section)
     if current_diff.strip():
         sections.append(f"## Current Branch Diff (truncated)\n```diff\n{current_diff[:8000]}\n```")
 
@@ -981,13 +1007,34 @@ def run_developer(
         else list(architect_output.files_to_modify)
     )
 
+    effective_conflict_info: MergeConflictInfo | None = None
+    if conflict_info is not None and conflict_info.has_conflicts:
+        live_unresolved = workspace.find_unresolved_conflicts(handle)
+        if live_unresolved:
+            live_set = set(live_unresolved)
+            remaining_files = [
+                cf for cf in conflict_info.conflicting_files if cf.path in live_set
+            ]
+            if remaining_files:
+                effective_conflict_info = conflict_info.model_copy(
+                    update={"conflicting_files": remaining_files}
+                )
+            else:
+                effective_conflict_info = conflict_info.model_copy(
+                    update={
+                        "conflicting_files": [
+                            MergeConflictFile(path=p) for p in live_unresolved
+                        ]
+                    }
+                )
+
     allowed_write_paths: list[str] | None = None
     allowed_write_globs: list[str] | None = None
     denied_write_globs: list[str] | None = None
     if config.guardrails.enforce_plan_file_allowlist and step_files:
         conflict_paths = (
-            [cf.path for cf in conflict_info.conflicting_files]
-            if conflict_info is not None and conflict_info.has_conflicts
+            [cf.path for cf in effective_conflict_info.conflicting_files]
+            if effective_conflict_info is not None and effective_conflict_info.has_conflicts
             else []
         )
         allowed_write_paths, allowed_write_globs, denied_write_globs = build_plan_write_allowlist(
@@ -1124,7 +1171,9 @@ def run_developer(
         or feedback_stripped.startswith("[Regression Reverted]")
     )
     has_upstream_review_feedback = "## Previous Unresolved Feedback" in feedback_stripped
-    has_merge_conflicts = bool(conflict_info is not None and conflict_info.has_conflicts)
+    has_merge_conflicts = bool(
+        effective_conflict_info is not None and effective_conflict_info.has_conflicts
+    )
     has_existing_edits_for_repair = bool(workspace.get_changed_files(handle))
     is_surgical_fix_mode = (
         is_continuation
@@ -1159,6 +1208,11 @@ def run_developer(
             + closing_instruction
         )
     else:
+        conflict_prompt_section = (
+            f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(effective_conflict_info)}\n\n"
+            if has_merge_conflicts
+            else ""
+        )
         user_prompt = (
             f"# Issue #{issue.number}: {issue.title}\n"
             f"{step_header_line}"
@@ -1176,8 +1230,8 @@ def run_developer(
             + "## Acceptance Criteria\n"
             + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
             + f"\n\n## Architect Plan\n{json.dumps(architect_plan_payload, indent=2)}\n\n"
-            f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(conflict_info)}\n\n"
-            f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
+            + conflict_prompt_section
+            + f"## Prior Gate Feedback (Local Verification / QA / Specialist Reviewers / UAT)\n"
             f"{rework_feedback or '(first attempt)'}\n\n"
             + closing_instruction
         )
@@ -1251,22 +1305,22 @@ def run_developer(
         else ""
     )
 
-    def _head_is_pause_checkpoint() -> bool:
+    def _head_is_wip_sync_or_pause_checkpoint() -> bool:
         recent_head = workspace.get_recent_commits(handle, limit=1).strip()
         head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
-        return head_subject.startswith("wip(pause):")
+        return head_subject.startswith(("wip(pause):", "wip(merge-sync):"))
 
     def _rework_has_zero_file_changes() -> bool:
         if not is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
+        if toolbox.file_mutation_count > 0 or _head_is_wip_sync_or_pause_checkpoint():
             return False
         return workspace.get_diff(handle, against_base=True) == before_rework_diff
 
     def _active_build_step_has_zero_file_changes() -> bool:
         if active_build_step is None or is_rework_pass:
             return False
-        if toolbox.file_mutation_count > 0 or _head_is_pause_checkpoint():
+        if toolbox.file_mutation_count > 0 or _head_is_wip_sync_or_pause_checkpoint():
             return False
         if dev_retry_cycle == 0:
             return workspace.get_diff(handle, against_base=True) == before_step_diff
@@ -1276,7 +1330,7 @@ def run_developer(
             return False
         recent_head = workspace.get_recent_commits(handle, limit=1).strip()
         head_subject = recent_head.split(" ", 1)[1].strip() if " " in recent_head else recent_head
-        return not head_subject.startswith(("wip(retry):", "wip(pause):"))
+        return not head_subject.startswith(("wip(retry):", "wip(pause):", "wip(merge-sync):"))
 
     def _initial_build_has_zero_file_changes() -> bool:
         if is_rework_pass or active_build_step is not None:

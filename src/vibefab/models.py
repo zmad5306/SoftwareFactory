@@ -225,6 +225,8 @@ class MergeConflictFile(BaseModel):
 
     path: str
     content_snippet: str = ""
+    hunk_count: int = 0
+    conflict_lines: int = 0
 
 
 class MergeConflictInfo(BaseModel):
@@ -232,12 +234,25 @@ class MergeConflictInfo(BaseModel):
 
     base_branch: str = "main"
     conflicting_files: list[MergeConflictFile] = Field(default_factory=list)
+    auto_resolved_files: list[str] = Field(default_factory=list)
     main_recent_commits: str = ""
     raw_output: str = ""
 
     @property
     def has_conflicts(self) -> bool:
         return len(self.conflicting_files) > 0
+
+    @property
+    def file_count(self) -> int:
+        return len(self.conflicting_files)
+
+    @property
+    def total_hunks(self) -> int:
+        return sum(cf.hunk_count for cf in self.conflicting_files)
+
+    @property
+    def total_conflict_lines(self) -> int:
+        return sum(cf.conflict_lines for cf in self.conflicting_files)
 
 
 class TokenUsage(BaseModel):
