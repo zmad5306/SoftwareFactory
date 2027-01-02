@@ -1435,6 +1435,15 @@ def create_demo_runtime(step_delay_seconds: float = 0.75) -> FactoryRuntimeManag
             stage_model: str | None = None,
         ) -> None:
             nonlocal total_usage, step, sim_gen_seconds, sim_comp_tokens, sim_max_tps, sim_samples
+            from vibefab.coordination import check_pause_or_cancel
+
+            check_pause_or_cancel(
+                stage=stage_key,
+                detail=f"Paused before {stage_key.replace('_', ' ')} stage",
+                run_id=run_id,
+                issue_number=issue.number,
+                on_event=emit,
+            )
             step += 1
             used_model = stage_model or model_name
             max_role_steps = config.profiles[profile_name].resolve_role(role).max_tool_steps

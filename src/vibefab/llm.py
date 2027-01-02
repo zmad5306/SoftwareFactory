@@ -16,6 +16,7 @@ from typing import Any, Protocol
 from pydantic import BaseModel
 
 from vibefab.config import GuardrailsConfig, RoleModelConfig
+from vibefab.coordination import check_pause_or_cancel
 from vibefab.models import RoleName, TokenUsage
 from vibefab.safety import CostBudgetTracker
 from vibefab.tools import WorkspaceToolbox
@@ -852,6 +853,11 @@ def run_bounded_tool_loop(
     )
     compact_char_threshold = compact_token_threshold * 4
     for step in range(max_steps):
+        check_pause_or_cancel(
+            stage=role.value,
+            detail=f"Paused before turn {step + 1}/{max_steps} ({role.value})",
+            budget=budget,
+        )
         budget.check()
         # Compact bulky older tool results only when approaching the context ceiling so normal
         # turns preserve full KV-cache prefix hits while long Build loops never hit num_ctx.
@@ -994,6 +1000,14 @@ def run_bounded_tool_loop(
             }
             messages.append(assistant_msg)
             for idx, tc in enumerate(response.tool_calls):
+                check_pause_or_cancel(
+                    stage=role.value,
+                    detail=(
+                        f"Paused before tool {tc.name} "
+                        f"({idx + 1}/{len(response.tool_calls)}, turn {step + 1}/{max_steps})"
+                    ),
+                    budget=budget,
+                )
                 args_preview = _format_tool_args_preview(tc.name, tc.arguments)
                 _emit_progress(
                     on_event,
@@ -1221,6 +1235,11 @@ def run_bounded_tool_loop(
             and not is_final_turn
             and step < max_steps - 2
         ):
+            check_pause_or_cancel(
+                stage=role.value,
+                detail=f"Paused before local verification (turn {step + 1}/{max_steps})",
+                budget=budget,
+            )
             gate_feedback = completion_gate()
             if gate_feedback:
                 logger.info(
@@ -1324,6 +1343,14 @@ def run_structured_role_loop[TModel: BaseModel](
                 model_config.model_copy(update={"reasoning_effort": "low"})
                 if (model_config.reasoning_effort or "").lower() in {"medium", "high", "xhigh", "max"}
                 else model_config
+            )
+            check_pause_or_cancel(
+                stage=role.value,
+                detail=(
+                    f"Paused before JSON repair turn {attempt + 1}/{max_parse_retries} "
+                    f"({role.value})"
+                ),
+                budget=budget,
             )
             t0 = time.monotonic()
             response = _invoke_gateway(

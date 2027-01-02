@@ -572,7 +572,25 @@ def cmd_daemon(
         f"max_parallel={eff_parallel}, local_llm_slots={min(cfg.parallel.max_local_llm_workers, eff_parallel)}, "
         f"merge_gate={'on' if cfg.external_uat.enabled else 'off'})"
     )
+    import os
+    import signal
+
     orchestrator = FactoryOrchestrator(cfg)
+    if hasattr(signal, "SIGUSR1") and hasattr(signal, "SIGUSR2"):
+        def _on_pause_sig(_signum: int, _frame: Any) -> None:
+            orchestrator.pause(reason="Paused via SIGUSR1")
+            console.print("[yellow]VibeFab daemon paused (SIGUSR1) — send SIGUSR2 to resume.[/yellow]")
+
+        def _on_resume_sig(_signum: int, _frame: Any) -> None:
+            orchestrator.resume()
+            console.print("[green]VibeFab daemon resumed (SIGUSR2).[/green]")
+
+        signal.signal(signal.SIGUSR1, _on_pause_sig)
+        signal.signal(signal.SIGUSR2, _on_resume_sig)
+        console.print(
+            f"[dim]Tip: kill -USR1 {os.getpid()} to pause all work, "
+            f"kill -USR2 {os.getpid()} to resume.[/dim]"
+        )
     orchestrator.run_daemon(max_polls=max_polls, on_summary=_print_run_summary)
 
 

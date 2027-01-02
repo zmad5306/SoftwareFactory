@@ -4,6 +4,8 @@ import {
   History,
   KanbanSquare,
   LayoutDashboard,
+  Pause,
+  Play,
   ShieldCheck,
   Sparkles,
   X,
@@ -51,6 +53,7 @@ import {
   type BoardPayload,
   type CompletedMonitorRun,
   type DaemonState,
+  type FactoryPauseState,
   type GitHubAuthStatus,
   type RefinementActivity,
   type RefinementSessionSummary,
@@ -273,6 +276,13 @@ export function App() {
   useEffect(() => {
     daemonRunningRef.current = daemonRunning
   }, [daemonRunning])
+
+  const pauseState = runtime?.pause ?? null
+  const factoryPaused = Boolean(pauseState?.paused)
+  const factoryPausedRef = useRef<boolean>(false)
+  useEffect(() => {
+    factoryPausedRef.current = factoryPaused
+  }, [factoryPaused])
 
   useEffect(() => {
     document.title =
@@ -924,13 +934,24 @@ export function App() {
                 ? (ev.scheduler_status as SchedulerStatus)
                 : null
               : prev.scheduler_status
+          const nextPause =
+            'pause' in ev && ev.pause && typeof ev.pause === 'object'
+              ? (ev.pause as FactoryPauseState)
+              : prev.pause
           return {
             ...prev,
             worker_state: nextWorkerState,
+            pause: nextPause,
             max_parallel_issues: nextMaxParallel,
             scheduler_status: nextScheduler,
           }
         })
+        return
+      }
+
+      if (type === 'factory_pause_state' && ev.pause && typeof ev.pause === 'object') {
+        const nextPause = ev.pause as FactoryPauseState
+        setRuntime((prev) => (prev ? { ...prev, pause: nextPause } : prev))
         return
       }
 
@@ -1355,6 +1376,24 @@ export function App() {
     }
   }, [])
 
+  const handleTogglePause = useCallback(async () => {
+    setBusyAction(true)
+    setBanner(null)
+    try {
+      const nextPause = factoryPausedRef.current
+        ? await api.resumeFactory()
+        : await api.pauseFactory()
+      setRuntime((prev) => (prev ? { ...prev, pause: nextPause } : prev))
+    } catch (err) {
+      setBanner({
+        kind: 'error',
+        message: err instanceof Error ? err.message : 'Failed to toggle factory pause',
+      })
+    } finally {
+      setBusyAction(false)
+    }
+  }, [])
+
   const handleDemoMergePr = useCallback(
     async (issueNumber: number) => {
       setBusyAction(true)
@@ -1671,7 +1710,7 @@ export function App() {
 
   return (
     <SummaryProvider
-      workerBusy={workerBusy}
+      workerBusy={workerBusy || factoryPaused}
       summarizerStatus={overview?.summarizer ?? null}
     >
     <div className="app-shell">
@@ -1679,6 +1718,7 @@ export function App() {
         overview={overview}
         workerBusy={workerBusy}
         daemonRunning={daemonRunning}
+        pauseState={pauseState}
         activeRuns={activeRuns}
         maxParallelIssues={maxParallelIssues}
         activeRunIssueNumber={activeRunIssueNumber}
@@ -1701,6 +1741,7 @@ export function App() {
         unreadNotifications={unreadNotifications}
         onRunNext={handleRunNext}
         onToggleDaemon={handleToggleDaemon}
+        onTogglePause={handleTogglePause}
         onRefresh={handleManualRefresh}
         refreshing={refreshing}
         busyAction={busyAction}
@@ -1792,7 +1833,7 @@ export function App() {
             <span>Live monitor</span>
             {activeRuns.length > 0 && (
               <>
-                <span className="conn-dot running" />
+                <span className={`conn-dot ${factoryPaused ? 'paused' : 'running'}`} />
                 {activeRuns.length > 1 && <span className="tab-count">{activeRuns.length}</span>}
               </>
             )}
@@ -1817,6 +1858,55 @@ export function App() {
       </nav>
 
       <main className="main-content">
+        {factoryPaused && pauseState && (
+          <div
+            id="factory-pause-banner"
+            className={`factory-pause-banner ${
+              pauseState.state === 'pausing' ? 'is-pausing' : 'is-paused'
+            }`}
+            role="status"
+            aria-live="polite"
+          >
+            <div className="factory-pause-banner-body">
+              <Pause size={15} className="factory-pause-banner-icon" aria-hidden="true" />
+              <div className="factory-pause-banner-text">
+                <strong>
+                  {pauseState.state === 'pausing'
+                    ? `Pausing factory (${pauseState.paused_count}/${pauseState.active_count} paused)`
+                    : 'Factory paused'}
+                </strong>
+                <span>
+                  {pauseState.state === 'pausing'
+                    ? `New work is paused. Waiting for ${pauseState.in_flight_count} active ${
+                        pauseState.in_flight_count === 1 ? 'run' : 'runs'
+                      } to finish the current turn/command before parking — no context or progress will be lost.`
+                    : pauseState.active_count > 0
+                      ? `${pauseState.active_count} active ${
+                          pauseState.active_count === 1 ? 'run is' : 'runs are'
+                        } parked cleanly with full context preserved. No new work will be started${
+                          daemonRunning ? ' (daemon paused)' : ''
+                        }.`
+                      : `No new work will be started or dispatched${
+                          daemonRunning ? ' (daemon paused)' : ''
+                        }.`}
+                </span>
+              </div>
+            </div>
+            <div className="factory-pause-banner-actions">
+              <button
+                id="btn-banner-resume"
+                type="button"
+                className="btn btn-sm btn-pause-active"
+                onClick={handleTogglePause}
+                disabled={busyAction}
+              >
+                <Play size={12} />
+                <span>{pauseState.active_count > 0 ? 'Resume all' : 'Resume'}</span>
+              </button>
+            </div>
+          </div>
+        )}
+
         {banner && (
           <div className={`alert-banner ${banner.kind}`} role="alert">
             <HumanText
@@ -1873,7 +1963,7 @@ export function App() {
                 onNavigateAudit={handleOpenAudit}
                 onNavigateHistory={handleOpenHistory}
                 onRunNext={handleRunNext}
-                busyAction={busyAction}
+                busyAction={busyAction || factoryPaused}
               />
             )}
 
@@ -1920,7 +2010,7 @@ export function App() {
               <BoardView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={atCapacity}
+                workerBusy={atCapacity || factoryPaused}
                 activeRunsByIssue={activeRunsByIssue}
                 onOpenRunInMonitor={handleOpenRunInMonitor}
                 onSelectIssue={selectIssue}
@@ -1935,7 +2025,7 @@ export function App() {
               <DependencyGraphView
                 board={board}
                 demoMode={overview.demo_mode}
-                workerBusy={atCapacity}
+                workerBusy={atCapacity || factoryPaused}
                 activeRunsByIssue={activeRunsByIssue}
                 onOpenRunInMonitor={handleOpenRunInMonitor}
                 onSelectIssue={selectIssue}
@@ -1961,6 +2051,7 @@ export function App() {
                 onSelectTab={handleSelectMonitorTab}
                 onDismissCompletedRun={handleDismissCompletedRun}
                 onCancelRun={handleCancelRun}
+                onTogglePause={handleTogglePause}
               />
             )}
 
@@ -1986,7 +2077,7 @@ export function App() {
         <IssueDrawer
           issueNumber={selectedIssue}
           demoMode={overview.demo_mode}
-          workerBusy={atCapacity}
+          workerBusy={atCapacity || factoryPaused}
           activeRunId={activeRunsByIssue[selectedIssue] ?? null}
           onOpenRunInMonitor={handleOpenRunInMonitor}
           externalUatDefaults={overview.external_uat}

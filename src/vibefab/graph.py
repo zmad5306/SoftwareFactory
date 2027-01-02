@@ -18,7 +18,14 @@ from langgraph.graph import END, START, StateGraph
 
 from vibefab.audit import AuditStore
 from vibefab.config import FactoryConfig, ResolvedSandboxConfig, TargetRepoConfig
-from vibefab.coordination import RepoCoordinator, RunCancelledError, run_log_context
+from vibefab.coordination import (
+    FactoryPauseController,
+    RepoCoordinator,
+    RunCancelledError,
+    check_pause_or_cancel,
+    run_execution_control,
+    run_log_context,
+)
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_client import STATUS_COMMENT_MARKER, STATUS_COMMENT_MARKERS, GitHubControlPlane
 from vibefab.integrity import format_integrity_report_markdown, run_diff_integrity_guards
@@ -760,6 +767,7 @@ class PipelineContext:
     coordinator: RepoCoordinator | None = None
     in_flight_issues_provider: Callable[[], Collection[int]] | None = None
     cancel_event: threading.Event | None = None
+    pause_controller: FactoryPauseController | None = None
 
 
 _REWORK_CMD_LINE_RE = re.compile(
@@ -1889,6 +1897,19 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                         step_summaries.append(f"{sid}: {build_step.title}")
                         continue
 
+                    check_pause_or_cancel(
+                        stage="build",
+                        detail=(
+                            f"Paused before Build step {idx + 1}/{total_steps}: {build_step.title}"
+                        ),
+                        pause_controller=ctx.pause_controller,
+                        cancel_event=ctx.cancel_event,
+                        run_id=state["run_id"],
+                        issue_number=ctx.issue.number,
+                        budget=ctx.budget,
+                        on_event=ctx.on_event,
+                    )
+
                     step += 1
                     completed_objs = [
                         bs
@@ -2544,6 +2565,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
 
         try:
             for reviewer_role in routing.reviewers:
+                check_pause_or_cancel(
+                    stage=reviewer_role.value,
+                    detail=f"Paused before {reviewer_role.value.replace('_', ' ')}",
+                    pause_controller=ctx.pause_controller,
+                    cancel_event=ctx.cancel_event,
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    budget=ctx.budget,
+                    on_event=ctx.on_event,
+                )
                 step += 1
                 logger.info(
                     "=== Phase %d: Review (%s, issue #%d) ===",
@@ -2644,6 +2675,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     ctx.issue.number,
                 )
             elif not rejection_blocks and routing.adversarial_security_required and adv_cfg.enabled:
+                check_pause_or_cancel(
+                    stage=RoleName.ADVERSARIAL_SECURITY.value,
+                    detail="Paused before Frontier Adversarial Security Review",
+                    pause_controller=ctx.pause_controller,
+                    cancel_event=ctx.cancel_event,
+                    run_id=state["run_id"],
+                    issue_number=ctx.issue.number,
+                    budget=ctx.budget,
+                    on_event=ctx.on_event,
+                )
                 step += 1
                 logger.info(
                     "=== Phase %d: Frontier Adversarial Security Review (issue #%d, provider=%s/%s) ===",
@@ -3987,30 +4028,43 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
             "rescope_reason": outcome.reason,
         }
 
-    def _guard_cancel(fn: Callable[[FactoryGraphState], FactoryGraphState]) -> Any:
+    def _guard_pause_and_cancel(
+        stage_name: str,
+        fn: Callable[[FactoryGraphState], FactoryGraphState],
+    ) -> Any:
         def _wrapped(state: FactoryGraphState) -> FactoryGraphState:
-            if ctx.cancel_event is not None and ctx.cancel_event.is_set():
-                raise RunCancelledError(
-                    f"Run {state.get('run_id', '')} for issue #{ctx.issue.number} was cancelled."
-                )
+            check_pause_or_cancel(
+                stage=stage_name,
+                detail=f"Paused before {stage_name.replace('_', ' ')} stage",
+                pause_controller=ctx.pause_controller,
+                cancel_event=ctx.cancel_event,
+                run_id=state.get("run_id"),
+                issue_number=ctx.issue.number,
+                budget=ctx.budget,
+                on_event=ctx.on_event,
+            )
             return fn(state)
 
         return _wrapped
 
     # Register nodes (Spec -> Plan -> Build -> Test -> Review -> Accept -> Publish -> Merge)
-    graph.add_node("spec", _guard_cancel(node_spec))
-    graph.add_node("plan", _guard_cancel(node_plan))
-    graph.add_node("build", _guard_cancel(node_build))
-    graph.add_node("test", _guard_cancel(node_test))
-    graph.add_node("review", _guard_cancel(node_review))
-    graph.add_node("accept", _guard_cancel(node_accept))
-    graph.add_node("rework_router", _guard_cancel(node_rework_router))
-    graph.add_node("fallback_unblock", _guard_cancel(node_fallback_unblock))
-    graph.add_node("publish", _guard_cancel(node_publish))
-    graph.add_node("merge", _guard_cancel(node_merge))
-    graph.add_node("rescope", _guard_cancel(node_rescope))
-    graph.add_node("mark_blocked", _guard_cancel(node_mark_blocked))
-    graph.add_node("mark_needs_human", _guard_cancel(node_mark_needs_human))
+    graph.add_node("spec", _guard_pause_and_cancel("spec", node_spec))
+    graph.add_node("plan", _guard_pause_and_cancel("plan", node_plan))
+    graph.add_node("build", _guard_pause_and_cancel("build", node_build))
+    graph.add_node("test", _guard_pause_and_cancel("test", node_test))
+    graph.add_node("review", _guard_pause_and_cancel("review", node_review))
+    graph.add_node("accept", _guard_pause_and_cancel("accept", node_accept))
+    graph.add_node("rework_router", _guard_pause_and_cancel("rework_router", node_rework_router))
+    graph.add_node(
+        "fallback_unblock", _guard_pause_and_cancel("fallback_unblock", node_fallback_unblock)
+    )
+    graph.add_node("publish", _guard_pause_and_cancel("publish", node_publish))
+    graph.add_node("merge", _guard_pause_and_cancel("merge", node_merge))
+    graph.add_node("rescope", _guard_pause_and_cancel("rescope", node_rescope))
+    graph.add_node("mark_blocked", _guard_pause_and_cancel("mark_blocked", node_mark_blocked))
+    graph.add_node(
+        "mark_needs_human", _guard_pause_and_cancel("mark_needs_human", node_mark_needs_human)
+    )
 
     # Conditional edges
     def route_entry(state: FactoryGraphState) -> str:
@@ -4296,7 +4350,17 @@ def execute_issue_pipeline(ctx: PipelineContext, run_id: str) -> RunSummary:
     cancelled = False
     cancel_reason = ""
     final_state: FactoryGraphState = initial_state
-    with run_log_context(run_id=run_id, issue_number=ctx.issue.number):
+    with (
+        run_log_context(run_id=run_id, issue_number=ctx.issue.number),
+        run_execution_control(
+            run_id=run_id,
+            issue_number=ctx.issue.number,
+            pause_controller=ctx.pause_controller,
+            cancel_event=ctx.cancel_event,
+            budget=ctx.budget,
+            on_event=ctx.on_event,
+        ),
+    ):
         checkpoint_conn = sqlite3.connect(
             str(ctx.config.checkpoint_db_path),
             timeout=15.0,

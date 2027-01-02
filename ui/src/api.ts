@@ -2,6 +2,7 @@ import type {
   BoardPayload,
   DaemonState,
   DashboardPayload,
+  FactoryPauseState,
   GitHubAuthStatus,
   GitHubRepoEntry,
   HumanSummaryLookupResponse,
@@ -248,6 +249,16 @@ export const api = {
     }),
   stopDaemon: () =>
     requestJson<DaemonState>('/api/actions/daemon/stop', {
+      method: 'POST',
+    }),
+  getPauseState: () => requestJson<FactoryPauseState>('/api/actions/pause'),
+  pauseFactory: (reason?: string) =>
+    requestJson<FactoryPauseState>('/api/actions/pause', {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason ?? '' }),
+    }),
+  resumeFactory: () =>
+    requestJson<FactoryPauseState>('/api/actions/resume', {
       method: 'POST',
     }),
   refreshBoard: () =>

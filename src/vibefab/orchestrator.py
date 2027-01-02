@@ -28,7 +28,14 @@ from vibefab.config import (
     load_repo_agent_instructions,
     resolve_sandbox_config,
 )
-from vibefab.coordination import RepoCoordinator, default_coordinator, run_log_context
+from vibefab.coordination import (
+    FactoryPauseController,
+    RepoCoordinator,
+    check_pause_or_cancel,
+    default_coordinator,
+    run_execution_control,
+    run_log_context,
+)
 from vibefab.frontier import FrontierProvider, FrontierProviderRegistry
 from vibefab.github_auth import (
     GitHubAuthProvider,
@@ -135,9 +142,13 @@ class FactoryOrchestrator:
         coordinator: RepoCoordinator | None = None,
         hw_controller: HardwareAdmissionController | None = None,
         in_flight_issues_provider: Callable[[], Collection[int]] | None = None,
+        pause_controller: FactoryPauseController | None = None,
     ) -> None:
         self.config = config
         self.coordinator: RepoCoordinator = coordinator or default_coordinator()
+        self.pause_controller: FactoryPauseController = (
+            pause_controller or FactoryPauseController()
+        )
         self.hw_controller: HardwareAdmissionController | None = hw_controller
         self._external_in_flight_provider = in_flight_issues_provider
         self._pool_lock = threading.RLock()
@@ -305,7 +316,37 @@ class FactoryOrchestrator:
             if ev is None:
                 return False
             ev.set()
-            return True
+        pause_ctrl = getattr(self, "pause_controller", None)
+        if pause_ctrl is not None:
+            pause_ctrl.wake_all()
+        return True
+
+    def _get_pause_controller(self) -> FactoryPauseController:
+        ctrl = getattr(self, "pause_controller", None)
+        if ctrl is None:
+            ctrl = FactoryPauseController()
+            self.pause_controller = ctrl
+        return ctrl
+
+    def pause(self, reason: str = "") -> dict[str, Any]:
+        """Pause all active workers at the next safe turn/step and stop dispatching new work."""
+        self._get_pause_controller().pause(reason=reason)
+        state = self.get_pause_state()
+        self._emit("factory_pause_state", pause=state)
+        return state
+
+    def resume(self) -> dict[str, Any]:
+        """Resume all paused workers and re-enable dispatching new work."""
+        self._get_pause_controller().resume()
+        state = self.get_pause_state()
+        self._emit("factory_pause_state", pause=state)
+        return state
+
+    def get_pause_state(self) -> dict[str, Any]:
+        """Return current factory-wide pause state including parked vs in-flight workers."""
+        with self._pool_lock:
+            active_ids = list(self._active_workers.keys())
+        return self._get_pause_controller().snapshot(active_run_ids=active_ids)
 
     def _emit(self, event_type: str, **payload: Any) -> None:
         rid = payload.get("run_id")
@@ -485,7 +526,16 @@ class FactoryOrchestrator:
             prior_run_count = 0
 
         try:
-            with run_log_context(run_id=run_id, issue_number=issue.number):
+            with (
+                run_log_context(run_id=run_id, issue_number=issue.number),
+                run_execution_control(
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    pause_controller=getattr(self, "pause_controller", None),
+                    cancel_event=eff_cancel_event,
+                    on_event=worker_on_event,
+                ),
+            ):
                 self._emit(
                     "workspace_prep",
                     run_id=run_id,
@@ -505,6 +555,10 @@ class FactoryOrchestrator:
                     max_cost_usd=self.config.guardrails.max_cost_usd_per_issue,
                     phase="preparing_worktree",
                     message=f"Preparing isolated git worktree ({branch_name})...",
+                )
+                check_pause_or_cancel(
+                    stage="workspace_prep",
+                    detail="Paused before preparing git worktree",
                 )
 
                 handle = self.workspace.prepare_issue_workspace(
@@ -680,6 +734,7 @@ class FactoryOrchestrator:
                         coordinator=getattr(self, "coordinator", None),
                         in_flight_issues_provider=self.get_in_flight_issues,
                         cancel_event=eff_cancel_event,
+                        pause_controller=getattr(self, "pause_controller", None),
                     )
                     summary = execute_issue_pipeline(ctx, run_id=run_id)
                     self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
@@ -752,6 +807,8 @@ class FactoryOrchestrator:
         effort: str | None = None,
         skill: str | None = None,
         auto_merge: bool | None = None,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunSummary:
         """Run standalone external UAT acceptance review against an issue's open Pull Request."""
         started_at = datetime.now(UTC).isoformat()
@@ -764,11 +821,19 @@ class FactoryOrchestrator:
                 "Run the factory pipeline first to open a PR before running external UAT."
             )
 
-        run_id = (
+        run_id = run_id or (
             f"uat-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
         )
+        eff_cancel_event = self._register_active_worker(
+            run_id=run_id,
+            issue_number=issue.number,
+            current_stage="merge",
+            active_tier="frontier",
+            cancel_event=cancel_event,
+        )
+        worker_on_event = self._make_worker_event_callback(run_id)
         self.audit.start_run(
             run_id=run_id,
             issue_number=issue.number,
@@ -811,130 +876,149 @@ class FactoryOrchestrator:
             message=f"Checking out PR #{pr.number} branch ({pr.head_branch}) for external UAT...",
         )
 
-        handle = self.workspace.prepare_review_workspace(
-            issue_number=issue.number,
-            branch_name=pr.head_branch,
-            base_branch=pr.base_branch,
-        )
+        handle: WorkspaceHandle | None = None
         try:
-            target_config = TargetRepoConfig.load_or_detect(
-                handle.worktree_path,
-                override_path=self.config.target_repo_config_override,
-            )
-            diff_text = self.workspace.get_diff(handle, against_base=True)
-            changed_files = self.workspace.get_changed_files(handle)
-            self.audit.save_diff_artifact(run_id, diff_text)
-
-            effective_config = self.config
-            if auto_merge is not None:
-                effective_config = self.config.model_copy(deep=True)
-                effective_config.external_uat.auto_merge = auto_merge
-
-            integrity_report = run_diff_integrity_guards(
-                diff_text,
-                conformance_suites=target_config.conformance_suites,
-                ban_production_stubs=target_config.ban_production_stubs,
-                worktree_path=handle.worktree_path,
-            )
-            prior_rejections = count_prior_uat_rejections(issue, pr)
-            pre_merge = evaluate_pre_merge_route(
-                config=effective_config,
-                target_config=target_config,
-                issue=issue,
-                metadata=metadata,
-                changed_files=changed_files,
-                diff_text=diff_text,
-                integrity_report=integrity_report,
-                merge_round=prior_rejections + 1,
-                provider_override=provider,
-                cli_model=model,
-                cli_effort=effort,
-            )
-            router_decisions = RunRouterDecisions(pre_merge=pre_merge)
-            try:
-                self.audit.save_router_decisions(run_id, router_decisions)
-            except Exception as save_exc:  # noqa: BLE001
-                logger.debug("Could not persist run_uat router decision: %s", save_exc)
-            self._emit(
-                "router_decision",
-                run_id=run_id,
-                issue_number=issue.number,
-                phase="pre_merge",
-                decision=pre_merge.model_dump(),
-            )
-
-            self._emit(
-                "stage_started",
-                run_id=run_id,
-                issue_number=issue.number,
-                stage="merge",
-                rework_cycles=0,
-                usage=TokenUsage().model_dump(),
-            )
-            self.github.upsert_status_comment(
-                issue.number,
-                render_status_comment(
+            with (
+                run_log_context(run_id=run_id, issue_number=issue.number),
+                run_execution_control(
                     run_id=run_id,
-                    stage="merge",
-                    status=StatusLabel.IN_PROGRESS,
-                    branch_name=pr.head_branch,
-                    rework_cycles=0,
-                    max_rework_cycles=self.config.guardrails.max_rework_cycles,
-                    pr_url=pr.html_url,
-                    detail="Running automated Merge gate acceptance review...",
+                    issue_number=issue.number,
+                    pause_controller=getattr(self, "pause_controller", None),
+                    cancel_event=eff_cancel_event,
+                    on_event=worker_on_event,
                 ),
-            )
-
-            use_local_auto_merge = (
-                pre_merge.route == "local_auto_merge"
-                and effective_config.router.enabled
-                and provider is None
-                and model is None
-                and effort is None
-            )
-            if use_local_auto_merge:
-                outcome = execute_local_auto_merge(
-                    config=effective_config,
-                    target_config=target_config,
-                    github=self.github,
-                    workspace=self.workspace,
-                    handle=handle,
-                    audit=self.audit,
-                    issue=issue,
-                    metadata=metadata,
-                    pr=pr,
-                    run_id=run_id,
-                    iteration=1,
-                    pre_merge_decision=pre_merge,
-                    coordinator=getattr(self, "coordinator", None),
-                    in_flight_issues_provider=self.get_in_flight_issues,
+            ):
+                check_pause_or_cancel(
+                    stage="merge",
+                    detail="Paused before checking out PR branch for Merge gate",
                 )
-            else:
-                outcome = execute_external_uat(
+                handle = self.workspace.prepare_review_workspace(
+                    issue_number=issue.number,
+                    branch_name=pr.head_branch,
+                    base_branch=pr.base_branch,
+                )
+                target_config = TargetRepoConfig.load_or_detect(
+                    handle.worktree_path,
+                    override_path=self.config.target_repo_config_override,
+                )
+                diff_text = self.workspace.get_diff(handle, against_base=True)
+                changed_files = self.workspace.get_changed_files(handle)
+                self.audit.save_diff_artifact(run_id, diff_text)
+
+                effective_config = self.config
+                if auto_merge is not None:
+                    effective_config = self.config.model_copy(deep=True)
+                    effective_config.external_uat.auto_merge = auto_merge
+
+                integrity_report = run_diff_integrity_guards(
+                    diff_text,
+                    conformance_suites=target_config.conformance_suites,
+                    ban_production_stubs=target_config.ban_production_stubs,
+                    worktree_path=handle.worktree_path,
+                )
+                prior_rejections = count_prior_uat_rejections(issue, pr)
+                pre_merge = evaluate_pre_merge_route(
                     config=effective_config,
                     target_config=target_config,
-                    github=self.github,
-                    workspace=self.workspace,
-                    handle=handle,
-                    audit=self.audit,
                     issue=issue,
                     metadata=metadata,
-                    pr=pr,
-                    run_id=run_id,
-                    iteration=1,
-                    registry=self.uat_registry,
-                    provider_override=self.uat_provider,
-                    cli_provider=provider,
+                    changed_files=changed_files,
+                    diff_text=diff_text,
+                    integrity_report=integrity_report,
+                    merge_round=prior_rejections + 1,
+                    provider_override=provider,
                     cli_model=model,
                     cli_effort=effort,
-                    cli_skill=skill,
-                    force_enabled=True,
-                    pre_merge_decision=pre_merge,
-                    on_event=self.on_event,
-                    coordinator=getattr(self, "coordinator", None),
-                    in_flight_issues_provider=self.get_in_flight_issues,
                 )
-            usage = outcome.result.usage if outcome.result is not None else TokenUsage()
+                router_decisions = RunRouterDecisions(pre_merge=pre_merge)
+                try:
+                    self.audit.save_router_decisions(run_id, router_decisions)
+                except Exception as save_exc:  # noqa: BLE001
+                    logger.debug("Could not persist run_uat router decision: %s", save_exc)
+                self._emit(
+                    "router_decision",
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    phase="pre_merge",
+                    decision=pre_merge.model_dump(),
+                )
+
+                check_pause_or_cancel(
+                    stage="merge",
+                    detail="Paused before Merge gate acceptance review",
+                )
+                self._emit(
+                    "stage_started",
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    stage="merge",
+                    rework_cycles=0,
+                    usage=TokenUsage().model_dump(),
+                )
+                self.github.upsert_status_comment(
+                    issue.number,
+                    render_status_comment(
+                        run_id=run_id,
+                        stage="merge",
+                        status=StatusLabel.IN_PROGRESS,
+                        branch_name=pr.head_branch,
+                        rework_cycles=0,
+                        max_rework_cycles=self.config.guardrails.max_rework_cycles,
+                        pr_url=pr.html_url,
+                        detail="Running automated Merge gate acceptance review...",
+                    ),
+                )
+
+                use_local_auto_merge = (
+                    pre_merge.route == "local_auto_merge"
+                    and effective_config.router.enabled
+                    and provider is None
+                    and model is None
+                    and effort is None
+                )
+                if use_local_auto_merge:
+                    outcome = execute_local_auto_merge(
+                        config=effective_config,
+                        target_config=target_config,
+                        github=self.github,
+                        workspace=self.workspace,
+                        handle=handle,
+                        audit=self.audit,
+                        issue=issue,
+                        metadata=metadata,
+                        pr=pr,
+                        run_id=run_id,
+                        iteration=1,
+                        pre_merge_decision=pre_merge,
+                        coordinator=getattr(self, "coordinator", None),
+                        in_flight_issues_provider=self.get_in_flight_issues,
+                    )
+                else:
+                    outcome = execute_external_uat(
+                        config=effective_config,
+                        target_config=target_config,
+                        github=self.github,
+                        workspace=self.workspace,
+                        handle=handle,
+                        audit=self.audit,
+                        issue=issue,
+                        metadata=metadata,
+                        pr=pr,
+                        run_id=run_id,
+                        iteration=1,
+                        registry=self.uat_registry,
+                        provider_override=self.uat_provider,
+                        cli_provider=provider,
+                        cli_model=model,
+                        cli_effort=effort,
+                        cli_skill=skill,
+                        force_enabled=True,
+                        pre_merge_decision=pre_merge,
+                        on_event=worker_on_event,
+                        coordinator=getattr(self, "coordinator", None),
+                        in_flight_issues_provider=self.get_in_flight_issues,
+                    )
+                usage = outcome.result.usage if outcome.result is not None else TokenUsage()
             if outcome.local_auto_merged or use_local_auto_merge:
                 model_label = "deterministic-local-auto-merge"
             elif outcome.result is not None:
@@ -997,13 +1081,14 @@ class FactoryOrchestrator:
             self.notifications.notify_from_summary(summary, issue_url=issue.html_url)
             return summary
         finally:
-            if not self.keep_worktree:
+            if handle is not None and not self.keep_worktree:
                 try:
                     self.workspace.cleanup_workspace(handle)
                 except Exception as exc:  # noqa: BLE001
                     logger.warning(
                         "Failed to clean up Merge worktree %s: %s", handle.worktree_path, exc
                     )
+            self._unregister_active_worker(run_id)
 
     def run_next_uat(
         self,
@@ -1041,6 +1126,8 @@ class FactoryOrchestrator:
         auto_apply: bool | None = None,
         scope_issues: list[str] | None = None,
         suggested_splits: list[str] | None = None,
+        run_id: str | None = None,
+        cancel_event: threading.Event | None = None,
     ) -> RunSummary:
         """Run standalone extensible automated rescoping on a specific GitHub issue."""
         started_at = datetime.now(UTC).isoformat()
@@ -1048,11 +1135,19 @@ class FactoryOrchestrator:
         metadata = parse_issue_metadata(issue)
         branch_name = branch_name_for_issue(issue.number, issue.title)
 
-        run_id = (
+        run_id = run_id or (
             f"rescope-{issue.number}-"
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
         )
+        eff_cancel_event = self._register_active_worker(
+            run_id=run_id,
+            issue_number=issue.number,
+            current_stage="rescope",
+            active_tier="frontier",
+            cancel_event=cancel_event,
+        )
+        worker_on_event = self._make_worker_event_callback(run_id)
         self.audit.start_run(
             run_id=run_id,
             issue_number=issue.number,
@@ -1072,37 +1167,55 @@ class FactoryOrchestrator:
         handle: WorkspaceHandle | None = None
         finished_recorded = False
         try:
-            handle = self.workspace.prepare_issue_workspace(
-                issue_number=issue.number,
-                branch_name=branch_name,
-                base_branch=self.config.default_branch,
-                is_rework=False,
-            )
-            target_config = TargetRepoConfig.load_or_detect(
-                handle.worktree_path,
-                override_path=self.config.target_repo_config_override,
-            )
-            outcome = execute_rescope(
-                config=self.config,
-                target_config=target_config,
-                github=self.github,
-                worktree_path=handle.worktree_path,
-                audit=self.audit,
-                issue=issue,
-                metadata=metadata,
-                run_id=run_id,
-                iteration=1,
-                scope_issues=scope_issues,
-                suggested_splits=suggested_splits,
-                registry=self.rescope_registry,
-                provider_override=self.rescope_provider,
-                cli_provider=provider,
-                cli_model=model,
-                cli_effort=effort,
-                cli_skill=skill,
-                cli_auto_apply=auto_apply,
-                on_event=self.on_event,
-            )
+            with (
+                run_log_context(run_id=run_id, issue_number=issue.number),
+                run_execution_control(
+                    run_id=run_id,
+                    issue_number=issue.number,
+                    pause_controller=getattr(self, "pause_controller", None),
+                    cancel_event=eff_cancel_event,
+                    on_event=worker_on_event,
+                ),
+            ):
+                check_pause_or_cancel(
+                    stage="rescope",
+                    detail="Paused before preparing workspace for Rescope",
+                )
+                handle = self.workspace.prepare_issue_workspace(
+                    issue_number=issue.number,
+                    branch_name=branch_name,
+                    base_branch=self.config.default_branch,
+                    is_rework=False,
+                )
+                target_config = TargetRepoConfig.load_or_detect(
+                    handle.worktree_path,
+                    override_path=self.config.target_repo_config_override,
+                )
+                check_pause_or_cancel(
+                    stage="rescope",
+                    detail="Paused before automated Rescope",
+                )
+                outcome = execute_rescope(
+                    config=self.config,
+                    target_config=target_config,
+                    github=self.github,
+                    worktree_path=handle.worktree_path,
+                    audit=self.audit,
+                    issue=issue,
+                    metadata=metadata,
+                    run_id=run_id,
+                    iteration=1,
+                    scope_issues=scope_issues,
+                    suggested_splits=suggested_splits,
+                    registry=self.rescope_registry,
+                    provider_override=self.rescope_provider,
+                    cli_provider=provider,
+                    cli_model=model,
+                    cli_effort=effort,
+                    cli_skill=skill,
+                    cli_auto_apply=auto_apply,
+                    on_event=worker_on_event,
+                )
             usage = outcome.result.usage if outcome.result is not None else TokenUsage()
             if outcome.decision != "skipped":
                 self.github.upsert_status_comment(
@@ -1166,6 +1279,7 @@ class FactoryOrchestrator:
                     logger.warning(
                         "Failed to clean up rescope worktree %s: %s", handle.worktree_path, exc
                     )
+            self._unregister_active_worker(run_id)
 
     def run_next_rescope(
         self,
@@ -1287,6 +1401,14 @@ class FactoryOrchestrator:
             f"{datetime.now(UTC).strftime('%Y%m%dT%H%M%SZ')}-"
             f"{uuid.uuid4().hex[:6]}"
         )
+        eff_cancel_event = self._register_active_worker(
+            run_id=eff_run_id,
+            issue_number=issue.number,
+            current_stage="block_resolver",
+            active_tier="frontier",
+            cancel_event=cancel_event,
+        )
+        worker_on_event = self._make_worker_event_callback(eff_run_id)
         self.audit.start_run(
             run_id=eff_run_id,
             issue_number=issue.number,
@@ -1307,43 +1429,61 @@ class FactoryOrchestrator:
         active_workspace: WorkspaceRunner = self.workspace
         finished_recorded = False
         try:
-            handle = self.workspace.prepare_issue_workspace(
-                issue_number=issue.number,
-                branch_name=branch_name,
-                base_branch=self.config.default_branch,
-                is_rework=True,
-            )
-            target_config = TargetRepoConfig.load_or_detect(
-                handle.worktree_path,
-                override_path=self.config.target_repo_config_override,
-            )
-            active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
-                handle,
-                target_config,
-                run_id=eff_run_id,
-            )
-            outcome = execute_block_resolution(
-                config=self.config,
-                target_config=target_config,
-                github=self.github,
-                workspace=active_workspace,
-                handle=handle,
-                audit=self.audit,
-                issue=issue,
-                all_issues=all_issues,
-                existing_pr=existing_pr,
-                run_id=eff_run_id,
-                registry=self.frontier_registry,
-                provider_override=self.block_resolver_provider,
-                cli_provider=provider,
-                cli_model=model,
-                cli_effort=effort,
-                on_event=self.on_event,
-                cancel_event=cancel_event,
-                sandbox_config=sandbox_cfg,
-                notifications=self.notifications,
-                dockerfile_validator=getattr(self, "sandbox_dockerfile_validator", None),
-            )
+            with (
+                run_log_context(run_id=eff_run_id, issue_number=issue.number),
+                run_execution_control(
+                    run_id=eff_run_id,
+                    issue_number=issue.number,
+                    pause_controller=getattr(self, "pause_controller", None),
+                    cancel_event=eff_cancel_event,
+                    on_event=worker_on_event,
+                ),
+            ):
+                check_pause_or_cancel(
+                    stage="block_resolver",
+                    detail="Paused before preparing workspace for Block Resolver",
+                )
+                handle = self.workspace.prepare_issue_workspace(
+                    issue_number=issue.number,
+                    branch_name=branch_name,
+                    base_branch=self.config.default_branch,
+                    is_rework=True,
+                )
+                target_config = TargetRepoConfig.load_or_detect(
+                    handle.worktree_path,
+                    override_path=self.config.target_repo_config_override,
+                )
+                active_workspace, sandbox_cfg = self._resolve_workspace_for_run(
+                    handle,
+                    target_config,
+                    run_id=eff_run_id,
+                )
+                check_pause_or_cancel(
+                    stage="block_resolver",
+                    detail="Paused before Frontier Block Resolver",
+                )
+                outcome = execute_block_resolution(
+                    config=self.config,
+                    target_config=target_config,
+                    github=self.github,
+                    workspace=active_workspace,
+                    handle=handle,
+                    audit=self.audit,
+                    issue=issue,
+                    all_issues=all_issues,
+                    existing_pr=existing_pr,
+                    run_id=eff_run_id,
+                    registry=self.frontier_registry,
+                    provider_override=self.block_resolver_provider,
+                    cli_provider=provider,
+                    cli_model=model,
+                    cli_effort=effort,
+                    on_event=worker_on_event,
+                    cancel_event=eff_cancel_event,
+                    sandbox_config=sandbox_cfg,
+                    notifications=self.notifications,
+                    dockerfile_validator=getattr(self, "sandbox_dockerfile_validator", None),
+                )
             usage = outcome.turn_result.usage if outcome.turn_result is not None else TokenUsage()
             self.github.upsert_status_comment(
                 issue.number,
@@ -1447,6 +1587,7 @@ class FactoryOrchestrator:
                             issue.number,
                             exc,
                         )
+            self._unregister_active_worker(eff_run_id)
 
     def run_next_block_resolver(
         self,
@@ -1488,9 +1629,17 @@ class FactoryOrchestrator:
                 cancel_event=cancel_event,
             )
         if candidate.kind == "merge":
-            return self.run_uat(candidate.issue_number)
+            return self.run_uat(
+                candidate.issue_number,
+                run_id=run_id,
+                cancel_event=cancel_event,
+            )
         if candidate.kind == "rescope":
-            return self.run_rescope(candidate.issue_number)
+            return self.run_rescope(
+                candidate.issue_number,
+                run_id=run_id,
+                cancel_event=cancel_event,
+            )
         if candidate.kind == "resolve_block":
             return self.run_block_resolver(
                 candidate.issue_number,
@@ -1602,6 +1751,9 @@ class FactoryOrchestrator:
         repo_path: Path | None = None,
     ) -> threading.Thread | SystemAuditReport | None:
         """Spawn a non-blocking background holistic audit when periodic or epic thresholds are met."""
+        pause_ctrl = getattr(self, "pause_controller", None)
+        if pause_ctrl is not None and pause_ctrl.is_paused:
+            return None
         trigger = self.evaluate_system_audit_trigger(summary)
         if trigger is None:
             return None
@@ -1759,6 +1911,7 @@ class FactoryOrchestrator:
             and getattr(br_cfg, "run_in_daemon", False)
         )
 
+        pause_ctrl = self._get_pause_controller()
         try:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=max_parallel,
@@ -1767,6 +1920,13 @@ class FactoryOrchestrator:
                 while (max_polls is None or polls < max_polls) and (
                     stop_event is None or not stop_event.is_set()
                 ):
+                    if pause_ctrl.is_paused:
+                        _reap_finished(wait_all=False)
+                        pause_ctrl.wait_for_unpause(
+                            timeout=1.0,
+                            stop_event=stop_event,
+                        )
+                        continue
                     polls += 1
                     dispatched_any = False
                     decision_bottleneck: str | None = None
@@ -1781,8 +1941,10 @@ class FactoryOrchestrator:
                         decision_bottleneck = decision.bottleneck
                         self._emit("scheduler_decision", decision=decision.model_dump())
 
-                        if decision.available_slots > 0 and (
-                            decision.admit_local or decision.admit_non_gpu
+                        if (
+                            not pause_ctrl.is_paused
+                            and decision.available_slots > 0
+                            and (decision.admit_local or decision.admit_non_gpu)
                         ):
                             issues = self.github.list_issues(state="all")
                             open_prs = self.github.list_open_prs()
@@ -1809,7 +1971,10 @@ class FactoryOrchestrator:
                                 story_affinity=parallel_cfg.story_affinity_enabled,
                             )
                             for cand in candidates:
-                                if stop_event is not None and stop_event.is_set():
+                                if (
+                                    (stop_event is not None and stop_event.is_set())
+                                    or pause_ctrl.is_paused
+                                ):
                                     break
                                 prefix = (
                                     "uat"
@@ -1892,6 +2057,12 @@ class FactoryOrchestrator:
                             break
                     else:
                         sleep_fn(wait_seconds)
+
+                # If exiting while paused, cancel parked workers so draining does not hang.
+                if pause_ctrl.is_paused and active_futures:
+                    for rid, _issue_num, _kind in list(active_futures.values()):
+                        self.cancel_run(rid)
+                    pause_ctrl.wake_all()
 
                 # Drain any still-running parallel workers cleanly before exiting.
                 _reap_finished(wait_all=True)

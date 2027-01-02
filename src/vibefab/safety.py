@@ -10,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 from collections.abc import Callable, Sequence
@@ -2075,11 +2076,45 @@ class CostBudgetTracker:
         self.usage = TokenUsage()
         self._clock = clock
         self._started_at = self._clock()
+        self._pause_lock = threading.Lock()
+        self._pause_depth = 0
+        self._pause_started_at: float | None = None
+        self._total_paused_seconds = 0.0
         self._generation_seconds = 0.0
         self._timed_completion_tokens = 0
         self._max_tokens_per_second = 0.0
         self._tps_samples = 0
         self._build_step_count = 1
+
+    def enter_pause(self) -> None:
+        """Freeze wall-clock elapsed time accounting while the run is paused."""
+        with self._pause_lock:
+            if self._pause_depth == 0:
+                self._pause_started_at = self._clock()
+            self._pause_depth += 1
+
+    def exit_pause(self) -> float:
+        """Resume wall-clock elapsed time accounting and return seconds spent in this pause."""
+        with self._pause_lock:
+            if self._pause_depth <= 0:
+                return 0.0
+            self._pause_depth -= 1
+            if self._pause_depth == 0 and self._pause_started_at is not None:
+                paused_dur = max(0.0, self._clock() - self._pause_started_at)
+                self._total_paused_seconds += paused_dur
+                self._pause_started_at = None
+                return paused_dur
+            return 0.0
+
+    @property
+    def total_paused_seconds(self) -> float:
+        with self._pause_lock:
+            active_pause = (
+                max(0.0, self._clock() - self._pause_started_at)
+                if self._pause_started_at is not None
+                else 0.0
+            )
+            return self._total_paused_seconds + active_pause
 
     @property
     def build_step_count(self) -> int:
@@ -2096,7 +2131,7 @@ class CostBudgetTracker:
 
     @property
     def elapsed_seconds(self) -> float:
-        return max(0.0, self._clock() - self._started_at)
+        return max(0.0, (self._clock() - self._started_at) - self.total_paused_seconds)
 
     @property
     def throughput(self) -> ThroughputStats:
