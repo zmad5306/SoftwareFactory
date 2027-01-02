@@ -223,7 +223,7 @@ export function createSseSubscription(options: SubscribeEventsOptions): EventSub
       }
       try {
         const parsed = JSON.parse(String(msg.data)) as StreamEvent
-        if (parsed && parsed.type !== 'heartbeat') {
+        if (parsed && (parsed.type !== 'heartbeat' || Array.isArray(parsed.active_run_ids))) {
           onEvent(parsed)
         }
       } catch {

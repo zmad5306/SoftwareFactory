@@ -15,6 +15,8 @@ export interface SseBatchFlush {
   /** Backward-compatible pointer to the most recently updated active run in this flush. */
   latestActiveRun: ActiveRunState | null
   hasActiveRunUpdate: boolean
+  /** Authoritative active run IDs reported by the server for ghost-run reconciliation. */
+  latestActiveRunIds: string[] | null
   latestSystemStats: SystemStatsSnapshot | null
   latestSchedulerStatus: SchedulerStatus | null
   refinementEventsById: Record<string, RefinementActivity[]>
@@ -84,15 +86,42 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
   let pendingActiveRunsById: Record<string, ActiveRunState> = {}
   let pendingLatestActiveRun: ActiveRunState | null = null
   let hasPendingActiveRun = false
+  let pendingActiveRunIds: string[] | null = null
   let pendingSystemStats: SystemStatsSnapshot | null = null
   let pendingSchedulerStatus: SchedulerStatus | null = null
   let pendingRefinementEvents: Record<string, RefinementActivity[]> = {}
   let pendingAuditEvents: Record<string, SystemAuditActivity[]> = {}
 
+  function extractActiveRunIds(ev: StreamEvent): string[] | null {
+    if (!Array.isArray(ev.active_run_ids)) return null
+    return ev.active_run_ids.filter((id): id is string => typeof id === 'string')
+  }
+
+  function recordAuthoritativeRunIds(ids: string[]): void {
+    pendingActiveRunIds = ids
+    if (hasPendingActiveRun) {
+      const allowed = new Set(ids.map((id) => id.trim()).filter((id) => id.length > 0))
+      for (const key of Object.keys(pendingActiveRunsById)) {
+        const rid = pendingActiveRunsById[key]?.run_id?.trim() ?? ''
+        if (rid ? !allowed.has(rid) : allowed.size === 0) {
+          delete pendingActiveRunsById[key]
+        }
+      }
+      if (pendingLatestActiveRun) {
+        const latestRid = pendingLatestActiveRun.run_id?.trim() ?? ''
+        if (latestRid ? !allowed.has(latestRid) : allowed.size === 0) {
+          const remaining = Object.values(pendingActiveRunsById)
+          pendingLatestActiveRun = remaining[remaining.length - 1] ?? null
+        }
+      }
+    }
+  }
+
   function hasPending(): boolean {
     return (
       pendingLogs.length > 0 ||
       hasPendingActiveRun ||
+      pendingActiveRunIds !== null ||
       pendingSystemStats !== null ||
       pendingSchedulerStatus !== null ||
       Object.keys(pendingRefinementEvents).length > 0 ||
@@ -113,6 +142,7 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
     pendingActiveRunsById = {}
     pendingLatestActiveRun = null
     hasPendingActiveRun = false
+    pendingActiveRunIds = null
     pendingSystemStats = null
     pendingSchedulerStatus = null
     pendingRefinementEvents = {}
@@ -127,6 +157,7 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       activeRunsById: pendingActiveRunsById,
       latestActiveRun: pendingLatestActiveRun,
       hasActiveRunUpdate: hasPendingActiveRun,
+      latestActiveRunIds: pendingActiveRunIds,
       latestSystemStats: pendingSystemStats,
       latestSchedulerStatus: pendingSchedulerStatus,
       refinementEventsById: pendingRefinementEvents,
@@ -136,6 +167,7 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
     pendingActiveRunsById = {}
     pendingLatestActiveRun = null
     hasPendingActiveRun = false
+    pendingActiveRunIds = null
     pendingSystemStats = null
     pendingSchedulerStatus = null
     pendingRefinementEvents = {}
@@ -184,8 +216,21 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       return
     }
 
+    if (type === 'heartbeat') {
+      const ids = extractActiveRunIds(ev)
+      if (ids !== null) {
+        recordAuthoritativeRunIds(ids)
+        scheduleFlush()
+      }
+      return
+    }
+
     if (type === 'system_stats' && ev.stats && typeof ev.stats === 'object') {
       pendingSystemStats = ev.stats as SystemStatsSnapshot
+      const ids = extractActiveRunIds(ev)
+      if (ids !== null) {
+        recordAuthoritativeRunIds(ids)
+      }
       scheduleFlush()
       return
     }
@@ -196,6 +241,10 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       typeof ev.scheduler_status === 'object'
     ) {
       pendingSchedulerStatus = ev.scheduler_status as SchedulerStatus
+      const ids = extractActiveRunIds(ev)
+      if (ids !== null) {
+        recordAuthoritativeRunIds(ids)
+      }
       scheduleFlush()
       return
     }
@@ -251,6 +300,15 @@ export function createSseEventBatcher(options: SseBatcherOptions): SseEventBatch
       pendingActiveRunsById[key] = runObj
       pendingLatestActiveRun = runObj
       hasPendingActiveRun = true
+      const ids = extractActiveRunIds(ev)
+      if (ids !== null) {
+        recordAuthoritativeRunIds(ids)
+      } else if (pendingActiveRunIds !== null) {
+        const rid = typeof runObj.run_id === 'string' ? runObj.run_id.trim() : ''
+        if (rid && !pendingActiveRunIds.includes(rid)) {
+          pendingActiveRunIds = [...pendingActiveRunIds, rid]
+        }
+      }
       scheduleFlush()
       return
     }

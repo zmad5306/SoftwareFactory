@@ -383,3 +383,53 @@ test('run_finished flushes all pending per-run_id updates before firing immediat
   assert.deepEqual(events, ['flush:run-1,run-2', 'immediate:run_finished:run-1'])
 })
 
+test('captures authoritative active_run_ids from system_stats and heartbeat and prunes stale buffered updates', () => {
+  const clock = new FakeTimerClock()
+  const batches: SseBatchFlush[] = []
+  const immediates: StreamEvent[] = []
+
+  const batcher = createSseEventBatcher({
+    flushIntervalMs: 150,
+    onFlushBatch: (b) => batches.push(b),
+    onImmediateEvent: (ev) => immediates.push(ev),
+    setTimeoutFn: clock.setTimeout,
+    clearTimeoutFn: clock.clearTimeout,
+  })
+
+  // Stale active_run update for run-124 arrives, then system_stats reports only run-127 is active
+  batcher.push({
+    type: 'stage_update',
+    active_run: { run_id: 'run-124', issue_number: 124, current_stage: 'merge' },
+  })
+  batcher.push({
+    type: 'stage_update',
+    active_run: { run_id: 'run-127', issue_number: 127, current_stage: 'build' },
+  })
+  batcher.push({
+    type: 'system_stats',
+    stats: { collected_at: 't-1' },
+    active_run_ids: ['run-127'],
+  })
+
+  clock.advanceBy(150)
+  assert.equal(batches.length, 1)
+  assert.equal(immediates.length, 0)
+  assert.deepEqual(batches[0].latestActiveRunIds, ['run-127'])
+  assert.deepEqual(Object.keys(batches[0].activeRunsById), ['run-127'])
+
+  // Heartbeat with active_run_ids schedules reconciliation flush cleanly; bare heartbeat is a no-op
+  batcher.push({ type: 'heartbeat', timestamp: '2027-01-02T18:00:00Z' })
+  assert.equal(batcher.hasPending(), false)
+
+  batcher.push({
+    type: 'heartbeat',
+    timestamp: '2027-01-02T18:00:05Z',
+    active_run_ids: [],
+  })
+  assert.equal(batcher.hasPending(), true)
+  clock.advanceBy(150)
+  assert.equal(batches.length, 2)
+  assert.deepEqual(batches[1].latestActiveRunIds, [])
+  assert.equal(immediates.length, 0)
+})
+
