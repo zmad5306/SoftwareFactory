@@ -180,7 +180,10 @@ class DatasetExportOptions(BaseModel):
     roles: list[str] = Field(default_factory=list)
     only_merged: bool = True
     eval_split: float = Field(default=0.1, ge=0.0, le=0.5)
-    max_chars_per_example: int = Field(default=64_000, ge=256)
+    max_chars_per_example: int = Field(default=128_000, ge=256)
+    max_chars_per_dpo_example: int = Field(default=200_000, ge=512)
+    compact_tool_outputs: bool = True
+    max_tool_result_chars: int = Field(default=3_000, ge=256)
     redact_secrets: bool = True
     seed: int = 42
     strip_compacted: bool = False
@@ -197,6 +200,7 @@ class DatasetStats(BaseModel):
     merged_runs: int = 0
     unique_issues: int = 0
     sft_total: int = 0
+    compacted_sft_examples: int = 0
     sft_by_role: dict[str, int] = Field(default_factory=dict)
     sft_by_tier: dict[str, int] = Field(default_factory=dict)
     sft_by_model: dict[str, int] = Field(default_factory=dict)
@@ -205,6 +209,7 @@ class DatasetStats(BaseModel):
     sft_avg_turns: float = 0.0
     sft_avg_chars: float = 0.0
     dpo_total: int = 0
+    compacted_dpo_examples: int = 0
     dpo_by_pair_kind: dict[str, int] = Field(default_factory=dict)
     dpo_by_role: dict[str, int] = Field(default_factory=dict)
     dpo_by_repo: dict[str, int] = Field(default_factory=dict)
@@ -390,6 +395,171 @@ def _split_prompt_and_completion(
     if first_assistant_idx is None or first_assistant_idx == 0:
         return [], []
     return messages[:first_assistant_idx], messages[first_assistant_idx:]
+
+
+_OLDER_TOOL_PREVIEW_CHARS = 500
+_PRESERVED_RECENT_TOOL_MESSAGES = 3
+
+
+def _truncate_head_tail(text: str, max_chars: int) -> str:
+    """Trim `text` to at most `max_chars` using a 60% head / 40% tail split."""
+    if len(text) <= max_chars:
+        return text
+    placeholder = f"\n... [truncated {len(text)} chars for training] ...\n"
+    if max_chars <= len(placeholder) + 20:
+        return text[:max_chars]
+    available = max_chars - len(placeholder)
+    head_len = int(available * 0.6)
+    tail_len = available - head_len
+    omitted = len(text) - head_len - tail_len
+    if omitted <= 0:
+        return text
+    marker = f"\n... [truncated {omitted} chars for training] ...\n"
+    return (
+        f"{text[:head_len]}{marker}{text[-tail_len:]}"
+        if tail_len > 0
+        else f"{text[:head_len]}{marker}"
+    )
+
+
+def _compact_messages_for_training(
+    messages: list[dict[str, Any]],
+    *,
+    max_chars: int,
+    max_tool_result_chars: int = 3_000,
+) -> tuple[list[dict[str, Any]], bool]:
+    """Deterministically compact oversized `tool` outputs while keeping supervision turns intact.
+
+    NEVER truncates or alters `system`, `user`, or `assistant` messages (reasoning, `tool_calls`,
+    and final structured JSON remain 100% intact for SFT/DPO supervision).
+
+    Returns `(compacted_messages, was_compacted)`.
+    """
+    if not messages:
+        return [], False
+
+    # Return fresh message dicts so cached normalized transcripts are never mutated in place.
+    compacted_msgs: list[dict[str, Any]] = [dict(msg) for msg in messages]
+    was_compacted = False
+
+    # Pass 1: Trim any individual `tool` role message exceeding `max_tool_result_chars`.
+    for msg in compacted_msgs:
+        if msg.get("role") != "tool":
+            continue
+        content = str(msg.get("content") or "")
+        if len(content) > max_tool_result_chars:
+            msg["content"] = _truncate_head_tail(content, max_tool_result_chars)
+            was_compacted = True
+
+    # Pass 2: If still above `max_chars`, shrink older `tool` messages to a concise 500-char
+    # head/tail preview while preserving the last 3 `tool` messages at full `max_tool_result_chars`.
+    if _measure_messages_chars(compacted_msgs) > max_chars:
+        tool_indices = [i for i, msg in enumerate(compacted_msgs) if msg.get("role") == "tool"]
+        if len(tool_indices) > _PRESERVED_RECENT_TOOL_MESSAGES:
+            older_limit = min(_OLDER_TOOL_PREVIEW_CHARS, max_tool_result_chars)
+            for idx in tool_indices[:-_PRESERVED_RECENT_TOOL_MESSAGES]:
+                orig_content = str(messages[idx].get("content") or "")
+                if len(orig_content) > older_limit:
+                    compacted_msgs[idx]["content"] = _truncate_head_tail(orig_content, older_limit)
+                    was_compacted = True
+
+    return compacted_msgs, was_compacted
+
+
+def _compact_dpo_pair_for_training(
+    prompt_msgs: list[dict[str, Any]],
+    chosen_msgs: list[dict[str, Any]],
+    rejected_msgs: list[dict[str, Any]],
+    *,
+    max_dpo_chars: int,
+    max_tool_result_chars: int,
+    compact_tool_outputs: bool,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], list[dict[str, Any]], bool]:
+    """Compact a DPO `(prompt, chosen, rejected)` triple against `max_dpo_chars`."""
+    if not compact_tool_outputs:
+        return prompt_msgs, chosen_msgs, rejected_msgs, False
+
+    c_prompt, p_compacted = _compact_messages_for_training(
+        prompt_msgs,
+        max_chars=max_dpo_chars,
+        max_tool_result_chars=max_tool_result_chars,
+    )
+    c_chosen, ch_compacted = _compact_messages_for_training(
+        chosen_msgs,
+        max_chars=max_dpo_chars,
+        max_tool_result_chars=max_tool_result_chars,
+    )
+    c_rejected, r_compacted = _compact_messages_for_training(
+        rejected_msgs,
+        max_chars=max_dpo_chars,
+        max_tool_result_chars=max_tool_result_chars,
+    )
+    was_compacted = p_compacted or ch_compacted or r_compacted
+
+    prompt_chars = _measure_messages_chars(c_prompt)
+    chosen_chars = _measure_messages_chars(c_chosen)
+    rejected_chars = _measure_messages_chars(c_rejected)
+
+    if prompt_chars + chosen_chars + rejected_chars > max_dpo_chars:
+        rej_budget = max(1, max_dpo_chars - prompt_chars - chosen_chars)
+        c_rejected, r_compacted_2 = _compact_messages_for_training(
+            rejected_msgs,
+            max_chars=rej_budget,
+            max_tool_result_chars=max_tool_result_chars,
+        )
+        was_compacted = was_compacted or r_compacted_2
+        rejected_chars = _measure_messages_chars(c_rejected)
+
+    if prompt_chars + chosen_chars + rejected_chars > max_dpo_chars:
+        ch_budget = max(1, max_dpo_chars - prompt_chars - rejected_chars)
+        c_chosen, ch_compacted_2 = _compact_messages_for_training(
+            chosen_msgs,
+            max_chars=ch_budget,
+            max_tool_result_chars=max_tool_result_chars,
+        )
+        was_compacted = was_compacted or ch_compacted_2
+
+    return c_prompt, c_chosen, c_rejected, was_compacted
+
+
+def _extract_chosen_completion(
+    messages: list[dict[str, Any]],
+    *,
+    allow_assistant_only: bool = False,
+) -> list[dict[str, Any]]:
+    """Extract assistant completion turns for DPO `chosen`."""
+    _, completion = _split_prompt_and_completion(messages)
+    if completion:
+        return completion
+    if allow_assistant_only and messages and messages[0].get("role") == "assistant":
+        has_valid_assistant = any(
+            m.get("role") == "assistant"
+            and (bool(str(m.get("content") or "").strip()) or bool(m.get("tool_calls")))
+            for m in messages
+        )
+        if has_valid_assistant:
+            return messages
+    return []
+
+
+def _pr_numbers_compatible(run_a: RunSummary, run_b: RunSummary) -> bool:
+    """Return True if two runs for the same issue do not belong to different PR numbers."""
+    if run_a.pr_number is not None and run_b.pr_number is not None:
+        return run_a.pr_number == run_b.pr_number
+    return True
+
+
+def _find_merge_rejection_event(
+    run_events: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Return the last Merge Gate rejection event in `run_events`, if any."""
+    for item in reversed(run_events):
+        if (
+            item.get("stage") == "merge"
+            and str(item.get("decision") or "").strip().lower() in _REJECTION_DECISIONS
+        ):
+            return dict(item)
+    return None
 
 
 def _extract_structured_findings(structured_output: dict[str, Any]) -> tuple[str, list[dict[str, Any]]]:
@@ -636,6 +806,13 @@ def _extract_records(
                 if options.skip_malformed_tool_calls and _has_malformed_tool_call_error(messages):
                     skipped["malformed_tool_call"] += 1
                     continue
+                sft_compacted = False
+                if options.compact_tool_outputs:
+                    messages, sft_compacted = _compact_messages_for_training(
+                        messages,
+                        max_chars=options.max_chars_per_example,
+                        max_tool_result_chars=options.max_tool_result_chars,
+                    )
                 char_count = _measure_messages_chars(messages)
                 if char_count > options.max_chars_per_example:
                     skipped["exceeds_max_chars"] += 1
@@ -660,6 +837,7 @@ def _extract_records(
                             "final_status": run.final_status.value,
                             "turn_count": len(messages),
                             "char_count": char_count,
+                            "compacted": sft_compacted,
                             "uncached_tokens": int(ev.get("uncached_tokens") or 0),
                             "created_at": str(ev.get("created_at") or ""),
                         },
@@ -677,24 +855,26 @@ def _extract_records(
             if role_filter and "build" not in role_filter:
                 continue
             events = enriched_by_run.get(run.run_id, [])
-            build_indices = [
+            attempt_indices = [
                 idx
                 for idx, ev in enumerate(events)
-                if ev["stage"] == "build" and ev["tier"] != "deterministic"
+                if ev["stage"] in {"build", "fallback_unblock"} and ev["tier"] != "deterministic"
             ]
-            if len(build_indices) < 2:
+            if len(attempt_indices) < 2:
                 continue
 
-            for pos, b_idx in enumerate(build_indices[:-1]):
+            for pos, b_idx in enumerate(attempt_indices[:-1]):
                 bad_ev = events[b_idx]
+                if bad_ev["stage"] != "build":
+                    continue
                 bad_step_key = _event_step_key(bad_ev)
                 bad_dec = str(bad_ev.get("decision") or "").strip().lower()
 
-                # Check whether this build attempt failed directly or was rejected by a gate before the next build.
-                next_b_idx = build_indices[pos + 1]
+                # Check whether this build attempt failed directly or was rejected by a gate before the next attempt.
+                next_attempt_idx = attempt_indices[pos + 1]
                 rejecting_gate = "build_verification" if bad_dec in _REJECTION_DECISIONS else ""
                 if not rejecting_gate:
-                    for mid_ev in events[b_idx + 1 : next_b_idx]:
+                    for mid_ev in events[b_idx + 1 : next_attempt_idx]:
                         mid_stage = str(mid_ev["stage"])
                         mid_dec = str(mid_ev.get("decision") or "").strip().lower()
                         if mid_stage in _INTERNAL_GATE_ROLES and mid_dec in _REJECTION_DECISIONS:
@@ -703,15 +883,20 @@ def _extract_records(
                 if not rejecting_gate:
                     continue
 
-                # Find the subsequent passing build event for the same step key (or same run).
+                # Find the subsequent passing `build` or valid `fallback_unblock` event for the
+                # same step key (or same run).
                 good_ev: dict[str, Any] | None = None
-                for later_idx in build_indices[pos + 1 :]:
+                for later_idx in attempt_indices[pos + 1 :]:
                     cand = events[later_idx]
                     cand_dec = str(cand.get("decision") or "").strip().lower()
                     if cand_dec not in _PASSING_BUILD_DECISIONS:
                         continue
                     if bad_step_key and _event_step_key(cand) not in {bad_step_key, ""}:
                         continue
+                    if cand["stage"] == "fallback_unblock":
+                        cand_prompt, cand_comp = _split_prompt_and_completion(_get_messages(cand))
+                        if not cand_prompt or not cand_comp:
+                            continue
                     good_ev = cand
                 if good_ev is None:
                     continue
@@ -719,10 +904,21 @@ def _extract_records(
                 bad_msgs = _get_messages(bad_ev)
                 good_msgs = _get_messages(good_ev)
                 prompt_msgs, rejected_msgs = _split_prompt_and_completion(bad_msgs)
-                _, chosen_msgs = _split_prompt_and_completion(good_msgs)
+                chosen_msgs = _extract_chosen_completion(good_msgs)
                 if not prompt_msgs or not rejected_msgs or not chosen_msgs:
                     skipped["dpo_missing_turns"] += 1
                     continue
+
+                prompt_msgs, chosen_msgs, rejected_msgs, dpo_compacted = (
+                    _compact_dpo_pair_for_training(
+                        prompt_msgs,
+                        chosen_msgs,
+                        rejected_msgs,
+                        max_dpo_chars=options.max_chars_per_dpo_example,
+                        max_tool_result_chars=options.max_tool_result_chars,
+                        compact_tool_outputs=options.compact_tool_outputs,
+                    )
+                )
                 if chosen_msgs == rejected_msgs:
                     skipped["dpo_identical_pair"] += 1
                     continue
@@ -732,7 +928,7 @@ def _extract_records(
                     + _measure_messages_chars(chosen_msgs)
                     + _measure_messages_chars(rejected_msgs)
                 )
-                if total_chars > options.max_chars_per_example:
+                if total_chars > options.max_chars_per_dpo_example:
                     skipped["exceeds_max_chars"] += 1
                     continue
 
@@ -755,16 +951,48 @@ def _extract_records(
                             "chosen_event_id": int(good_ev["id"]),
                             "rejected_model": str(bad_ev.get("model") or ""),
                             "chosen_model": str(good_ev.get("model") or ""),
+                            "chosen_tier": str(good_ev.get("tier") or ""),
+                            "chosen_role": str(good_ev.get("stage") or ""),
                             "char_count": total_chars,
+                            "compacted": dpo_compacted,
                         },
                     }
                 )
 
-        # Source B: Merge-Gate Fix Pairs (`pair_kind="merge_rework"`)
+        # Group runs chronologically by `(target_repo, issue_number)` for cross-run pairing
+        # in both Source B (`merge_rework`) and Source C (`review_calibration`).
         runs_by_issue: dict[tuple[str, int], list[RunSummary]] = {}
         for run in runs:
             runs_by_issue.setdefault((run.target_repo.lower(), run.issue_number), []).append(run)
 
+        def _find_passing_build_or_fallback(
+            run_events: list[dict[str, Any]],
+        ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+            fallback_candidate: tuple[dict[str, Any], list[dict[str, Any]]] | None = None
+            for item in reversed(run_events):
+                stage = str(item["stage"])
+                if item["tier"] == "deterministic":
+                    continue
+                dec = str(item.get("decision") or "").strip().lower()
+                if dec not in _PASSING_BUILD_DECISIONS:
+                    continue
+                if stage == "build":
+                    if fallback_candidate is not None:
+                        return fallback_candidate
+                    return item, _extract_chosen_completion(_get_messages(item))
+                if stage == "fallback_unblock" and fallback_candidate is None:
+                    fb_msgs = _extract_chosen_completion(
+                        _get_messages(item),
+                        allow_assistant_only=True,
+                    )
+                    if fb_msgs:
+                        fallback_candidate = (item, fb_msgs)
+            if fallback_candidate is not None:
+                return fallback_candidate
+            return None, []
+
+        # Source B: Merge-Gate Fix Pairs (`pair_kind="merge_rework"`)
+        seen_merge_rework_pairs: set[tuple[int, int]] = set()
         for (_repo_key, _issue_num), issue_runs in runs_by_issue.items():
             if role_filter and "build" not in role_filter:
                 continue
@@ -772,47 +1000,103 @@ def _extract_records(
                 continue
             for idx, rej_run in enumerate(issue_runs[:-1]):
                 rej_events = enriched_by_run.get(rej_run.run_id, [])
-                merge_rej_ev: dict[str, Any] | None = None
-                for ev in reversed(rej_events):
-                    if ev["stage"] == "merge" and str(ev.get("decision") or "").strip().lower() in _REJECTION_DECISIONS:
-                        merge_rej_ev = ev
-                        break
+                merge_rej_ev = _find_merge_rejection_event(rej_events)
                 if rej_run.final_status != StatusLabel.CHANGES_REQUESTED and merge_rej_ev is None:
                     continue
 
                 # Pair with the next successful merged run (or ready-for-merge if include-unmerged).
                 chosen_run: RunSummary | None = None
-                for cand_run in issue_runs[idx + 1 :]:
+                chosen_run_idx: int | None = None
+                for offset, cand_run in enumerate(issue_runs[idx + 1 :], start=idx + 1):
+                    if not _pr_numbers_compatible(rej_run, cand_run):
+                        continue
                     if cand_run.final_status == StatusLabel.DONE:
                         chosen_run = cand_run
+                        chosen_run_idx = offset
                         break
                     if not options.only_merged and cand_run.final_status == StatusLabel.READY_FOR_MERGE:
                         chosen_run = cand_run
+                        chosen_run_idx = offset
                         break
-                if chosen_run is None:
+                if chosen_run is None or chosen_run_idx is None:
                     continue
 
+                rej_build: dict[str, Any] | None = None
+                rej_build_run: RunSummary = rej_run
                 rej_builds = [
                     ev for ev in rej_events if ev["stage"] == "build" and ev["tier"] != "deterministic"
                 ]
-                chosen_builds = [
-                    ev
-                    for ev in enriched_by_run.get(chosen_run.run_id, [])
-                    if ev["stage"] == "build"
-                    and ev["tier"] != "deterministic"
-                    and str(ev.get("decision") or "").strip().lower() in _PASSING_BUILD_DECISIONS
-                ]
-                if not rej_builds or not chosen_builds:
+                if rej_builds:
+                    rej_build = rej_builds[-1]
+                else:
+                    # Standalone Merge Gate run (`uat-*`): walk backward in `issue_runs[:idx]`
+                    # for the same `(target_repo, issue_number)` (matching `pr_number` if set)
+                    # to locate the immediately preceding `build` event.
+                    for prev_run in reversed(issue_runs[:idx]):
+                        if not _pr_numbers_compatible(rej_run, prev_run):
+                            continue
+                        prev_events = enriched_by_run.get(prev_run.run_id, [])
+                        if (
+                            prev_run.final_status == StatusLabel.CHANGES_REQUESTED
+                            or _find_merge_rejection_event(prev_events) is not None
+                        ):
+                            break
+                        prev_builds = [
+                            ev
+                            for ev in prev_events
+                            if ev["stage"] == "build" and ev["tier"] != "deterministic"
+                        ]
+                        if prev_builds:
+                            rej_build = prev_builds[-1]
+                            rej_build_run = prev_run
+                            break
+
+                chosen_build_run: RunSummary = chosen_run
+                chosen_build, chosen_msgs = _find_passing_build_or_fallback(
+                    enriched_by_run.get(chosen_run.run_id, [])
+                )
+                if chosen_build is None:
+                    # Standalone `uat-*` approval run (`DONE` without a build inside itself):
+                    # walk backward in runs strictly after `rej_run` up to `chosen_run`.
+                    for mid_run in reversed(issue_runs[idx + 1 : chosen_run_idx]):
+                        if not _pr_numbers_compatible(chosen_run, mid_run):
+                            continue
+                        mid_events = enriched_by_run.get(mid_run.run_id, [])
+                        if (
+                            mid_run.final_status == StatusLabel.CHANGES_REQUESTED
+                            or _find_merge_rejection_event(mid_events) is not None
+                        ):
+                            break
+                        mid_build, mid_chosen_msgs = _find_passing_build_or_fallback(mid_events)
+                        if mid_build is not None:
+                            chosen_build = mid_build
+                            chosen_msgs = mid_chosen_msgs
+                            chosen_build_run = mid_run
+                            break
+
+                if rej_build is None or chosen_build is None:
                     skipped["dpo_missing_build_events"] += 1
                     continue
 
-                rej_build = rej_builds[-1]
-                chosen_build = chosen_builds[-1]
+                pair_sig = (int(rej_build["id"]), int(chosen_build["id"]))
+                if pair_sig in seen_merge_rework_pairs:
+                    continue
+
                 prompt_msgs, rejected_msgs = _split_prompt_and_completion(_get_messages(rej_build))
-                _, chosen_msgs = _split_prompt_and_completion(_get_messages(chosen_build))
                 if not prompt_msgs or not rejected_msgs or not chosen_msgs:
                     skipped["dpo_missing_turns"] += 1
                     continue
+
+                prompt_msgs, chosen_msgs, rejected_msgs, dpo_compacted = (
+                    _compact_dpo_pair_for_training(
+                        prompt_msgs,
+                        chosen_msgs,
+                        rejected_msgs,
+                        max_dpo_chars=options.max_chars_per_dpo_example,
+                        max_tool_result_chars=options.max_tool_result_chars,
+                        compact_tool_outputs=options.compact_tool_outputs,
+                    )
+                )
                 if chosen_msgs == rejected_msgs:
                     skipped["dpo_identical_pair"] += 1
                     continue
@@ -822,9 +1106,11 @@ def _extract_records(
                     + _measure_messages_chars(chosen_msgs)
                     + _measure_messages_chars(rejected_msgs)
                 )
-                if total_chars > options.max_chars_per_example:
+                if total_chars > options.max_chars_per_dpo_example:
                     skipped["exceeds_max_chars"] += 1
                     continue
+
+                seen_merge_rework_pairs.add(pair_sig)
 
                 merge_summary = ""
                 merge_findings: list[dict[str, Any]] = []
@@ -849,113 +1135,190 @@ def _extract_records(
                             "issue_title": chosen_run.issue_title,
                             "rejected_run_id": rej_run.run_id,
                             "chosen_run_id": chosen_run.run_id,
+                            "rejected_build_run_id": rej_build_run.run_id,
+                            "chosen_build_run_id": chosen_build_run.run_id,
                             "rejected_event_id": int(rej_build["id"]),
                             "chosen_event_id": int(chosen_build["id"]),
                             "rejected_model": str(rej_build.get("model") or ""),
                             "chosen_model": str(chosen_build.get("model") or ""),
+                            "chosen_tier": str(chosen_build.get("tier") or ""),
+                            "chosen_role": str(chosen_build.get("stage") or ""),
                             "merge_rejection_summary": merge_summary,
                             "merge_findings": merge_findings,
                             "char_count": total_chars,
+                            "compacted": dpo_compacted,
                         },
                     }
                 )
 
         # Source C: Reviewer Calibration Pairs (`pair_kind="review_calibration"`)
-        for run in runs:
-            events = enriched_by_run.get(run.run_id, [])
-            frontier_rejections: list[tuple[int, dict[str, Any], str, list[dict[str, Any]]]] = []
-            for idx, ev in enumerate(events):
-                stage = str(ev["stage"])
-                f_tier = str(ev["tier"])
-                dec = str(ev.get("decision") or "").strip().lower()
-                if f_tier != "frontier" or stage not in {"merge", "adversarial_security"}:
-                    continue
-                if dec not in _REJECTION_DECISIONS:
-                    continue
-                art = _get_artifact(ev)
-                so = art.get("structured_output") if isinstance(art, dict) else None
-                if not isinstance(so, dict):
-                    continue
-                summary, findings = _extract_structured_findings(so)
-                high_sev = [
-                    f
-                    for f in findings
-                    if str(f.get("severity") or "").strip().lower() in {"critical", "major", "high"}
-                ]
-                if not high_sev:
-                    skipped["review_calibration_no_critical_major_findings"] += 1
-                    continue
-                frontier_rejections.append((idx, ev, summary, high_sev))
-
-            if not frontier_rejections:
-                continue
-
-            for f_idx, f_ev, f_summary, high_sev_findings in frontier_rejections:
-                # Find prior local code_review or security_review events in the same run that approved.
-                for l_idx in range(f_idx):
-                    local_ev = events[l_idx]
-                    l_stage = str(local_ev["stage"])
-                    l_tier = str(local_ev["tier"])
-                    l_dec = str(local_ev.get("decision") or "").strip().lower()
-                    if l_tier != "local" or l_stage not in _LOCAL_REVIEWER_ROLES:
+        for (_repo_key, _issue_num), issue_runs in runs_by_issue.items():
+            for run_idx, run in enumerate(issue_runs):
+                events = enriched_by_run.get(run.run_id, [])
+                frontier_rejections: list[tuple[int, dict[str, Any], str, list[dict[str, Any]]]] = []
+                for idx, ev in enumerate(events):
+                    stage = str(ev["stage"])
+                    f_tier = str(ev["tier"])
+                    dec = str(ev.get("decision") or "").strip().lower()
+                    if f_tier != "frontier" or stage not in {"merge", "adversarial_security"}:
                         continue
-                    if l_dec != "approve":
+                    if dec not in _REJECTION_DECISIONS:
                         continue
-                    if role_filter and l_stage not in role_filter:
+                    art = _get_artifact(ev)
+                    so = art.get("structured_output") if isinstance(art, dict) else None
+                    if not isinstance(so, dict):
                         continue
-
-                    local_msgs = _get_messages(local_ev)
-                    prompt_msgs, rejected_msgs = _split_prompt_and_completion(local_msgs)
-                    if not prompt_msgs or not rejected_msgs:
-                        skipped["dpo_missing_turns"] += 1
-                        continue
-
-                    chosen_payload = {
-                        "decision": "reject",
-                        "summary": f_summary
-                        or f"Rejected with {len(high_sev_findings)} critical/major finding(s).",
-                        "findings": high_sev_findings,
-                    }
-                    cal_chosen_msgs: list[dict[str, Any]] = [
-                        {
-                            "role": "assistant",
-                            "content": json.dumps(chosen_payload, indent=2, ensure_ascii=False),
-                        }
+                    summary, findings = _extract_structured_findings(so)
+                    high_sev = [
+                        f
+                        for f in findings
+                        if str(f.get("severity") or "").strip().lower() in {"critical", "major", "high"}
                     ]
-                    total_chars = (
-                        _measure_messages_chars(prompt_msgs)
-                        + _measure_messages_chars(cal_chosen_msgs)
-                        + _measure_messages_chars(rejected_msgs)
-                    )
-                    if total_chars > options.max_chars_per_example:
-                        skipped["exceeds_max_chars"] += 1
+                    if not high_sev:
+                        skipped["review_calibration_no_critical_major_findings"] += 1
                         continue
+                    frontier_rejections.append((idx, ev, summary, high_sev))
 
-                    dpo_records.append(
-                        {
-                            "prompt": prompt_msgs,
-                            "chosen": cal_chosen_msgs,
-                            "rejected": rejected_msgs,
-                            "metadata": {
-                                "schema_version": DATASET_SCHEMA_VERSION,
-                                "dataset_type": "dpo",
-                                "pair_kind": "review_calibration",
-                                "role": l_stage,
-                                "target_repo": run.target_repo,
-                                "issue_number": run.issue_number,
-                                "issue_title": run.issue_title,
-                                "run_id": run.run_id,
-                                "local_event_id": int(local_ev["id"]),
-                                "frontier_event_id": int(f_ev["id"]),
-                                "local_model": str(local_ev.get("model") or ""),
-                                "frontier_role": str(f_ev["stage"]),
-                                "frontier_model": str(f_ev.get("model") or ""),
-                                "findings_count": len(high_sev_findings),
-                                "findings": high_sev_findings,
-                                "char_count": total_chars,
-                            },
+                if not frontier_rejections:
+                    continue
+
+                for f_idx, f_ev, f_summary, high_sev_findings in frontier_rejections:
+                    # Locate the most recent falsely-approving local `code_review` and/or
+                    # `security_review` event from earlier in the same run OR from the immediately
+                    # preceding build run (stopping at any prior Merge Gate rejection).
+                    matched_local_reviews: dict[str, tuple[RunSummary, dict[str, Any]]] = {}
+                    hit_prior_rejection = False
+                    hit_same_run_build = False
+
+                    for l_idx in range(f_idx - 1, -1, -1):
+                        local_ev = events[l_idx]
+                        l_stage = str(local_ev["stage"])
+                        l_tier = str(local_ev["tier"])
+                        l_dec = str(local_ev.get("decision") or "").strip().lower()
+                        if (
+                            l_tier == "frontier"
+                            and l_stage in {"merge", "adversarial_security"}
+                            and l_dec in _REJECTION_DECISIONS
+                        ):
+                            hit_prior_rejection = True
+                            break
+                        if (
+                            l_tier == "local"
+                            and l_stage in _LOCAL_REVIEWER_ROLES
+                            and l_dec == "approve"
+                            and l_stage not in matched_local_reviews
+                        ):
+                            matched_local_reviews[l_stage] = (run, local_ev)
+                        if l_stage in {"build", "fallback_unblock"} and l_tier != "deterministic":
+                            hit_same_run_build = True
+                            break
+
+                    if not hit_prior_rejection and not hit_same_run_build and not matched_local_reviews:
+                        for prev_run in reversed(issue_runs[:run_idx]):
+                            if not _pr_numbers_compatible(run, prev_run):
+                                continue
+                            prev_events = enriched_by_run.get(prev_run.run_id, [])
+                            if (
+                                prev_run.final_status == StatusLabel.CHANGES_REQUESTED
+                                or _find_merge_rejection_event(prev_events) is not None
+                            ):
+                                break
+                            hit_prev_boundary = False
+                            for prev_ev in reversed(prev_events):
+                                p_stage = str(prev_ev["stage"])
+                                p_tier = str(prev_ev["tier"])
+                                p_dec = str(prev_ev.get("decision") or "").strip().lower()
+                                if (
+                                    p_tier == "frontier"
+                                    and p_stage in {"merge", "adversarial_security"}
+                                    and p_dec in _REJECTION_DECISIONS
+                                ):
+                                    hit_prev_boundary = True
+                                    break
+                                if (
+                                    p_tier == "local"
+                                    and p_stage in _LOCAL_REVIEWER_ROLES
+                                    and p_dec == "approve"
+                                    and p_stage not in matched_local_reviews
+                                ):
+                                    matched_local_reviews[p_stage] = (prev_run, prev_ev)
+                                if p_stage in {"build", "fallback_unblock"} and p_tier != "deterministic":
+                                    hit_prev_boundary = True
+                                    break
+                            if hit_prev_boundary or matched_local_reviews:
+                                break
+
+                    for l_stage in ("code_review", "security_review"):
+                        if l_stage not in matched_local_reviews:
+                            continue
+                        if role_filter and l_stage not in role_filter:
+                            continue
+                        local_run, local_ev = matched_local_reviews[l_stage]
+                        local_msgs = _get_messages(local_ev)
+                        prompt_msgs, rejected_msgs = _split_prompt_and_completion(local_msgs)
+                        if not prompt_msgs or not rejected_msgs:
+                            skipped["dpo_missing_turns"] += 1
+                            continue
+
+                        chosen_payload = {
+                            "decision": "reject",
+                            "summary": f_summary
+                            or f"Rejected with {len(high_sev_findings)} critical/major finding(s).",
+                            "findings": high_sev_findings,
                         }
-                    )
+                        cal_chosen_msgs: list[dict[str, Any]] = [
+                            {
+                                "role": "assistant",
+                                "content": json.dumps(chosen_payload, indent=2, ensure_ascii=False),
+                            }
+                        ]
+                        prompt_msgs, cal_chosen_msgs, rejected_msgs, dpo_compacted = (
+                            _compact_dpo_pair_for_training(
+                                prompt_msgs,
+                                cal_chosen_msgs,
+                                rejected_msgs,
+                                max_dpo_chars=options.max_chars_per_dpo_example,
+                                max_tool_result_chars=options.max_tool_result_chars,
+                                compact_tool_outputs=options.compact_tool_outputs,
+                            )
+                        )
+                        total_chars = (
+                            _measure_messages_chars(prompt_msgs)
+                            + _measure_messages_chars(cal_chosen_msgs)
+                            + _measure_messages_chars(rejected_msgs)
+                        )
+                        if total_chars > options.max_chars_per_dpo_example:
+                            skipped["exceeds_max_chars"] += 1
+                            continue
+
+                        dpo_records.append(
+                            {
+                                "prompt": prompt_msgs,
+                                "chosen": cal_chosen_msgs,
+                                "rejected": rejected_msgs,
+                                "metadata": {
+                                    "schema_version": DATASET_SCHEMA_VERSION,
+                                    "dataset_type": "dpo",
+                                    "pair_kind": "review_calibration",
+                                    "role": l_stage,
+                                    "target_repo": run.target_repo,
+                                    "issue_number": run.issue_number,
+                                    "issue_title": run.issue_title,
+                                    "run_id": run.run_id,
+                                    "local_run_id": local_run.run_id,
+                                    "frontier_run_id": run.run_id,
+                                    "local_event_id": int(local_ev["id"]),
+                                    "frontier_event_id": int(f_ev["id"]),
+                                    "local_model": str(local_ev.get("model") or ""),
+                                    "frontier_role": str(f_ev["stage"]),
+                                    "frontier_model": str(f_ev.get("model") or ""),
+                                    "findings_count": len(high_sev_findings),
+                                    "findings": high_sev_findings,
+                                    "char_count": total_chars,
+                                    "compacted": dpo_compacted,
+                                },
+                            }
+                        )
 
     # ------------------------------------------------------------------
     # 3. Compute Summary Stats
@@ -967,6 +1330,7 @@ def _extract_records(
     sft_tokens_sum = 0
     sft_turns_sum = 0
     sft_chars_sum = 0
+    compacted_sft_examples = 0
     for rec in sft_records:
         meta = rec["metadata"]
         sft_by_role[str(meta["role"])] += 1
@@ -976,17 +1340,22 @@ def _extract_records(
         sft_tokens_sum += int(meta.get("uncached_tokens") or 0)
         sft_turns_sum += int(meta.get("turn_count") or 0)
         sft_chars_sum += int(meta.get("char_count") or 0)
+        if meta.get("compacted"):
+            compacted_sft_examples += 1
 
     dpo_by_pair_kind: Counter[str] = Counter()
     dpo_by_role: Counter[str] = Counter()
     dpo_by_repo: Counter[str] = Counter()
     dpo_chars_sum = 0
+    compacted_dpo_examples = 0
     for rec in dpo_records:
         meta = rec["metadata"]
         dpo_by_pair_kind[str(meta["pair_kind"])] += 1
         dpo_by_role[str(meta["role"])] += 1
         dpo_by_repo[str(meta["target_repo"] or "unknown")] += 1
         dpo_chars_sum += int(meta.get("char_count") or 0)
+        if meta.get("compacted"):
+            compacted_dpo_examples += 1
 
     sft_total = len(sft_records)
     dpo_total = len(dpo_records)
@@ -1000,6 +1369,7 @@ def _extract_records(
         merged_runs=merged_runs_count,
         unique_issues=len(seen_issues),
         sft_total=sft_total,
+        compacted_sft_examples=compacted_sft_examples,
         sft_by_role=dict(sorted(sft_by_role.items())),
         sft_by_tier=dict(sorted(sft_by_tier.items())),
         sft_by_model=dict(sorted(sft_by_model.items())),
@@ -1008,6 +1378,7 @@ def _extract_records(
         sft_avg_turns=round(sft_turns_sum / sft_total, 2) if sft_total else 0.0,
         sft_avg_chars=round(sft_chars_sum / sft_total, 1) if sft_total else 0.0,
         dpo_total=dpo_total,
+        compacted_dpo_examples=compacted_dpo_examples,
         dpo_by_pair_kind=dict(sorted(dpo_by_pair_kind.items())),
         dpo_by_role=dict(sorted(dpo_by_role.items())),
         dpo_by_repo=dict(sorted(dpo_by_repo.items())),
@@ -1134,6 +1505,7 @@ def export_dataset(
         },
         "sft": {
             "total": bundle.stats.sft_total,
+            "compacted": bundle.stats.compacted_sft_examples,
             "by_role": bundle.stats.sft_by_role,
             "by_tier": bundle.stats.sft_by_tier,
             "by_model": bundle.stats.sft_by_model,
@@ -1144,6 +1516,7 @@ def export_dataset(
         },
         "dpo": {
             "total": bundle.stats.dpo_total,
+            "compacted": bundle.stats.compacted_dpo_examples,
             "by_pair_kind": bundle.stats.dpo_by_pair_kind,
             "by_role": bundle.stats.dpo_by_role,
             "by_repo": bundle.stats.dpo_by_repo,
