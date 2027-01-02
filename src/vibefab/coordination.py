@@ -17,12 +17,16 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import re
 import threading
 import time
-from collections.abc import Callable, Collection, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vibefab.models import GitHubIssue, ParsedIssueMetadata
 
 
 class RunCancelledError(RuntimeError):
@@ -834,3 +838,405 @@ _DEFAULT_COORDINATOR = RepoCoordinator()
 def default_coordinator() -> RepoCoordinator:
     """Return the shared process-wide `RepoCoordinator` instance."""
     return _DEFAULT_COORDINATOR
+
+
+_SPLIT_FROM_BODY_RE = re.compile(
+    r"(?im)^[\t >*-]*(?:split[ _-]?from|parent[ _-]?story|parent[ _-]?issue|parent)\s*:\s*#?(\d+)\b"
+)
+_SPLIT_FROM_QUOTE_RE = re.compile(r"(?im)^\s*>\s*split\s+from\s+#?(\d+)\b")
+_PARENT_EPIC_BODY_RE = re.compile(r"(?im)parent\s+epic\s*:\s*#?(\d+)\b")
+_SUB_ISSUES_MARKER_RE = re.compile(
+    r"<!--\s*vibefab-sub-issues\s*:\s*\[([^\]]*)\]\s*-->",
+    re.IGNORECASE,
+)
+
+
+def _parse_positive_issue_int(raw: Any) -> int | None:
+    if isinstance(raw, bool):
+        return None
+    if isinstance(raw, int):
+        return raw if raw > 0 else None
+    if isinstance(raw, str):
+        match = re.search(r"#?(\d+)", raw.strip())
+        if match:
+            val = int(match.group(1))
+            return val if val > 0 else None
+    return None
+
+
+def _parse_issue_int_collection(raw: Any) -> set[int]:
+    found: set[int] = set()
+    if raw is None:
+        return found
+    if isinstance(raw, (int, str)):
+        if isinstance(raw, str):
+            for tok in re.findall(r"\d+", raw):
+                val = int(tok)
+                if val > 0:
+                    found.add(val)
+        else:
+            val_opt = _parse_positive_issue_int(raw)
+            if val_opt is not None:
+                found.add(val_opt)
+        return found
+    if isinstance(raw, Collection) and not isinstance(raw, (bytes, bytearray)):
+        for item in raw:
+            if isinstance(item, Mapping):
+                val_opt = _parse_positive_issue_int(item.get("number"))
+            elif hasattr(item, "number"):
+                val_opt = _parse_positive_issue_int(getattr(item, "number", None))
+            else:
+                val_opt = _parse_positive_issue_int(item)
+            if val_opt is not None:
+                found.add(val_opt)
+    return found
+
+
+def _normalize_scope_paths(paths: Collection[str] | None) -> frozenset[str]:
+    from vibefab.routing import _normalize_rel_path
+
+    if not paths:
+        return frozenset()
+    normalized: set[str] = set()
+    for raw in paths:
+        if not isinstance(raw, str):
+            continue
+        norm = _normalize_rel_path(raw)
+        if norm:
+            normalized.add(norm)
+    return frozenset(normalized)
+
+
+def _compute_scope_subsystems(
+    path_hints: Collection[str],
+    explicit_subsystems: Collection[str] = (),
+) -> frozenset[str]:
+    from vibefab.router import extract_subsystems
+
+    derived = set(extract_subsystems(sorted(path_hints))) if path_hints else set()
+    for item in explicit_subsystems:
+        cleaned = str(item).strip()
+        if cleaned:
+            derived.add(cleaned)
+    return frozenset(derived)
+
+
+@dataclass(frozen=True)
+class ActiveRunScope:
+    """Deterministic scope & parent/child lineage tracked for an active worker or candidate."""
+
+    issue_number: int
+    parent_number: int | None = None
+    child_numbers: frozenset[int] = field(default_factory=frozenset)
+    path_hints: frozenset[str] = field(default_factory=frozenset)
+    subsystems: frozenset[str] = field(default_factory=frozenset)
+    ancestor_numbers: frozenset[int] = field(default_factory=frozenset)
+    descendant_numbers: frozenset[int] = field(default_factory=frozenset)
+
+    def to_worker_fields(self) -> dict[str, Any]:
+        """Serialize scope fields stored on `_active_workers[run_id]`."""
+        return {
+            "issue_number": self.issue_number,
+            "parent_number": self.parent_number,
+            "child_numbers": sorted(self.child_numbers),
+            "path_hints": sorted(self.path_hints),
+            "subsystems": sorted(self.subsystems),
+        }
+
+
+def extract_issue_lineage_links(
+    issue: GitHubIssue,
+    metadata: ParsedIssueMetadata | None = None,
+) -> tuple[int | None, set[int], set[int]]:
+    """Extract `(parent_number, extra_ancestors, direct_children)` deterministically from an issue.
+
+    Inspects `parse_issue_metadata()` (`split_from`, parent linkage, `parent_epic`, sub-issue
+    metadata), body/comment `<!-- vibefab-sub-issues: [...] -->` markers, and any native GitHub
+    sub-issue fields attached to `issue`.
+    """
+    from vibefab.issue_parser import parse_issue_metadata
+
+    meta = metadata or parse_issue_metadata(issue)
+    extra = meta.extra
+    body = issue.body or ""
+
+    parent_number: int | None = None
+    extra_ancestors: set[int] = set()
+    direct_children: set[int] = set()
+
+    for key in ("split_from", "parent_story", "parent_issue", "parent"):
+        candidate_parent = _parse_positive_issue_int(extra.get(key))
+        if candidate_parent is not None and candidate_parent != issue.number:
+            if parent_number is None:
+                parent_number = candidate_parent
+            else:
+                extra_ancestors.add(candidate_parent)
+
+    for attr in ("parent_issue_number", "parent_number"):
+        attr_parent = _parse_positive_issue_int(getattr(issue, attr, None))
+        if attr_parent is not None and attr_parent != issue.number:
+            if parent_number is None:
+                parent_number = attr_parent
+            else:
+                extra_ancestors.add(attr_parent)
+
+    if parent_number is None:
+        for pattern in (_SPLIT_FROM_QUOTE_RE, _SPLIT_FROM_BODY_RE):
+            match = pattern.search(body)
+            if match:
+                parsed = int(match.group(1))
+                if parsed > 0 and parsed != issue.number:
+                    parent_number = parsed
+                    break
+
+    parent_epic = _parse_positive_issue_int(extra.get("parent_epic"))
+    if parent_epic is None:
+        epic_match = _PARENT_EPIC_BODY_RE.search(body)
+        if epic_match:
+            parsed_epic = int(epic_match.group(1))
+            if parsed_epic > 0:
+                parent_epic = parsed_epic
+    if parent_epic is not None and parent_epic != issue.number:
+        if parent_number is None:
+            parent_number = parent_epic
+        elif parent_epic != parent_number:
+            extra_ancestors.add(parent_epic)
+
+    for key in ("sub_issues", "child_issues", "children", "child_numbers"):
+        direct_children.update(_parse_issue_int_collection(extra.get(key)))
+
+    for attr in ("sub_issues", "child_numbers"):
+        direct_children.update(_parse_issue_int_collection(getattr(issue, attr, None)))
+
+    for match in _SUB_ISSUES_MARKER_RE.finditer(body):
+        for tok in re.findall(r"\d+", match.group(1)):
+            num = int(tok)
+            if num > 0:
+                direct_children.add(num)
+
+    for comment in issue.comments:
+        for match in _SUB_ISSUES_MARKER_RE.finditer(comment.body or ""):
+            for tok in re.findall(r"\d+", match.group(1)):
+                num = int(tok)
+                if num > 0:
+                    direct_children.add(num)
+
+    direct_children.discard(issue.number)
+    extra_ancestors.discard(issue.number)
+    if parent_number is not None:
+        extra_ancestors.discard(parent_number)
+    return parent_number, extra_ancestors, direct_children
+
+
+def collect_reachable_nodes(start: int, adjacency: Mapping[int, set[int]]) -> set[int]:
+    """Cycle-safe BFS returning all nodes reachable from `start` (excluding `start`)."""
+    visited: set[int] = set()
+    stack = list(adjacency.get(start, ()))
+    while stack:
+        node = stack.pop()
+        if node == start or node in visited:
+            continue
+        visited.add(node)
+        stack.extend(adjacency.get(node, ()))
+    return visited
+
+
+def build_lineage_graph(
+    all_issues: Sequence[GitHubIssue] | None = None,
+    scopes: Sequence[ActiveRunScope] = (),
+) -> tuple[dict[int, set[int]], dict[int, set[int]]]:
+    """Build `(parents_of, children_of)` directed parent->child graphs across board issues and scopes."""
+    parents_of: dict[int, set[int]] = {}
+    children_of: dict[int, set[int]] = {}
+
+    def _add_edge(parent_num: int, child_num: int) -> None:
+        if parent_num <= 0 or child_num <= 0 or parent_num == child_num:
+            return
+        children_of.setdefault(parent_num, set()).add(child_num)
+        parents_of.setdefault(child_num, set()).add(parent_num)
+
+    for issue in all_issues or ():
+        if issue.is_pull_request:
+            continue
+        parent_num, extra_ancestors, direct_children = extract_issue_lineage_links(issue)
+        if parent_num is not None:
+            _add_edge(parent_num, issue.number)
+        for anc in extra_ancestors:
+            _add_edge(anc, issue.number)
+        for child in direct_children:
+            _add_edge(issue.number, child)
+
+    for scope in scopes:
+        if scope.parent_number is not None:
+            _add_edge(scope.parent_number, scope.issue_number)
+        for anc in scope.ancestor_numbers:
+            _add_edge(anc, scope.issue_number)
+        for child in scope.child_numbers:
+            _add_edge(scope.issue_number, child)
+        for desc in scope.descendant_numbers:
+            _add_edge(scope.issue_number, desc)
+
+    return parents_of, children_of
+
+
+def build_issue_scope(
+    issue: GitHubIssue,
+    *,
+    all_issues: Sequence[GitHubIssue] | None = None,
+    extra_files: Collection[str] = (),
+    metadata: ParsedIssueMetadata | None = None,
+) -> ActiveRunScope:
+    """Deterministically build an `ActiveRunScope` for `issue` using 0-token router & parser helpers."""
+    from vibefab.issue_parser import parse_issue_metadata
+    from vibefab.router import extract_path_hints
+
+    meta = metadata or parse_issue_metadata(issue)
+    corpus = f"{issue.title or ''}\n{issue.body or ''}"
+    raw_paths: list[str] = list(extract_path_hints(corpus))
+    for key in ("files_to_modify", "path_hints", "files"):
+        raw_val = meta.extra.get(key)
+        if isinstance(raw_val, str):
+            raw_paths.extend(extract_path_hints(raw_val))
+        elif isinstance(raw_val, list):
+            for entry in raw_val:
+                if isinstance(entry, str) and entry.strip():
+                    raw_paths.append(entry)
+    raw_paths.extend(extra_files)
+    path_hints = _normalize_scope_paths(raw_paths)
+    subsystems = _compute_scope_subsystems(path_hints)
+
+    parent_number, extra_ancestors, direct_children = extract_issue_lineage_links(
+        issue, metadata=meta
+    )
+    if all_issues is not None:
+        parents_of, children_of = build_lineage_graph(all_issues=all_issues)
+        # Merge reverse links discovered from other issues on the board.
+        direct_children = set(direct_children) | set(children_of.get(issue.number, ()))
+        if parent_number is None and parents_of.get(issue.number):
+            parent_number = min(parents_of[issue.number])
+        ancestors = collect_reachable_nodes(issue.number, parents_of)
+        descendants = collect_reachable_nodes(issue.number, children_of)
+    else:
+        ancestors = set(extra_ancestors)
+        if parent_number is not None:
+            ancestors.add(parent_number)
+        descendants = set(direct_children)
+
+    return ActiveRunScope(
+        issue_number=issue.number,
+        parent_number=parent_number,
+        child_numbers=frozenset(direct_children),
+        path_hints=path_hints,
+        subsystems=subsystems,
+        ancestor_numbers=frozenset(ancestors),
+        descendant_numbers=frozenset(descendants),
+    )
+
+
+def coerce_active_run_scope(raw: ActiveRunScope | Mapping[str, Any]) -> ActiveRunScope:
+    """Normalize an `ActiveRunScope` or worker slot dictionary into an `ActiveRunScope`."""
+    if isinstance(raw, ActiveRunScope):
+        norm_paths = _normalize_scope_paths(raw.path_hints)
+        subsystems = _compute_scope_subsystems(norm_paths, raw.subsystems)
+        return ActiveRunScope(
+            issue_number=int(raw.issue_number),
+            parent_number=(
+                raw.parent_number
+                if raw.parent_number is not None and raw.parent_number != raw.issue_number
+                else None
+            ),
+            child_numbers=frozenset(n for n in raw.child_numbers if n > 0 and n != raw.issue_number),
+            path_hints=norm_paths,
+            subsystems=subsystems,
+            ancestor_numbers=frozenset(
+                n for n in raw.ancestor_numbers if n > 0 and n != raw.issue_number
+            ),
+            descendant_numbers=frozenset(
+                n for n in raw.descendant_numbers if n > 0 and n != raw.issue_number
+            ),
+        )
+
+    issue_num = int(raw["issue_number"])
+    parent_num = _parse_positive_issue_int(raw.get("parent_number"))
+    if parent_num == issue_num:
+        parent_num = None
+    children = _parse_issue_int_collection(raw.get("child_numbers"))
+    children.discard(issue_num)
+    ancestors = _parse_issue_int_collection(raw.get("ancestor_numbers"))
+    if parent_num is not None:
+        ancestors.add(parent_num)
+    ancestors.discard(issue_num)
+    descendants = _parse_issue_int_collection(raw.get("descendant_numbers")) | children
+    descendants.discard(issue_num)
+
+    raw_paths_obj = raw.get("path_hints") or ()
+    raw_paths_list = (
+        [str(p) for p in raw_paths_obj if isinstance(p, str)]
+        if isinstance(raw_paths_obj, Collection) and not isinstance(raw_paths_obj, (str, bytes))
+        else []
+    )
+    path_hints = _normalize_scope_paths(raw_paths_list)
+
+    raw_subsystems_obj = raw.get("subsystems") or ()
+    raw_subsystems_list = (
+        [str(s) for s in raw_subsystems_obj if isinstance(s, str)]
+        if isinstance(raw_subsystems_obj, Collection)
+        and not isinstance(raw_subsystems_obj, (str, bytes))
+        else []
+    )
+    subsystems = _compute_scope_subsystems(path_hints, raw_subsystems_list)
+
+    return ActiveRunScope(
+        issue_number=issue_num,
+        parent_number=parent_num,
+        child_numbers=frozenset(children),
+        path_hints=path_hints,
+        subsystems=subsystems,
+        ancestor_numbers=frozenset(ancestors),
+        descendant_numbers=frozenset(descendants),
+    )
+
+
+def merge_active_run_scopes(
+    base: ActiveRunScope,
+    update: ActiveRunScope | None = None,
+    *,
+    extra_files: Collection[str] = (),
+) -> ActiveRunScope:
+    """Merge two scopes for the same issue, preserving live Plan `files_to_modify` refinements."""
+    issue_num = base.issue_number
+    parent_num = base.parent_number
+    if parent_num is None and update is not None and update.parent_number != issue_num:
+        parent_num = update.parent_number
+
+    children = set(base.child_numbers)
+    ancestors = set(base.ancestor_numbers)
+    descendants = set(base.descendant_numbers)
+    paths = set(base.path_hints)
+    explicit_subsystems = set(base.subsystems)
+
+    if update is not None:
+        children.update(update.child_numbers)
+        ancestors.update(update.ancestor_numbers)
+        descendants.update(update.descendant_numbers)
+        paths.update(update.path_hints)
+        explicit_subsystems.update(update.subsystems)
+
+    paths.update(_normalize_scope_paths(extra_files))
+    if parent_num is not None:
+        ancestors.add(parent_num)
+    descendants.update(children)
+    children.discard(issue_num)
+    ancestors.discard(issue_num)
+    descendants.discard(issue_num)
+
+    subsystems = _compute_scope_subsystems(paths, explicit_subsystems)
+    return ActiveRunScope(
+        issue_number=issue_num,
+        parent_number=parent_num,
+        child_numbers=frozenset(children),
+        path_hints=frozenset(paths),
+        subsystems=subsystems,
+        ancestor_numbers=frozenset(ancestors),
+        descendant_numbers=frozenset(descendants),
+    )
