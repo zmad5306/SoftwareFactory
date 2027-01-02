@@ -975,3 +975,99 @@ def test_antigravity_error_envelope_surfaces_detail_and_stderr(
     assert "Headless auth requires SSH_CONNECTION" in msg
     assert "permission_mode fallback" in msg
 
+
+def test_select_eligible_block_resolver_issues_hydrates_comments_and_checks_audit(
+    tmp_path: Path,
+) -> None:
+    """When list_issues() omits comment bodies (like real GitHub REST API),
+    select_eligible_block_resolver_issues must consult SQLite audit history AND hydrate
+    comments via get_issue() so capped issues are NEVER re-dispatched in a loop."""
+    from vibefab.audit import AuditStore
+    from vibefab.block_resolver import (
+        BLOCK_RESOLVER_COMMENT_MARKER,
+        select_eligible_block_resolver_issues,
+    )
+    from vibefab.models import GitHubIssue, IssueComment, RoleName, TokenUsage
+
+    cfg = FactoryConfig(target_repo="acme/veil")
+    cfg.block_resolver.enabled = True
+    cfg.block_resolver.max_attempts_per_issue = 1
+    cfg.block_resolver.max_daily_resolutions = 5
+    audit = AuditStore(tmp_path / "audit.db", tmp_path / "artifacts")
+
+    # Simulate GitHub list_issues() returning comments=[] for all 3 blocked/needs-human issues
+    list_stub_30 = GitHubIssue(number=30, title="Already resolved by comment", labels=[StatusLabel.NEEDS_HUMAN.value])
+    list_stub_68 = GitHubIssue(number=68, title="Already resolved in audit DB", labels=[StatusLabel.NEEDS_HUMAN.value])
+    list_stub_84 = GitHubIssue(number=84, title="Freshly blocked (eligible)", labels=[StatusLabel.NEEDS_HUMAN.value])
+
+    # Record a non-error block_resolver run in SQLite for #68, and only a provider error for #84
+    audit.start_run(
+        run_id="resolve-68-1",
+        issue_number=68,
+        issue_title="#68",
+        is_rework=False,
+        branch_name="b68",
+        target_repo="acme/veil",
+    )
+    audit.record_role_event(
+        run_id="resolve-68-1",
+        role=RoleName.BLOCK_RESOLVER,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="escalate_needs_human",
+        usage=TokenUsage(),
+        transcript=[],
+        structured_output={},
+    )
+    audit.start_run(
+        run_id="resolve-84-err",
+        issue_number=84,
+        issue_title="#84",
+        is_rework=False,
+        branch_name="b84",
+        target_repo="acme/veil",
+    )
+    audit.record_role_event(
+        run_id="resolve-84-err",
+        role=RoleName.BLOCK_RESOLVER,
+        model="antigravity/gemini-4-neon",
+        iteration=1,
+        decision="error",
+        usage=TokenUsage(),
+        transcript=[],
+        structured_output={},
+    )
+
+    fetched_calls: list[int] = []
+
+    class _StubGitHub:
+        def get_issue(self, number: int) -> GitHubIssue:
+            fetched_calls.append(number)
+            if number == 30:
+                return GitHubIssue(
+                    number=30,
+                    title="Already resolved by comment",
+                    labels=[StatusLabel.NEEDS_HUMAN.value],
+                    comments=[
+                        IssueComment(
+                            id=10,
+                            body=f"{BLOCK_RESOLVER_COMMENT_MARKER}\n### VibeFab Frontier Block Resolver — Needs Human Input",
+                        )
+                    ],
+                )
+            return GitHubIssue(number=number, title=f"Issue #{number}", labels=[StatusLabel.NEEDS_HUMAN.value])
+
+    eligible = select_eligible_block_resolver_issues(
+        issues=[list_stub_30, list_stub_68, list_stub_84],
+        open_prs=[],
+        github=_StubGitHub(),  # type: ignore[arg-type]
+        audit=audit,
+        config=cfg,
+    )
+    # #30 excluded via hydrated comment, #68 excluded via SQLite audit WITHOUT calling get_issue(68),
+    # #84 remains eligible (provider error does not consume attempt cap or daily quota)
+    assert eligible == [84]
+    assert 68 not in fetched_calls
+    assert 30 in fetched_calls
+    assert audit.count_block_resolutions_since(hours=24, target_repo="acme/veil") == 1
+

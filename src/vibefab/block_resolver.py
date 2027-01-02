@@ -289,6 +289,75 @@ def count_prior_block_resolutions(
     return count
 
 
+def select_eligible_block_resolver_issues(
+    *,
+    issues: list[GitHubIssue],
+    open_prs: list[PullRequestInfo] | None,
+    github: GitHubControlPlane,
+    audit: AuditStore,
+    config: FactoryConfig,
+) -> list[int]:
+    """Return blocked/needs-human issue numbers eligible for bounded daemon auto-resolution.
+
+    GitHub's `list_issues` endpoint omits comment bodies, so we check SQLite audit history
+    first (0 API calls) and hydrate comments via `github.get_issue()` for remaining candidates
+    before checking `max_attempts_per_issue`.
+    """
+    br_cfg = config.block_resolver
+    if not br_cfg.enabled:
+        return []
+    if br_cfg.max_daily_resolutions > 0:
+        used_today = audit.count_block_resolutions_since(
+            hours=24,
+            target_repo=config.target_repo,
+        )
+        if used_today >= br_cfg.max_daily_resolutions:
+            return []
+
+    prs = open_prs or []
+    from vibefab.github_client import _pr_matches_issue
+
+    pr_by_issue: dict[int, PullRequestInfo] = {}
+    for iss in issues:
+        if not is_issue_blocked_or_needs_human(iss):
+            continue
+        for pr in prs:
+            if _pr_matches_issue(pr, iss.number):
+                pr_by_issue[iss.number] = pr
+                break
+
+    eligible: list[int] = []
+    get_issue_fn = getattr(github, "get_issue", None)
+    count_issue_fn = getattr(audit, "count_issue_block_resolutions", None)
+
+    for iss in issues:
+        if not is_issue_blocked_or_needs_human(iss):
+            continue
+        audit_attempts = (
+            int(count_issue_fn(iss.number, target_repo=config.target_repo))
+            if callable(count_issue_fn)
+            else 0
+        )
+        if audit_attempts >= br_cfg.max_attempts_per_issue:
+            continue
+        hydrated = iss
+        if not iss.comments and callable(get_issue_fn):
+            try:
+                fetched = get_issue_fn(iss.number)
+                if isinstance(fetched, GitHubIssue):
+                    hydrated = fetched
+            except Exception as exc:  # noqa: BLE001
+                logger.debug(
+                    "Could not hydrate comments for blocked issue #%d during eligibility check: %s",
+                    iss.number,
+                    exc,
+                )
+        comment_attempts = count_prior_block_resolutions(hydrated, pr_by_issue.get(iss.number))
+        if max(audit_attempts, comment_attempts) < br_cfg.max_attempts_per_issue:
+            eligible.append(iss.number)
+    return eligible
+
+
 def _normalize_title_key(title: str) -> str:
     return re.sub(r"\s+", " ", re.sub(r"[^a-z0-9\s]", " ", title.lower())).strip()
 
