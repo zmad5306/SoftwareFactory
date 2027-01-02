@@ -1252,6 +1252,23 @@ def _record_role_step(
         transcript=transcript,
         structured_output=structured_output,
     )
+    extra_event_fields: dict[str, Any] = {}
+    if role == RoleName.PLAN and isinstance(structured_output, dict):
+        planned_files: list[str] = []
+        raw_files = structured_output.get("files_to_modify")
+        if isinstance(raw_files, list):
+            planned_files.extend(str(f) for f in raw_files if isinstance(f, str) and f.strip())
+        raw_steps = structured_output.get("build_steps")
+        if isinstance(raw_steps, list):
+            for step_obj in raw_steps:
+                if isinstance(step_obj, dict):
+                    step_files = step_obj.get("files_to_modify")
+                    if isinstance(step_files, list):
+                        planned_files.extend(
+                            str(f) for f in step_files if isinstance(f, str) and f.strip()
+                        )
+        if planned_files:
+            extra_event_fields["files_to_modify"] = list(dict.fromkeys(planned_files))
     _emit_event(
         ctx,
         "stage_completed",
@@ -1266,6 +1283,7 @@ def _record_role_step(
         usage=usage.model_dump(),
         total_usage=ctx.budget.usage.model_dump(),
         summary=summary,
+        **extra_event_fields,
     )
 
 

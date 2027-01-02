@@ -9,7 +9,7 @@ import re
 import threading
 import time
 import uuid
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,12 +31,18 @@ from vibefab.config import (
     resolve_sandbox_config,
 )
 from vibefab.coordination import (
+    ActiveRunScope,
     FactoryPauseController,
     RepoCoordinator,
     ResumeCheckpointBox,
     RunSuspendedError,
+    build_issue_scope,
+    build_lineage_graph,
     check_pause_or_cancel,
+    coerce_active_run_scope,
+    collect_reachable_nodes,
     default_coordinator,
+    merge_active_run_scopes,
     run_execution_control,
     run_log_context,
 )
@@ -117,6 +123,332 @@ def _default_clone_url(config: FactoryConfig) -> str:
         return config.repo_clone_url
     web_base = config.github.web_base.rstrip("/")
     return f"{web_base}/{config.target_repo}.git"
+
+
+def _resolve_candidate_scope(
+    cand: ScheduledCandidate,
+    *,
+    issues_by_number: Mapping[int, GitHubIssue],
+    all_issues: Sequence[GitHubIssue] | None,
+    candidate_scopes: Mapping[int, ActiveRunScope | Mapping[str, Any]] | None,
+) -> ActiveRunScope:
+    """Resolve deterministic `ActiveRunScope` for a `ScheduledCandidate`."""
+    explicit_raw = candidate_scopes.get(cand.issue_number) if candidate_scopes else None
+    base_scope: ActiveRunScope | None = (
+        coerce_active_run_scope(explicit_raw) if explicit_raw is not None else None
+    )
+
+    derived: ActiveRunScope | None = None
+    if cand.work_item is not None:
+        derived = build_issue_scope(
+            cand.work_item.issue,
+            all_issues=all_issues,
+            metadata=cand.work_item.metadata,
+        )
+    elif cand.issue_number in issues_by_number:
+        derived = build_issue_scope(
+            issues_by_number[cand.issue_number],
+            all_issues=all_issues,
+        )
+
+    lineage_ancestors = {
+        n
+        for n in (cand.parent_story, cand.parent_epic)
+        if n is not None and n > 0 and n != cand.issue_number
+    }
+    lineage_parent = cand.parent_story or cand.parent_epic
+    if lineage_parent == cand.issue_number:
+        lineage_parent = None
+    lineage_scope = ActiveRunScope(
+        issue_number=cand.issue_number,
+        parent_number=lineage_parent,
+        ancestor_numbers=frozenset(lineage_ancestors),
+    )
+
+    if base_scope is not None:
+        merged = merge_active_run_scopes(base_scope, derived)
+        return merge_active_run_scopes(merged, lineage_scope)
+    if derived is not None:
+        return merge_active_run_scopes(derived, lineage_scope)
+    return lineage_scope
+
+
+def _score_scope_overlap(
+    cand_scope: ActiveRunScope,
+    occupied: Sequence[tuple[ActiveRunScope, str]],
+) -> tuple[int, int, list[str], list[str], int | None, str]:
+    """Score file/subsystem overlap between `cand_scope` and occupied active/selected scopes.
+
+    Returns `(file_overlap_count, subsystem_overlap_count, shared_files, shared_subsystems,
+    primary_conflict_issue, primary_conflict_origin)`.
+    Exact file path overlap strictly dominates subsystem-only overlap, which strictly dominates 0.
+    """
+    shared_files: set[str] = set()
+    shared_subsystems: set[str] = set()
+    file_conflict_issue: int | None = None
+    file_conflict_origin = "active"
+    sub_conflict_issue: int | None = None
+    sub_conflict_origin = "active"
+
+    for occ_scope, origin in occupied:
+        files_hit = cand_scope.path_hints & occ_scope.path_hints
+        if files_hit:
+            shared_files.update(files_hit)
+            if file_conflict_issue is None:
+                file_conflict_issue = occ_scope.issue_number
+                file_conflict_origin = origin
+        subs_hit = cand_scope.subsystems & occ_scope.subsystems
+        if subs_hit:
+            shared_subsystems.update(subs_hit)
+            if sub_conflict_issue is None:
+                sub_conflict_issue = occ_scope.issue_number
+                sub_conflict_origin = origin
+
+    if file_conflict_issue is not None:
+        primary_issue: int | None = file_conflict_issue
+        primary_origin = file_conflict_origin
+    else:
+        primary_issue = sub_conflict_issue
+        primary_origin = sub_conflict_origin
+
+    return (
+        len(shared_files),
+        len(shared_subsystems),
+        sorted(shared_files),
+        sorted(shared_subsystems),
+        primary_issue,
+        primary_origin,
+    )
+
+
+def select_non_conflicting_candidates(
+    candidates: Sequence[ScheduledCandidate],
+    active_scopes: Sequence[ActiveRunScope | Mapping[str, Any]],
+    *,
+    max_slots: int,
+    enforce_parent_child_exclusion: bool = True,
+    avoid_file_overlap: bool = True,
+    overlap_strict_mode: bool = False,
+    all_issues: Sequence[GitHubIssue] | None = None,
+    candidate_scopes: Mapping[int, ActiveRunScope | Mapping[str, Any]] | None = None,
+    max_local_llm_slots: int | None = None,
+) -> list[ScheduledCandidate]:
+    """Deterministically select up to `max_slots` candidates minimizing conflicts with active runs.
+
+    - **Hard rule (`enforce_parent_child_exclusion`):** Never dispatches a candidate whose
+      `issue_number` is an ancestor or descendant of any currently active run or any candidate
+      already selected in the same poll batch.
+    - **File/subsystem overlap scoring (`avoid_file_overlap`):** Prefers zero-overlap candidates
+      in strict queue order before considering overlapping candidates. Exact file overlap carries
+      a strictly higher penalty than subsystem-only overlap.
+    - **Strict vs. soft mode (`overlap_strict_mode`):** When `True`, skips overlapping candidates
+      and leaves remaining slots idle; when `False`, fills remaining free slots with the lowest-
+      overlap candidates (never violating parent/child exclusion).
+    """
+    if max_slots <= 0 or not candidates:
+        return []
+
+    issues_by_number: dict[int, GitHubIssue] = {
+        iss.number: iss for iss in (all_issues or ()) if not iss.is_pull_request
+    }
+    coerced_active: list[ActiveRunScope] = [coerce_active_run_scope(s) for s in active_scopes]
+    cand_entries: list[tuple[int, ScheduledCandidate, ActiveRunScope]] = []
+    for idx, cand in enumerate(candidates):
+        scope = _resolve_candidate_scope(
+            cand,
+            issues_by_number=issues_by_number,
+            all_issues=all_issues,
+            candidate_scopes=candidate_scopes,
+        )
+        cand_entries.append((idx, cand, scope))
+
+    all_known_scopes = [*coerced_active, *(scope for _, _, scope in cand_entries)]
+    parents_of, children_of = build_lineage_graph(
+        all_issues=all_issues,
+        scopes=all_known_scopes,
+    )
+    ancestors_cache: dict[int, set[int]] = {}
+    descendants_cache: dict[int, set[int]] = {}
+
+    def _ancestors_of(num: int) -> set[int]:
+        cached = ancestors_cache.get(num)
+        if cached is None:
+            cached = collect_reachable_nodes(num, parents_of)
+            ancestors_cache[num] = cached
+        return cached
+
+    def _descendants_of(num: int) -> set[int]:
+        cached = descendants_cache.get(num)
+        if cached is None:
+            cached = collect_reachable_nodes(num, children_of)
+            descendants_cache[num] = cached
+        return cached
+
+    def _find_parent_child_conflict(
+        cand_num: int,
+        occupied_list: Sequence[tuple[ActiveRunScope, str]],
+    ) -> tuple[int, str, str] | None:
+        ancs = _ancestors_of(cand_num)
+        descs = _descendants_of(cand_num)
+        for occ_scope, origin in occupied_list:
+            occ_num = occ_scope.issue_number
+            if occ_num in descs:
+                return occ_num, origin, "child"
+            if occ_num in ancs:
+                return occ_num, origin, "parent"
+        return None
+
+    selected: list[ScheduledCandidate] = []
+    selected_local = 0
+    occupied: list[tuple[ActiveRunScope, str]] = [(s, "active") for s in coerced_active]
+    occupied_issue_nums: set[int] = {s.issue_number for s in coerced_active}
+    remaining = list(cand_entries)
+    logged_pc_deferred: set[int] = set()
+    logged_strict_deferred: set[int] = set()
+
+    while len(selected) < max_slots and remaining:
+        admissible = [
+            entry
+            for entry in remaining
+            if entry[1].issue_number not in occupied_issue_nums
+            and not (
+                max_local_llm_slots is not None
+                and entry[1].requires_local_llm
+                and selected_local >= max_local_llm_slots
+            )
+        ]
+        if not admissible:
+            break
+
+        if enforce_parent_child_exclusion:
+            eligible: list[tuple[int, ScheduledCandidate, ActiveRunScope]] = []
+            hard_excluded_nums: set[int] = set()
+            for entry in admissible:
+                _idx, cand, _scope = entry
+                conflict = _find_parent_child_conflict(cand.issue_number, occupied)
+                if conflict is not None:
+                    conflict_num, origin, relation = conflict
+                    hard_excluded_nums.add(cand.issue_number)
+                    if cand.issue_number not in logged_pc_deferred:
+                        logged_pc_deferred.add(cand.issue_number)
+                        logger.info(
+                            "Deferring #%d: overlaps %s %s #%d",
+                            cand.issue_number,
+                            origin,
+                            relation,
+                            conflict_num,
+                        )
+                    continue
+                eligible.append(entry)
+            if hard_excluded_nums:
+                remaining = [e for e in remaining if e[1].issue_number not in hard_excluded_nums]
+            if not eligible:
+                break
+        else:
+            eligible = admissible
+
+        chosen_entry: tuple[int, ScheduledCandidate, ActiveRunScope]
+        if avoid_file_overlap:
+            scored: list[
+                tuple[
+                    tuple[int, ScheduledCandidate, ActiveRunScope],
+                    tuple[int, int, list[str], list[str], int | None, str],
+                ]
+            ] = [(entry, _score_scope_overlap(entry[2], occupied)) for entry in eligible]
+
+            zero_overlap = [pair for pair in scored if pair[1][0] == 0 and pair[1][1] == 0]
+            if zero_overlap:
+                chosen_entry, _chosen_score = zero_overlap[0]
+                chosen_idx, chosen_cand, _chosen_scope = chosen_entry
+                for (skip_idx, skip_cand, _skip_scope), skip_score in scored:
+                    if skip_idx < chosen_idx and (skip_score[0] > 0 or skip_score[1] > 0):
+                        if skip_score[2]:
+                            logger.info(
+                                "Preferring #%d over #%d to avoid file overlap on %s",
+                                chosen_cand.issue_number,
+                                skip_cand.issue_number,
+                                ", ".join(skip_score[2][:3]),
+                            )
+                        else:
+                            logger.info(
+                                "Preferring #%d over #%d to avoid subsystem overlap on %s",
+                                chosen_cand.issue_number,
+                                skip_cand.issue_number,
+                                ", ".join(skip_score[3][:3]),
+                            )
+                        break
+            elif overlap_strict_mode:
+                for (_idx, cand, _scope), score in scored:
+                    if cand.issue_number in logged_strict_deferred:
+                        continue
+                    logged_strict_deferred.add(cand.issue_number)
+                    overlap_conflict_num = score[4]
+                    overlap_conflict_origin = score[5]
+                    if score[2]:
+                        logger.info(
+                            "Deferring #%d: overlaps %s #%s on %s (overlap_strict_mode=True)",
+                            cand.issue_number,
+                            overlap_conflict_origin,
+                            overlap_conflict_num,
+                            ", ".join(score[2][:3]),
+                        )
+                    else:
+                        logger.info(
+                            "Deferring #%d: overlaps %s #%s in subsystem %s (overlap_strict_mode=True)",
+                            cand.issue_number,
+                            overlap_conflict_origin,
+                            overlap_conflict_num,
+                            ", ".join(score[3][:3]),
+                        )
+                break
+            else:
+                best_pair = min(
+                    scored,
+                    key=lambda pair: (pair[1][0], pair[1][1], pair[0][0]),
+                )
+                chosen_entry, chosen_score = best_pair
+                chosen_idx, chosen_cand, _chosen_scope = chosen_entry
+                for (skip_idx, skip_cand, _skip_scope), skip_score in scored:
+                    if skip_idx < chosen_idx and (skip_score[0], skip_score[1]) > (
+                        chosen_score[0],
+                        chosen_score[1],
+                    ):
+                        if skip_score[2]:
+                            logger.info(
+                                "Preferring #%d over #%d to avoid file overlap on %s",
+                                chosen_cand.issue_number,
+                                skip_cand.issue_number,
+                                ", ".join(skip_score[2][:3]),
+                            )
+                        elif skip_score[3]:
+                            logger.info(
+                                "Preferring #%d over #%d to avoid subsystem overlap on %s",
+                                chosen_cand.issue_number,
+                                skip_cand.issue_number,
+                                ", ".join(skip_score[3][:3]),
+                            )
+                        break
+                overlap_kind = "file" if chosen_score[2] else "subsystem"
+                overlap_detail = ", ".join((chosen_score[2] or chosen_score[3])[:3])
+                logger.debug(
+                    "Dispatching #%d despite %s overlap (%s) because no non-overlapping work remains "
+                    "(overlap_strict_mode=False)",
+                    chosen_cand.issue_number,
+                    overlap_kind,
+                    overlap_detail,
+                )
+        else:
+            chosen_entry = eligible[0]
+
+        _c_idx, chosen_cand, chosen_scope = chosen_entry
+        selected.append(chosen_cand)
+        if chosen_cand.requires_local_llm:
+            selected_local += 1
+        occupied.append((chosen_scope, "selected"))
+        occupied_issue_nums.add(chosen_cand.issue_number)
+        remaining = [e for e in remaining if e[1].issue_number != chosen_cand.issue_number]
+
+    return selected
 
 
 class FactoryOrchestrator:
@@ -525,6 +857,158 @@ class FactoryOrchestrator:
             active_ids = list(self._active_workers.keys())
         return self._get_pause_controller().snapshot(active_run_ids=active_ids)
 
+    @staticmethod
+    def _extract_event_files_to_modify(payload: Mapping[str, Any]) -> list[str]:
+        """Extract concrete `files_to_modify` paths from a Plan completion or scope-update event."""
+        files: list[str] = []
+        raw_direct = payload.get("files_to_modify")
+        if isinstance(raw_direct, list):
+            files.extend(str(f) for f in raw_direct if isinstance(f, str) and f.strip())
+        structured = payload.get("structured_output")
+        if isinstance(structured, Mapping):
+            raw_nested = structured.get("files_to_modify")
+            if isinstance(raw_nested, list):
+                files.extend(str(f) for f in raw_nested if isinstance(f, str) and f.strip())
+            raw_steps = structured.get("build_steps")
+            if isinstance(raw_steps, list):
+                for step_obj in raw_steps:
+                    if isinstance(step_obj, Mapping):
+                        step_files = step_obj.get("files_to_modify")
+                        if isinstance(step_files, list):
+                            files.extend(
+                                str(f) for f in step_files if isinstance(f, str) and f.strip()
+                            )
+        return files
+
+    @classmethod
+    def _apply_scope_to_slot_unlocked(
+        cls,
+        slot: dict[str, Any],
+        *,
+        scope: ActiveRunScope | None = None,
+        extra_files: Collection[str] = (),
+        extra_subsystems: Collection[str] = (),
+    ) -> None:
+        current = coerce_active_run_scope(slot)
+        if extra_subsystems:
+            sub_update = ActiveRunScope(
+                issue_number=current.issue_number,
+                subsystems=frozenset(str(s).strip() for s in extra_subsystems if str(s).strip()),
+            )
+            current = merge_active_run_scopes(current, sub_update)
+        merged = merge_active_run_scopes(current, scope, extra_files=extra_files)
+        slot.update(merged.to_worker_fields())
+
+    @classmethod
+    def _update_worker_slot_from_event_unlocked(
+        cls,
+        slot: dict[str, Any],
+        event_type: str,
+        payload: Mapping[str, Any],
+    ) -> None:
+        if event_type == "stage_started" and payload.get("stage"):
+            slot["current_stage"] = str(payload["stage"])
+            if payload.get("tier"):
+                slot["active_tier"] = str(payload["tier"])
+        elif event_type == "stage_completed":
+            if payload.get("stage"):
+                slot["current_stage"] = str(payload["stage"])
+            stage_or_role = str(payload.get("stage") or payload.get("role") or "").strip().lower()
+            if stage_or_role in {"plan", "architect"}:
+                planned_files = cls._extract_event_files_to_modify(payload)
+                if planned_files:
+                    cls._apply_scope_to_slot_unlocked(slot, extra_files=planned_files)
+        elif event_type == "workspace_prep" and payload.get("phase"):
+            slot["current_stage"] = "workspace_prep"
+        elif event_type == "parent_acceptance_started":
+            slot["current_stage"] = "parent_accept"
+            slot["active_tier"] = "frontier"
+        elif event_type == "router_decision":
+            decision = payload.get("decision")
+            if isinstance(decision, dict):
+                route = str(decision.get("route") or "")
+                if route.startswith("frontier_"):
+                    slot["active_tier"] = "frontier"
+                elif route == "local_auto_merge":
+                    slot["active_tier"] = "deterministic"
+                elif route.startswith("local_") or route == "multi_step_local_build":
+                    slot["active_tier"] = "local"
+                raw_subs = decision.get("subsystems")
+                if isinstance(raw_subs, list) and raw_subs:
+                    cls._apply_scope_to_slot_unlocked(
+                        slot,
+                        extra_subsystems=[str(s) for s in raw_subs if isinstance(s, str)],
+                    )
+
+    def update_active_worker_scope(
+        self,
+        run_id: str,
+        *,
+        files_to_modify: Collection[str] | None = None,
+        parent_number: int | None = None,
+        child_numbers: Collection[int] | None = None,
+    ) -> None:
+        """Refine an in-flight worker's tracked `{path_hints, subsystems, parent_number, child_numbers}`."""
+        pool_lock = getattr(self, "_pool_lock", None)
+        if pool_lock is None:
+            return
+        with pool_lock:
+            slot = self._active_workers.get(run_id)
+            if slot is None:
+                return
+            update_scope = ActiveRunScope(
+                issue_number=int(slot["issue_number"]),
+                parent_number=parent_number,
+                child_numbers=frozenset(int(c) for c in (child_numbers or ()) if int(c) > 0),
+            )
+            self._apply_scope_to_slot_unlocked(
+                slot,
+                scope=update_scope,
+                extra_files=files_to_modify or (),
+            )
+
+    def get_active_run_scopes(
+        self,
+        *,
+        all_issues: Sequence[GitHubIssue] | None = None,
+    ) -> list[ActiveRunScope]:
+        """Return deterministic `ActiveRunScope` entries for all currently active/in-flight workers."""
+        issues_by_num: dict[int, GitHubIssue] = {
+            iss.number: iss for iss in (all_issues or ()) if not iss.is_pull_request
+        }
+        scopes_by_issue: dict[int, ActiveRunScope] = {}
+
+        pool_lock = getattr(self, "_pool_lock", None)
+        if pool_lock is not None:
+            with pool_lock:
+                worker_slots = [dict(slot) for slot in self._active_workers.values()]
+        else:
+            worker_slots = []
+
+        for slot in worker_slots:
+            if slot.get("issue_number") is None:
+                continue
+            slot_scope = coerce_active_run_scope(slot)
+            board_issue = issues_by_num.get(slot_scope.issue_number)
+            if board_issue is not None:
+                board_scope = build_issue_scope(board_issue, all_issues=all_issues)
+                slot_scope = merge_active_run_scopes(slot_scope, board_scope)
+            existing = scopes_by_issue.get(slot_scope.issue_number)
+            scopes_by_issue[slot_scope.issue_number] = (
+                merge_active_run_scopes(existing, slot_scope) if existing is not None else slot_scope
+            )
+
+        for issue_num in self.get_in_flight_issues():
+            if issue_num in scopes_by_issue:
+                continue
+            board_issue = issues_by_num.get(issue_num)
+            if board_issue is not None:
+                scopes_by_issue[issue_num] = build_issue_scope(board_issue, all_issues=all_issues)
+            else:
+                scopes_by_issue[issue_num] = ActiveRunScope(issue_number=issue_num)
+
+        return [scopes_by_issue[num] for num in sorted(scopes_by_issue)]
+
     def _emit(self, event_type: str, **payload: Any) -> None:
         rid = payload.get("run_id")
         if isinstance(rid, str) and rid:
@@ -533,27 +1017,7 @@ class FactoryOrchestrator:
                 with pool_lock:
                     slot = self._active_workers.get(rid)
                     if slot is not None:
-                        if event_type == "stage_started" and payload.get("stage"):
-                            slot["current_stage"] = str(payload["stage"])
-                            if payload.get("tier"):
-                                slot["active_tier"] = str(payload["tier"])
-                        elif event_type == "stage_completed" and payload.get("stage"):
-                            slot["current_stage"] = str(payload["stage"])
-                        elif event_type == "workspace_prep" and payload.get("phase"):
-                            slot["current_stage"] = "workspace_prep"
-                        elif event_type == "parent_acceptance_started":
-                            slot["current_stage"] = "parent_accept"
-                            slot["active_tier"] = "frontier"
-                        elif event_type == "router_decision":
-                            decision = payload.get("decision")
-                            if isinstance(decision, dict):
-                                route = str(decision.get("route") or "")
-                                if route.startswith("frontier_"):
-                                    slot["active_tier"] = "frontier"
-                                elif route == "local_auto_merge":
-                                    slot["active_tier"] = "deterministic"
-                                elif route.startswith("local_") or route == "multi_step_local_build":
-                                    slot["active_tier"] = "local"
+                        self._update_worker_slot_from_event_unlocked(slot, event_type, payload)
         if self.on_event is None:
             return
         try:
@@ -578,7 +1042,7 @@ class FactoryOrchestrator:
         )
 
     def _make_worker_event_callback(self, run_id: str) -> Callable[[dict[str, Any]], None]:
-        """Wrap `self.on_event` so active worker stage/tier tracking stays up to date."""
+        """Wrap `self.on_event` so active worker stage/tier/scope tracking stays up to date."""
         parent_cb = self.on_event
 
         def _cb(event: dict[str, Any]) -> None:
@@ -588,30 +1052,7 @@ class FactoryOrchestrator:
                 with pool_lock:
                     slot = self._active_workers.get(run_id)
                     if slot is not None:
-                        if ev_type == "stage_started" and event.get("stage"):
-                            slot["current_stage"] = str(event["stage"])
-                            if event.get("tier"):
-                                slot["active_tier"] = str(event["tier"])
-                        elif ev_type == "stage_completed" and event.get("stage"):
-                            slot["current_stage"] = str(event["stage"])
-                        elif ev_type == "workspace_prep" and event.get("phase"):
-                            slot["current_stage"] = "workspace_prep"
-                        elif ev_type == "parent_acceptance_started":
-                            slot["current_stage"] = "parent_accept"
-                            slot["active_tier"] = "frontier"
-                        elif ev_type == "router_decision":
-                            decision = event.get("decision")
-                            if isinstance(decision, dict):
-                                route = str(decision.get("route") or "")
-                                if route.startswith("frontier_"):
-                                    slot["active_tier"] = "frontier"
-                                elif route == "local_auto_merge":
-                                    slot["active_tier"] = "deterministic"
-                                elif (
-                                    route.startswith("local_")
-                                    or route == "multi_step_local_build"
-                                ):
-                                    slot["active_tier"] = "local"
+                        self._update_worker_slot_from_event_unlocked(slot, ev_type, event)
             if parent_cb is not None:
                 try:
                     parent_cb(event)
@@ -630,16 +1071,33 @@ class FactoryOrchestrator:
         current_stage: str,
         active_tier: str | None = None,
         cancel_event: threading.Event | None = None,
+        issue: GitHubIssue | None = None,
+        all_issues: Sequence[GitHubIssue] | None = None,
+        scope: ActiveRunScope | None = None,
     ) -> threading.Event:
         ev = cancel_event or threading.Event()
+        computed_scope = scope
+        if computed_scope is None and issue is not None:
+            computed_scope = build_issue_scope(issue, all_issues=all_issues)
+        if computed_scope is None:
+            computed_scope = ActiveRunScope(issue_number=issue_number)
+
         pool_lock = getattr(self, "_pool_lock", None)
         if pool_lock is not None:
             with pool_lock:
+                existing_slot = self._active_workers.get(run_id)
+                if existing_slot is not None and existing_slot.get("issue_number") == issue_number:
+                    merged_scope = merge_active_run_scopes(
+                        coerce_active_run_scope(existing_slot),
+                        computed_scope,
+                    )
+                else:
+                    merged_scope = computed_scope
                 self._active_workers[run_id] = {
                     "run_id": run_id,
-                    "issue_number": issue_number,
                     "current_stage": current_stage,
                     "active_tier": active_tier,
+                    **merged_scope.to_worker_fields(),
                 }
                 self._cancel_events[run_id] = ev
         return ev
@@ -783,6 +1241,7 @@ class FactoryOrchestrator:
             current_stage=str((resume_metadata or {}).get("stage") or "workspace_prep"),
             active_tier=None,
             cancel_event=cancel_event,
+            issue=issue,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
         pause_store = self._get_pause_store()
@@ -1214,6 +1673,7 @@ class FactoryOrchestrator:
             current_stage="merge",
             active_tier="frontier",
             cancel_event=cancel_event,
+            issue=issue,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
         pause_store = self._get_pause_store()
@@ -1337,6 +1797,8 @@ class FactoryOrchestrator:
                 )
                 diff_text = self.workspace.get_diff(handle, against_base=True)
                 changed_files = self.workspace.get_changed_files(handle)
+                if changed_files:
+                    self.update_active_worker_scope(run_id, files_to_modify=changed_files)
                 self.audit.save_diff_artifact(run_id, diff_text)
 
                 effective_config = self.config
@@ -1592,6 +2054,7 @@ class FactoryOrchestrator:
             current_stage="rescope",
             active_tier="frontier",
             cancel_event=cancel_event,
+            issue=issue,
         )
         worker_on_event = self._make_worker_event_callback(run_id)
         pause_store = self._get_pause_store()
@@ -1900,6 +2363,8 @@ class FactoryOrchestrator:
             current_stage="block_resolver",
             active_tier="frontier",
             cancel_event=cancel_event,
+            issue=issue,
+            all_issues=all_issues,
         )
         worker_on_event = self._make_worker_event_callback(eff_run_id)
         pause_store = self._get_pause_store()
@@ -2243,16 +2708,30 @@ class FactoryOrchestrator:
             if include_block_resolver
             else None
         )
-        candidates = select_next_work_items(
+        raw_candidates = select_next_work_items(
             issues,
             open_prs=open_prs,
             in_flight_issues=in_flight,
-            max_items=1,
+            max_items=max(1, len(issues)),
             include_merge=include_merge,
             include_rescope=include_rescope,
             include_block_resolver=include_block_resolver,
             eligible_resolve_block_issues=eligible_resolve,
             story_affinity=parallel_cfg.story_affinity_enabled,
+        )
+        active_scopes = (
+            self.get_active_run_scopes(all_issues=issues)
+            if hasattr(self, "_pool_lock")
+            else []
+        )
+        candidates = select_non_conflicting_candidates(
+            raw_candidates,
+            active_scopes,
+            max_slots=1,
+            enforce_parent_child_exclusion=parallel_cfg.enforce_parent_child_exclusion,
+            avoid_file_overlap=parallel_cfg.avoid_file_overlap,
+            overlap_strict_mode=parallel_cfg.overlap_strict_mode,
+            all_issues=issues,
         )
         if not candidates:
             return None
@@ -2699,20 +3178,40 @@ class FactoryOrchestrator:
                                 if include_block_resolver
                                 else None
                             )
-                            candidates = select_next_work_items(
+                            raw_candidates = select_next_work_items(
                                 issues,
                                 open_prs=open_prs,
                                 in_flight_issues=excluded,
-                                max_items=decision.available_slots,
+                                max_items=max(len(issues), decision.available_slots),
                                 include_merge=include_merge,
                                 include_rescope=include_rescope,
                                 include_block_resolver=include_block_resolver,
                                 eligible_resolve_block_issues=eligible_resolve,
-                                allow_local_llm=decision.admit_local,
+                                allow_local_llm=(
+                                    decision.admit_local and decision.available_local_slots > 0
+                                ),
                                 allow_non_gpu=decision.admit_non_gpu,
-                                max_local_llm_items=decision.available_local_slots,
+                                max_local_llm_items=None,
                                 story_affinity=parallel_cfg.story_affinity_enabled,
                             )
+                            active_scopes = self.get_active_run_scopes(all_issues=issues)
+                            candidates = select_non_conflicting_candidates(
+                                raw_candidates,
+                                active_scopes,
+                                max_slots=decision.available_slots,
+                                enforce_parent_child_exclusion=(
+                                    parallel_cfg.enforce_parent_child_exclusion
+                                ),
+                                avoid_file_overlap=parallel_cfg.avoid_file_overlap,
+                                overlap_strict_mode=parallel_cfg.overlap_strict_mode,
+                                all_issues=issues,
+                                max_local_llm_slots=(
+                                    decision.available_local_slots if decision.admit_local else 0
+                                ),
+                            )
+                            issues_by_num = {
+                                iss.number: iss for iss in issues if not iss.is_pull_request
+                            }
                             for cand in candidates:
                                 if (
                                     (stop_event is not None and stop_event.is_set())
@@ -2756,6 +3255,8 @@ class FactoryOrchestrator:
                                     active_tier=(
                                         "frontier" if not cand.requires_local_llm else None
                                     ),
+                                    issue=issues_by_num.get(cand.issue_number),
+                                    all_issues=issues,
                                 )
                                 hw.record_dispatch(is_local_llm=cand.requires_local_llm)
                                 fut = executor.submit(

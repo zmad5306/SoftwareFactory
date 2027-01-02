@@ -1655,11 +1655,17 @@ class ParallelExecutionConfig(BaseModel):
     story_affinity_enabled: bool = True
     serialize_merges: bool = True
     reverify_on_main_drift: bool = True
+    avoid_file_overlap: bool = True
+    enforce_parent_child_exclusion: bool = True
+    overlap_strict_mode: bool = False
 
     @property
     def effective_max_parallel(self) -> int:
         """Return effective concurrency ceiling (1 when parallel execution is disabled)."""
         return self.max_parallel_issues if self.enabled else 1
+
+
+ParallelConfig = ParallelExecutionConfig
 
 
 class FactoryConfig(BaseModel):

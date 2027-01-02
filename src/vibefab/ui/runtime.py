@@ -32,12 +32,15 @@ from vibefab.audit import (
 )
 from vibefab.config import FactoryConfig, NotificationsConfig
 from vibefab.coordination import (
+    ActiveRunScope,
     FactoryPauseController,
     RepoCoordinator,
     ResumeCheckpointBox,
     RunSuspendedError,
+    build_issue_scope,
     default_coordinator,
     get_current_run_context,
+    merge_active_run_scopes,
     run_execution_control,
     run_log_context,
 )
@@ -74,7 +77,7 @@ from vibefab.notifications import (
     merge_notifications_update,
     sanitize_notifications_config,
 )
-from vibefab.orchestrator import FactoryOrchestrator
+from vibefab.orchestrator import FactoryOrchestrator, select_non_conflicting_candidates
 from vibefab.pause_store import PauseStore
 from vibefab.refinement import (
     RefinementEngine,
@@ -2775,6 +2778,13 @@ class FactoryRuntimeManager:
                     self._active_run["pr_number"] = event["pr_number"]
                 if event.get("pr_url"):
                     self._active_run["pr_url"] = str(event["pr_url"])
+                raw_planned = event.get("files_to_modify")
+                if isinstance(raw_planned, list) and raw_planned:
+                    existing_planned = list(self._active_run.get("planned_files") or [])
+                    for fpath in raw_planned:
+                        if isinstance(fpath, str) and fpath.strip() and fpath not in existing_planned:
+                            existing_planned.append(fpath)
+                    self._active_run["planned_files"] = existing_planned
                 self._recompute_active_provenance_unlocked()
                 decision_raw = str(event.get("decision") or "")
                 decision_labels = {
@@ -6466,19 +6476,67 @@ class FactoryRuntimeManager:
                                     audit=self.audit,
                                     config=self.config,
                                 )
-                            candidates = select_next_work_items(
+                            in_flight_nums = self.get_in_flight_issues()
+                            raw_candidates = select_next_work_items(
                                 issues,
                                 open_prs=open_prs,
-                                in_flight_issues=self.get_in_flight_issues(),
-                                max_items=decision.available_slots,
+                                in_flight_issues=in_flight_nums,
+                                max_items=max(len(issues), decision.available_slots),
                                 include_merge=include_merge,
                                 include_rescope=include_rescope,
                                 include_block_resolver=include_block_resolver,
                                 eligible_resolve_block_issues=eligible_resolve,
-                                allow_local_llm=decision.admit_local,
+                                allow_local_llm=(
+                                    decision.admit_local and decision.available_local_slots > 0
+                                ),
                                 allow_non_gpu=decision.admit_non_gpu,
-                                max_local_llm_items=decision.available_local_slots,
+                                max_local_llm_items=None,
                                 story_affinity=self.config.parallel.story_affinity_enabled,
+                            )
+                            issues_by_num = {
+                                iss.number: iss for iss in issues if not iss.is_pull_request
+                            }
+                            planned_by_issue: dict[int, list[str]] = {}
+                            with self._lock:
+                                for run_obj in self._active_runs.values():
+                                    r_issue = run_obj.get("issue_number")
+                                    r_planned = run_obj.get("planned_files")
+                                    if isinstance(r_issue, int) and isinstance(r_planned, list):
+                                        planned_by_issue.setdefault(r_issue, []).extend(
+                                            str(p) for p in r_planned if isinstance(p, str)
+                                        )
+                            active_scopes: list[ActiveRunScope] = []
+                            for active_num in sorted(in_flight_nums):
+                                extra_files = planned_by_issue.get(active_num, [])
+                                board_issue = issues_by_num.get(active_num)
+                                if board_issue is not None:
+                                    active_scopes.append(
+                                        build_issue_scope(
+                                            board_issue,
+                                            all_issues=issues,
+                                            extra_files=extra_files,
+                                        )
+                                    )
+                                else:
+                                    active_scopes.append(
+                                        merge_active_run_scopes(
+                                            ActiveRunScope(issue_number=active_num),
+                                            extra_files=extra_files,
+                                        )
+                                    )
+                            candidates = select_non_conflicting_candidates(
+                                raw_candidates,
+                                active_scopes,
+                                max_slots=decision.available_slots,
+                                enforce_parent_child_exclusion=(
+                                    self.config.parallel.enforce_parent_child_exclusion
+                                ),
+                                avoid_file_overlap=self.config.parallel.avoid_file_overlap,
+                                overlap_strict_mode=self.config.parallel.overlap_strict_mode,
+                                all_issues=issues,
+                                max_local_llm_slots=(
+                                    decision.available_local_slots if decision.admit_local else 0
+                                ),
                             )
                             for cand in candidates:
                                 if self._daemon_stop.is_set() or self._pause_controller.is_paused:
