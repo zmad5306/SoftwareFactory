@@ -1985,3 +1985,78 @@ def test_orchestrator_daemon_graceful_shutdown_drain_and_auto_resume_on_restart(
     assert post_disk["paused_runs"] == {}
 
 
+def test_hydrated_paused_run_reconstructs_completed_stages_from_audit_db(
+    tmp_path: Path,
+) -> None:
+    """When a durably paused run is restored across restart without an embedded `stages` list
+    in its snapshot, FactoryRuntimeManager must hydrate completed stages from SQLite role_events
+    so earlier stages do not appear pending in Live Monitor."""
+    state_dir = tmp_path / "state"
+    cfg = FactoryConfig(target_repo="acme/demo", state_dir=state_dir)
+    github = InMemoryGitHubControlPlane(repo="acme/demo")
+    github.create_issue(
+        title="Hydrate stages test",
+        body="Body",
+        labels=[StatusLabel.IN_PROGRESS.value],
+        number=110,
+    )
+
+    from vibefab.audit import AuditStore
+
+    audit = AuditStore(cfg.audit_db_path, state_dir / "runs")
+    run_id = "issue-110-paused"
+    audit.start_run(
+        run_id=run_id,
+        issue_number=110,
+        issue_title="Hydrate stages test",
+        is_rework=False,
+        branch_name="vibefab/issue-110",
+        target_repo="acme/demo",
+    )
+    for idx, (role, decision) in enumerate(
+        [
+            (RoleName.SPEC, "proceed"),
+            (RoleName.PLAN, "proceed"),
+            (RoleName.BUILD, "completed"),
+            (RoleName.TEST, "pass"),
+        ],
+        start=1,
+    ):
+        audit.record_role_event(
+            run_id=run_id,
+            role=role,
+            model="openai/qwen4:latest",
+            iteration=idx,
+            decision=decision,
+            usage=TokenUsage(prompt_tokens=100, completion_tokens=20),
+            transcript=[],
+            structured_output={"summary": f"{role.value} ok"},
+        )
+
+    store = PauseStore(state_dir)
+    store.set_paused(True, reason="Deploy restart")
+    store.upsert_paused_run(
+        run_id,
+        {
+            "kind": "issue",
+            "issue_number": 110,
+            "issue_title": "Hydrate stages test",
+            "branch_name": "vibefab/issue-110",
+            "is_rework": False,
+            "stage": "publish",
+            "detail": "Paused before publish stage",
+        },
+    )
+
+    rt = FactoryRuntimeManager(config=cfg, github=github, audit=audit)
+    try:
+        active_runs = rt.get_runtime_state()["active_runs"]
+        assert len(active_runs) == 1
+        card = active_runs[0]
+        assert card["run_id"] == run_id
+        assert [s["stage"] for s in card["stages"]] == ["spec", "plan", "build", "test"]
+        assert [s["decision"] for s in card["stages"]] == ["proceed", "proceed", "completed", "pass"]
+    finally:
+        rt.close()
+
+

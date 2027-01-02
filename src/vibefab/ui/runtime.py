@@ -825,11 +825,58 @@ class FactoryRuntimeManager:
             tp.setdefault("recent_points", [])
             base["throughput"] = tp
         base.setdefault("stages", [])
+        if not base["stages"]:
+            try:
+                recorded_events = self.audit.get_role_events(run_id)
+            except Exception:  # noqa: BLE001
+                recorded_events = []
+            hydrated_stages: list[dict[str, Any]] = []
+            for ev in recorded_events:
+                if not isinstance(ev, dict):
+                    continue
+                role_val = str(ev.get("role") or "")
+                struct = ev.get("structured_output")
+                struct_dict = struct if isinstance(struct, dict) else {}
+                summary_text = str(
+                    struct_dict.get("summary")
+                    or struct_dict.get("plan_summary")
+                    or struct_dict.get("rationale")
+                    or ""
+                ).strip()
+                hydrated_stages.append(
+                    {
+                        "role": role_val,
+                        "stage": _normalize_pipeline_stage_key(role_val),
+                        "model": str(ev.get("model") or ""),
+                        "iteration": int(ev.get("iteration") or 0),
+                        "decision": str(ev.get("decision") or ""),
+                        "rework_cycles": int(base.get("rework_cycles") or 0),
+                        "usage": {
+                            "prompt_tokens": int(ev.get("prompt_tokens") or 0),
+                            "cached_tokens": int(ev.get("cached_tokens") or 0),
+                            "completion_tokens": int(ev.get("completion_tokens") or 0),
+                            "estimated_cost_usd": float(ev.get("estimated_cost_usd") or 0.0),
+                        },
+                        "summary": summary_text[:280],
+                        "timestamp": str(ev.get("created_at") or paused_at),
+                    }
+                )
+            if hydrated_stages:
+                base["stages"] = hydrated_stages
         base.setdefault("activities", [])
         base.setdefault("dev_commands", [])
         base.setdefault("qa_commands", [])
         base.setdefault("rework_events", [])
         base.setdefault("skipped_stages", {})
+        if not base["skipped_stages"] and base["stages"]:
+            try:
+                inferred_skipped = _infer_last_run_skipped_stages(
+                    base, self.audit.get_role_events(run_id)
+                )
+                if inferred_skipped:
+                    base["skipped_stages"] = inferred_skipped
+            except Exception:  # noqa: BLE001
+                pass
         base.setdefault("provenance", {})
         base.setdefault("router_decisions", {"plan": None, "pre_build": None, "pre_merge": None})
         return base
