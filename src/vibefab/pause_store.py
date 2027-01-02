@@ -57,6 +57,7 @@ def _empty_state() -> dict[str, Any]:
         "paused": False,
         "paused_at": None,
         "reason": "",
+        "auto_resume_on_start": False,
         "daemon_was_running": False,
         "daemon_interval_seconds": None,
         "daemon_profile": None,
@@ -87,6 +88,7 @@ class PauseStore:
         base["paused"] = bool(raw.get("paused", False))
         base["paused_at"] = str(raw["paused_at"]) if raw.get("paused_at") else None
         base["reason"] = str(raw.get("reason") or "")
+        base["auto_resume_on_start"] = bool(raw.get("auto_resume_on_start", False))
         base["daemon_was_running"] = bool(raw.get("daemon_was_running", False))
         raw_interval = raw.get("daemon_interval_seconds")
         base["daemon_interval_seconds"] = (
@@ -118,12 +120,13 @@ class PauseStore:
         *,
         paused_at: str | None = None,
         reason: str = "",
+        auto_resume_on_start: bool | None = None,
         daemon_was_running: bool | None = None,
         daemon_interval_seconds: int | None = None,
         daemon_profile: str | None = None,
         clear_runs: bool = False,
     ) -> dict[str, Any]:
-        """Persist global paused state and optional daemon resume metadata."""
+        """Persist global paused state, auto-resume flag, and optional daemon resume metadata."""
         with self._lock:
             state = self._read_unlocked()
             state["paused"] = bool(paused)
@@ -131,6 +134,8 @@ class PauseStore:
                 state["paused_at"] = paused_at or state.get("paused_at")
                 if reason or not state.get("reason"):
                     state["reason"] = (reason or "").strip()
+                if auto_resume_on_start is not None:
+                    state["auto_resume_on_start"] = bool(auto_resume_on_start)
                 if daemon_was_running is not None:
                     state["daemon_was_running"] = bool(daemon_was_running)
                 if daemon_interval_seconds is not None:
@@ -140,6 +145,7 @@ class PauseStore:
             else:
                 state["paused_at"] = None
                 state["reason"] = ""
+                state["auto_resume_on_start"] = False
                 if daemon_was_running is not None:
                     state["daemon_was_running"] = bool(daemon_was_running)
                 else:

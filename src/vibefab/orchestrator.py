@@ -352,7 +352,12 @@ class FactoryOrchestrator:
                 self.pause_store = store
         return store
 
-    def pause(self, reason: str = "") -> dict[str, Any]:
+    def pause(
+        self,
+        reason: str = "",
+        *,
+        auto_resume_on_start: bool = False,
+    ) -> dict[str, Any]:
         """Pause all active workers at the next safe turn/step and stop dispatching new work."""
         self._get_pause_controller().pause(reason=reason)
         state = self.get_pause_state()
@@ -362,6 +367,7 @@ class FactoryOrchestrator:
                 True,
                 paused_at=state.get("paused_at"),
                 reason=str(state.get("reason") or ""),
+                auto_resume_on_start=auto_resume_on_start,
             )
         self._emit("factory_pause_state", pause=state)
         return state
@@ -375,6 +381,85 @@ class FactoryOrchestrator:
         state = self.get_pause_state()
         self._emit("factory_pause_state", pause=state)
         return state
+
+    def graceful_shutdown_drain(
+        self,
+        *,
+        reason: str = "Graceful shutdown (SIGTERM)",
+        timeout_seconds: float | None = None,
+        stop_event: threading.Event | None = None,
+        abort_event: threading.Event | None = None,
+    ) -> bool:
+        """Pause active daemon workers, wait for checkpoints to park, suspend cleanly, and signal stop."""
+        pause_ctrl = self._get_pause_controller()
+        store = self._get_pause_store()
+        eff_timeout = (
+            float(timeout_seconds)
+            if timeout_seconds is not None
+            else float(self.config.guardrails.graceful_shutdown_timeout_seconds)
+        )
+
+        def _active_ids() -> list[str]:
+            with self._pool_lock:
+                return list(self._active_workers.keys())
+
+        already_paused = pause_ctrl.is_paused
+        active_now = _active_ids()
+
+        if not already_paused and not active_now:
+            if stop_event is not None:
+                stop_event.set()
+            return True
+
+        if not already_paused:
+            logger.info(
+                "Daemon graceful shutdown (%s): draining %d active worker(s) with auto_resume_on_start=True "
+                "(timeout=%.1fs)...",
+                reason,
+                len(active_now),
+                eff_timeout,
+            )
+            self.pause(reason=reason, auto_resume_on_start=True)
+        else:
+            logger.info(
+                "Daemon graceful shutdown while already paused (%s): preserving manual pause state.",
+                reason,
+            )
+
+        all_parked = pause_ctrl.wait_until_all_parked(
+            _active_ids,
+            timeout=eff_timeout,
+            abort_event=abort_event,
+        )
+        if not all_parked:
+            logger.warning(
+                "Daemon graceful shutdown drain timed out after %.1fs; cancelling remaining unparked worker(s).",
+                eff_timeout,
+            )
+            parked_ids = set(pause_ctrl.snapshot().get("paused_run_ids") or [])
+            with self._pool_lock:
+                for rid in list(self._active_workers.keys()):
+                    if rid not in parked_ids:
+                        ev = self._cancel_events.get(rid)
+                        if ev is not None:
+                            ev.set()
+
+        if store is not None and not already_paused:
+            snap = pause_ctrl.snapshot()
+            store.set_paused(
+                True,
+                paused_at=snap.get("paused_at"),
+                reason=str(snap.get("reason") or reason),
+                auto_resume_on_start=True,
+                daemon_was_running=True,
+                daemon_interval_seconds=self.config.poll_interval_seconds,
+                daemon_profile=self.config.active_profile,
+            )
+
+        pause_ctrl.suspend_for_shutdown()
+        if stop_event is not None:
+            stop_event.set()
+        return all_parked
 
     def get_pause_state(self) -> dict[str, Any]:
         """Return current factory-wide pause state including parked vs in-flight workers."""
@@ -2230,6 +2315,76 @@ class FactoryOrchestrator:
         thread.start()
         return thread
 
+    def _execute_persisted_run(
+        self,
+        meta: dict[str, Any],
+        *,
+        run_id: str,
+        cancel_event: threading.Event,
+    ) -> RunSummary:
+        """Resume a single persisted paused run loaded from `PauseStore` inside `run_daemon`."""
+        kind = str(meta.get("kind") or "issue").strip().lower()
+        issue_num = int(meta["issue_number"])
+        store = self._get_pause_store()
+        enriched = dict(meta)
+        if store is not None and "turn_checkpoint" not in enriched:
+            cp = store.load_turn_checkpoint(run_id)
+            if cp is not None:
+                enriched["turn_checkpoint"] = cp
+        raw_kwargs = meta.get("run_kwargs")
+        run_kwargs: dict[str, Any] = dict(raw_kwargs) if isinstance(raw_kwargs, dict) else {}
+        if kind == "uat":
+            return self.run_uat(
+                issue_num,
+                provider=run_kwargs.get("provider"),
+                model=run_kwargs.get("model"),
+                effort=run_kwargs.get("effort"),
+                skill=run_kwargs.get("skill"),
+                auto_merge=run_kwargs.get("auto_merge"),
+                run_id=run_id,
+                cancel_event=cancel_event,
+                resume_metadata=enriched,
+            )
+        if kind == "rescope":
+            return self.run_rescope(
+                issue_num,
+                provider=run_kwargs.get("provider"),
+                model=run_kwargs.get("model"),
+                effort=run_kwargs.get("effort"),
+                skill=run_kwargs.get("skill"),
+                auto_apply=run_kwargs.get("auto_apply"),
+                scope_issues=run_kwargs.get("scope_issues"),
+                suggested_splits=run_kwargs.get("suggested_splits"),
+                run_id=run_id,
+                cancel_event=cancel_event,
+                resume_metadata=enriched,
+            )
+        if kind == "block_resolver":
+            return self.run_block_resolver(
+                issue_num,
+                provider=run_kwargs.get("provider"),
+                model=run_kwargs.get("model"),
+                effort=run_kwargs.get("effort"),
+                force=True,
+                run_id=run_id,
+                cancel_event=cancel_event,
+                resume_metadata=enriched,
+            )
+        return self.run_issue(
+            issue_num,
+            force_rework=bool(meta.get("is_rework", False)),
+            allow_unready=True,
+            skip_external_uat=bool(run_kwargs.get("skip_external_uat", False)),
+            uat_provider_name=run_kwargs.get("uat_provider_name"),
+            uat_model=run_kwargs.get("uat_model"),
+            uat_effort=run_kwargs.get("uat_effort"),
+            uat_skill=run_kwargs.get("uat_skill"),
+            bypass_plan_cache=bool(run_kwargs.get("bypass_plan_cache", False)),
+            run_id=run_id,
+            cancel_event=cancel_event,
+            resume_metadata=enriched,
+        )
+
     def run_daemon(
         self,
         max_polls: int | None = None,
@@ -2292,6 +2447,9 @@ class FactoryOrchestrator:
         deferred_until_mono: dict[int, float] = {}
         polls = 0
 
+        pause_ctrl = self._get_pause_controller()
+        pause_store = self._get_pause_store()
+
         def _reap_finished(wait_all: bool = False) -> bool:
             nonlocal active_futures
             reaped_any = False
@@ -2319,6 +2477,8 @@ class FactoryOrchestrator:
                         "Parallel worker for issue #%d (%s) failed: %s", issue_num, rid, exc
                     )
                     continue
+                if pause_store is not None:
+                    pause_store.remove_paused_run(rid)
                 completed.append(summary)
                 if on_summary is not None:
                     on_summary(summary)
@@ -2361,12 +2521,69 @@ class FactoryOrchestrator:
             and getattr(br_cfg, "run_in_daemon", False)
         )
 
-        pause_ctrl = self._get_pause_controller()
         try:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=max_parallel,
                 thread_name_prefix="vibefab-worker",
             ) as executor:
+                def _submit_persisted(metas: list[dict[str, Any]]) -> None:
+                    for meta in metas:
+                        rid = str(meta.get("run_id") or "").strip()
+                        issue_num = int(meta["issue_number"])
+                        kind = str(meta.get("kind") or "issue")
+                        if not rid:
+                            continue
+                        cancel_ev = self._register_active_worker(
+                            run_id=rid,
+                            issue_number=issue_num,
+                            current_stage=str(meta.get("stage") or "workspace_prep"),
+                            active_tier=("frontier" if kind != "issue" else None),
+                        )
+                        fut = executor.submit(
+                            self._execute_persisted_run,
+                            meta,
+                            run_id=rid,
+                            cancel_event=cancel_ev,
+                        )
+                        active_futures[fut] = (rid, issue_num, kind)
+
+                pending_manual_resume: list[dict[str, Any]] = []
+                # Auto-resume runs checkpointed by a prior graceful SIGTERM drain,
+                # or preserve manual-pause state until explicitly resumed (SIGUSR2).
+                if pause_store is not None:
+                    saved_pause = pause_store.load()
+                    if saved_pause.get("paused") and saved_pause.get("auto_resume_on_start"):
+                        to_resume = [
+                            dict(v)
+                            for v in (saved_pause.get("paused_runs") or {}).values()
+                            if isinstance(v, dict) and isinstance(v.get("issue_number"), int)
+                        ]
+                        logger.info(
+                            "Daemon auto-resuming %d run(s) checkpointed during previous graceful shutdown.",
+                            len(to_resume),
+                        )
+                        pause_ctrl.resume()
+                        pause_store.set_paused(False, clear_runs=False)
+                        _submit_persisted(to_resume)
+                    elif saved_pause.get("paused"):
+                        saved_runs = saved_pause.get("paused_runs") or {}
+                        pause_ctrl.restore_from_disk(
+                            paused=True,
+                            paused_at=saved_pause.get("paused_at"),
+                            reason=str(saved_pause.get("reason") or ""),
+                            persisted_runs=saved_runs,
+                        )
+                        pending_manual_resume = [
+                            dict(v)
+                            for v in saved_runs.values()
+                            if isinstance(v, dict) and isinstance(v.get("issue_number"), int)
+                        ]
+                        logger.info(
+                            "Daemon starting in preserved manual-pause state (%d checkpointed run(s)); "
+                            "waiting for resume signal.",
+                            len(pending_manual_resume),
+                        )
+
                 while (max_polls is None or polls < max_polls) and (
                     stop_event is None or not stop_event.is_set()
                 ):
@@ -2377,6 +2594,10 @@ class FactoryOrchestrator:
                             stop_event=stop_event,
                         )
                         continue
+                    if pending_manual_resume:
+                        to_launch = list(pending_manual_resume)
+                        pending_manual_resume.clear()
+                        _submit_persisted(to_launch)
                     polls += 1
                     dispatched_any = False
                     decision_bottleneck: str | None = None

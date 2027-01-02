@@ -288,6 +288,41 @@ class FactoryPauseController:
                     self._cond.wait(timeout=0.25)
             return True
 
+    def wait_until_all_parked(
+        self,
+        active_run_ids_fn: Callable[[], Collection[str]],
+        *,
+        timeout: float = 60.0,
+        abort_event: threading.Event | None = None,
+    ) -> bool:
+        """Wait until every active run has parked and finished its durable checkpoint callback.
+
+        Returns True when all active runs are safely parked (or no runs remain active), or False
+        if `timeout` elapsed or `abort_event` was set first.
+        """
+        deadline = time.monotonic() + max(0.0, float(timeout))
+        while True:
+            if abort_event is not None and abort_event.is_set():
+                return False
+            active_ids = [str(rid) for rid in active_run_ids_fn() if rid]
+            with self._cond:
+                if not active_ids:
+                    return True
+                all_ready = all(
+                    (rid in self._persisted_runs)
+                    or (
+                        rid in self._waiting_runs
+                        and bool(self._waiting_runs[rid].get("checkpoint_ready", False))
+                    )
+                    for rid in active_ids
+                )
+                if all_ready:
+                    return True
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return False
+                self._cond.wait(timeout=min(remaining, 0.15))
+
     def snapshot(self, active_run_ids: Collection[str] | None = None) -> dict[str, Any]:
         """Return a JSON-serializable snapshot of global pause state and parked runs."""
         with self._lock:
@@ -386,6 +421,7 @@ class FactoryPauseController:
                 "stage": stage,
                 "detail": eff_detail,
                 "paused_at": paused_at_iso,
+                "checkpoint_ready": False,
             }
             entered = True
 
@@ -410,6 +446,10 @@ class FactoryPauseController:
         if on_park is not None:
             with contextlib.suppress(Exception):
                 on_park(stage, eff_detail, paused_at_iso)
+        with self._cond:
+            if wait_key in self._waiting_runs:
+                self._waiting_runs[wait_key]["checkpoint_ready"] = True
+            self._cond.notify_all()
         self._notify_listeners()
 
         cancelled = False
