@@ -1772,6 +1772,169 @@ def test_escalation_saves_wip_diff_artifact_and_preserves_local_branch(
     assert any("WIP changes checkpointed on local branch" in body for body in status_comments)
 
 
+def test_code_review_minor_only_rejection_auto_approves_without_rework_loop(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply helper",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body="Add multiply(a, b) to calculator.py.",
+    )
+    dev_passes = 0
+    review_passes = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_passes, review_passes
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_passes += 1
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"minor_dev_{dev_passes}",
+                            name="write_file",
+                            arguments={
+                                "path": "calculator.py",
+                                "content": (
+                                    "def add(a: int, b: int) -> int:\n"
+                                    "    return a + b\n\n\n"
+                                    "def multiply(a: int, b: int) -> int:\n"
+                                    "    return a * b\n"
+                                ),
+                            },
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": "Added multiply()",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            review_passes += 1
+            return json_response(
+                {
+                    "decision": "reject",
+                    "summary": "Minor naming nit only",
+                    "findings": [
+                        {
+                            "severity": "minor",
+                            "file": "calculator.py",
+                            "line": 5,
+                            "message": "Consider adding a docstring to multiply()",
+                            "suggestion": "Add one-line docstring",
+                        }
+                    ],
+                }
+            )
+        return _ok_uat()
+
+    orch = FactoryOrchestrator(factory_config, github=github, gateway=ScriptedGateway(handler))
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert summary.rework_cycles == 0
+    assert dev_passes == 1
+    assert review_passes == 1
+    code_review_events = [
+        ev
+        for ev in orch.audit.get_role_events(summary.run_id)
+        if ev["role"] == RoleName.CODE_REVIEW.value
+    ]
+    assert len(code_review_events) == 1
+    assert code_review_events[0]["decision"] == "approve"
+    artifact = orch.audit.get_role_event_artifact(summary.run_id, int(code_review_events[0]["id"]))
+    assert artifact is not None
+    assert len(artifact["structured_output"]["findings"]) == 1
+    assert artifact["structured_output"]["findings"][0]["severity"] == "minor"
+
+
+def test_code_review_major_finding_still_triggers_rework_loop(
+    factory_config: FactoryConfig,
+) -> None:
+    github = InMemoryGitHubControlPlane("sandbox/calculator")
+    github.create_issue(
+        title="Add multiply helper with major fix",
+        labels=[StatusLabel.READY.value, "priority:P1"],
+        body="Add multiply(a, b) to calculator.py.",
+    )
+    dev_passes = 0
+    review_passes = 0
+
+    def handler(role: RoleName, messages: list[dict[str, Any]], idx: int) -> LLMResponse:
+        nonlocal dev_passes, review_passes
+        if role == RoleName.PRODUCT_OWNER:
+            return _ok_po()
+        if role == RoleName.ARCHITECT:
+            return _ok_architect()
+        if role == RoleName.DEVELOPER:
+            if len(messages) == 2:
+                dev_passes += 1
+                body = (
+                    "def add(a: int, b: int) -> int:\n"
+                    "    return a + b\n\n\n"
+                    "def multiply(a: int, b: int) -> int:\n"
+                    f"    return a * b  # pass {dev_passes}\n"
+                )
+                return LLMResponse(
+                    tool_calls=[
+                        ToolCallRequest(
+                            id=f"major_dev_{dev_passes}",
+                            name="write_file",
+                            arguments={"path": "calculator.py", "content": body},
+                        )
+                    ]
+                )
+            return json_response(
+                {
+                    "summary": f"Pass {dev_passes}",
+                    "files_changed": ["calculator.py"],
+                    "local_checks_passed": True,
+                }
+            )
+        if role == RoleName.QA_TESTER:
+            return _ok_qa()
+        if role == RoleName.CODE_REVIEWER:
+            review_passes += 1
+            if review_passes == 1:
+                return json_response(
+                    {
+                        "decision": "reject",
+                        "summary": "Found major defect",
+                        "findings": [
+                            {
+                                "severity": "major",
+                                "file": "calculator.py",
+                                "line": 5,
+                                "message": "Missing edge case handling",
+                                "suggestion": "Handle edge case",
+                            }
+                        ],
+                    }
+                )
+            return _ok_review()
+        return _ok_uat()
+
+    orch = FactoryOrchestrator(factory_config, github=github, gateway=ScriptedGateway(handler))
+    summary = orch.run_next()
+
+    assert summary is not None
+    assert summary.final_status == StatusLabel.READY_FOR_MERGE
+    assert summary.rework_cycles == 1
+    assert dev_passes == 2
+    assert review_passes == 2
+
+
 
 
 

@@ -32,6 +32,13 @@ from vibefab.integrity import (
     format_integrity_violations,
     run_diff_integrity_guards,
 )
+from vibefab.lessons import (
+    DEFAULT_MAX_LESSON_CHARS,
+    DEFAULT_MAX_LESSON_ITEMS,
+    STANDING_LESSONS_HEADING,
+    load_repo_standing_lessons,
+    render_standing_lessons_section,
+)
 from vibefab.llm import (
     LLMGateway,
     ProgressCallback,
@@ -471,6 +478,50 @@ def _format_repo_instructions(source_name: str, instructions: str) -> str:
     return f"## Repository Agent Instructions (`{source_name}`)\n{instructions}\n\n"
 
 
+def _resolve_standing_lessons_block(
+    config: FactoryConfig,
+    worktree_path: Path | None,
+    *,
+    standing_lessons: str | None = None,
+) -> str:
+    """Load and render compact repo standing lessons (capped to configured max_chars/max_items)."""
+    lessons_cfg = getattr(config, "lessons", None)
+    max_items = (
+        int(lessons_cfg.max_items)
+        if lessons_cfg is not None
+        else DEFAULT_MAX_LESSON_ITEMS
+    )
+    max_chars = (
+        int(lessons_cfg.max_chars)
+        if lessons_cfg is not None
+        else DEFAULT_MAX_LESSON_CHARS
+    )
+    if standing_lessons is not None:
+        cleaned = standing_lessons.strip()
+        if not cleaned:
+            return ""
+        if cleaned.startswith(STANDING_LESSONS_HEADING):
+            return f"{cleaned}\n\n"
+        if len(cleaned) > max_chars:
+            cleaned = cleaned[: max(1, max_chars - 1)].rstrip(" ,;:-") + "…"
+        return f"{STANDING_LESSONS_HEADING}\n{cleaned}\n\n"
+
+    if lessons_cfg is not None and not lessons_cfg.enabled:
+        return ""
+
+    try:
+        items = load_repo_standing_lessons(
+            config.state_dir,
+            config.target_repo,
+            repo_path=worktree_path,
+            max_items=max_items,
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("Could not load standing repo lessons for %s: %s", config.target_repo, exc)
+        return ""
+    return render_standing_lessons_section(items, max_items=max_items, max_chars=max_chars)
+
+
 def run_product_owner(
     gateway: LLMGateway,
     config: FactoryConfig,
@@ -533,6 +584,7 @@ def run_architect(
     parent_story_context: str = "",
     on_event: ProgressCallback | None = None,
     phase_skill: ResolvedPhaseSkill | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.ARCHITECT
     toolbox = WorkspaceToolbox(
@@ -547,6 +599,11 @@ def run_architect(
         else metadata.acceptance_criteria
     )
     current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    standing_lessons_block = _resolve_standing_lessons_block(
+        config,
+        handle.worktree_path,
+        standing_lessons=standing_lessons,
+    )
     user_prompt = (
         f"# Issue #{issue.number}: {issue.title}\n"
         f"Mode: {'REWORK (status:changes-requested)' if is_rework else 'NEW IMPLEMENTATION'}\n"
@@ -554,6 +611,7 @@ def run_architect(
         f"Verification Commands: {json.dumps(target_config.commands.model_dump())}\n"
         f"Protected Paths: {json.dumps(target_config.protected_paths)}\n\n"
         + _format_repo_instructions(repo_instructions_source, repo_instructions)
+        + standing_lessons_block
         + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
         + "## Acceptance Criteria\n"
         + ("\n".join(f"- {c}" for c in ac_list) or "(derive from issue body)")
@@ -672,6 +730,7 @@ def build_frontier_plan_prompt(
     repo_instructions: str = "",
     parent_story_context: str = "",
     phase_skill: ResolvedPhaseSkill | None = None,
+    standing_lessons: str = "",
 ) -> str:
     """Build a read-only Frontier Plan prompt emitting exact `ArchitectOutput` JSON for local Build."""
     ac_list = (
@@ -695,6 +754,8 @@ def build_frontier_plan_prompt(
         sections.append(
             _format_repo_instructions(repo_instructions_source or "AGENTS.md", repo_instructions).strip()
         )
+    if standing_lessons.strip():
+        sections.append(standing_lessons.strip())
     if phase_skill is not None and phase_skill.instructions.strip():
         sections.append(
             f"## Repository Plan Skill (`{phase_skill.name}`)\n{phase_skill.instructions.strip()}"
@@ -773,9 +834,15 @@ def run_frontier_architect(
     frontier_registry: FrontierProviderRegistry | None = None,
     provider_override: FrontierProvider | None = None,
     on_event: ProgressCallback | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[ArchitectOutput, list[dict[str, Any]], TokenUsage, str]:
     """Execute a single read-only Frontier Plan turn returning `(ArchitectOutput, transcript, usage, model_label)`."""
     current_diff = workspace.get_diff(handle, against_base=True)[:8000] if is_rework else ""
+    standing_lessons_block = _resolve_standing_lessons_block(
+        config,
+        handle.worktree_path,
+        standing_lessons=standing_lessons,
+    )
     prompt = build_frontier_plan_prompt(
         repo_name=config.target_repo,
         target_config=target_config,
@@ -791,6 +858,7 @@ def run_frontier_architect(
         repo_instructions=repo_instructions,
         parent_story_context=parent_story_context,
         phase_skill=phase_skill,
+        standing_lessons=standing_lessons_block,
     )
 
     provider_name = (
@@ -975,6 +1043,7 @@ def run_developer(
     total_build_steps: int = 0,
     completed_build_steps: list[BuildStep] | None = None,
     upcoming_build_steps: list[BuildStep] | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[DeveloperOutput, list[dict[str, Any]], TokenUsage]:
     role = RoleName.DEVELOPER
     timeout = min(
@@ -1208,6 +1277,11 @@ def run_developer(
             + closing_instruction
         )
     else:
+        standing_lessons_block = _resolve_standing_lessons_block(
+            config,
+            handle.worktree_path,
+            standing_lessons=standing_lessons,
+        )
         conflict_prompt_section = (
             f"## Active Merge Conflicts to Resolve\n{_format_conflict_block(effective_conflict_info)}\n\n"
             if has_merge_conflicts
@@ -1222,6 +1296,7 @@ def run_developer(
             + "\n"
             + container_sandbox_block
             + _format_repo_instructions(repo_instructions_source, repo_instructions)
+            + standing_lessons_block
             + (f"{parent_story_context.strip()}\n\n" if parent_story_context.strip() else "")
             + existing_worktree_block
             + build_brief_block
@@ -1944,6 +2019,7 @@ def run_specialist_reviewer(
     previous_review: CodeReviewOutput | None = None,
     existing_pr: PullRequestInfo | None = None,
     target_config: TargetRepoConfig | None = None,
+    standing_lessons: str | None = None,
 ) -> tuple[CodeReviewOutput, list[dict[str, Any]], TokenUsage]:
     """Run a specialist reviewer (code_reviewer, security_reviewer, or ux_ui_reviewer).
 
@@ -1979,6 +2055,15 @@ def run_specialist_reviewer(
     hygiene_block = (
         format_hygiene_warnings_block(qa_command_evidence)
         if qa_command_evidence and role in {RoleName.SECURITY_REVIEW, RoleName.CODE_REVIEW}
+        else ""
+    )
+    standing_lessons_block = (
+        _resolve_standing_lessons_block(
+            config,
+            handle.worktree_path,
+            standing_lessons=standing_lessons,
+        )
+        if role == RoleName.SECURITY_REVIEW
         else ""
     )
     prior_review_block = ""
@@ -2054,6 +2139,7 @@ def run_specialist_reviewer(
         + ("\n".join(f"- {c}" for c in ac_list) or "(see issue body)")
         + f"\n\n## Architect Plan\n{json.dumps(architect_output.model_dump(), indent=2)}\n\n"
         + write_scope_block
+        + standing_lessons_block
         + (
             f"## Active Sandbox Services & Injected Environment\n{sandbox_env_block}\n\n"
             if sandbox_env_block

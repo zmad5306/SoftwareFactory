@@ -828,6 +828,37 @@ def _extract_gap_from_exception(exc: BaseException) -> dict[str, Any] | None:
     return dumped
 
 
+def apply_code_review_minor_only_guard(
+    output: CodeReviewOutput,
+    *,
+    issue_number: int,
+    has_unresolved_conflicts: bool = False,
+) -> bool:
+    """Auto-approve Code Review verdicts that rejected solely on `minor` findings (0 critical/major).
+
+    Preserves all reported `minor` findings for observability while preventing cosmetic nits from
+    burning a full local Build rework loop. Returns True when the verdict was normalized to approve.
+    """
+    if has_unresolved_conflicts:
+        return False
+    if output.decision != "reject" or not output.findings:
+        return False
+    if any(f.severity in {"critical", "major"} for f in output.findings):
+        return False
+    if not all(f.severity == "minor" for f in output.findings):
+        return False
+    logger.info(
+        "Code Review rejected issue #%d with %d minor-only finding(s) (0 critical/major); "
+        "treating as approved to avoid minor-nit rework churn.",
+        issue_number,
+        len(output.findings),
+    )
+    output.decision = "approve"
+    note = f"[Auto-approved: {len(output.findings)} minor-only finding(s), 0 critical/major]"
+    output.summary = f"{note} {output.summary}".strip() if output.summary else note
+    return True
+
+
 @dataclass
 class PipelineContext:
     """Non-serialized runtime dependencies injected into LangGraph node closures."""
@@ -3205,6 +3236,16 @@ def _build_graph(ctx: PipelineContext) -> StateGraph:
                     existing_pr=ctx.existing_pr,
                     target_config=ctx.target_config,
                 )
+                if reviewer_role == RoleName.CODE_REVIEW:
+                    has_conflicts = bool(ctx.workspace.find_unresolved_conflicts(ctx.handle))
+                    if apply_code_review_minor_only_guard(
+                        output,
+                        issue_number=ctx.issue.number,
+                        has_unresolved_conflicts=has_conflicts,
+                    ):
+                        warning_notes.append(
+                            f"Code Review auto-approved ({len(output.findings)} minor-only finding(s))."
+                        )
                 _record_role_step(
                     ctx,
                     run_id=state["run_id"],

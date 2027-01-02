@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Annotated, Any
@@ -1930,6 +1931,175 @@ def cmd_harvest_lessons(
     console.print(f"[green]Harvested {len(lessons)} lesson(s) for {cfg.target_repo}.[/green]")
     for les in lessons:
         console.print(f"- [{les.status}] {les.id} {les.title}: {les.rule_text}")
+
+
+# ---------------------------------------------------------------------------
+# Deterministic Standing Repo Lessons CLI (`vibefab lessons show | harvest`)
+# ---------------------------------------------------------------------------
+
+lessons_cli = typer.Typer(
+    help="Inspect and deterministically harvest standing repository lessons (0 LLM tokens).",
+    no_args_is_help=True,
+)
+app.add_typer(lessons_cli, name="lessons")
+
+
+@lessons_cli.command("show")
+def cmd_lessons_show(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Override target_repo slug (default: config.target_repo)"),
+    ] = None,
+    repo_path: Annotated[
+        Path | None,
+        typer.Option("--repo-path", help="Optional local checkout path to also read .vibefab/lessons.md"),
+    ] = None,
+    max_items: Annotated[
+        int | None,
+        typer.Option("--max-items", help="Maximum lessons to include (default: config.lessons.max_items)"),
+    ] = None,
+    max_chars: Annotated[
+        int | None,
+        typer.Option("--max-chars", help="Maximum prompt characters (default: config.lessons.max_chars)"),
+    ] = None,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON output"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Show active standing lessons merged from `.vibefab/lessons.md` and `<state_dir>/lessons/<repo>.json`."""
+    from vibefab.lessons import (
+        format_lessons_for_prompt,
+        lessons_store_path,
+        load_repo_standing_lessons,
+    )
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    target_repo = (repo or cfg.target_repo).strip()
+    eff_max_items = max_items if max_items is not None else cfg.lessons.max_items
+    eff_max_chars = max_chars if max_chars is not None else cfg.lessons.max_chars
+    store_file = lessons_store_path(cfg.state_dir, target_repo)
+    lessons = load_repo_standing_lessons(
+        cfg.state_dir,
+        target_repo,
+        repo_path=repo_path,
+        max_items=eff_max_items,
+    )
+    prompt_block = format_lessons_for_prompt(
+        lessons,
+        max_items=eff_max_items,
+        max_chars=eff_max_chars,
+    )
+    if json_output:
+        payload = {
+            "target_repo": target_repo,
+            "store_path": str(store_file),
+            "count": len(lessons),
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+            "prompt_preview": prompt_block,
+        }
+        console.print_json(json.dumps(payload))
+        return
+
+    if not lessons:
+        console.print(
+            f"[yellow]No standing lessons found for {target_repo}[/yellow] "
+            f"(store: {store_file}). Run `vibefab lessons harvest` to extract recurring lessons."
+        )
+        return
+
+    table = Table(title=f"Standing Repo Lessons — {target_repo}")
+    table.add_column("Category", style="cyan", no_wrap=True)
+    table.add_column("Count", justify="right", no_wrap=True)
+    table.add_column("Sources", style="magenta")
+    table.add_column("Last Seen", no_wrap=True)
+    table.add_column("Rule")
+    for les in lessons:
+        count_label = "pinned" if les.pinned else f"{les.occurrences}x"
+        last_seen_short = (les.last_seen or "")[:19].replace("T", " ") or "—"
+        table.add_row(
+            les.category,
+            count_label,
+            ", ".join(les.sources) or "—",
+            last_seen_short,
+            les.rule,
+        )
+    console.print(table)
+    console.print(f"[dim]Store: {store_file} | Prompt size: {len(prompt_block)}/{eff_max_chars} chars[/dim]")
+
+
+@lessons_cli.command("harvest")
+def cmd_lessons_harvest(
+    config: Annotated[
+        Path | None,
+        typer.Option("--config", "-c", help="Path to vibefab.yml (falls back to factory.yml)"),
+    ] = None,
+    repo: Annotated[
+        str | None,
+        typer.Option("--repo", help="Override target_repo slug (default: config.target_repo)"),
+    ] = None,
+    max_runs: Annotated[
+        int | None,
+        typer.Option("--max-runs", help="Maximum recent runs to inspect in audit.sqlite"),
+    ] = None,
+    max_audits: Annotated[
+        int | None,
+        typer.Option("--max-audits", help="Maximum completed System Audits to inspect"),
+    ] = None,
+    min_occurrences: Annotated[
+        int,
+        typer.Option("--min-occurrences", help="Minimum occurrences required to keep a harvested pattern"),
+    ] = 1,
+    json_output: Annotated[
+        bool,
+        typer.Option("--json", help="Emit structured JSON output"),
+    ] = False,
+    verbose: Annotated[bool, typer.Option("--verbose", "-v", help="Enable debug logging")] = False,
+) -> None:
+    """Deterministically harvest recurring Merge Gate, Security Review, and System Audit lessons (0 LLM tokens)."""
+    from vibefab.lessons import harvest_recurring_lessons, lessons_store_path
+
+    _configure_logging(verbose=verbose)
+    cfg = _load_config(config)
+    target_repo = (repo or cfg.target_repo).strip()
+    audit = AuditStore(
+        cfg.audit_db_path,
+        cfg.audit_artifacts_dir,
+        system_audits_dir=cfg.system_audits_dir,
+    )
+    lessons = harvest_recurring_lessons(
+        audit,
+        target_repo,
+        state_dir=cfg.state_dir,
+        max_runs=max_runs if max_runs is not None else cfg.lessons.max_runs_to_scan,
+        max_audits=max_audits if max_audits is not None else cfg.lessons.max_audits_to_scan,
+        min_occurrences=max(1, min_occurrences),
+        max_lessons=max(cfg.lessons.max_items, 30),
+        persist=True,
+    )
+    store_file = lessons_store_path(cfg.state_dir, target_repo)
+    if json_output:
+        payload = {
+            "target_repo": target_repo,
+            "store_path": str(store_file),
+            "count": len(lessons),
+            "lessons": [les.model_dump(mode="json") for les in lessons],
+        }
+        console.print_json(json.dumps(payload))
+        return
+
+    console.print(
+        f"[green]Harvested {len(lessons)} recurring lesson(s) for {target_repo}[/green] "
+        f"-> {store_file}"
+    )
+    for les in lessons:
+        console.print(f"- [{les.category}] ({les.occurrences}x) {les.rule}")
 
 
 # ---------------------------------------------------------------------------

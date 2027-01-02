@@ -1671,6 +1671,20 @@ class ParallelExecutionConfig(BaseModel):
         return self.max_parallel_issues if self.enabled else 1
 
 
+class LessonsConfig(BaseModel):
+    """Configuration for deterministic closed-loop lesson harvesting and prompt injection."""
+
+    enabled: bool = True
+    # Automatically refresh harvested repo lessons after every N completed Merge Gates (0 disables).
+    refresh_every_n_merge_gates: int = Field(default=3, ge=0, le=100)
+    # Automatically refresh harvested repo lessons after every N completed System Audits (0 disables).
+    refresh_every_n_system_audits: int = Field(default=1, ge=0, le=50)
+    max_items: int = Field(default=12, ge=1, le=50)
+    max_chars: int = Field(default=1800, ge=200, le=8000)
+    max_runs_to_scan: int = Field(default=200, ge=10, le=2000)
+    max_audits_to_scan: int = Field(default=20, ge=1, le=100)
+
+
 class FactoryConfig(BaseModel):
     """Top-level configuration loaded from `vibefab.yml` (or legacy `factory.yml`)."""
 
@@ -1695,6 +1709,7 @@ class FactoryConfig(BaseModel):
     router: RouterConfig = Field(default_factory=RouterConfig)
     refinement: RefinementConfig = Field(default_factory=RefinementConfig)
     system_audit: SystemAuditConfig = Field(default_factory=SystemAuditConfig)
+    lessons: LessonsConfig = Field(default_factory=LessonsConfig)
     skills: SkillsConfig = Field(default_factory=SkillsConfig)
     github: GitHubConfig = Field(default_factory=GitHubConfig)
     notifications: NotificationsConfig = Field(default_factory=NotificationsConfig)
@@ -1843,6 +1858,10 @@ class FactoryConfig(BaseModel):
     @property
     def system_audits_dir(self) -> Path:
         return self.state_dir / "system-audits"
+
+    @property
+    def lessons_dir(self) -> Path:
+        return self.state_dir / "lessons"
 
     @property
     def workspaces_dir(self) -> Path:
